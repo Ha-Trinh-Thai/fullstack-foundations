@@ -141,10 +141,13 @@ export function staggerDelay(i: number, firstNew: number, step = 0.04, cap = 1):
   return i < firstNew ? 0 : Math.min((i - firstNew) * step, cap)
 }
 
-/** Ids whose value differs from a previous entry; first mount (empty prev) reports none. */
-export function changedStats(prev: Map<string, string>, next: Map<string, string>): Set<string> {
+/**
+ * Ids whose value differs from the previous scene (a stat new since then counts as changed).
+ * The first scene (no previous scene) reports none.
+ */
+export function changedStats(prev: Map<string, string> | null, next: Map<string, string>): Set<string> {
   const out = new Set<string>()
-  if (prev.size === 0) return out
+  if (prev === null) return out
   for (const [id, v] of next) if (prev.get(id) !== v) out.add(id)
   return out
 }

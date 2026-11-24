@@ -167,7 +167,10 @@ describe('changedStats', () => {
     const m = new Map([['a', '1']])
     expect(changedStats(m, new Map(m)).size).toBe(0)
   })
-  it('flags nothing on first mount', () => {
-    expect(changedStats(new Map(), new Map([['a', '1']])).size).toBe(0)
+  it('flags nothing on the first scene (no previous scene)', () => {
+    expect(changedStats(null, new Map([['a', '1']])).size).toBe(0)
+  })
+  it('flags a stat row that first appears after a scene with no stats', () => {
+    expect([...changedStats(new Map(), new Map([['a', '1']]))]).toEqual(['a'])
   })
 })
