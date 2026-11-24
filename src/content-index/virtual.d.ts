@@ -1,5 +1,4 @@
 declare module 'virtual:content-index' {
-  import type { ContentIndex } from './types';
-  const index: ContentIndex;
+  const index: import('./types').ContentIndex;
   export default index;
 }

@@ -1,0 +1,154 @@
+import { render, screen, within } from '@testing-library/react';
+import userEvent from '@testing-library/user-event';
+import { createMemoryRouter, RouterProvider } from 'react-router-dom';
+import { fixtureIndex } from '../test/fixtureIndex';
+import { resetProgressCache } from '../lesson/progress';
+
+vi.mock('virtual:content-index', async () => ({
+  default: (await import('../test/fixtureIndex')).fixtureIndex,
+}));
+
+const { routes } = await import('./router');
+
+function renderAt(url: string) {
+  const router = createMemoryRouter(routes, { initialEntries: [url] });
+  render(<RouterProvider router={router} />);
+  return router;
+}
+
+beforeEach(() => {
+  localStorage.clear();
+  resetProgressCache();
+});
+
+test('home lists four tracks in order', () => {
+  renderAt('/');
+  const main = screen.getByRole('main');
+  const titles = within(main).getAllByRole('heading', { level: 2 }).map((h) => h.textContent);
+  expect(titles).toEqual(fixtureIndex.tracks.map((t) => t.title));
+});
+
+test('home shows done counts over non-stub lessons', () => {
+  localStorage.setItem(
+    'foundations:progress',
+    JSON.stringify({ 'generic-cs/big-o': { done: true, lastStep: 3, at: 1 } }),
+  );
+  renderAt('/');
+  const card = screen.getByRole('link', { name: /Generic CS/ });
+  expect(card).toHaveTextContent('1 / 1 lessons done');
+});
+
+test('home shows Continue to the most recently viewed lesson step', () => {
+  localStorage.setItem(
+    'foundations:progress',
+    JSON.stringify({
+      'generic-cs/big-o': { done: false, lastStep: 1, at: 1 },
+      'system-design/napkin-math': { done: false, lastStep: 2, at: 5 },
+    }),
+  );
+  renderAt('/');
+  expect(screen.getByRole('link', { name: /Continue/ })).toHaveAttribute(
+    'href',
+    '/system-design/napkin-math/2',
+  );
+});
+
+test('home ignores a Continue entry for a lesson that no longer exists', () => {
+  localStorage.setItem(
+    'foundations:progress',
+    JSON.stringify({ 'generic-cs/deleted': { done: false, lastStep: 1, at: 9 } }),
+  );
+  renderAt('/');
+  expect(screen.queryByRole('link', { name: /Continue/ })).not.toBeInTheDocument();
+});
+
+test('track page lists modules and lessons', () => {
+  renderAt('/generic-cs');
+  const main = screen.getByRole('main');
+  expect(within(main).getByRole('heading', { level: 1, name: 'Generic CS' })).toBeInTheDocument();
+  expect(within(main).getByRole('heading', { name: /Foundations/ })).toBeInTheDocument();
+  expect(within(main).getByRole('link', { name: /Big o/ })).toHaveAttribute('href', '/generic-cs/big-o');
+  expect(within(main).getByText('Summary of big-o')).toBeInTheDocument();
+});
+
+test('stub lesson appears greyed in the sidebar and still links to its page', () => {
+  renderAt('/generic-cs');
+  const nav = screen.getByRole('navigation', { name: 'Course' });
+  const stub = within(nav).getByRole('link', { name: /Recursion/ });
+  expect(stub).toHaveAttribute('data-status', 'stub');
+  expect(stub).toHaveAttribute('href', '/generic-cs/recursion');
+});
+
+test('draft lesson shows a draft badge in the sidebar', () => {
+  renderAt('/frontend');
+  const nav = screen.getByRole('navigation', { name: 'Course' });
+  expect(within(nav).getByRole('link', { name: /Box model/ })).toHaveTextContent('draft');
+});
+
+test('empty module shows coming soon', () => {
+  renderAt('/generic-cs');
+  expect(within(screen.getByRole('main')).getByText(/coming soon/i)).toBeInTheDocument();
+});
+
+test('sidebar expands the current track only', () => {
+  renderAt('/frontend');
+  const nav = screen.getByRole('navigation', { name: 'Course' });
+  expect(within(nav).getByRole('button', { name: /Frontend/ })).toHaveAttribute('aria-expanded', 'true');
+  expect(within(nav).getByRole('button', { name: /Backend/ })).toHaveAttribute('aria-expanded', 'false');
+});
+
+test('sidebar track can be collapsed and expanded', async () => {
+  renderAt('/frontend');
+  const nav = screen.getByRole('navigation', { name: 'Course' });
+  const btn = within(nav).getByRole('button', { name: /Frontend/ });
+  await userEvent.click(btn);
+  expect(btn).toHaveAttribute('aria-expanded', 'false');
+  expect(within(nav).queryByRole('link', { name: /Box model/ })).not.toBeInTheDocument();
+});
+
+test('done lesson shows a check in the sidebar', () => {
+  localStorage.setItem(
+    'foundations:progress',
+    JSON.stringify({ 'generic-cs/big-o': { done: true, lastStep: 3, at: 1 } }),
+  );
+  renderAt('/generic-cs');
+  const nav = screen.getByRole('navigation', { name: 'Course' });
+  expect(within(nav).getByRole('link', { name: /Big o/ })).toHaveAttribute('data-done', 'true');
+});
+
+test('unknown track shows Not found with link home', () => {
+  renderAt('/nope');
+  expect(screen.getByRole('heading', { name: 'Not found' })).toBeInTheDocument();
+  expect(within(screen.getByRole('main')).getByRole('link', { name: /home/i })).toHaveAttribute(
+    'href',
+    '/',
+  );
+});
+
+test('unknown lesson shows Not found', () => {
+  renderAt('/generic-cs/nope');
+  expect(screen.getByRole('heading', { name: 'Not found' })).toBeInTheDocument();
+});
+
+test('theme toggle flips data-theme', async () => {
+  document.documentElement.dataset.theme = 'light';
+  renderAt('/');
+  await userEvent.click(screen.getByRole('button', { name: /dark theme/i }));
+  expect(document.documentElement.dataset.theme).toBe('dark');
+  await userEvent.click(screen.getByRole('button', { name: /light theme/i }));
+  expect(document.documentElement.dataset.theme).toBe('light');
+});
+
+test('breadcrumb shows the track on a track page', () => {
+  renderAt('/backend');
+  const crumbs = screen.getByRole('navigation', { name: 'Breadcrumb' });
+  expect(within(crumbs).getByRole('link', { name: 'Backend' })).toBeInTheDocument();
+});
+
+test('menu button opens the drawer', async () => {
+  renderAt('/');
+  const shell = document.querySelector('[data-drawer]')!;
+  expect(shell).toHaveAttribute('data-drawer', 'closed');
+  await userEvent.click(screen.getByRole('button', { name: 'Open menu' }));
+  expect(shell).toHaveAttribute('data-drawer', 'open');
+});
