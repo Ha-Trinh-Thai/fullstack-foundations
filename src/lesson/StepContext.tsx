@@ -1,5 +1,5 @@
 import { createContext, useContext, useLayoutEffect } from 'react';
-import type { ReactNode } from 'react';
+import type { FC, ReactNode } from 'react';
 
 export interface ReaderCtx {
   /** 0 = intro, 1..N = steps */
@@ -54,8 +54,6 @@ export function StepBody({ children }: { children?: ReactNode }) {
 }
 
 /** Metadata for the reader (read at build time by the content index); renders nothing. */
-export function StepMeta(_props: { short?: string; kind?: string }) {
-  return null;
-}
+export const StepMeta: FC<{ short?: string; kind?: string }> = () => null;
 
 export const stepComponents = { Intro, Step, StepDiagram, StepBody, StepMeta };
