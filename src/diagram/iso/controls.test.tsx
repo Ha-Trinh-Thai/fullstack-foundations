@@ -1,6 +1,6 @@
 import { act, fireEvent, render } from '@testing-library/react';
 import { afterAll, afterEach, beforeAll, describe, expect, it, vi } from 'vitest';
-import { Block, Cubes, Link, Note, Scene, Stat } from '.';
+import { Block, Cubes, Link, Note, Scene, Stat, Tiles } from '.';
 
 const byId = (c: HTMLElement, id: string) => c.querySelector(`[data-id="${id}"]`);
 const stat = (c: HTMLElement, id: string) => c.querySelector(`[data-stat="${id}"]`)!;
@@ -190,6 +190,34 @@ describe('controls', () => {
     expect(member(container, 'c:1')).toBe(old);
     expect(member(container, 'c:3')).not.toBe(fresh);
     expect(container.querySelectorAll('[data-member]')).toHaveLength(4);
+  });
+
+  // Scenes A -> B (b arrives) -> C (only a Tiles array/object prop changes). C is a new scene, so
+  // its previous scene is B and Replay must not drop b again.
+  const tilesSteps = (change: { highlight?: number[]; pointers?: Record<string, number> }) => {
+    const scene = (withB: boolean, tiles: typeof change) => (
+      <Scene label="s">
+        <Tiles id="t" x={0} y={4} values={[1, 2, 3]} highlight={[0]} pointers={{ lo: 0 }} {...tiles} />
+        <Block id="a" x={0} y={0} />
+        {withB && <Block id="b" x={6} y={0} />}
+      </Scene>
+    );
+    const r = render(scene(false, {}));
+    r.rerender(scene(true, {}));
+    r.rerender(scene(true, change));
+    const b = byId(r.container, 'b');
+    fireEvent.click(r.getByRole('button', { name: 'Replay' }));
+    return { before: b, after: byId(r.container, 'b') };
+  };
+
+  it('a scene that only changes Tiles highlight becomes the new scene', () => {
+    const { before, after } = tilesSteps({ highlight: [2] });
+    expect(after).toBe(before);
+  });
+
+  it('a scene that only moves a Tiles pointer becomes the new scene', () => {
+    const { before, after } = tilesSteps({ pointers: { lo: 2 } });
+    expect(after).toBe(before);
   });
 
   it('Replay is disabled under reduced motion', () => {

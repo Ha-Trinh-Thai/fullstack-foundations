@@ -56,17 +56,15 @@ function floorPath(f: Footprint) {
   return `M${pts.map((p) => `${r1(p.sx)} ${r1(p.sy)}`).join(' L')} Z`;
 }
 
-/** Primitive props of every child, in order: equal strings mean the same scene. */
+/**
+ * Every child's key and props as data (arrays and plain objects included; functions and React
+ * elements left out): equal strings mean the same scene.
+ */
 function signature(entries: Entry[]): string {
+  const data = (_: string, v: unknown) => (typeof v === 'function' || isValidElement(v) ? undefined : v);
   return JSON.stringify(
-    entries.map(({ el }) => {
-      const props = el.props as Record<string, unknown>;
-      const flat = Object.keys(props)
-        .sort()
-        .filter((k) => ['string', 'number', 'boolean'].includes(typeof props[k]))
-        .map((k) => [k, props[k]]);
-      return [el.key, flat];
-    }),
+    entries.map(({ el }) => [el.key, el.props]),
+    data,
   );
 }
 
