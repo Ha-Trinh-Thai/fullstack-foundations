@@ -118,7 +118,7 @@ export function buildContentIndex(
     try {
       titles = stepTitles(body);
       diagramsPerStep(body).forEach((n, i) => {
-        if (n > 1) errors.push(`${file.path}: step "${titles[i]}" has more than one <Diagram>`);
+        if (n > 1) errors.push(`${file.path}: step "${titles[i]}" has more than one <Diagram>/<Scene>`);
       });
     } catch (e) {
       errors.push(`${file.path}: invalid MDX (${(e as Error).message.split('\n')[0]})`);

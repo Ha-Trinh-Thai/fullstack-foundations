@@ -132,7 +132,7 @@ its own label and colour. `title` overrides the label.
 | `duplicate slug "x" in track "y"` | Rename one of the files |
 | `missing "title"` / `missing numeric "order"` | Add the field to the frontmatter |
 | `invalid status` / `invalid level` | Use one of the listed values |
-| `step "…" has more than one <Diagram>` | Split the step, or merge the diagrams |
+| `step "…" has more than one <Diagram>/<Scene>` | Split the step, or merge the diagrams |
 | `lessons must live inside a module folder` | Move the file into `content/<track>/<module>/` |
 | `track folder has no _track.yaml` | Add `_track.yaml` to the new track folder |
 | `invalid frontmatter YAML` | Fix the YAML between the `---` lines (quote strings that contain `:`) |

@@ -49,7 +49,14 @@ test('more than one Diagram in a step', () => {
   const errs = errorsFor([
     lesson('/content/backend/http/a.mdx', ok('A', 1), '## One\n<Diagram />\n<Diagram />\n'),
   ]);
-  expect(errs.join('\n')).toMatch(/\/content\/backend\/http\/a\.mdx.*One.*more than one <Diagram>/);
+  expect(errs.join('\n')).toMatch(/\/content\/backend\/http\/a\.mdx.*One.*more than one <Diagram>\/<Scene>/);
+});
+
+test('a Scene and a Diagram in one step is an error', () => {
+  const errs = errorsFor([
+    lesson('/content/backend/http/a.mdx', ok('A', 1), '## One\n<Scene />\n<Diagram />\n'),
+  ]);
+  expect(errs.join('\n')).toMatch(/One.*more than one <Diagram>\/<Scene>/);
 });
 
 test('lesson file outside a module folder', () => {

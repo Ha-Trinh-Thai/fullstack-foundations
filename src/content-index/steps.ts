@@ -14,7 +14,7 @@ export const stepTitle = (node: RootContent) => toString(node);
 type AnyNode = { type: string; name?: string | null; children?: AnyNode[] };
 
 export const isDiagram = (n: AnyNode) =>
-  (n.type === 'mdxJsxFlowElement' || n.type === 'mdxJsxTextElement') && n.name === 'Diagram';
+  (n.type === 'mdxJsxFlowElement' || n.type === 'mdxJsxTextElement') && (n.name === 'Diagram' || n.name === 'Scene');
 
 function countDiagrams(nodes: AnyNode[]): number {
   return nodes.reduce((n, c) => n + (isDiagram(c) ? 1 : 0) + countDiagrams(c.children ?? []), 0);

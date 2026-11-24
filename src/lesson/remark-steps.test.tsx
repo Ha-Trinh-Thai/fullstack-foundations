@@ -9,6 +9,10 @@ function Diagram({ id }: { id: string }) {
   return <svg data-testid={`diagram-${id}`} />;
 }
 
+function Scene({ id }: { id: string }) {
+  return <svg data-testid={`scene-${id}`} />;
+}
+
 async function compile(src: string) {
   const mod = await evaluate(src, { ...runtime, remarkPlugins: [remarkSteps] });
   return mod.default;
@@ -19,7 +23,7 @@ async function renderAt(src: string, current: number) {
   const calls: (ReactNode | null)[] = [];
   render(
     <ReaderContext.Provider value={{ current, setDiagram: (el) => calls.push(el) }}>
-      <Content components={{ ...stepComponents, Diagram }} />
+      <Content components={{ ...stepComponents, Diagram, Scene }} />
     </ReaderContext.Provider>,
   );
   return calls;
@@ -98,5 +102,16 @@ test('## inside a code block is not a step', async () => {
 test('two Diagrams in one step fails compile', async () => {
   await expect(compile('## A\n<Diagram id="x" />\n<Diagram id="y" />\n')).rejects.toThrow(
     /more than one/,
+  );
+});
+
+test('a Scene is lifted into the stage and carried forward', async () => {
+  const calls = await renderAt('## A\n<Scene id="a" />\n\n## B\n\nbody\n', 2);
+  expect(renderDiagram(calls.at(-1)).getByTestId('scene-a')).toBeInTheDocument();
+});
+
+test('two Scenes in one step fails compile', async () => {
+  await expect(compile('## A\n<Scene id="x" />\n<Scene id="y" />\n')).rejects.toThrow(
+    /more than one <Diagram>\/<Scene>/,
   );
 });

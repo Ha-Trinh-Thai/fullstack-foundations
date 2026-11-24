@@ -59,12 +59,12 @@ export function remarkSteps() {
 
     // Diagrams in the intro are not shown (the intro never has a stage); drop them.
     if (extractDiagrams(intro).length)
-      file.message('A <Diagram> before the first ## step is ignored (the intro has no stage)');
+      file.message('A <Diagram>/<Scene> before the first ## step is ignored (the intro has no stage)');
 
     let previous: AnyNode | null = null;
     const steps = sections.map((section, i) => {
       const own = extractDiagrams(section.nodes);
-      if (own.length > 1) file.fail(`Step "${section.title}" has more than one <Diagram>`);
+      if (own.length > 1) file.fail(`Step "${section.title}" has more than one <Diagram>/<Scene>`);
       const diagram: AnyNode | null = own[0] ?? (previous ? structuredClone(previous) : null);
       if (own[0]) previous = own[0];
       const children = [

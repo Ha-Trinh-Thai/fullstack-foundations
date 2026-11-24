@@ -18,6 +18,10 @@ test('diagramsPerStep counts <Diagram per step', () => {
   expect(diagramsPerStep(body)).toEqual([1, 0, 2]);
 });
 
+test('diagramsPerStep counts <Scene> like <Diagram>', () => {
+  expect(diagramsPerStep('## A\n<Scene />\n## B\n<Scene />\n<Diagram />')).toEqual([1, 2]);
+});
+
 test('diagramsPerStep ignores <Diagram inside code fences', () => {
   expect(diagramsPerStep('## A\n```\n<Diagram />\n```\n')).toEqual([0]);
 });
