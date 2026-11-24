@@ -208,6 +208,22 @@ describe('Tag', () => {
     expect(warnings(warn).filter((w) => w.includes('unknown id'))).toEqual(['<Tag for="ghost">: unknown id "ghost"']);
   });
 
+  it('Tag keeps its DOM node when a piece is inserted before it', () => {
+    const scene = (extra: boolean) => (
+      <Scene label="s">
+        <Block id="k" x={0} y={0} />
+        {extra && <Block id="k2" x={4} y={0} />}
+        <Tag for="k">hi</Tag>
+      </Scene>
+    );
+    const { container, rerender } = render(scene(false));
+    const before = container.querySelector('[data-tag="k"]');
+    rerender(scene(true));
+    // Remounting would leave the old pill exiting next to a new one.
+    expect(container.querySelectorAll('[data-tag="k"]')).toHaveLength(1);
+    expect(container.querySelector('[data-tag="k"]') === before).toBe(true);
+  });
+
   it('Tag follows a moved block', async () => {
     const scene = (x: number) => (
       <Scene label="s">

@@ -44,20 +44,22 @@ function flatten(children: ReactNode): ReactNode[] {
 
 /**
  * Gives each element child a key equal to its id, so the same id keeps its DOM node between
- * steps. Elements without an id are keyed "from->to" (arrows/edges) or by position; repeats get
- * a numeric suffix so keys never clash.
+ * steps. Elements without an id are keyed "from->to" (arrows/edges), by `for` (tags) or by
+ * position; repeats get a numeric suffix so keys never clash.
  */
 export function keyById(children: ReactNode): ReactNode[] {
   const seen = new Map<string, number>();
   return flatten(children).map((child, i) => {
     if (!isValidElement(child)) return child;
-    const p = child.props as { id?: unknown; from?: unknown; to?: unknown };
+    const p = child.props as { id?: unknown; from?: unknown; to?: unknown; for?: unknown };
     const base =
       typeof p.id === 'string'
         ? `id:${p.id}`
         : typeof p.from === 'string' && typeof p.to === 'string'
           ? `link:${p.from}->${p.to}`
-          : `i:${i}`;
+          : typeof p.for === 'string'
+            ? `tag:${p.for}`
+            : `i:${i}`;
     const n = seen.get(base) ?? 0;
     seen.set(base, n + 1);
     return { ...child, key: n ? `${base}#${n}` : base };
