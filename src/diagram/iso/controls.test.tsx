@@ -66,6 +66,18 @@ describe('Stat', () => {
     expect(stat(container, 'users').getAttribute('data-changed')).toBe('true');
   });
 
+  it('a stat row first appearing mid-lesson flashes', () => {
+    const scene = (withStat: boolean) => (
+      <Scene label="s">
+        {withStat && <Stat id="users" label="Users" value="100" />}
+        <Block id="a" x={0} y={0} />
+      </Scene>
+    );
+    const { container, rerender } = render(scene(false));
+    rerender(scene(true));
+    expect(stat(container, 'users').getAttribute('data-changed')).toBe('true');
+  });
+
   it('first scene flags nothing as changed', () => {
     const { container } = render(
       <Scene label="s">
@@ -113,11 +125,12 @@ describe('controls', () => {
     await frames(2);
     expect(dotsAt(container)).not.toEqual(running); // dots flow while playing
 
+    // The label says what the button does; no aria-pressed on top of it.
     const pause = getByRole('button', { name: 'Pause' });
-    expect(pause.getAttribute('aria-pressed')).toBe('false');
+    expect(pause.hasAttribute('aria-pressed')).toBe(false);
     fireEvent.click(pause);
     const play = getByRole('button', { name: 'Play' });
-    expect(play.getAttribute('aria-pressed')).toBe('true');
+    expect(play.hasAttribute('aria-pressed')).toBe(false);
     await frames(1);
     const paused = dotsAt(container);
     await frames(2);
@@ -220,10 +233,11 @@ describe('controls', () => {
     expect(after).toBe(before);
   });
 
-  it('Replay is disabled under reduced motion', () => {
+  it('Replay and Pause are disabled under reduced motion (nothing moves, no dots)', () => {
     vi.spyOn(console, 'warn').mockImplementation(() => {}); // Motion notes reduced motion is on
     act(() => setReduced(true));
     const { getByRole } = render(linked);
     expect((getByRole('button', { name: 'Replay' }) as HTMLButtonElement).disabled).toBe(true);
+    expect((getByRole('button', { name: 'Pause' }) as HTMLButtonElement).disabled).toBe(true);
   });
 });

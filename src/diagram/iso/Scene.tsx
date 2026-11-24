@@ -171,7 +171,7 @@ export function Scene({ label, w, d, children }: SceneProps) {
     histRef.current = { current, previous: hist?.current ?? null, step: hist ? hist.step + 1 : 0 };
   }
   const { current: now, previous, step } = histRef.current!;
-  const changed = changedStats(previous?.stats ?? new Map(), now.stats);
+  const changed = changedStats(previous?.stats ?? null, now.stats);
 
   // Replay generation per child key (0 = never replayed); a key that leaves forgets its own.
   const gensRef = useRef(new Map<string, number>());
@@ -315,12 +315,7 @@ export function Scene({ label, w, d, children }: SceneProps) {
               <button type="button" className={s.control} onClick={replay} disabled={reduced}>
                 Replay
               </button>
-              <button
-                type="button"
-                className={s.control}
-                aria-pressed={!playing}
-                onClick={() => setPlaying((p) => !p)}
-              >
+              <button type="button" className={s.control} onClick={() => setPlaying((p) => !p)} disabled={reduced}>
                 {playing ? 'Pause' : 'Play'}
               </button>
             </div>
