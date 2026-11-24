@@ -1,10 +1,18 @@
 import { createContext, useContext, useLayoutEffect } from 'react';
 import type { FC, ReactNode } from 'react';
 
+/** What a scene on the stage lets the reader's keys (R, Space) do. */
+export interface SceneControls {
+  replay(): void;
+  togglePause(): void;
+}
+
 export interface ReaderCtx {
   /** 0 = intro, 1..N = steps */
   current: number;
   setDiagram(el: ReactNode | null): void;
+  /** A mounted scene registers its controls here, and clears them (null) on unmount. */
+  setSceneControls?(c: SceneControls | null): void;
 }
 
 export const ReaderContext = createContext<ReaderCtx>({ current: 0, setDiagram: () => {} });

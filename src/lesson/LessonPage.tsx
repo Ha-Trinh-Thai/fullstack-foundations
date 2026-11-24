@@ -1,14 +1,24 @@
 import { useEffect, useState } from 'react';
 import type { ReactNode } from 'react';
 import type { MDXContent } from 'mdx/types';
-import { Link, Navigate, useNavigate, useParams } from 'react-router-dom';
+import { Navigate, useNavigate, useParams } from 'react-router-dom';
 import index from 'virtual:content-index';
-import { findLesson, findTrack, lessonLoaders, nextReadableLesson, progressKey } from '../content-index/lookup';
+import {
+  findLesson,
+  findTrack,
+  lessonLoaders,
+  nextReadableLesson,
+  progressKey,
+} from '../content-index/lookup';
 import type { LessonMeta } from '../content-index/types';
 import { NotFound } from '../app/NotFound';
 import { accent } from '../app/accent';
 import { mdxComponents } from '../mdx/components';
-import { ReaderContext } from './StepContext';
+import { ReaderContext, type SceneControls } from './StepContext';
+import { LessonHeader } from './LessonHeader';
+import { LearnCard } from './LearnCard';
+import { StepCard } from './StepCard';
+import { Stepper } from './Stepper';
 import { StubPage } from './StubPage';
 import { useProgress } from './progress';
 import s from './LessonPage.module.css';
@@ -26,7 +36,9 @@ export function LessonPage() {
     if (Number(step) > total) return <Navigate to={`${base}/${total}`} replace />;
   }
   // Keyed by lesson so the stage and loaded content reset between lessons.
-  return <Reader key={lesson.path} lesson={lesson} current={step === undefined ? 0 : Number(step)} />;
+  return (
+    <Reader key={lesson.path} lesson={lesson} current={step === undefined ? 0 : Number(step)} />
+  );
 }
 
 function useLessonContent(lesson: LessonMeta) {
@@ -53,13 +65,22 @@ function useLessonContent(lesson: LessonMeta) {
 }
 
 const isTyping = (el: Element | null) =>
-  !!el && (el.tagName === 'INPUT' || el.tagName === 'TEXTAREA' || el.tagName === 'SELECT' || (el as HTMLElement).isContentEditable);
+  !!el &&
+  (el.tagName === 'INPUT' ||
+    el.tagName === 'TEXTAREA' ||
+    el.tagName === 'SELECT' ||
+    (el as HTMLElement).isContentEditable);
+
+/** Space activates these itself; it only pauses the scene when focus is elsewhere. */
+const isControl = (el: Element | null) =>
+  !!el && !!el.closest('button, a[href], input, select, textarea, summary');
 
 function Reader({ lesson, current }: { lesson: LessonMeta; current: number }) {
   const navigate = useNavigate();
   const track = findTrack(index, lesson.track)!;
   const { Content, error } = useLessonContent(lesson);
   const [diagram, setDiagram] = useState<ReactNode | null>(null);
+  const [sceneControls, setSceneControls] = useState<SceneControls | null>(null);
   const { progress, markStep, setDone } = useProgress();
   const key = progressKey(lesson);
   const total = lesson.steps.length;
@@ -68,6 +89,12 @@ function Reader({ lesson, current }: { lesson: LessonMeta; current: number }) {
   const next = nextReadableLesson(index, lesson);
   const done = !!progress[key]?.done;
 
+  // The furthest step reached: where the reader had got to before opening the lesson, or any step
+  // visited since (markStep overwrites lastStep with the current step, so it is read once here).
+  const [reached, setReached] = useState(() => Math.max(progress[key]?.lastStep ?? 0, current));
+  if (current > reached) setReached(current);
+  const isReached = (n: number) => done || n <= reached;
+
   useEffect(() => {
     markStep(key, current);
     if (total > 0 && current === total) setDone(key, true);
@@ -75,93 +102,69 @@ function Reader({ lesson, current }: { lesson: LessonMeta; current: number }) {
 
   useEffect(() => {
     const onKey = (e: KeyboardEvent) => {
-      if (e.altKey || e.ctrlKey || e.metaKey || e.shiftKey || isTyping(document.activeElement)) return;
+      const focus = document.activeElement;
+      if (e.altKey || e.ctrlKey || e.metaKey || e.shiftKey || isTyping(focus)) return;
       if (e.key === 'ArrowRight' && current < total) navigate(`${base}/${current + 1}`);
       else if (e.key === 'ArrowLeft' && current > 0) navigate(`${base}/${current - 1}`);
+      else if (sceneControls && (e.key === 'r' || e.key === 'R')) sceneControls.replay();
+      else if (sceneControls && e.key === ' ' && !isControl(focus)) {
+        e.preventDefault();
+        sceneControls.togglePause();
+      }
     };
     window.addEventListener('keydown', onKey);
     return () => window.removeEventListener('keydown', onKey);
-  }, [current, total, base, navigate]);
+  }, [current, total, base, navigate, sceneControls]);
+
+  const info = current > 0 ? lesson.stepInfo[current - 1] : undefined;
+  const nextLink =
+    current < total
+      ? {
+          to: stepUrl(current + 1),
+          label: current === 0 ? 'Start' : `Next: ${lesson.stepInfo[current].short}`,
+        }
+      : next
+        ? { to: `/${next.track}/${next.slug}`, label: `Next lesson: ${next.title}` }
+        : { to: `/${track.id}`, label: `Back to ${track.title}` };
 
   return (
-    <article className={s.lesson} style={accent(track.color)}>
-      <header className={s.header}>
-        <h1 className={s.title}>
-          {lesson.title}
-          {lesson.status === 'draft' && <span className={s.badge}>Draft</span>}
-        </h1>
-        <p className={s.stepLabel} aria-live="polite">
-          {current === 0
-            ? `${total} steps${lesson.minutes ? ` · ${lesson.minutes} min` : ''}${lesson.level ? ` · ${lesson.level}` : ''}`
-            : `Step ${current} of ${total} · ${lesson.steps[current - 1]}`}
-        </p>
-      </header>
-
-      <div className={s.stage} data-testid="stage" hidden={!diagram}>
-        {diagram}
-      </div>
-
-      <div className={s.text}>
-        {current === 0 && lesson.summary && <p className={s.summary}>{lesson.summary}</p>}
-        {error ? (
-          <p role="alert">Couldn’t load this lesson.</p>
-        ) : Content ? (
-          <ReaderContext.Provider value={{ current, setDiagram }}>
-            <Content components={mdxComponents} />
-          </ReaderContext.Provider>
-        ) : (
-          <p className={s.muted}>Loading…</p>
-        )}
-        {current === 0 && total > 0 && (
-          <ol className={s.stepList} aria-label="Steps">
-            {lesson.steps.map((t, i) => (
-              <li key={i}>
-                <Link to={stepUrl(i + 1)}>{t}</Link>
-              </li>
-            ))}
-          </ol>
-        )}
-      </div>
-
-      <footer className={s.footer}>
-        <nav className={s.dots} aria-label="Step navigation">
-          {Array.from({ length: total + 1 }, (_, i) => (
-            <Link
-              key={i}
-              to={stepUrl(i)}
-              className={s.dot}
-              data-on={String(i === current)}
-              aria-label={i === 0 ? 'Intro' : `Step ${i}`}
-              aria-current={i === current ? 'step' : undefined}
+    <ReaderContext.Provider value={{ current, setDiagram, setSceneControls }}>
+      <article className={s.lesson} style={accent(track.color)}>
+        <div className={s.middle}>
+          <LessonHeader lesson={lesson} track={track} />
+          <div className={s.stage} data-testid="stage" hidden={!diagram}>
+            {diagram}
+          </div>
+          {total > 0 && (
+            <Stepper
+              steps={lesson.stepInfo}
+              current={current}
+              isDone={(n) => n !== current && isReached(n)}
+              stepUrl={stepUrl}
             />
-          ))}
-        </nav>
-        <div className={s.buttons}>
-          {current > 0 && (
-            <Link className={s.btn} to={stepUrl(current - 1)}>
-              ‹ Prev
-            </Link>
-          )}
-          {current < total ? (
-            <Link className={`${s.btn} ${s.primary}`} to={stepUrl(current + 1)}>
-              {current === 0 ? 'Start' : 'Next'} ›
-            </Link>
-          ) : next ? (
-            <Link className={`${s.btn} ${s.primary}`} to={`/${next.track}/${next.slug}`}>
-              Next lesson: {next.title} ›
-            </Link>
-          ) : (
-            <Link className={`${s.btn} ${s.primary}`} to={`/${track.id}`}>
-              Back to {track.title}
-            </Link>
           )}
         </div>
-        {done && (
-          <button type="button" className={s.linkBtn} onClick={() => setDone(key, false)}>
-            ✓ Completed · Mark incomplete
-          </button>
-        )}
-      </footer>
-    </article>
+        <div className={s.side}>
+          <StepCard
+            current={current}
+            total={total}
+            info={info}
+            back={current > 0 ? stepUrl(current - 1) : undefined}
+            next={nextLink}
+            sceneKeys={!!sceneControls}
+            onMarkIncomplete={done ? () => setDone(key, false) : undefined}
+          >
+            {error ? (
+              <p role="alert">Couldn’t load this lesson.</p>
+            ) : Content ? (
+              <Content components={mdxComponents} />
+            ) : (
+              <p className={s.muted}>Loading…</p>
+            )}
+          </StepCard>
+          <LearnCard items={lesson.learn} isReached={isReached} />
+        </div>
+      </article>
+    </ReaderContext.Provider>
   );
 }

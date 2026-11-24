@@ -16,6 +16,7 @@ import { MOVE, SceneContext, type IsoLayer, type IsoPiece, type SceneState, type
 import { Legend } from './Legend';
 import { Link, type LinkKind } from './Link';
 import { Stat } from './Stat';
+import { ReaderContext } from '../../lesson/StepContext';
 import s from './iso.module.css';
 
 const FIELDS = ['x', 'y', 'z', 'w', 'd', 'h'] as const;
@@ -221,6 +222,19 @@ export function Scene({ label, w, d, children }: SceneProps) {
   const aimBoxRef = useRef(box);
 
   const replay = () => setReplayState((r) => ({ epoch: r.epoch + 1, snapping: true, step }));
+  const togglePause = () => setPlaying((p) => !p);
+
+  // The reader's R and Space keys drive these while this scene is mounted (not under reduced
+  // motion, where the buttons are disabled too). The registered functions stay the same; they
+  // call the latest replay, which knows the current step.
+  const { setSceneControls } = useContext(ReaderContext);
+  const replayRef = useRef(replay);
+  replayRef.current = replay;
+  useEffect(() => {
+    if (reduced || !setSceneControls) return;
+    setSceneControls({ replay: () => replayRef.current(), togglePause: () => setPlaying((p) => !p) });
+    return () => setSceneControls(null);
+  }, [reduced, setSceneControls]);
   // One frame on the previous scene, then back to this one. Styles are resolved first so CSS
   // transitions (a block's status colour) run from the previous scene's values.
   useEffect(() => {
@@ -283,7 +297,7 @@ export function Scene({ label, w, d, children }: SceneProps) {
               <button type="button" className={s.control} onClick={replay} disabled={reduced}>
                 Replay
               </button>
-              <button type="button" className={s.control} onClick={() => setPlaying((p) => !p)} disabled={reduced}>
+              <button type="button" className={s.control} onClick={togglePause} disabled={reduced}>
                 {playing ? 'Pause' : 'Play'}
               </button>
             </div>

@@ -11,7 +11,8 @@ vi.mock('../content-index/lookup', async (importOriginal) => ({
   ...(await importOriginal<typeof import('../content-index/lookup')>()),
   lessonLoaders: {
     '/content/generic-cs/foundations/big-o.mdx': () => import('./__fixtures__/big-o.mdx'),
-    '/content/system-design/foundations/napkin-math.mdx': () => import('./__fixtures__/napkin-math.mdx'),
+    '/content/system-design/foundations/napkin-math.mdx': () =>
+      import('./__fixtures__/napkin-math.mdx'),
     '/content/system-design/foundations/next-one.mdx': () => import('./__fixtures__/next-one.mdx'),
   },
 }));
@@ -34,16 +35,20 @@ beforeEach(() => {
 test('renders step 2 of 3 with its title and body', async () => {
   renderAt('/generic-cs/big-o/2');
   expect(await screen.findByText('Body of step two.')).toBeInTheDocument();
-  expect(screen.getByText(/Step 2 of 3/)).toHaveTextContent('Two');
+  expect(screen.getByText('STEP 2 / 3')).toBeInTheDocument();
+  expect(screen.getByRole('heading', { level: 2, name: 'Two' })).toBeInTheDocument();
   expect(screen.queryByText('Body of step one.')).not.toBeInTheDocument();
 });
 
-test('intro shows the summary and a list of step links', async () => {
+test('intro shows the summary and the stepper with step links', async () => {
   renderAt('/generic-cs/big-o');
   expect(await screen.findByText('Big O intro text.')).toBeInTheDocument();
   expect(screen.getByText('Summary of big-o')).toBeInTheDocument();
-  const steps = screen.getByRole('list', { name: 'Steps' });
-  expect(within(steps).getByRole('link', { name: /Three/ })).toHaveAttribute('href', '/generic-cs/big-o/3');
+  const steps = screen.getByRole('navigation', { name: 'In this lesson' });
+  expect(within(steps).getByRole('link', { name: /Three/ })).toHaveAttribute(
+    'href',
+    '/generic-cs/big-o/3',
+  );
 });
 
 test('→ key goes to the next step; ← goes back', async () => {
@@ -67,11 +72,14 @@ test('arrow keys are ignored while typing in an input', async () => {
   input.remove();
 });
 
-test('next and prev links move between steps', async () => {
+test('back and next links move between steps', async () => {
   renderAt('/generic-cs/big-o/2');
   await screen.findByText('Body of step two.');
-  expect(screen.getByRole('link', { name: /Prev/ })).toHaveAttribute('href', '/generic-cs/big-o/1');
-  expect(screen.getByRole('link', { name: /Next/ })).toHaveAttribute('href', '/generic-cs/big-o/3');
+  expect(screen.getByRole('link', { name: /Back/ })).toHaveAttribute('href', '/generic-cs/big-o/1');
+  expect(screen.getByRole('link', { name: /Next: Three/ })).toHaveAttribute(
+    'href',
+    '/generic-cs/big-o/3',
+  );
 });
 
 test('last step next links to the next non-stub lesson', async () => {
@@ -86,7 +94,10 @@ test('last step next links to the next non-stub lesson', async () => {
 test('last step of the last readable lesson links back to the track', async () => {
   renderAt('/generic-cs/big-o/3');
   await screen.findByText('Body of step three.');
-  expect(screen.getByRole('link', { name: /Back to Generic CS/ })).toHaveAttribute('href', '/generic-cs');
+  expect(screen.getByRole('link', { name: /Back to Generic CS/ })).toHaveAttribute(
+    'href',
+    '/generic-cs',
+  );
 });
 
 test.each([

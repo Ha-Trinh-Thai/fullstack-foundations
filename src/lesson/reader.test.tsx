@@ -1,0 +1,297 @@
+import { act, fireEvent, render, screen, within } from '@testing-library/react';
+import userEvent from '@testing-library/user-event';
+import { useContext, useLayoutEffect } from 'react';
+import { createMemoryRouter, RouterProvider } from 'react-router-dom';
+import { resetProgressCache } from './progress';
+import { ReaderContext } from './StepContext';
+
+const controls = { replay: vi.fn(), togglePause: vi.fn() };
+
+/** Stands in for the iso Scene: registers spy controls with the reader while mounted. */
+function FakeScene() {
+  const { setSceneControls } = useContext(ReaderContext);
+  useLayoutEffect(() => {
+    setSceneControls?.(controls);
+    return () => setSceneControls?.(null);
+  }, [setSceneControls]);
+  return <div data-testid="fake-scene" />;
+}
+
+vi.mock('../mdx/components', async (importOriginal) => {
+  const actual = await importOriginal<typeof import('../mdx/components')>();
+  return { mdxComponents: { ...actual.mdxComponents, Scene: FakeScene } };
+});
+
+vi.mock('virtual:content-index', async () => {
+  const { L } = await import('../test/fixtureIndex');
+  const meta = {
+    ...L('system-design', 'foundations', 'meta', 1),
+    minutes: 5,
+    level: 'beginner' as const,
+    stepInfo: [
+      { title: 'One', short: 'First', kind: 'problem' as const },
+      { title: 'Two', short: 'Second', kind: 'idea' as const },
+      { title: 'Three', short: 'Third', kind: 'recap' as const },
+    ],
+    learn: [
+      { text: 'Learn A', step: 1 },
+      { text: 'Learn B', step: 2 },
+      { text: 'Learn C', step: 3 },
+    ],
+  };
+  return {
+    default: {
+      tracks: [
+        {
+          id: 'system-design',
+          title: 'System Design',
+          description: 'Many machines',
+          color: 'system-design',
+          order: 1,
+          modules: [
+            {
+              id: 'foundations',
+              title: 'Foundations',
+              lessons: [
+                meta,
+                L('system-design', 'foundations', 'plain', 2),
+                L('system-design', 'foundations', 'scene', 3, 'ready', ['One', 'Two']),
+              ],
+            },
+            {
+              id: 'more',
+              title: 'More',
+              lessons: [L('system-design', 'more', 'stubby', 1, 'stub')],
+            },
+          ],
+        },
+      ],
+    },
+  };
+});
+
+vi.mock('../content-index/lookup', async (importOriginal) => ({
+  ...(await importOriginal<typeof import('../content-index/lookup')>()),
+  lessonLoaders: {
+    '/content/system-design/foundations/meta.mdx': () => import('./__fixtures__/big-o.mdx'),
+    '/content/system-design/foundations/plain.mdx': () => import('./__fixtures__/napkin-math.mdx'),
+    '/content/system-design/foundations/scene.mdx': () => import('./__fixtures__/iso-scene.mdx'),
+  },
+}));
+
+const { routes } = await import('../app/router');
+
+function renderAt(url: string) {
+  const router = createMemoryRouter(routes, { initialEntries: [url] });
+  render(<RouterProvider router={router} />);
+  return router;
+}
+
+const stepper = () => screen.getByRole('navigation', { name: 'In this lesson' });
+const card = () => screen.getByTestId('step-card');
+const setProgress = (p: object) => localStorage.setItem('foundations:progress', JSON.stringify(p));
+
+beforeEach(() => {
+  localStorage.clear();
+  resetProgressCache();
+  controls.replay.mockClear();
+  controls.togglePause.mockClear();
+});
+
+describe('header', () => {
+  test('breadcrumb, chips and summary', async () => {
+    renderAt('/system-design/meta/1');
+    await screen.findByText('Body of step one.');
+    expect(screen.getByTestId('lesson-crumb')).toHaveTextContent('01. Foundations / Lesson 1 of 3');
+    expect(screen.getByRole('heading', { level: 1, name: 'Meta' })).toBeInTheDocument();
+    const chips = screen.getByRole('list', { name: 'About this lesson' });
+    expect(
+      within(chips)
+        .getAllByRole('listitem')
+        .map((li) => li.textContent),
+    ).toEqual(['5 min', 'beginner', '3 steps']);
+    expect(screen.getByText('Summary of meta')).toBeInTheDocument();
+  });
+});
+
+describe('stepper', () => {
+  test('shows short labels and marks current and done steps', async () => {
+    setProgress({ 'system-design/meta': { done: false, lastStep: 1, at: 1 } });
+    renderAt('/system-design/meta/2');
+    await screen.findByText('Body of step two.');
+    const links = within(stepper()).getAllByRole('link');
+    expect(links.map((a) => a.textContent)).toEqual(['1First', '2Second', '3Third']);
+    expect(links[1]).toHaveAttribute('aria-current', 'step');
+    expect(links[0]).not.toHaveAttribute('aria-current');
+    expect(links.map((a) => a.dataset.done)).toEqual(['true', 'false', 'false']);
+    expect(stepper()).toHaveTextContent('Step 2 of 3');
+  });
+
+  test('clicking circle 3 goes to step 3', async () => {
+    const router = renderAt('/system-design/meta/1');
+    await screen.findByText('Body of step one.');
+    await userEvent.click(within(stepper()).getByRole('link', { name: /Third/ }));
+    expect(router.state.location.pathname).toBe('/system-design/meta/3');
+    await screen.findByText('Body of step three.');
+  });
+
+  test('without StepMeta the labels are the step titles', async () => {
+    renderAt('/system-design/plain/1');
+    await screen.findByText('Napkin one.');
+    expect(
+      within(stepper())
+        .getAllByRole('link')
+        .map((a) => a.textContent),
+    ).toEqual(['1One', '2Two', '3Three']);
+  });
+});
+
+describe('step card', () => {
+  test('shows STEP N / M, the kind badge, the title, the body and Next: <short of next>', async () => {
+    renderAt('/system-design/meta/2');
+    await screen.findByText('Body of step two.');
+    const c = within(card());
+    expect(c.getByText('STEP 2 / 3')).toBeInTheDocument();
+    expect(card().querySelector('[data-kind]')).toHaveAttribute('data-kind', 'idea');
+    expect(c.getByRole('heading', { level: 2, name: 'Two' })).toBeInTheDocument();
+    expect(c.getByText('Body of step two.')).toBeInTheDocument();
+    expect(c.getByRole('link', { name: /Back/ })).toHaveAttribute('href', '/system-design/meta/1');
+    expect(c.getByRole('link', { name: /Next: Third/ })).toHaveAttribute(
+      'href',
+      '/system-design/meta/3',
+    );
+  });
+
+  test('without StepMeta there is no kind badge', async () => {
+    renderAt('/system-design/plain/2');
+    await screen.findByText('Napkin two.');
+    expect(card().querySelector('[data-kind]')).toBeNull();
+    expect(within(card()).getByRole('link', { name: /Next: Three/ })).toBeInTheDocument();
+  });
+
+  test('intro shows the intro text and Start', async () => {
+    renderAt('/system-design/meta');
+    await screen.findByText('Big O intro text.');
+    const c = within(card());
+    expect(c.getByText('Big O intro text.')).toBeInTheDocument();
+    expect(c.queryByRole('link', { name: /Back/ })).not.toBeInTheDocument();
+    expect(c.getByRole('link', { name: /Start/ })).toHaveAttribute('href', '/system-design/meta/1');
+    expect(stepper()).toBeInTheDocument();
+    expect(screen.getByRole('region', { name: 'You’ll learn' })).toBeInTheDocument();
+  });
+
+  test('last step links to the next lesson', async () => {
+    renderAt('/system-design/meta/3');
+    await screen.findByText('Body of step three.');
+    expect(within(card()).getByRole('link', { name: /Next lesson: Plain/ })).toHaveAttribute(
+      'href',
+      '/system-design/plain',
+    );
+  });
+
+  test('last step of the last readable lesson links back to the track', async () => {
+    renderAt('/system-design/scene/2');
+    await screen.findByTestId('fake-scene');
+    expect(within(card()).getByRole('link', { name: /Back to System Design/ })).toHaveAttribute(
+      'href',
+      '/system-design',
+    );
+  });
+});
+
+describe('you’ll learn', () => {
+  const items = () =>
+    within(screen.getByRole('region', { name: 'You’ll learn' })).getAllByRole('checkbox');
+
+  test('ticks items taught up to the furthest step reached', async () => {
+    setProgress({ 'system-design/meta': { done: false, lastStep: 2, at: 1 } });
+    renderAt('/system-design/meta/1');
+    await screen.findByText('Body of step one.');
+    expect(items().map((i) => [i.textContent, i.getAttribute('aria-checked')])).toEqual([
+      ['Learn A', 'true'],
+      ['Learn B', 'true'],
+      ['Learn C', 'false'],
+    ]);
+    expect(items()[0]).toHaveAttribute('aria-readonly', 'true');
+  });
+
+  test('every item is ticked when the lesson is done', async () => {
+    setProgress({ 'system-design/meta': { done: true, lastStep: 1, at: 1 } });
+    renderAt('/system-design/meta');
+    await screen.findByText('Big O intro text.');
+    expect(items().every((i) => i.getAttribute('aria-checked') === 'true')).toBe(true);
+  });
+
+  test('lesson without learn items shows no card', async () => {
+    renderAt('/system-design/plain/1');
+    await screen.findByText('Napkin one.');
+    expect(screen.queryByRole('region', { name: 'You’ll learn' })).not.toBeInTheDocument();
+  });
+});
+
+describe('scene keys', () => {
+  test('R replays and Space toggles pause when a scene is on the stage', async () => {
+    renderAt('/system-design/scene/1');
+    await screen.findByTestId('fake-scene');
+    await userEvent.keyboard('r');
+    expect(controls.replay).toHaveBeenCalledTimes(1);
+    const space = fireEvent.keyDown(window, { key: ' ' });
+    expect(controls.togglePause).toHaveBeenCalledTimes(1);
+    expect(space).toBe(false); // default prevented: the page does not scroll
+    expect(within(card()).getByText(/Space/)).toBeInTheDocument();
+  });
+
+  test('keys do nothing without a registered scene', async () => {
+    renderAt('/system-design/meta/1');
+    await screen.findByText('Body of step one.');
+    expect(fireEvent.keyDown(window, { key: ' ' })).toBe(true);
+    await userEvent.keyboard('r');
+    expect(controls.replay).not.toHaveBeenCalled();
+    expect(controls.togglePause).not.toHaveBeenCalled();
+    expect(within(card()).queryByText(/Space/)).not.toBeInTheDocument();
+  });
+
+  test('keys are ignored while typing in an input', async () => {
+    renderAt('/system-design/scene/1');
+    await screen.findByTestId('fake-scene');
+    const input = document.createElement('input');
+    document.body.appendChild(input);
+    input.focus();
+    await userEvent.keyboard('r ');
+    expect(controls.replay).not.toHaveBeenCalled();
+    expect(controls.togglePause).not.toHaveBeenCalled();
+    input.remove();
+  });
+
+  test('Space is left to a focused button or link', async () => {
+    renderAt('/system-design/scene/1');
+    await screen.findByTestId('fake-scene');
+    within(card()).getByRole('link', { name: /Next/ }).focus();
+    expect(fireEvent.keyDown(document.activeElement!, { key: ' ' })).toBe(true);
+    const button = document.createElement('button');
+    document.body.appendChild(button);
+    button.focus();
+    expect(fireEvent.keyDown(button, { key: ' ' })).toBe(true);
+    expect(controls.togglePause).not.toHaveBeenCalled();
+    button.remove();
+  });
+
+  test('leaving the scene clears its controls', async () => {
+    const router = renderAt('/system-design/scene/1');
+    await screen.findByTestId('fake-scene');
+    await act(() => router.navigate('/system-design/scene'));
+    await screen.findByText(/Summary of scene/);
+    expect(screen.queryByTestId('fake-scene')).not.toBeInTheDocument();
+    await userEvent.keyboard('r');
+    expect(controls.replay).not.toHaveBeenCalled();
+  });
+});
+
+test('sidebar shows overall progress over readable lessons', async () => {
+  setProgress({ 'system-design/meta': { done: true, lastStep: 3, at: 1 } });
+  renderAt('/system-design/meta/1');
+  await screen.findByText('Body of step one.');
+  const meter = screen.getByTestId('progress-meter');
+  expect(meter).toHaveTextContent('Progress');
+  expect(meter).toHaveTextContent('1 / 3');
+});

@@ -1,6 +1,7 @@
 import { act, cleanup, fireEvent, render, waitFor } from '@testing-library/react';
 import { afterAll, afterEach, beforeAll, describe, expect, it, vi } from 'vitest';
 import { Block, Cubes, Link, Note, Scene, Stat, Tiles } from '.';
+import { ReaderContext, type SceneControls } from '../../lesson/StepContext';
 
 const byId = (c: HTMLElement, id: string) => c.querySelector(`[data-id="${id}"]`);
 const stat = (c: HTMLElement, id: string) => c.querySelector(`[data-stat="${id}"]`)!;
@@ -318,6 +319,40 @@ describe('controls', () => {
     const { before, after } = await tilesSteps({ pointers: { lo: 2 } });
     expect(before).not.toBeNull();
     expect(after).toBe(before);
+  });
+
+  it('a mounted Scene registers its controls with the reader and clears them on unmount', async () => {
+    let registered: SceneControls | null = null;
+    const set = vi.fn((c: SceneControls | null) => void (registered = c));
+    const { getByRole, container, unmount } = render(
+      <ReaderContext.Provider value={{ current: 1, setDiagram: () => {}, setSceneControls: set }}>
+        <Scene label="s">
+          <Block id="a" x={0} y={0} />
+        </Scene>
+      </ReaderContext.Provider>,
+    );
+    expect(registered).not.toBeNull();
+    act(() => registered!.togglePause());
+    expect(getByRole('button', { name: 'Play' })).not.toBeNull();
+    const a = byId(container, 'a');
+    act(() => registered!.replay());
+    expect(byId(container, 'a')).toBeNull(); // replay snapped to the (empty) previous scene
+    await nextFrame();
+    expect(byId(container, 'a')).not.toBe(a);
+    unmount();
+    expect(set).toHaveBeenLastCalledWith(null);
+  });
+
+  it('under reduced motion a Scene registers no controls', () => {
+    vi.spyOn(console, 'warn').mockImplementation(() => {});
+    act(() => setReduced(true));
+    const set = vi.fn();
+    render(
+      <ReaderContext.Provider value={{ current: 1, setDiagram: () => {}, setSceneControls: set }}>
+        <Scene label="s" />
+      </ReaderContext.Provider>,
+    );
+    expect(set).not.toHaveBeenCalledWith(expect.objectContaining({ replay: expect.any(Function) }));
   });
 
   it('Replay and Pause are disabled under reduced motion (nothing moves, no dots)', () => {
