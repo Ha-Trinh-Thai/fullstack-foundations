@@ -270,6 +270,15 @@ export function Scene({ label, w, d, children }: SceneProps) {
             </dl>
           )}
           <div ref={stageRef} className={s.stage}>
+            {/* Before the svg: pinned over its corner on wide screens, above it on narrow ones. */}
+            <div className={s.controls}>
+              <button type="button" className={s.control} onClick={replay} disabled={reduced}>
+                Replay
+              </button>
+              <button type="button" className={s.control} onClick={() => setPlaying((p) => !p)} disabled={reduced}>
+                {playing ? 'Pause' : 'Play'}
+              </button>
+            </div>
             <motion.svg
               className={s.svg}
               viewBox={viewBox}
@@ -310,14 +319,6 @@ export function Scene({ label, w, d, children }: SceneProps) {
                 ))}
               </ReleaseCtx.Provider>
             </motion.svg>
-            <div className={s.controls}>
-              <button type="button" className={s.control} onClick={replay} disabled={reduced}>
-                Replay
-              </button>
-              <button type="button" className={s.control} onClick={() => setPlaying((p) => !p)} disabled={reduced}>
-                {playing ? 'Pause' : 'Play'}
-              </button>
-            </div>
             {notes.map((e) => e.el)}
           </div>
         </div>

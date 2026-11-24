@@ -121,6 +121,13 @@ describe('controls', () => {
     for (let i = 0; i < n; i++) await act(async () => void vi.advanceTimersByTime(100));
   };
 
+  it('the controls come before the svg, so on a narrow screen they sit above it in normal flow', () => {
+    const { container, getByRole } = render(linked);
+    const svg = container.querySelector('[data-scene] svg')!;
+    const replayButton = getByRole('button', { name: 'Replay' });
+    expect(replayButton.compareDocumentPosition(svg) & Node.DOCUMENT_POSITION_FOLLOWING).toBeTruthy();
+  });
+
   it('Pause toggles to Play and stops dots', async () => {
     vi.useFakeTimers();
     const { container, getByRole } = render(linked);
