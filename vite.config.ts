@@ -4,10 +4,12 @@ import mdx from '@mdx-js/rollup';
 import remarkFrontmatter from 'remark-frontmatter';
 import remarkMdxFrontmatter from 'remark-mdx-frontmatter';
 import { remarkSteps } from './src/lesson/remark-steps';
+import { contentPlugin } from './src/content-index/vite-plugin';
 
 export default defineConfig({
   base: './',
   plugins: [
+    contentPlugin(),
     {
       enforce: 'pre',
       ...mdx({

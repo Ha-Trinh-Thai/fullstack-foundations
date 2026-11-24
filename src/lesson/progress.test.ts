@@ -1,0 +1,68 @@
+import { act, renderHook } from '@testing-library/react';
+import { lastVisited, loadProgress, PROGRESS_KEY, resetProgressCache, saveProgress, useProgress } from './progress';
+
+beforeEach(() => {
+  resetProgressCache();
+  localStorage.clear();
+  vi.restoreAllMocks();
+});
+
+test('loadProgress returns {} when getItem throws', () => {
+  vi.spyOn(Storage.prototype, 'getItem').mockImplementation(() => {
+    throw new Error('blocked');
+  });
+  expect(loadProgress()).toEqual({});
+});
+
+test('loadProgress returns {} on corrupt JSON', () => {
+  localStorage.setItem(PROGRESS_KEY, '{not json');
+  expect(loadProgress()).toEqual({});
+});
+
+test('loadProgress returns {} when stored value is not an object', () => {
+  localStorage.setItem(PROGRESS_KEY, '[1,2]');
+  expect(loadProgress()).toEqual({});
+});
+
+test('saveProgress swallows setItem errors', () => {
+  const spy = vi.spyOn(Storage.prototype, 'setItem').mockImplementation(() => {
+    throw new Error('quota');
+  });
+  expect(() => saveProgress({ 'a/b': { done: true, lastStep: 1 } })).not.toThrow();
+  expect(spy).toHaveBeenCalledWith(PROGRESS_KEY, expect.any(String));
+});
+
+test('markStep then loadProgress round-trips', () => {
+  const { result } = renderHook(() => useProgress());
+  act(() => result.current.markStep('t/l', 3));
+  expect(loadProgress()['t/l']).toMatchObject({ done: false, lastStep: 3 });
+  expect(result.current.progress['t/l'].lastStep).toBe(3);
+});
+
+test('setDone toggles done and keeps lastStep', () => {
+  const { result } = renderHook(() => useProgress());
+  act(() => result.current.markStep('t/l', 2));
+  act(() => result.current.setDone('t/l', true));
+  expect(loadProgress()['t/l']).toMatchObject({ done: true, lastStep: 2 });
+  act(() => result.current.setDone('t/l', false));
+  expect(loadProgress()['t/l'].done).toBe(false);
+});
+
+test('hook still works in memory when storage is blocked', () => {
+  vi.spyOn(Storage.prototype, 'setItem').mockImplementation(() => {
+    throw new Error('blocked');
+  });
+  const { result } = renderHook(() => useProgress());
+  act(() => result.current.markStep('t/x', 1));
+  expect(result.current.progress['t/x'].lastStep).toBe(1);
+});
+
+test('lastVisited returns the most recent entry', () => {
+  expect(lastVisited({})).toBeNull();
+  expect(
+    lastVisited({
+      'a/x': { done: false, lastStep: 1, at: 10 },
+      'b/y': { done: false, lastStep: 4, at: 20 },
+    }),
+  ).toEqual({ track: 'b', slug: 'y', step: 4 });
+});

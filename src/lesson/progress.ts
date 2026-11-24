@@ -1,0 +1,71 @@
+import { useCallback, useSyncExternalStore } from 'react';
+
+export const PROGRESS_KEY = 'foundations:progress';
+
+export interface LessonProgress {
+  done: boolean;
+  lastStep: number;
+  /** epoch ms of the last visit; used for "Continue" */
+  at?: number;
+}
+export type Progress = Record<string, LessonProgress>;
+
+export function loadProgress(): Progress {
+  try {
+    const raw = localStorage.getItem(PROGRESS_KEY);
+    const parsed: unknown = raw ? JSON.parse(raw) : {};
+    return parsed && typeof parsed === 'object' && !Array.isArray(parsed) ? (parsed as Progress) : {};
+  } catch {
+    return {};
+  }
+}
+
+export function saveProgress(p: Progress): void {
+  try {
+    localStorage.setItem(PROGRESS_KEY, JSON.stringify(p));
+  } catch {
+    /* storage unavailable: keep progress in memory only */
+  }
+}
+
+export function lastVisited(p: Progress): { track: string; slug: string; step: number } | null {
+  let best: [string, LessonProgress] | null = null;
+  for (const entry of Object.entries(p))
+    if ((entry[1].at ?? 0) > (best?.[1].at ?? -1)) best = entry;
+  if (!best) return null;
+  const [track, slug] = best[0].split('/');
+  return { track, slug, step: best[1].lastStep };
+}
+
+// A tiny shared store so every component sees the same progress.
+let state: Progress | null = null;
+const listeners = new Set<() => void>();
+const getState = () => (state ??= loadProgress());
+function update(fn: (p: Progress) => Progress) {
+  state = fn(getState());
+  saveProgress(state);
+  listeners.forEach((l) => l());
+}
+const subscribe = (l: () => void) => {
+  listeners.add(l);
+  return () => listeners.delete(l);
+};
+
+/** For tests: forget the in-memory copy so the next read comes from storage. */
+export function resetProgressCache() {
+  state = null;
+}
+
+export function useProgress() {
+  const progress = useSyncExternalStore(subscribe, getState, getState);
+  const markStep = useCallback((key: string, step: number) => {
+    update((p) => {
+      const prev = p[key];
+      return { ...p, [key]: { done: prev?.done ?? false, lastStep: step, at: Date.now() } };
+    });
+  }, []);
+  const setDone = useCallback((key: string, done: boolean) => {
+    update((p) => ({ ...p, [key]: { ...p[key], lastStep: p[key]?.lastStep ?? 0, done } }));
+  }, []);
+  return { progress, markStep, setDone };
+}
