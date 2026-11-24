@@ -38,7 +38,8 @@ Everything else is a stub, waiting to be written.
   the text.
 - `src/lesson/LessonPage.tsx`: the step reader. Its diagram stage stays on screen between steps,
   so elements that keep their `id` animate.
-- `src/diagram/`: the SVG diagram primitives.
+- `src/diagram/`: the SVG diagram primitives. `src/diagram/iso/` holds the isometric `Scene` kit
+  (blocks, cubes, crowds, links with flowing dots); see Scenes in the authoring guide.
 - `src/app/`: the router, layout, sidebar, and home and track pages.
 
 Design and plan: `docs/superpowers/`.

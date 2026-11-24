@@ -107,6 +107,115 @@ All coordinates are grid units, with `x`/`y` at the top-left corner.
 
 An `Arrow` or `Edge` pointing at an unknown id draws nothing and prints a warning in the console.
 
+## Scenes (isometric diagrams)
+
+A `<Scene>` is a 3D-looking picture on a tilted floor grid. It works like `<Diagram>`: **at most
+one per step**, each one a **complete scene**, and a step without one keeps the previous diagram.
+Use a `Diagram` for flat boxes and a `Scene` when you want things to drop in, pile up and move.
+
+```mdx
+<Scene label="Peak traffic spread over servers">
+  <Stat id="peak" label="Peak req/s" value="6,000" />
+  <Zone id="web" x={7} y={0} w={6} d={10} title="web tier" />
+  <Crowd id="users" x={0} y={4} count={12} />
+  <Block id="lb" x={4} y={4} label="load balancer" />
+  <Block id="s1" x={8} y={2} variant="server" />
+  <Block id="s2" x={8} y={6} variant="server" status="hot" />
+  <Link from="users" to="lb" packets />
+  <Link from="lb" to="s1" packets />
+  <Link from="lb" to="s2" packets />
+  <Tag for="s2" tone="hot">80%</Tag>
+  <Note title="Servers">6,000 ÷ 1,000 = 6, plus headroom → 9</Note>
+</Scene>
+```
+
+In the next step, copy the scene and change it: add a `Block id="s3"`, change a `status`, move an
+`x`. A piece with the same `id` moves and a new `id` drops in. There is no animation code to write.
+
+### Coordinates
+
+The floor is a grid. `x` runs **down-right**, `y` runs **down-left**, and `z` is **height**. A
+unit cube is 1 × 1 × 1. A piece's `x`/`y` is the corner of its footprint nearest the top of the
+screen. `w` is the size along `x`, `d` the size along `y`, `h` the height.
+
+The scene frames itself around its content, so you never set a canvas size. `w`/`d` on `Scene` only
+set a *minimum* floor, which keeps the floor from shrinking between steps.
+
+### Components
+
+| Component | Props |
+|---|---|
+| `Scene` | `label` (read by screen readers), `w`, `d` (minimum floor size) |
+| `Block` | `id`, `x`, `y`, `z`=0, `w`=2, `d`=2, `h`=1, `label`, `variant`: `plain` \| `hatched` \| `server` \| `db` \| `cache` \| `queue` \| `client`, `status`: `normal` \| `hot` \| `down` (`db` is a cylinder, the rest are boxes) |
+| `Cubes` | `id`, `x`, `y`, `z`=0, `count`, `cols`=4, `tone`: `plain` \| `hatched` (unit cubes in rows of `cols`, stacking up when a layer is full) |
+| `Crowd` | `id`, `x`, `y`, `count`, `cols`=4 (small people, laid out like `Cubes`) |
+| `Tiles` | `id`, `x`, `y`, `values` (array), `highlight` (indexes, they rise), `pointers` (`{ name: index }`, pins that glide) |
+| `Zone` | `id`, `x`, `y`, `w`, `d`, `title` (a dashed floor area) |
+| `Link` | `from`, `to` (ids), `id`, `label`, `packets` (`true`, or dots per second), `status`: `normal` \| `failed` |
+| `Tag` | `for` (an id), `tone`: `plain` \| `hot` \| `down` \| `good`, children (a pill above the piece) |
+| `Stat` | `id`, `label`, `value` (a number card above the scene) |
+| `Note` | `title`, `corner`: `top-left` \| `top-right` \| `bottom-left` \| `bottom-right` (default), children (a card pinned over the scene) |
+
+`Link` and `Tag` take the `id` of any `Block`, `Cubes`, `Crowd`, `Tiles` or `Zone`.
+
+### How it animates
+
+- **Same `id` moves.** Position, size and status change smoothly (about 0.6s). Links and tags
+  follow their pieces while they move.
+- **A new `id` drops in.** Blocks, cubes and people fall from above with a small bounce; zones and
+  links fade in; tags pop. Arrivals start after the moves, so the eye can follow.
+- **A missing `id` fades out.**
+- **Counts stagger.** Raise `count` and the new cubes or people drop in one after another. Lower
+  it and the extras lift away.
+- **The view re-frames** smoothly when the scene grows or shrinks.
+- **A changed `Stat` flashes.**
+- **"Previous" is the scene last on screen**, not the step before in the lesson. Going from step
+  5 back to step 4 animates from 5's scene into 4's. When a lesson first opens, the scene builds
+  up from empty.
+
+Two buttons sit in the scene corner:
+
+- **Replay** puts everything back to the previous scene, then plays the change again.
+- **Pause** stops the flowing dots (the button becomes **Play**). Moves already running finish by
+  themselves.
+
+With **reduced motion** switched on in the system settings, pieces jump to their end state, there
+are no flowing dots, and Replay is disabled.
+
+### Helper scenes
+
+Same rule as for `Diagram`: export a **function that returns a fragment**, *call* it, and import
+what it uses from `/src/diagram/iso`:
+
+```mdx
+import { Block } from '/src/diagram/iso';
+
+export const servers = (n) => (
+  <>
+    {Array.from({ length: n }, (_, i) => (
+      <Block key={i} id={`s${i + 1}`} x={8} y={i * 3} variant="server" />
+    ))}
+  </>
+);
+
+<Scene label="Servers">
+  <Block id="lb" x={4} y={3} label="load balancer" />
+  {servers(3)}
+  <Link from="lb" to="s1" packets />
+</Scene>
+```
+
+Every piece a helper makes needs an `id`, and a `key` when it is made in a loop.
+
+### Limits
+
+- `Cubes` and `Crowd` draw **at most 100** members. A bigger `count` is cut to 100 and the console
+  warns once. Keep counts literal and small.
+- A `Link` or `Tag` pointing at an unknown `id` draws nothing and warns once in the console.
+- Use each `id` once per scene. A duplicate warns.
+- A piece stacked on another (`z` above 0) can hide the label on the face beneath it. Move the
+  label to the piece on top, or shift the piece.
+
 ## Callouts
 
 ```mdx
@@ -120,7 +229,7 @@ its own label and colour. `title` overrides the label.
 ## MDX gotchas
 
 - `{` and `<` start JSX in MDX. Inside prose, write them in backticks (`` `a < b` ``), or use words.
-- Components (`Diagram`, `Box`, `Callout`, …) are available without imports.
+- Components (`Diagram`, `Box`, `Scene`, `Block`, `Callout`, …) are available without imports.
 
 ## Build errors
 
