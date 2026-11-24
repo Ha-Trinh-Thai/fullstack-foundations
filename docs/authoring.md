@@ -66,6 +66,31 @@ smaller with `w`/`h` when the scene is small, so it renders larger on phones:
 
 `label` is read by screen readers. Describe what the picture shows.
 
+To avoid repeating a scene, export a **function that returns a fragment** and *call* it. Don't use
+it as a `<Component />`: the diagram can only see elements it is given directly, so arrows can't
+find boxes hidden inside a component, and those boxes won't animate.
+
+Code inside an `export` doesn't get the automatic components, so import what it uses:
+
+```mdx
+import { Box } from '/src/diagram';
+
+export const servers = (y) => (
+  <>
+    <Box id="s1" x={14} y={y} label="server" variant="server" />
+    <Box id="s2" x={14} y={y + 3} label="server" variant="server" />
+  </>
+);
+
+<Diagram>
+  <Box id="lb" x={8} y={4} label="load balancer" />
+  {servers(1)}
+  <Arrow from="lb" to="s1" />
+</Diagram>
+```
+
+Arrows jump straight to their new endpoints, while boxes slide over 0.4s.
+
 ### Primitives
 
 All coordinates are grid units, with `x`/`y` at the top-left corner.
