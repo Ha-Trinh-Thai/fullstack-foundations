@@ -1,6 +1,21 @@
 export type Status = 'stub' | 'draft' | 'ready';
 export type Level = 'beginner' | 'intermediate' | 'advanced';
 
+export type StepKind = 'problem' | 'idea' | 'technique' | 'solution' | 'case' | 'recap';
+
+export interface StepInfo {
+  title: string;
+  /** Short stepper label; defaults to the title. */
+  short: string;
+  kind?: StepKind;
+}
+
+export interface LearnItem {
+  text: string;
+  /** 1-based step number this item is taught in. */
+  step: number;
+}
+
 export interface LessonMeta {
   track: string;
   module: string;
@@ -15,6 +30,10 @@ export interface LessonMeta {
   path: string;
   /** Step titles in order (intro excluded). */
   steps: string[];
+  /** Per-step title, short label and kind (same order as `steps`). */
+  stepInfo: StepInfo[];
+  /** "You'll learn" checklist from frontmatter; empty when missing. */
+  learn: LearnItem[];
 }
 
 export interface ModuleInfo {

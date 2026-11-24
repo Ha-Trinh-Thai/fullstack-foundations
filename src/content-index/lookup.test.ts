@@ -3,7 +3,7 @@ import type { ContentIndex, LessonMeta, Status } from './types';
 
 const L = (module: string, slug: string, order: number, status: Status = 'ready'): LessonMeta => ({
   track: 't', module, slug, title: slug, order, summary: '', status,
-  path: `/content/t/${module}/${slug}.mdx`, steps: [],
+  path: `/content/t/${module}/${slug}.mdx`, steps: [], stepInfo: [], learn: [],
 });
 
 const index: ContentIndex = {

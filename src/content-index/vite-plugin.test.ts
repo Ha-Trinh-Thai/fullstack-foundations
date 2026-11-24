@@ -33,6 +33,8 @@ test('load returns the index for a valid content dir', () => {
     slug: 'requests',
     path: '/content/backend/http/requests.mdx',
     steps: ['One', 'Two'],
+    stepInfo: [{ title: 'One', short: 'One' }, { title: 'Two', short: 'Two' }],
+    learn: [],
   });
   expect(c.addWatchFile).toHaveBeenCalledWith(path.join(fixture('valid'), 'backend', 'http', 'requests.mdx'));
 });

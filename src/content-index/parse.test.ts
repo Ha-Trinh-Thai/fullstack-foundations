@@ -1,4 +1,5 @@
-import { diagramsPerStep, parseFrontmatter, stepTitles } from './parse';
+import { diagramsPerStep, parseFrontmatter, parseMdx, stepTitles } from './parse';
+import { stepsOf } from './steps';
 
 test('stepTitles returns ## headings in order', () => {
   expect(stepTitles('intro\n## A\ntext\n## B')).toEqual(['A', 'B']);
@@ -74,4 +75,19 @@ test('<Diagram> written in inline code is not counted', () => {
 
 test('invalid MDX throws so the index can report it', () => {
   expect(() => stepTitles('## A\n\n<Box\n')).toThrow();
+});
+
+test('stepsOf reads short and kind from StepMeta', () => {
+  const body = '## Find the address\n<StepMeta short="Find address" kind="problem" />\ntext\n## Plain\n';
+  expect(stepsOf(parseMdx(body))).toMatchObject([
+    { title: 'Find the address', short: 'Find address', kind: 'problem' },
+    { title: 'Plain', short: 'Plain' },
+  ]);
+  expect(stepsOf(parseMdx(body))[1].kind).toBeUndefined();
+});
+
+test('stepsOf ignores StepMeta inside code fences', () => {
+  const body = '## A\n```\n<StepMeta short="x" kind="idea" />\n```\n';
+  expect(stepsOf(parseMdx(body))).toMatchObject([{ short: 'A' }]);
+  expect(stepsOf(parseMdx(body))[0].kind).toBeUndefined();
 });

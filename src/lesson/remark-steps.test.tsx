@@ -115,3 +115,9 @@ test('two Scenes in one step fails compile', async () => {
     /more than one <Diagram>\/<Scene>/,
   );
 });
+
+test('StepMeta renders nothing in the step body', async () => {
+  await renderAt('## One\n<StepMeta short="x" kind="idea" />\n\nBody text\n', 1);
+  expect(screen.getByText('Body text')).toBeInTheDocument();
+  expect(document.querySelector('.step-body')?.textContent).toBe('Body text');
+});

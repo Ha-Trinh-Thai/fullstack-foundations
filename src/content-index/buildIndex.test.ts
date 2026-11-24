@@ -127,3 +127,45 @@ test('invalid MDX syntax is reported with the file path, not thrown', () => {
   const errs = errorsFor([lesson('/content/backend/http/a.mdx', ok('A', 1), '## One\n\n<Box\n')]);
   expect(errs.join('\n')).toMatch(/\/content\/backend\/http\/a\.mdx: invalid MDX/);
 });
+
+const withBody = (fm: string, body: string) =>
+  buildContentIndex([backend], [lesson('/content/backend/http/a.mdx', fm, body)]);
+
+test('stepInfo and learn are read from the lesson', () => {
+  const { index, errors } = withBody(
+    `${ok('A', 1)}\nlearn:\n  - text: Find it\n    step: 1\n  - text: Use it\n    step: 2`,
+    '## One\n<StepMeta short="1st" kind="idea" />\n## Two\n',
+  );
+  expect(errors).toEqual([]);
+  const l = index.tracks[0].modules[0].lessons[0];
+  expect(l.steps).toEqual(['One', 'Two']);
+  expect(l.stepInfo).toEqual([
+    { title: 'One', short: '1st', kind: 'idea' },
+    { title: 'Two', short: 'Two' },
+  ]);
+  expect(l.learn).toEqual([{ text: 'Find it', step: 1 }, { text: 'Use it', step: 2 }]);
+});
+
+test('a lesson without StepMeta or learn gets title-only stepInfo and empty learn', () => {
+  const l = withBody(ok('A', 1), '## One\n## Two\n').index.tracks[0].modules[0].lessons[0];
+  expect(l.stepInfo).toEqual([{ title: 'One', short: 'One' }, { title: 'Two', short: 'Two' }]);
+  expect(l.learn).toEqual([]);
+});
+
+test('invalid StepMeta kind', () => {
+  const { errors } = withBody(ok('A', 1), '## One\n<StepMeta kind="bogus" />\n');
+  expect(errors.join('\n')).toMatch(/step "One": invalid StepMeta kind "bogus" \(use problem \| idea/);
+});
+
+test('learn step out of range', () => {
+  const { errors } = withBody(`${ok('A', 1)}\nlearn:\n  - text: x\n    step: 1\n  - text: y\n    step: 3`, '## One\n## Two\n');
+  expect(errors.join('\n')).toMatch(/learn\[1\]: step 3 does not exist \(lesson has 2 steps\)/);
+});
+
+test('learn item needs text and numeric step', () => {
+  const { errors } = withBody(`${ok('A', 1)}\nlearn:\n  - text: x\n  - step: 1\n  - hello`, '## One\n');
+  const all = errors.join('\n');
+  expect(all).toMatch(/learn\[0\]: needs "text" and numeric "step"/);
+  expect(all).toMatch(/learn\[1\]: needs "text" and numeric "step"/);
+  expect(all).toMatch(/learn\[2\]: needs "text" and numeric "step"/);
+});

@@ -53,4 +53,9 @@ export function StepBody({ children }: { children?: ReactNode }) {
   return <div className="step-body">{children}</div>;
 }
 
-export const stepComponents = { Intro, Step, StepDiagram, StepBody };
+/** Metadata for the reader (read at build time by the content index); renders nothing. */
+export function StepMeta(_props: { short?: string; kind?: string }) {
+  return null;
+}
+
+export const stepComponents = { Intro, Step, StepDiagram, StepBody, StepMeta };

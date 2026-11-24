@@ -1,12 +1,16 @@
 import { parse as parseYaml } from 'yaml';
-import { diagramsPerStep, parseFrontmatter, stepTitles } from './parse';
+import { parseFrontmatter, stepData } from './parse';
+import { STEP_KINDS } from './steps';
 import type {
   ContentIndex,
   LessonMeta,
+  LearnItem,
   Level,
   RawLessonFile,
   RawTrackFile,
   Status,
+  StepInfo,
+  StepKind,
   TrackInfo,
 } from './types';
 
@@ -51,6 +55,23 @@ function parseTrack(raw: RawTrackFile, errors: string[]): TrackInfo | null {
     order: typeof data.order === 'number' ? data.order : Number.MAX_SAFE_INTEGER,
     modules,
   };
+}
+
+function parseLearn(raw: unknown, stepCount: number, path: string, errors: string[]): LearnItem[] {
+  if (raw === undefined) return [];
+  if (!Array.isArray(raw)) {
+    errors.push(`${path}: "learn" must be a list of { text, step }`);
+    return [];
+  }
+  const items: LearnItem[] = [];
+  raw.forEach((item, i) => {
+    if (!isObj(item) || typeof item.text !== 'string' || typeof item.step !== 'number') {
+      errors.push(`${path}: learn[${i}]: needs "text" and numeric "step"`);
+    } else if (!Number.isInteger(item.step) || item.step < 1 || item.step > stepCount) {
+      errors.push(`${path}: learn[${i}]: step ${item.step} does not exist (lesson has ${stepCount} steps)`);
+    } else items.push({ text: item.text, step: item.step });
+  });
+  return items;
 }
 
 export function buildContentIndex(
@@ -114,15 +135,20 @@ export function buildContentIndex(
     if (data.minutes !== undefined && typeof data.minutes !== 'number')
       errors.push(`${file.path}: "minutes" must be a number`);
 
-    let titles: string[] = [];
+    let stepInfo: StepInfo[] = [];
     try {
-      titles = stepTitles(body);
-      diagramsPerStep(body).forEach((n, i) => {
-        if (n > 1) errors.push(`${file.path}: step "${titles[i]}" has more than one <Diagram>/<Scene>`);
+      const steps = stepData(body);
+      stepInfo = steps.map(({ title, short, kind }) => ({ title, short, ...(kind && { kind: kind as StepKind }) }));
+      steps.forEach((s) => {
+        if (s.diagrams > 1) errors.push(`${file.path}: step "${s.title}" has more than one <Diagram>/<Scene>`);
+        if (s.kind !== undefined && !STEP_KINDS.includes(s.kind as StepKind))
+          errors.push(`${file.path}: step "${s.title}": invalid StepMeta kind "${s.kind}" (use ${STEP_KINDS.join(' | ')})`);
       });
     } catch (e) {
       errors.push(`${file.path}: invalid MDX (${(e as Error).message.split('\n')[0]})`);
     }
+
+    const learn = parseLearn(data.learn, stepInfo.length, file.path, errors);
 
     const key = `${trackId}/${slug}`;
     const prev = seenSlugs.get(key);
@@ -141,7 +167,9 @@ export function buildContentIndex(
       ...(data.level !== undefined && { level: data.level as Level }),
       status: status as Status,
       path: file.path,
-      steps: titles,
+      steps: stepInfo.map((s) => s.title),
+      stepInfo,
+      learn,
     });
   }
 

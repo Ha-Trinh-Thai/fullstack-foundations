@@ -17,6 +17,8 @@ export const L = (
   status,
   path: `/content/${track}/${module}/${slug}.mdx`,
   steps,
+  stepInfo: steps.map((title) => ({ title, short: title })),
+  learn: [],
 });
 
 export const fixtureIndex: ContentIndex = {

@@ -27,6 +27,9 @@ summary: One line shown on the intro and track page.
 minutes: 10                 # optional
 level: beginner             # optional: beginner | intermediate | advanced
 status: draft               # stub | draft | ready   (missing → draft)
+learn:                      # optional "You'll learn" checklist
+  - text: Why one address is not enough
+    step: 2                 # 1-based step that teaches it
 ---
 ```
 
@@ -41,6 +44,19 @@ status: draft               # stub | draft | ready   (missing → draft)
 - **Each `##` heading starts a step.** The heading text becomes the step title.
 - `###` and smaller are ordinary headings inside a step.
 - `##` inside a fenced code block does not count.
+
+### Step metadata
+
+Put one `<StepMeta />` anywhere inside a step to label it in the stepper (it renders nothing):
+
+```mdx
+## Finding the right machine
+<StepMeta short="Find machine" kind="problem" />
+```
+
+- `short`: a short stepper label (default: the step title).
+- `kind`: `problem | idea | technique | solution | case | recap`. Shown as a badge; optional.
+- Only string-literal attributes are read, and only the first `<StepMeta>` in a step counts.
 
 ## Diagrams
 
@@ -247,6 +263,9 @@ its own label and colour. `title` overrides the label.
 | `missing "title"` / `missing numeric "order"` | Add the field to the frontmatter |
 | `invalid status` / `invalid level` | Use one of the listed values |
 | `step "…" has more than one <Diagram>/<Scene>` | Split the step, or merge the diagrams |
+| `step "…": invalid StepMeta kind "…"` | Use one of `problem \| idea \| technique \| solution \| case \| recap` |
+| `learn[i]: step n does not exist` | Point `step` at an existing step number (1-based) |
+| `learn[i]: needs "text" and numeric "step"` | Write each item as `- text: …` and `step: <number>` |
 | `lessons must live inside a module folder` | Move the file into `content/<track>/<module>/` |
 | `track folder has no _track.yaml` | Add `_track.yaml` to the new track folder |
 | `invalid frontmatter YAML` | Fix the YAML between the `---` lines (quote strings that contain `:`) |

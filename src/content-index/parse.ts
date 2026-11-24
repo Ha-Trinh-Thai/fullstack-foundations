@@ -17,10 +17,12 @@ export function parseFrontmatter(text: string): { data: Record<string, unknown>;
 }
 
 /** Parses an MDX body exactly as the lesson renderer does. Throws on invalid MDX. */
-const parseMdx = (body: string) =>
+export const parseMdx = (body: string) =>
   unified().use(remarkParse).use(remarkMdx).parse(body) as Root;
 
 export const stepTitles = (body: string): string[] => stepsOf(parseMdx(body)).map((s) => s.title);
 
 export const diagramsPerStep = (body: string): number[] =>
   stepsOf(parseMdx(body)).map((s) => s.diagrams);
+
+export const stepData = (body: string) => stepsOf(parseMdx(body));
