@@ -11,7 +11,7 @@ import {
   useTransform,
 } from 'motion/react';
 import { keyById, warnOnce } from '../geometry';
-import { C, changedStats, frame, paintOrder, project, type Footprint } from './geometry';
+import { bounds, C, changedStats, frame, paintOrder, project, type Footprint } from './geometry';
 import { MOVE, SceneContext, type IsoLayer, type IsoPiece, type SceneState, type SceneValues } from './registry';
 import { Stat } from './Stat';
 import s from './iso.module.css';
@@ -51,9 +51,29 @@ function floorOf(fps: Footprint[], w = 0, d = 0): Footprint {
 }
 
 const r1 = (n: number) => Math.round(n * 10) / 10;
-function floorPath(f: Footprint) {
-  const pts = [project(f.x, f.y), project(f.x + f.w, f.y), project(f.x + f.w, f.y + f.d), project(f.x, f.y + f.d)];
-  return `M${pts.map((p) => `${r1(p.sx)} ${r1(p.sy)}`).join(' L')} Z`;
+
+/**
+ * The view box hugs the pieces: headroom above for tags and pointer pins, and a minimum width so
+ * a scene of one or two pieces is not blown up to the full column.
+ */
+const FRAMING = { pad: 24, top: 16, minWidth: 320 };
+
+type Box = ReturnType<typeof frame>;
+
+/**
+ * The grid: a rect well past every edge of the view box (the current one and the one it glides
+ * from) and of the floor, so the grid fills the scene edge to edge at every moment of the glide.
+ */
+function gridRect(floor: Footprint, boxes: Box[]): Box {
+  const b = bounds([floor]);
+  for (const v of boxes) {
+    b.minX = Math.min(b.minX, v.x);
+    b.minY = Math.min(b.minY, v.y);
+    b.maxX = Math.max(b.maxX, v.x + v.width);
+    b.maxY = Math.max(b.maxY, v.y + v.height);
+  }
+  const m = Math.max(b.maxX - b.minX, b.maxY - b.minY);
+  return { x: b.minX - m, y: b.minY - m, width: b.maxX - b.minX + 2 * m, height: b.maxY - b.minY + 2 * m };
 }
 
 /**
@@ -68,21 +88,18 @@ function signature(entries: Entry[]): string {
   );
 }
 
-type Box = ReturnType<typeof frame>;
-
 /** What a scene looked like: Replay and the stat flash compare against the previous one. */
 interface Snapshot {
   sig: string;
   targets: Map<string, Footprint>;
   stats: Map<string, string>;
   keys: Set<string>;
-  floor: Footprint;
   box: Box;
 }
 
-function emptySnapshot(w?: number, d?: number): Snapshot {
-  const floor = floorOf([], w, d);
-  return { sig: '', targets: new Map(), stats: new Map(), keys: new Set(), floor, box: frame([floor]) };
+/** Before the first scene: nothing on the floor, and the view already where it is going. */
+function emptySnapshot(box: Box): Snapshot {
+  return { sig: '', targets: new Map(), stats: new Map(), keys: new Set(), box };
 }
 
 /** Lets each mounted piece tell the Scene when it is finally gone (after its exit). */
@@ -101,7 +118,7 @@ function Piece({ id, gen, children }: { id?: string; gen: number; children: Reac
 export interface SceneProps {
   /** Read by screen readers. */
   label?: string;
-  /** Minimum floor size in grid units. */
+  /** Minimum floor size in grid units; the view box frames the pieces whatever the floor. */
   w?: number;
   d?: number;
   children?: ReactNode;
@@ -139,7 +156,7 @@ export function Scene({ label, w, d, children }: SceneProps) {
   };
 
   const floor = floorOf([...targets.values()], w, d);
-  const box = frame([...targets.values(), floor]);
+  const box = frame([...targets.values()], FRAMING);
 
   // "Previous" is the scene on screen before this one: kept until the content changes again,
   // so rerenders of the same scene keep comparing against the same previous one.
@@ -150,7 +167,7 @@ export function Scene({ label, w, d, children }: SceneProps) {
     const stats = new Map<string, string>();
     for (const e of entries)
       if (e.el.type === Stat && e.id) stats.set(e.id, String((e.el.props as { value: unknown }).value));
-    const current: Snapshot = { sig, targets, stats, keys: new Set(entries.map((e) => String(e.el.key))), floor, box };
+    const current: Snapshot = { sig, targets, stats, keys: new Set(entries.map((e) => String(e.el.key))), box };
     histRef.current = { current, previous: hist?.current ?? null, step: hist ? hist.step + 1 : 0 };
   }
   const { current: now, previous, step } = histRef.current!;
@@ -179,7 +196,7 @@ export function Scene({ label, w, d, children }: SceneProps) {
     return () => live.forEach((v) => FIELDS.forEach((k) => v[k].stop()));
   }, []);
 
-  // Frame the floor and everything on it; the view box glides when content grows or shrinks.
+  // Frame the pieces; the view box glides when content grows or shrinks.
   const vx = useMotionValue(box.x);
   const vy = useMotionValue(box.y);
   const vw = useMotionValue(box.width);
@@ -193,7 +210,7 @@ export function Scene({ label, w, d, children }: SceneProps) {
    * changed stats remount (epoch in their key) so they flash again, and everything moves on.
    */
   const replay = () => {
-    const from = histRef.current!.previous ?? emptySnapshot(w, d);
+    const from = histRef.current!.previous ?? emptySnapshot(aimBoxRef.current);
     const next = epoch + 1;
     for (const key of now.keys) if (!from.keys.has(key)) gensRef.current.set(key, next);
     for (const [id, fp] of targetsRef.current) {
@@ -242,6 +259,7 @@ export function Scene({ label, w, d, children }: SceneProps) {
   layers.get('pieces')!.sort((a, b) => (a.fp && b.fp ? paintOrder(a.fp, b.fp) : a.fp ? -1 : b.fp ? 1 : 0));
 
   const W = 2 * project(1, 0).sx;
+  const grid = gridRect(floor, previous ? [box, previous.box] : [box]);
   const ctx: SceneState = { values, targets, playing, epoch, step, changed, reduced, hatchId };
 
   return (
@@ -270,13 +288,14 @@ export function Scene({ label, w, d, children }: SceneProps) {
                   <path className={s.hatchLine} d="M1.5 0 V6" />
                 </pattern>
               </defs>
-              <motion.path
-                key={epoch}
+              <rect
+                data-floor
                 className={s.floor}
                 fill={`url(#${gridId})`}
-                initial={epoch ? { d: floorPath((previous ?? emptySnapshot(w, d)).floor) } : false}
-                animate={{ d: floorPath(floor) }}
-                transition={reduced ? { duration: 0 } : MOVE}
+                x={r1(grid.x)}
+                y={r1(grid.y)}
+                width={r1(grid.width)}
+                height={r1(grid.height)}
               />
               <ReleaseCtx.Provider value={releaseRef.current}>
                 {PAINTED.map((layer) => (

@@ -102,12 +102,26 @@ describe('bounds / frame', () => {
       expect(p.sy).toBeLessThanOrEqual(f.y + f.height)
     }
   })
-  it('min grows the frame to at least the empty floor', () => {
-    const small = frame([fp()])
-    const big = frame([fp()], 24, { w: 8, d: 8 })
-    expect(big.width).toBeGreaterThan(small.width)
-    const floorRight = project(8, 0).sx
-    expect(big.x + big.width).toBeGreaterThanOrEqual(floorRight)
+  it('frame hugs the footprints with padding', () => {
+    const b = bounds([fp({ x: 2, y: 3 })])
+    const f = frame([fp({ x: 2, y: 3 })], { pad: 10 })
+    expect(f).toEqual({ x: b.minX - 10, y: b.minY - 10, width: b.maxX - b.minX + 20, height: b.maxY - b.minY + 20 })
+  })
+  it('top adds headroom above the footprints only', () => {
+    const plain = frame([fp()])
+    const tall = frame([fp()], { top: 16 })
+    expect(tall.y).toBe(plain.y - 16)
+    expect(tall.height).toBe(plain.height + 16)
+    expect(tall.x).toBe(plain.x)
+    expect(tall.width).toBe(plain.width)
+  })
+  it('minWidth widens a narrow frame around its centre', () => {
+    const narrow = frame([fp()])
+    const wide = frame([fp()], { minWidth: 400 })
+    expect(wide.width).toBe(400)
+    expect(wide.x + wide.width / 2).toBeCloseTo(narrow.x + narrow.width / 2)
+    expect(wide.height).toBe(narrow.height)
+    expect(frame([fp({ w: 40 })], { minWidth: 400 }).width).toBeGreaterThan(400)
   })
 })
 

@@ -1,6 +1,7 @@
 import { render, waitFor } from '@testing-library/react';
 import { describe, expect, it, vi } from 'vitest';
 import { Block, Scene, Zone } from '.';
+import { project } from './geometry';
 import { useScene, useSceneValues } from './registry';
 
 const byId = (c: HTMLElement, id: string) => c.querySelector(`[data-id="${id}"]`);
@@ -15,6 +16,31 @@ describe('Scene', () => {
     );
     expect(getByRole('img', { name: 'Two servers' }).tagName.toLowerCase()).toBe('svg');
     expect(container.querySelector('[data-scene] svg')?.getAttribute('viewBox')).toMatch(/^-?[\d.]+ -?[\d.]+ [\d.]+ [\d.]+$/);
+  });
+
+  it('frames the pieces, not the minimum floor, and the grid reaches past the frame', () => {
+    const { container } = render(
+      <Scene label="s" w={40} d={40}>
+        <Block id="a" x={0} y={0} />
+      </Scene>,
+    );
+    const [x, y, width, height] = container.querySelector('[data-scene] svg')!.getAttribute('viewBox')!.split(' ').map(Number);
+    // A 40 x 40 floor is about 1,900 units wide; one 2 x 2 block needs a small part of that.
+    expect(width).toBeLessThan(500);
+    expect(height).toBeLessThan(500);
+    for (const p of [project(0, 2, 0), project(2, 0, 0), project(0, 0, 1), project(2, 2, 0)]) {
+      expect(p.sx).toBeGreaterThan(x);
+      expect(p.sx).toBeLessThan(x + width);
+      expect(p.sy).toBeGreaterThan(y);
+      expect(p.sy).toBeLessThan(y + height);
+    }
+    const grid = container.querySelector('[data-floor]')!;
+    const gx = Number(grid.getAttribute('x'));
+    const gy = Number(grid.getAttribute('y'));
+    expect(gx).toBeLessThan(x - width / 2);
+    expect(gy).toBeLessThan(y - height / 2);
+    expect(gx + Number(grid.getAttribute('width'))).toBeGreaterThan(x + width * 1.5);
+    expect(gy + Number(grid.getAttribute('height'))).toBeGreaterThan(y + height * 1.5);
   });
 
   it('Block renders data-id, variant and status, and its label', () => {

@@ -91,21 +91,33 @@ export function bounds(fs: Footprint[]): Bounds {
   return boundsOf(fs.flatMap(boxPoints))
 }
 
+export interface FrameOptions {
+  /** Space around the footprints on every side. */
+  pad?: number
+  /** Extra space above, for what floats over the pieces (tags, pointer pins). */
+  top?: number
+  /** The frame is widened around its centre to at least this width. */
+  minWidth?: number
+}
+
 /**
- * SVG viewBox-like rect around the footprints, padded. `min` forces the frame
- * to also cover an empty w x d floor projected from the origin. Empty input
- * frames an 8 x 8 floor.
+ * SVG viewBox-like rect hugging the footprints, padded. Empty input frames an 8 x 8 floor.
  */
 export function frame(
   fs: Footprint[],
-  pad = 24,
-  min?: { w: number; d: number },
+  { pad = 24, top = 0, minWidth = 0 }: FrameOptions = {},
 ): { x: number; y: number; width: number; height: number } {
-  const floor = min ?? (fs.length === 0 ? { w: 8, d: 8 } : undefined)
   const pts = fs.flatMap(boxPoints)
-  if (floor) pts.push(project(0, 0), project(floor.w, 0), project(floor.w, floor.d), project(0, floor.d))
+  if (fs.length === 0) pts.push(project(0, 0), project(8, 0), project(8, 8), project(0, 8))
   const b = boundsOf(pts)
-  return { x: b.minX - pad, y: b.minY - pad, width: b.maxX - b.minX + pad * 2, height: b.maxY - b.minY + pad * 2 }
+  const width = b.maxX - b.minX + pad * 2
+  const grow = Math.max(0, minWidth - width) / 2
+  return {
+    x: b.minX - pad - grow,
+    y: b.minY - pad - top,
+    width: width + grow * 2,
+    height: b.maxY - b.minY + pad * 2 + top,
+  }
 }
 
 /** Fill a cols x cols layer row-major, then stack layers upward. */

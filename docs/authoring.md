@@ -138,14 +138,15 @@ The floor is a grid. `x` runs **down-right**, `y` runs **down-left**, and `z` is
 unit cube is 1 × 1 × 1. A piece's `x`/`y` is the corner of its footprint nearest the top of the
 screen. `w` is the size along `x`, `d` the size along `y`, `h` the height.
 
-The scene frames itself around its content, so you never set a canvas size. `w`/`d` on `Scene` only
-set a *minimum* floor, which keeps the floor from shrinking between steps.
+The scene frames itself around its pieces, so you never set a canvas size, and the floor grid
+always runs past the edges. `w`/`d` on `Scene` set a *minimum* floor size for the grid; they never
+widen the view, so a small scene on a big floor still fills the frame and stays readable.
 
 ### Components
 
 | Component | Props |
 |---|---|
-| `Scene` | `label` (read by screen readers), `w`, `d` (minimum floor size) |
+| `Scene` | `label` (read by screen readers), `w`, `d` (minimum floor size; the view frames the pieces, not the floor) |
 | `Block` | `id`, `x`, `y`, `z`=0, `w`=2, `d`=2, `h`=1, `label`, `variant`: `plain` \| `hatched` \| `server` \| `db` \| `cache` \| `queue` \| `client`, `status`: `normal` \| `hot` \| `down` (`db` is a cylinder, the rest are boxes) |
 | `Cubes` | `id`, `x`, `y`, `z`=0, `count`, `cols`=4, `tone`: `plain` \| `hatched` (unit cubes in rows of `cols`, stacking up when a layer is full) |
 | `Crowd` | `id`, `x`, `y`, `count`, `cols`=4 (small people, laid out like `Cubes`) |
