@@ -2,7 +2,7 @@ import { useEffect, useRef, type ReactNode } from 'react';
 import { AnimatePresence, motion } from 'motion/react';
 import { warnOnce } from '../geometry';
 import { boxCorners, C, memberSlots, project, staggerDelay, type Footprint, type Pt } from './geometry';
-import { ENTER, EXIT, useLive, useScene, useSceneValues, type SceneValues } from './registry';
+import { ENTER, EXIT, useLive, useScene, usePieceValues, type SceneValues } from './registry';
 import s from './iso.module.css';
 
 const r1 = (n: number) => Math.round(n * 10) / 10;
@@ -127,7 +127,7 @@ export interface CubesProps {
 
 /** A pile of unit cubes: fills a cols x cols layer, then stacks upward. */
 export function Cubes({ id, count, cols = 4, tone = 'plain' }: CubesProps) {
-  const v = useSceneValues(id);
+  const v = usePieceValues('Cubes', id);
   if (!v) return null;
   const { slots } = groupLayout('Cubes', id, count, cols);
   return <MemberGroup id={id} v={v} slots={slots} member={() => <UnitCube hatched={tone === 'hatched'} />} />;

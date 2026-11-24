@@ -1,6 +1,6 @@
 import { motion } from 'motion/react';
 import { boxCorners, C, project, type Footprint, type Pt } from './geometry';
-import { ENTER, EXIT, useLive, useScene, useSceneValues, type SceneValues } from './registry';
+import { ENTER, EXIT, useLive, useScene, usePieceValues, type SceneValues } from './registry';
 import s from './iso.module.css';
 
 export type BlockVariant = 'plain' | 'hatched' | 'server' | 'db' | 'cache' | 'queue' | 'client';
@@ -117,7 +117,7 @@ function TopLabel({ v, text }: { v: SceneValues; text: string }) {
 
 /** A box (or a cylinder for `db`) standing on the floor grid. */
 export function Block({ id, label, variant = 'plain', status = 'normal' }: BlockProps) {
-  const v = useSceneValues(id);
+  const v = usePieceValues('Block', id);
   if (!v) return null;
   const icon = ICONS[variant];
   return (

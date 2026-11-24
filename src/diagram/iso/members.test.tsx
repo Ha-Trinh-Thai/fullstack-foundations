@@ -1,6 +1,7 @@
 import { render } from '@testing-library/react';
 import { afterEach, describe, expect, it, vi } from 'vitest';
-import { Crowd, Cubes, Scene, Tiles } from '.';
+import type { ReactNode } from 'react';
+import { Block, Crowd, Cubes, Scene, Tiles } from '.';
 
 const members = (c: HTMLElement) => c.querySelectorAll('[data-member]');
 
@@ -75,5 +76,37 @@ describe('Tiles', () => {
     expect(pin).not.toBeNull();
     rerender(scene(4));
     expect(container.querySelector('[data-pointer="mid"]')).toBe(pin);
+  });
+});
+
+describe('unregistered pieces', () => {
+  // A custom MDX component hides its pieces from the Scene, which only reads its own children.
+  const Wrapper = ({ children }: { children: ReactNode }) => <>{children}</>;
+
+  it.each([
+    ['Block', <Block key="b" id="w-block" x={0} y={0} />],
+    ['Cubes', <Cubes key="c" id="w-cubes" x={0} y={0} count={2} />],
+    ['Crowd', <Crowd key="p" id="w-crowd" x={0} y={0} count={2} />],
+    ['Tiles', <Tiles key="t" id="w-tiles" x={0} y={0} values={[1]} />],
+  ])('%s wrapped in a custom component warns that it must be a direct child of Scene', (kind, piece) => {
+    const warn = vi.spyOn(console, 'warn').mockImplementation(() => {});
+    const { container } = render(
+      <Scene label="s">
+        <Wrapper>{piece}</Wrapper>
+      </Scene>,
+    );
+    expect(container.querySelector('[data-id]')).toBeNull();
+    expect(warn).toHaveBeenCalledTimes(1);
+    expect(warn.mock.calls[0][0]).toMatch(new RegExp(`<${kind} id="w-.*direct child of <Scene>`));
+  });
+
+  it('a piece outside any Scene warns too', () => {
+    const warn = vi.spyOn(console, 'warn').mockImplementation(() => {});
+    render(
+      <svg>
+        <Block id="loose" x={0} y={0} />
+      </svg>,
+    );
+    expect(warn).toHaveBeenCalledWith(expect.stringMatching(/<Block id="loose">.*direct child of <Scene>/));
   });
 });

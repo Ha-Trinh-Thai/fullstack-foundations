@@ -1,6 +1,6 @@
 import { project, type Footprint } from './geometry';
 import { groupLayout, MemberGroup } from './Cubes';
-import { useSceneValues } from './registry';
+import { usePieceValues } from './registry';
 import s from './iso.module.css';
 
 export interface CrowdProps {
@@ -23,7 +23,7 @@ function Person() {
 
 /** A crowd of people laid out like Cubes' grid, one per floor unit. */
 export function Crowd({ id, count, cols = 4 }: CrowdProps) {
-  const v = useSceneValues(id);
+  const v = usePieceValues('Crowd', id);
   if (!v) return null;
   const { slots } = groupLayout('Crowd', id, count, cols);
   return <MemberGroup id={id} v={v} slots={slots} member={() => <Person />} />;

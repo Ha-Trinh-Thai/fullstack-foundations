@@ -1,6 +1,6 @@
 import { AnimatePresence, motion } from 'motion/react';
 import { boxCorners, C, project, type Footprint, type Pt } from './geometry';
-import { EXIT, MOVE, useLive, useSceneValues, type SceneValues } from './registry';
+import { EXIT, MOVE, useLive, usePieceValues, type SceneValues } from './registry';
 import s from './iso.module.css';
 
 export interface TilesProps {
@@ -81,7 +81,7 @@ function Row({ v, values, highlight, pointers }: Required<Pick<TilesProps, 'valu
 
 /** A row of value tiles (an array, a sorted list) with optional raised tiles and named pins. */
 export function Tiles({ id, values, highlight = [], pointers = {} }: TilesProps) {
-  const v = useSceneValues(id);
+  const v = usePieceValues('Tiles', id);
   if (!v) return null;
   return (
     <motion.g data-id={id} animate={{ opacity: 1 }} exit={{ opacity: 0, transition: EXIT }}>

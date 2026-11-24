@@ -1,5 +1,6 @@
 import { createContext, useContext } from 'react';
 import { useTransform, type MotionValue, type Transition } from 'motion/react';
+import { warnOnce } from '../geometry';
 import type { Footprint } from './geometry';
 
 /** Paint layers inside a Scene, back to front. 'html' pieces (Stat, Note) render outside the svg. */
@@ -51,6 +52,17 @@ export const useScene = () => useContext(SceneContext);
 /** Live values for a piece id, or undefined outside a Scene / for an unknown id. */
 export function useSceneValues(id: string): SceneValues | undefined {
   return useContext(SceneContext)?.values.get(id);
+}
+
+/**
+ * Live values for a piece's own id. Scene registers only its direct children (and pieces in helper
+ * fragments), so a piece wrapped in a custom component, or used outside a Scene, has none: it
+ * warns once and the caller renders nothing.
+ */
+export function usePieceValues(kind: string, id: string): SceneValues | undefined {
+  const v = useSceneValues(id);
+  if (!v) warnOnce(`<${kind} id="${id}">: not registered; it must be a direct child of <Scene> (or inside a helper fragment)`);
+  return v;
 }
 
 /**
