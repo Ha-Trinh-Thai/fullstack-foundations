@@ -2,7 +2,7 @@ import { createContext, useContext } from 'react';
 import { useTransform, type MotionValue, type Transition } from 'motion/react';
 import type { Footprint } from './geometry';
 
-/** Paint layers inside a Scene, back to front. 'html' pieces render outside the svg (Task 6). */
+/** Paint layers inside a Scene, back to front. 'html' pieces (Stat, Note) render outside the svg. */
 export type IsoLayer = 'floor' | 'links' | 'pieces' | 'overlay' | 'html';
 
 /**
@@ -27,6 +27,10 @@ export interface SceneState {
   playing: boolean;
   /** Bumped by Replay so pieces new since the previous scene remount. */
   epoch: number;
+  /** Bumped each time the scene's content changes (a new scene replaces the one on screen). */
+  step: number;
+  /** Stat ids whose value differs from the previous scene (none on the first scene). */
+  changed: ReadonlySet<string>;
   /** The reader prefers reduced motion. */
   reduced: boolean;
   /** Pattern id for hatched faces. */

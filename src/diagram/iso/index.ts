@@ -6,3 +6,5 @@ export { Crowd } from './Crowd';
 export { Tiles } from './Tiles';
 export { Link } from './Link';
 export { Tag } from './Tag';
+export { Stat } from './Stat';
+export { Note } from './Note';
