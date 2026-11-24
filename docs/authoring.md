@@ -153,7 +153,7 @@ widen the view, so a small scene on a big floor still fills the frame and stays 
 | `Tiles` | `id`, `x`, `y`, `values` (array), `highlight` (indexes, they rise), `pointers` (`{ name: index }`, pins that glide) |
 | `Zone` | `id`, `x`, `y`, `w`, `d`, `title` (a dashed floor area) |
 | `Link` | `from`, `to` (ids), `id`, `label`, `packets` (`true`, or dots per second), `status`: `normal` \| `failed` |
-| `Tag` | `for` (an id), `tone`: `plain` \| `hot` \| `down` \| `good`, children (a pill above the piece) |
+| `Tag` | `for` (an id), `tone`: `plain` \| `hot` \| `down` \| `good`, children (a pill above the piece; its width counts text children only, so keep them plain text) |
 | `Stat` | `id`, `label`, `value` (a number card above the scene) |
 | `Note` | `title`, `corner`: `top-left` \| `top-right` \| `bottom-left` \| `bottom-right` (default), children (a card pinned over the scene) |
 
@@ -174,14 +174,16 @@ widen the view, so a small scene on a big floor still fills the frame and stays 
   5 back to step 4 animates from 5's scene into 4's. When a lesson first opens, the scene builds
   up from empty.
 
-Two buttons sit in the scene corner:
+Two buttons sit in the scene corner (above the scene on narrow screens):
 
-- **Replay** puts everything back to the previous scene, then plays the change again.
+- **Replay** shows the previous scene for a moment, exactly as it was (positions, pointers,
+  highlights, statuses, tags, stat values, pieces that have since left), then plays every change
+  again: moves, prop changes, pieces dropping in and pieces leaving, and changed stats flash.
 - **Pause** stops the flowing dots (the button becomes **Play**). Moves already running finish by
   themselves.
 
 With **reduced motion** switched on in the system settings, pieces jump to their end state, there
-are no flowing dots, and Replay is disabled.
+are no flowing dots, and Replay and Pause are disabled.
 
 ### Helper scenes
 
@@ -214,6 +216,8 @@ Every piece a helper makes needs an `id`, and a `key` when it is made in a loop.
   warns once. Keep counts literal and small.
 - A `Link` or `Tag` pointing at an unknown `id` draws nothing and warns once in the console.
 - Use each `id` once per scene. A duplicate warns.
+- Pieces must be direct children of `<Scene>` (or inside a helper fragment). One wrapped in your
+  own component draws nothing and warns once.
 - A piece stacked on another (`z` above 0) can hide the label on the face beneath it. Move the
   label to the piece on top, or shift the piece.
 
