@@ -27,6 +27,26 @@ export function depthKey(f: Footprint): number {
 }
 
 /**
+ * Sort comparator for painting (negative = `a` is painted first). depthKey alone mis-orders
+ * boxes of unequal size, so separable cases are decided first:
+ * 1. footprints overlap on the floor and one sits on/above the other → the upper one later;
+ * 2. x ranges are disjoint → the one further along x later;
+ * 3. y ranges are disjoint → the one further along y later;
+ * 4. otherwise depthKey.
+ */
+export function paintOrder(a: Footprint, b: Footprint): number {
+  const xApart = a.x + a.w <= b.x || b.x + b.w <= a.x
+  const yApart = a.y + a.d <= b.y || b.y + b.d <= a.y
+  if (!xApart && !yApart) {
+    if (a.z >= b.z + b.h && a.z > b.z) return 1
+    if (b.z >= a.z + a.h && b.z > a.z) return -1
+  }
+  if (xApart) return a.x - b.x
+  if (yApart) return a.y - b.y
+  return depthKey(a) - depthKey(b)
+}
+
+/**
  * Screen polygons for the three faces visible from +x +y.
  * - top:   the face at z + h
  * - left:  the y + d face (its x grows to screen-right, it sits screen-left)
@@ -95,7 +115,8 @@ export function memberSlots(
   max = 100,
 ): { slots: { x: number; y: number; z: number }[]; clamped: boolean } {
   const n = Math.max(0, Math.min(count, max))
-  const per = Math.max(1, cols * cols)
+  cols = Math.max(1, Math.floor(cols))
+  const per = cols * cols
   const slots = Array.from({ length: n }, (_, i) => ({
     x: i % cols,
     y: Math.floor((i % per) / cols),

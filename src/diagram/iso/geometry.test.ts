@@ -6,6 +6,7 @@ import {
   depthKey,
   frame,
   memberSlots,
+  paintOrder,
   project,
   staggerDelay,
   type Footprint,
@@ -32,6 +33,34 @@ describe('depthKey', () => {
   })
   it('breaks ties by height', () => {
     expect(depthKey(fp({ z: 0 }))).toBeLessThan(depthKey(fp({ z: 1 })))
+  })
+})
+
+describe('paintOrder', () => {
+  it('paints a cube stacked on a wider platform after the platform', () => {
+    const platform = fp({ w: 4, d: 4, h: 1 })
+    const cube = fp({ x: 1, y: 1, z: 1 })
+    expect(paintOrder(platform, cube)).toBeLessThan(0)
+    expect(paintOrder(cube, platform)).toBeGreaterThan(0)
+    expect([cube, platform].sort(paintOrder)).toEqual([platform, cube])
+  })
+  it('paints the box further along y later when x ranges overlap (long bar vs small box)', () => {
+    const a = fp({ x: 0, y: 0, w: 10, d: 1 })
+    const b = fp({ x: 5, y: 3, w: 1, d: 1 })
+    expect(paintOrder(a, b)).toBeLessThan(0)
+    expect(paintOrder(b, a)).toBeGreaterThan(0)
+  })
+  it('paints the box further along x later when x ranges are disjoint', () => {
+    const a = fp({ x: 0, y: 5 })
+    const b = fp({ x: 1, y: 0 })
+    expect(paintOrder(a, b)).toBeLessThan(0)
+    expect(paintOrder(b, a)).toBeGreaterThan(0)
+  })
+  it('falls back to depthKey when footprints overlap without stacking', () => {
+    const a = fp({ w: 2, d: 2 })
+    const b = fp({ x: 1, y: 1, w: 2, d: 2 })
+    expect(Math.sign(paintOrder(a, b))).toBe(Math.sign(depthKey(a) - depthKey(b)))
+    expect(paintOrder(a, a)).toBe(0)
   })
 })
 
@@ -90,6 +119,14 @@ describe('memberSlots', () => {
     expect(r.slots[2]).toEqual({ x: 0, y: 1, z: 0 })
     expect(r.slots[4].z).toBe(1)
     expect(r.clamped).toBe(false)
+  })
+  it('treats cols below 1 as 1', () => {
+    const r = memberSlots(3, 0)
+    expect(r.slots).toEqual([
+      { x: 0, y: 0, z: 0 },
+      { x: 0, y: 0, z: 1 },
+      { x: 0, y: 0, z: 2 },
+    ])
   })
   it('clamps at 100', () => {
     const r = memberSlots(150, 4)
