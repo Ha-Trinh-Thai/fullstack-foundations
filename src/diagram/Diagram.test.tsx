@@ -131,3 +131,13 @@ test('Label renders text at its position', () => {
   expect(screen.getByText('hello')).toBeInTheDocument();
   expect(byId(container, 'l').style.transform).toBe('translate(40px, 80px)');
 });
+
+test('Diagram defaults to a 24 × 13.5 unit canvas', () => {
+  render(<Diagram label="d" />);
+  expect(screen.getByRole('img', { name: 'd' })).toHaveAttribute('viewBox', '0 0 960 540');
+});
+
+test('Diagram w/h size the canvas in grid units', () => {
+  render(<Diagram label="d" w={12} h={4} />);
+  expect(screen.getByRole('img', { name: 'd' })).toHaveAttribute('viewBox', '0 0 480 160');
+});

@@ -7,12 +7,14 @@ import { mdxComponents } from './mdx/components';
 import './styles/tokens.css';
 import './styles/global.css';
 
-const router = createHashRouter(routes);
+const router = createHashRouter(routes, {
+  future: { v7_relativeSplatPath: true, v7_fetcherPersist: true, v7_normalizeFormMethod: true, v7_partialHydration: true, v7_skipActionErrorRevalidation: true },
+});
 
 createRoot(document.getElementById('app')!).render(
   <StrictMode>
     <MDXProvider components={mdxComponents}>
-      <RouterProvider router={router} />
+      <RouterProvider router={router} future={{ v7_startTransition: true }} />
     </MDXProvider>
   </StrictMode>,
 );

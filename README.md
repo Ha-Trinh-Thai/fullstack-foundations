@@ -1,0 +1,47 @@
+# Foundations
+
+A personal course site for full-stack fundamentals, organized in four tracks:
+
+- **Generic CS**: data structures and algorithms
+- **Frontend**: browsers, CSS, the JavaScript runtime, components
+- **Backend**: HTTP, APIs, databases, and auth within one service
+- **System Design**: scaling, data, reliability, and whole systems
+
+Each lesson is a short series of steps. A step pairs a little text with a diagram that animates
+from one step to the next, plus callout cards. Your progress and theme are saved in the browser.
+
+## Run it
+
+```bash
+npm install
+npm run dev      # http://localhost:5173
+npm test         # unit and component tests
+npm run build    # static site in dist/ (also validates all content)
+npm run lint
+```
+
+## Write lessons
+
+Lessons live in `content/<track>/<module>/<slug>.mdx`. See **[docs/authoring.md](docs/authoring.md)**.
+
+Two lessons are fully written as examples:
+- `content/generic-cs/foundations/big-o.mdx`
+- `content/system-design/foundations/napkin-math.mdx`
+
+Everything else is a stub, waiting to be written.
+
+## How it fits together
+
+- `src/content-index/`: a Vite plugin reads and validates `content/` and exposes it as
+  `virtual:content-index`.
+- `src/lesson/remark-steps.ts`: turns each `##` section into a step and lifts its diagram out of
+  the text.
+- `src/lesson/LessonPage.tsx`: the step reader. Its diagram stage stays on screen between steps,
+  so elements that keep their `id` animate.
+- `src/diagram/`: the SVG diagram primitives.
+- `src/app/`: the router, layout, sidebar, and home and track pages.
+
+Design and plan: `docs/superpowers/`.
+
+Inspired by the format of *Algo Lab* and *System Design* by Dilum Sanjaya. All lesson content here
+is original.
