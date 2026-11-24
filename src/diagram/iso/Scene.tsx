@@ -1,4 +1,4 @@
-import { createContext, Fragment, isValidElement, useContext, useId, useLayoutEffect, useRef, useState } from 'react';
+import { createContext, isValidElement, useContext, useEffect, useId, useLayoutEffect, useRef, useState } from 'react';
 import type { ReactElement, ReactNode } from 'react';
 import {
   animate,
@@ -88,31 +88,42 @@ function signature(entries: Entry[]): string {
   );
 }
 
-/** What a scene looked like: Replay and the stat flash compare against the previous one. */
+/**
+ * What a scene looked like, children included: the stat flash compares against the previous one,
+ * and Replay renders the previous one again before the current one.
+ */
 interface Snapshot {
   sig: string;
+  entries: Entry[];
   targets: Map<string, Footprint>;
   stats: Map<string, string>;
-  keys: Set<string>;
   box: Box;
 }
 
 /** Before the first scene: nothing on the floor, and the view already where it is going. */
 function emptySnapshot(box: Box): Snapshot {
-  return { sig: '', targets: new Map(), stats: new Map(), keys: new Set(), box };
+  return { sig: '', entries: [], targets: new Map(), stats: new Map(), box };
+}
+
+/** Child ids and their target footprints. */
+function targetsOf(entries: Entry[]): Map<string, Footprint> {
+  const targets = new Map<string, Footprint>();
+  for (const e of entries) {
+    if (!e.id || !e.fp) continue;
+    if (targets.has(e.id)) warnOnce(`<Scene>: duplicate id "${e.id}"`);
+    targets.set(e.id, e.fp);
+  }
+  return targets;
 }
 
 /** Lets each mounted piece tell the Scene when it is finally gone (after its exit). */
 const ReleaseCtx = createContext<(id: string) => void>(() => {});
 
-/**
- * Holds one child in its layer. The outer key (the child's) is what AnimatePresence tracks;
- * a new `gen` remounts the child in place, with no exit, so Replay can drop it in again.
- */
-function Piece({ id, gen, children }: { id?: string; gen: number; children: ReactNode }) {
+/** Holds one child in its layer; its key (the child's) is what AnimatePresence tracks. */
+function Piece({ id, children }: { id?: string; children: ReactNode }) {
   const release = useContext(ReleaseCtx);
   useLayoutEffect(() => (id === undefined ? undefined : () => release(id)), [id, release]);
-  return <Fragment key={gen}>{children}</Fragment>;
+  return <>{children}</>;
 }
 
 export interface SceneProps {
@@ -130,15 +141,34 @@ export function Scene({ label, w, d, children }: SceneProps) {
   const hatchId = `iso-hatch-${uid}`;
   const reduced = !!useReducedMotion();
   const [playing, setPlaying] = useState(true);
-  const [epoch, setEpoch] = useState(0);
+  const stageRef = useRef<HTMLDivElement>(null);
 
-  const entries = classify(children);
-  const targets = new Map<string, Footprint>();
-  for (const e of entries) {
-    if (!e.id || !e.fp) continue;
-    if (targets.has(e.id)) warnOnce(`<Scene>: duplicate id "${e.id}"`);
-    targets.set(e.id, e.fp);
+  // "Previous" is the scene on screen before this one: kept until the content changes again,
+  // so rerenders of the same scene keep comparing against the same previous one.
+  const live = classify(children);
+  const sig = signature(live);
+  const histRef = useRef<{ current: Snapshot; previous: Snapshot | null; step: number }>();
+  const hist = histRef.current;
+  if (!hist || hist.current.sig !== sig) {
+    const targets = targetsOf(live);
+    const stats = new Map<string, string>();
+    for (const e of live)
+      if (e.el.type === Stat && e.id) stats.set(e.id, String((e.el.props as { value: unknown }).value));
+    const box = frame([...targets.values()], FRAMING);
+    const current: Snapshot = { sig, entries: live, targets, stats, box };
+    histRef.current = { current, previous: hist?.current ?? null, step: hist ? hist.step + 1 : 0 };
   }
+  const { current: now, previous, step } = histRef.current!;
+
+  // Replay first shows the previous scene for a frame, everything snapped to it (`snapping`), then
+  // this scene again, so every change since then (moves, prop changes, arrivals, departures) plays
+  // out as it did. `epoch` counts replays: the layers remount on each one.
+  const [replayState, setReplayState] = useState({ epoch: 0, snapping: false, step: -1 });
+  const { epoch } = replayState;
+  const snapping = replayState.snapping && replayState.step === step;
+  const shown = snapping ? (previous ?? emptySnapshot(now.box)) : now;
+  const entries = shown === now ? live : shown.entries;
+  const { targets, box } = shown;
 
   // The registry lives as long as this Scene is mounted; a remount starts empty.
   const valuesRef = useRef<Map<string, SceneValues>>();
@@ -156,29 +186,11 @@ export function Scene({ label, w, d, children }: SceneProps) {
   };
 
   const floor = floorOf([...targets.values()], w, d);
-  const box = frame([...targets.values()], FRAMING);
-
-  // "Previous" is the scene on screen before this one: kept until the content changes again,
-  // so rerenders of the same scene keep comparing against the same previous one.
-  const sig = signature(entries);
-  const histRef = useRef<{ current: Snapshot; previous: Snapshot | null; step: number }>();
-  const hist = histRef.current;
-  if (!hist || hist.current.sig !== sig) {
-    const stats = new Map<string, string>();
-    for (const e of entries)
-      if (e.el.type === Stat && e.id) stats.set(e.id, String((e.el.props as { value: unknown }).value));
-    const current: Snapshot = { sig, targets, stats, keys: new Set(entries.map((e) => String(e.el.key))), box };
-    histRef.current = { current, previous: hist?.current ?? null, step: hist ? hist.step + 1 : 0 };
-  }
-  const { current: now, previous, step } = histRef.current!;
-  const changed = changedStats(previous?.stats ?? null, now.stats);
-
-  // Replay generation per child key (0 = never replayed); a key that leaves forgets its own.
-  const gensRef = useRef(new Map<string, number>());
-  for (const key of gensRef.current.keys()) if (!now.keys.has(key)) gensRef.current.delete(key);
+  // While snapping nothing flashes; the changed stats flash once the current scene is back.
+  const changed = snapping ? new Set<string>() : changedStats(previous?.stats ?? null, now.stats);
 
   // Existing ids spring from where they are to this step's target (only when the target changed,
-  // so an unrelated rerender does not restart a running spring).
+  // so an unrelated rerender does not restart a running spring). Snapping jumps instead.
   const aimRef = useRef(new Map<string, Footprint>());
   useLayoutEffect(() => {
     const aim = aimRef.current;
@@ -186,7 +198,9 @@ export function Scene({ label, w, d, children }: SceneProps) {
     for (const [id, fp] of targets) {
       const v = values.get(id)!;
       const was = aim.get(id);
-      for (const k of FIELDS) if ((was ? was[k] : v[k].get()) !== fp[k]) animate(v[k], fp[k], transition);
+      for (const k of FIELDS)
+        if (snapping) v[k].jump(fp[k]);
+        else if ((was ? was[k] : v[k].get()) !== fp[k]) animate(v[k], fp[k], transition);
       aim.set(id, fp);
     }
     for (const id of aim.keys()) if (!targets.has(id)) aim.delete(id);
@@ -204,48 +218,32 @@ export function Scene({ label, w, d, children }: SceneProps) {
   const viewBox = useTransform([vx, vy, vw, vh], (n: number[]) => n.map(r1).join(' '));
   const aimBoxRef = useRef(box);
 
-  /**
-   * Replay: values that existed in the previous scene jump back to their previous targets, the
-   * view box to the previous frame, pieces new since then remount (new gen) so they drop in again,
-   * changed stats remount (epoch in their key) so they flash again, and everything moves on.
-   */
-  const replay = () => {
-    const from = histRef.current!.previous ?? emptySnapshot(aimBoxRef.current);
-    const next = epoch + 1;
-    for (const key of now.keys) if (!from.keys.has(key)) gensRef.current.set(key, next);
-    for (const [id, fp] of targetsRef.current) {
-      const v = values.get(id);
-      if (!v) continue;
-      const start = from.targets.get(id) ?? fp;
-      for (const k of FIELDS) {
-        v[k].jump(start[k]);
-        if (start[k] !== fp[k]) animate(v[k], fp[k], MOVE);
-      }
-    }
-    const to = aimBoxRef.current;
-    const pairs: [typeof vx, number, number][] = [
-      [vx, from.box.x, to.x],
-      [vy, from.box.y, to.y],
-      [vw, from.box.width, to.width],
-      [vh, from.box.height, to.height],
-    ];
-    for (const [mv, a, b] of pairs) {
-      mv.jump(a);
-      if (a !== b) animate(mv, b, MOVE);
-    }
-    setEpoch(next);
-  };
+  const replay = () => setReplayState((r) => ({ epoch: r.epoch + 1, snapping: true, step }));
+  // One frame on the previous scene, then back to this one. Styles are resolved first so CSS
+  // transitions (a block's status colour) run from the previous scene's values.
+  useEffect(() => {
+    if (!snapping) return;
+    const raf = requestAnimationFrame(() => {
+      stageRef.current?.getBoundingClientRect();
+      setReplayState((r) => ({ ...r, snapping: false }));
+    });
+    return () => cancelAnimationFrame(raf);
+  }, [snapping, epoch]);
   useLayoutEffect(() => {
     const was = aimBoxRef.current;
     aimBoxRef.current = box;
-    if (was.x === box.x && was.y === box.y && was.width === box.width && was.height === box.height) return;
-    const transition = reduced ? { duration: 0 } : MOVE;
     const pairs: [typeof vx, number][] = [
       [vx, box.x],
       [vy, box.y],
       [vw, box.width],
       [vh, box.height],
     ];
+    if (snapping) {
+      for (const [mv, to] of pairs) mv.jump(to);
+      return;
+    }
+    if (was.x === box.x && was.y === box.y && was.width === box.width && was.height === box.height) return;
+    const transition = reduced ? { duration: 0 } : MOVE;
     for (const [mv, to] of pairs) animate(mv, to, transition);
   });
 
@@ -259,8 +257,8 @@ export function Scene({ label, w, d, children }: SceneProps) {
   layers.get('pieces')!.sort((a, b) => (a.fp && b.fp ? paintOrder(a.fp, b.fp) : a.fp ? -1 : b.fp ? 1 : 0));
 
   const W = 2 * project(1, 0).sx;
-  const grid = gridRect(floor, previous ? [box, previous.box] : [box]);
-  const ctx: SceneState = { values, targets, playing, epoch, step, changed, reduced, hatchId };
+  const grid = gridRect(floor, previous ? [now.box, previous.box] : [now.box]);
+  const ctx: SceneState = { values, targets, playing, epoch, snapping, changed, reduced, hatchId };
 
   return (
     <MotionConfig reducedMotion="user">
@@ -271,7 +269,7 @@ export function Scene({ label, w, d, children }: SceneProps) {
               {stats.map((e) => e.el)}
             </dl>
           )}
-          <div className={s.stage}>
+          <div ref={stageRef} className={s.stage}>
             <motion.svg
               className={s.svg}
               viewBox={viewBox}
@@ -299,10 +297,11 @@ export function Scene({ label, w, d, children }: SceneProps) {
               />
               <ReleaseCtx.Provider value={releaseRef.current}>
                 {PAINTED.map((layer) => (
-                  <g key={layer} data-layer={layer}>
-                    <AnimatePresence>
+                  // Each Replay remounts the layers on the previous scene with no enter motion.
+                  <g key={`${layer}:${epoch}`} data-layer={layer}>
+                    <AnimatePresence initial={!snapping}>
                       {layers.get(layer)!.map(({ el, id, fp }) => (
-                        <Piece key={el.key} id={id && fp ? id : undefined} gen={gensRef.current.get(String(el.key)) ?? 0}>
+                        <Piece key={el.key} id={id && fp ? id : undefined}>
                           {el}
                         </Piece>
                       ))}

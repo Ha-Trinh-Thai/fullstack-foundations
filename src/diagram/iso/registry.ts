@@ -26,10 +26,13 @@ export interface SceneState {
   targets: Map<string, Footprint>;
   /** False while paused (flowing dots stop). */
   playing: boolean;
-  /** Bumped by Replay so pieces new since the previous scene remount. */
+  /** Bumped by each Replay (a changed stat flashes again). */
   epoch: number;
-  /** Bumped each time the scene's content changes (a new scene replaces the one on screen). */
-  step: number;
+  /**
+   * True for the one frame Replay shows the previous scene: pieces mount without enter motion,
+   * nested AnimatePresence included (`initial={!snapping}`).
+   */
+  snapping: boolean;
   /** Stat ids whose value differs from the previous scene (none on the first scene). */
   changed: ReadonlySet<string>;
   /** The reader prefers reduced motion. */

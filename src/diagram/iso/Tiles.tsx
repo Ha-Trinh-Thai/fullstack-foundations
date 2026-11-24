@@ -1,6 +1,6 @@
 import { AnimatePresence, motion } from 'motion/react';
 import { boxCorners, C, project, type Footprint, type Pt } from './geometry';
-import { EXIT, MOVE, useLive, usePieceValues, type SceneValues } from './registry';
+import { EXIT, MOVE, useLive, usePieceValues, useScene, type SceneValues } from './registry';
 import s from './iso.module.css';
 
 export interface TilesProps {
@@ -47,6 +47,7 @@ function Pin({ name, index }: { name: string; index: number }) {
   return (
     <motion.g
       data-pointer={name}
+      data-index={index}
       className={s.pin}
       initial={{ x: r1(at.sx), y: r1(at.sy) - 2 * C, opacity: 0 }}
       animate={{ x: r1(at.sx), y: r1(at.sy), opacity: 1, transition: MOVE }}
@@ -63,14 +64,15 @@ function Pin({ name, index }: { name: string; index: number }) {
 function Row({ v, values, highlight, pointers }: Required<Pick<TilesProps, 'values' | 'highlight' | 'pointers'>> & { v: SceneValues }) {
   const x = useLive(v, (f) => r1(project(f.x, f.y, f.z).sx));
   const y = useLive(v, (f) => r1(project(f.x, f.y, f.z).sy));
+  const initial = !useScene()?.snapping;
   return (
     <motion.g style={{ x, y }}>
-      <AnimatePresence>
+      <AnimatePresence initial={initial}>
         {values.map((value, i) => (
           <Tile key={`tile:${i}`} i={i} value={value} on={highlight.includes(i)} />
         ))}
       </AnimatePresence>
-      <AnimatePresence>
+      <AnimatePresence initial={initial}>
         {Object.entries(pointers).map(([name, index]) => (
           <Pin key={name} name={name} index={index} />
         ))}

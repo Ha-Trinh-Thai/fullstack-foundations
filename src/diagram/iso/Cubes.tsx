@@ -25,7 +25,8 @@ const paintSorted = (slots: Slot[]) =>
 
 /**
  * The shared body of Cubes and Crowd: one registered node whose live origin moves the whole
- * group, with members dropping in (staggered from the previous count) and lifting away.
+ * group, with members dropping in (staggered from the previous count) and lifting away. Replay
+ * remounts the group at the previous scene's count, so the same stagger replays.
  */
 export function MemberGroup({
   id,
@@ -47,32 +48,16 @@ export function MemberGroup({
   useEffect(() => {
     previous.current = slots.length;
   });
-  // Count in the previous scene (0 if this group is new in this one), for Replay.
-  const scene = useScene();
-  const step = scene?.step ?? 0;
-  const epoch = scene?.epoch ?? 0;
-  const counts = useRef({ step, now: slots.length, before: 0 });
-  if (counts.current.step !== step) counts.current = { step, now: slots.length, before: counts.current.now };
-  counts.current.now = slots.length;
-  // Replay: members past the previous scene's count get this epoch as their generation, which
-  // remounts them in place (no exit) so they drop in again, staggered from that count.
-  const gens = useRef({ epoch, byIndex: new Map<number, number>() });
-  if (gens.current.epoch !== epoch) {
-    gens.current.epoch = epoch;
-    for (let i = counts.current.before; i < slots.length; i++) gens.current.byIndex.set(i, epoch);
-  }
-  for (const i of gens.current.byIndex.keys()) if (i >= slots.length) gens.current.byIndex.delete(i);
-  const genOf = (i: number) => gens.current.byIndex.get(i) ?? 0;
+  const snapping = !!useScene()?.snapping;
   return (
     <motion.g data-id={id} animate={{ opacity: 1 }} exit={{ opacity: 0, transition: EXIT }}>
       <motion.g style={{ x, y }}>
-        <AnimatePresence>
+        <AnimatePresence initial={!snapping}>
           {paintSorted(slots).map(({ slot, i }) => {
             const at = project(slot.x, slot.y, slot.z);
             return (
               <g key={`${id}:${i}`} transform={`translate(${r1(at.sx)} ${r1(at.sy)})`}>
                 <motion.g
-                  key={genOf(i)}
                   data-member={`${id}:${i}`}
                   initial={{ y: -4 * C, opacity: 0 }}
                   animate={{
@@ -80,7 +65,7 @@ export function MemberGroup({
                     opacity: 1,
                     transition: {
                       ...ENTER,
-                      delay: ENTER.delay! + staggerDelay(i, genOf(i) === epoch && epoch ? counts.current.before : first),
+                      delay: ENTER.delay! + staggerDelay(i, first),
                     },
                   }}
                   exit={{ y: -C, opacity: 0, transition: EXIT }}

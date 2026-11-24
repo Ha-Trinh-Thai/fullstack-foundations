@@ -1,4 +1,4 @@
-import { act, fireEvent, render } from '@testing-library/react';
+import { act, cleanup, fireEvent, render, waitFor } from '@testing-library/react';
 import { afterAll, afterEach, beforeAll, describe, expect, it, vi } from 'vitest';
 import { Block, Cubes, Link, Note, Scene, Stat, Tiles } from '.';
 
@@ -25,6 +25,10 @@ beforeAll(() => {
 });
 afterAll(() => vi.unstubAllGlobals());
 afterEach(() => {
+  // A scene left running under fake timers leaves jsdom's frame timer fake, and no
+  // requestAnimationFrame fires again: unmount first and let that timer drain.
+  cleanup();
+  if (vi.isFakeTimers()) vi.advanceTimersByTime(100);
   setReduced(false);
   vi.useRealTimers();
   vi.restoreAllMocks();
@@ -142,7 +146,14 @@ describe('controls', () => {
     expect(dotsAt(container)).not.toEqual(paused);
   });
 
-  it('Replay re-mounts pieces new since the previous scene', () => {
+  // Replay shows the previous scene for one frame (everything snapped, nothing animating), then the
+  // current scene again, so every change since then plays out as it did the first time.
+  const replay = (getByRole: (role: string, o: { name: string }) => HTMLElement) =>
+    fireEvent.click(getByRole('button', { name: 'Replay' }));
+  const nextFrame = () => act(() => new Promise<void>((r) => requestAnimationFrame(() => r())));
+  const pointer = (c: HTMLElement, name: string) => c.querySelector(`[data-pointer="${name}"]`);
+
+  it('Replay shows the previous scene, then drops in the pieces new since then', async () => {
     const scene = (withB: boolean) => (
       <Scene label="s">
         <Block id="a" x={withB ? 2 : 0} y={0} />
@@ -151,27 +162,89 @@ describe('controls', () => {
     );
     const { container, rerender, getByRole } = render(scene(false));
     rerender(scene(true));
-    const a = byId(container, 'a');
     const b = byId(container, 'b');
-    fireEvent.click(getByRole('button', { name: 'Replay' }));
-    expect(byId(container, 'a')).toBe(a);
-    expect(byId(container, 'b')).not.toBe(b);
+    replay(getByRole);
+    expect(byId(container, 'b')).toBeNull();
+    const a = byId(container, 'a');
+    expect(a).not.toBeNull();
+    await nextFrame();
+    expect(byId(container, 'a')).toBe(a); // a moves on from the previous scene, it is not dropped again
     expect(container.querySelectorAll('[data-id="b"]')).toHaveLength(1);
+    expect(byId(container, 'b')).not.toBe(b);
     expect(b!.isConnected).toBe(false);
   });
 
-  it('Replay with no previous scene re-mounts everything', () => {
+  it('Replay with no previous scene builds the scene up from empty', async () => {
     const { container, getByRole } = render(
       <Scene label="s">
         <Block id="a" x={0} y={0} />
       </Scene>,
     );
     const a = byId(container, 'a');
-    fireEvent.click(getByRole('button', { name: 'Replay' }));
+    replay(getByRole);
+    expect(byId(container, 'a')).toBeNull();
+    await nextFrame();
+    expect(byId(container, 'a')).not.toBeNull();
     expect(byId(container, 'a')).not.toBe(a);
   });
 
-  it('Replay re-flashes changed stats', () => {
+  it('Replay moves a Tiles pointer back to its previous index, then glides it on', async () => {
+    const scene = (lo: number) => (
+      <Scene label="s">
+        <Tiles id="t" x={0} y={0} values={[1, 2, 3, 4]} highlight={[lo]} pointers={{ lo }} />
+      </Scene>
+    );
+    const { container, rerender, getByRole } = render(scene(0));
+    rerender(scene(2));
+    expect(pointer(container, 'lo')!.getAttribute('data-index')).toBe('2');
+    replay(getByRole);
+    const pin = pointer(container, 'lo')!;
+    expect(pin.getAttribute('data-index')).toBe('0');
+    expect(container.querySelector('[data-tile="0"]')!.hasAttribute('data-on')).toBe(true);
+    await nextFrame();
+    expect(pointer(container, 'lo')).toBe(pin); // the same pin, so it glides rather than reappears
+    expect(pin.getAttribute('data-index')).toBe('2');
+    expect(container.querySelector('[data-tile="0"]')!.hasAttribute('data-on')).toBe(false);
+    expect(container.querySelector('[data-tile="2"]')!.hasAttribute('data-on')).toBe(true);
+  });
+
+  it('Replay turns a Block back to its previous status, then changes it again', async () => {
+    const scene = (status: 'normal' | 'hot') => (
+      <Scene label="s">
+        <Block id="srv" x={0} y={0} variant="server" status={status} />
+      </Scene>
+    );
+    const { container, rerender, getByRole } = render(scene('normal'));
+    rerender(scene('hot'));
+    replay(getByRole);
+    const srv = byId(container, 'srv')!;
+    expect(srv.getAttribute('data-status')).toBe('normal');
+    await nextFrame();
+    expect(byId(container, 'srv')).toBe(srv); // same node, so its colour transitions
+    expect(srv.getAttribute('data-status')).toBe('hot');
+  });
+
+  it('Replay shows a piece that left since the previous scene, then it leaves again', async () => {
+    const scene = (withB: boolean) => (
+      <Scene label="s">
+        <Block id="a" x={0} y={0} />
+        {withB && <Block id="b" x={6} y={0} />}
+      </Scene>
+    );
+    const { container, rerender, getByRole } = render(scene(true));
+    rerender(scene(false));
+    const gone = () => {
+      if (byId(container, 'b')) throw new Error('b is still on screen');
+    };
+    await waitFor(gone);
+    replay(getByRole);
+    expect(byId(container, 'b')).not.toBeNull();
+    await nextFrame();
+    await waitFor(gone);
+    expect(byId(container, 'a')).not.toBeNull();
+  });
+
+  it('Replay shows the previous stat values, then re-flashes the changed ones', async () => {
     const scene = (v: string) => (
       <Scene label="s">
         <Stat id="n" label="n" value={v} />
@@ -181,14 +254,18 @@ describe('controls', () => {
     const { container, rerender, getByRole } = render(scene('1'));
     rerender(scene('2'));
     const n = stat(container, 'n');
+    replay(getByRole);
+    expect(stat(container, 'n').querySelector('dd')!.textContent).toBe('1');
+    expect(stat(container, 'n').hasAttribute('data-changed')).toBe(false);
     const k = stat(container, 'k');
-    fireEvent.click(getByRole('button', { name: 'Replay' }));
+    await nextFrame();
     expect(stat(container, 'n')).not.toBe(n);
+    expect(stat(container, 'n').querySelector('dd')!.textContent).toBe('2');
     expect(stat(container, 'n').getAttribute('data-changed')).toBe('true');
     expect(stat(container, 'k')).toBe(k);
   });
 
-  it('Replay drops again only the members new since the previous scene', () => {
+  it('Replay drops again only the members new since the previous scene', async () => {
     const scene = (n: number) => (
       <Scene label="s">
         <Cubes id="c" x={0} y={0} count={n} />
@@ -197,17 +274,17 @@ describe('controls', () => {
     const { container, rerender, getByRole } = render(scene(2));
     rerender(scene(4));
     rerender(scene(4)); // same scene again: the previous scene is still the 2-cube one
+    replay(getByRole);
+    expect(container.querySelectorAll('[data-member]')).toHaveLength(2);
     const old = member(container, 'c:1');
-    const fresh = member(container, 'c:3');
-    fireEvent.click(getByRole('button', { name: 'Replay' }));
+    await nextFrame();
     expect(member(container, 'c:1')).toBe(old);
-    expect(member(container, 'c:3')).not.toBe(fresh);
     expect(container.querySelectorAll('[data-member]')).toHaveLength(4);
   });
 
   // Scenes A -> B (b arrives) -> C (only a Tiles array/object prop changes). C is a new scene, so
-  // its previous scene is B and Replay must not drop b again.
-  const tilesSteps = (change: { highlight?: number[]; pointers?: Record<string, number> }) => {
+  // its previous scene is B: Replay shows b at once and does not drop it again.
+  const tilesSteps = async (change: { highlight?: number[]; pointers?: Record<string, number> }) => {
     const scene = (withB: boolean, tiles: typeof change) => (
       <Scene label="s">
         <Tiles id="t" x={0} y={4} values={[1, 2, 3]} highlight={[0]} pointers={{ lo: 0 }} {...tiles} />
@@ -218,18 +295,21 @@ describe('controls', () => {
     const r = render(scene(false, {}));
     r.rerender(scene(true, {}));
     r.rerender(scene(true, change));
+    replay(r.getByRole);
     const b = byId(r.container, 'b');
-    fireEvent.click(r.getByRole('button', { name: 'Replay' }));
+    await nextFrame();
     return { before: b, after: byId(r.container, 'b') };
   };
 
-  it('a scene that only changes Tiles highlight becomes the new scene', () => {
-    const { before, after } = tilesSteps({ highlight: [2] });
+  it('a scene that only changes Tiles highlight becomes the new scene', async () => {
+    const { before, after } = await tilesSteps({ highlight: [2] });
+    expect(before).not.toBeNull();
     expect(after).toBe(before);
   });
 
-  it('a scene that only moves a Tiles pointer becomes the new scene', () => {
-    const { before, after } = tilesSteps({ pointers: { lo: 2 } });
+  it('a scene that only moves a Tiles pointer becomes the new scene', async () => {
+    const { before, after } = await tilesSteps({ pointers: { lo: 2 } });
+    expect(before).not.toBeNull();
     expect(after).toBe(before);
   });
 
