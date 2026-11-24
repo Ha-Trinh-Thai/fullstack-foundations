@@ -114,10 +114,15 @@ export function buildContentIndex(
     if (data.minutes !== undefined && typeof data.minutes !== 'number')
       errors.push(`${file.path}: "minutes" must be a number`);
 
-    const titles = stepTitles(body);
-    diagramsPerStep(body).forEach((n, i) => {
-      if (n > 1) errors.push(`${file.path}: step "${titles[i]}" has more than one <Diagram>`);
-    });
+    let titles: string[] = [];
+    try {
+      titles = stepTitles(body);
+      diagramsPerStep(body).forEach((n, i) => {
+        if (n > 1) errors.push(`${file.path}: step "${titles[i]}" has more than one <Diagram>`);
+      });
+    } catch (e) {
+      errors.push(`${file.path}: invalid MDX (${(e as Error).message.split('\n')[0]})`);
+    }
 
     const key = `${trackId}/${slug}`;
     const prev = seenSlugs.get(key);

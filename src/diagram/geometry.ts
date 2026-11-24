@@ -1,4 +1,4 @@
-import { Children, isValidElement } from 'react';
+import { Children, Fragment, isValidElement } from 'react';
 import type { ReactNode } from 'react';
 
 /** One grid unit in SVG pixels. The canvas is 24 × 13.5 units (960 × 540). */
@@ -33,18 +33,34 @@ export function collectRects(children: ReactNode, into = new Map<string, Rect>()
   return into;
 }
 
-/** Gives each element child a key equal to its id, so the same id keeps its DOM node between steps. */
+/** Flattens arrays and fragments so helper scenes like `{servers(1)}` take part in keying. */
+function flatten(children: ReactNode): ReactNode[] {
+  return Children.toArray(children).flatMap((child) =>
+    isValidElement(child) && child.type === Fragment
+      ? flatten((child.props as { children?: ReactNode }).children)
+      : [child],
+  );
+}
+
+/**
+ * Gives each element child a key equal to its id, so the same id keeps its DOM node between
+ * steps. Elements without an id are keyed "from->to" (arrows/edges) or by position; repeats get
+ * a numeric suffix so keys never clash.
+ */
 export function keyById(children: ReactNode): ReactNode[] {
-  return Children.toArray(children).map((child, i) => {
+  const seen = new Map<string, number>();
+  return flatten(children).map((child, i) => {
     if (!isValidElement(child)) return child;
     const p = child.props as { id?: unknown; from?: unknown; to?: unknown };
-    const key =
+    const base =
       typeof p.id === 'string'
         ? `id:${p.id}`
         : typeof p.from === 'string' && typeof p.to === 'string'
-          ? `id:${p.from}->${p.to}`
+          ? `link:${p.from}->${p.to}`
           : `i:${i}`;
-    return { ...child, key };
+    const n = seen.get(base) ?? 0;
+    seen.set(base, n + 1);
+    return { ...child, key: n ? `${base}#${n}` : base };
   });
 }
 

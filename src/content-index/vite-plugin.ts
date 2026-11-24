@@ -36,12 +36,14 @@ const formatErrors = (errors: string[]) =>
 export function contentPlugin(opts: { root?: string } = {}): Plugin {
   let dir = path.resolve(opts.root ?? 'content');
   let server: ViteDevServer | undefined;
+  let serving = false;
 
   return {
     name: 'foundations-content',
 
     configResolved(config) {
       dir = path.resolve(config.root, opts.root ?? 'content');
+      serving = config.command === 'serve';
     },
 
     resolveId(id) {
@@ -51,7 +53,10 @@ export function contentPlugin(opts: { root?: string } = {}): Plugin {
     buildStart() {
       const { files, errors } = readContent(dir);
       for (const f of files) this.addWatchFile(f);
-      if (errors.length) this.error(formatErrors(errors));
+      if (!errors.length) return;
+      // A broken draft must not stop `npm run dev`: warn here, and load() shows the overlay.
+      if (serving) this.warn(formatErrors(errors));
+      else this.error(formatErrors(errors));
     },
 
     load(id) {
@@ -63,7 +68,7 @@ export function contentPlugin(opts: { root?: string } = {}): Plugin {
 
     configureServer(s) {
       server = s;
-      // Covers add/unlink as well as change; lesson MDX modules hot-update on their own.
+      // Covers add/unlink as well as change. Any content change re-validates and reloads the page.
       s.watcher.add(dir);
       s.watcher.on('all', (_event, file) => {
         if (!path.resolve(file).startsWith(dir + path.sep)) return;

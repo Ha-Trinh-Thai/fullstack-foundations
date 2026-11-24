@@ -115,3 +115,8 @@ test('status defaults to draft when omitted; summary defaults to empty', () => {
   expect(errors).toEqual([]);
   expect(index.tracks[0].modules[0].lessons[0]).toMatchObject({ status: 'draft', summary: '' });
 });
+
+test('invalid MDX syntax is reported with the file path, not thrown', () => {
+  const errs = errorsFor([lesson('/content/backend/http/a.mdx', ok('A', 1), '## One\n\n<Box\n')]);
+  expect(errs.join('\n')).toMatch(/\/content\/backend\/http\/a\.mdx: invalid MDX/);
+});

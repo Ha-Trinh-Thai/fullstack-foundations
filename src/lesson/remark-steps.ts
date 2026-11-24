@@ -1,5 +1,6 @@
 import type { Root, RootContent, Parent } from 'mdast';
 import type { VFile } from 'vfile';
+import { isDiagram, isStepHeading, stepTitle } from '../content-index/steps';
 
 /**
  * Turns a lesson's mdast into:
@@ -15,9 +16,6 @@ type AnyNode = { type: string; name?: string | null; children?: AnyNode[]; [k: s
 
 const KEEP_TOP = new Set(['yaml', 'toml', 'mdxjsEsm']);
 
-const isDiagram = (n: AnyNode) =>
-  (n.type === 'mdxJsxFlowElement' || n.type === 'mdxJsxTextElement') && n.name === 'Diagram';
-
 const attr = (name: string, value: string) => ({ type: 'mdxJsxAttribute', name, value });
 
 const element = (name: string, attributes: unknown[], children: AnyNode[]): AnyNode => ({
@@ -26,11 +24,6 @@ const element = (name: string, attributes: unknown[], children: AnyNode[]): AnyN
   attributes,
   children,
 });
-
-function textOf(n: AnyNode): string {
-  if (typeof n.value === 'string') return n.value;
-  return (n.children ?? []).map(textOf).join('');
-}
 
 /** Removes every Diagram element under `nodes` and returns them. Empty paragraphs left behind are dropped. */
 function extractDiagrams(nodes: AnyNode[]): AnyNode[] {
@@ -59,13 +52,14 @@ export function remarkSteps() {
 
     for (const node of tree.children as unknown as AnyNode[]) {
       if (KEEP_TOP.has(node.type)) top.push(node);
-      else if (node.type === 'heading' && (node as { depth?: number }).depth === 2)
-        sections.push({ title: textOf(node), nodes: [] });
+      else if (isStepHeading(node as unknown as RootContent))
+        sections.push({ title: stepTitle(node as unknown as RootContent), nodes: [] });
       else (sections.at(-1)?.nodes ?? intro).push(node);
     }
 
     // Diagrams in the intro are not shown (the intro never has a stage); drop them.
-    extractDiagrams(intro);
+    if (extractDiagrams(intro).length)
+      file.message('A <Diagram> before the first ## step is ignored (the intro has no stage)');
 
     let previous: AnyNode | null = null;
     const steps = sections.map((section, i) => {

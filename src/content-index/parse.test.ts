@@ -36,3 +36,38 @@ test('parseFrontmatter with no frontmatter returns empty data', () => {
 test('parseFrontmatter throws on invalid YAML', () => {
   expect(() => parseFrontmatter('---\ntitle: [oops\n---\n')).toThrow();
 });
+
+// --- Final review: the index must agree with the renderer (same mdast rule) ---
+
+test('setext heading (text then ---) is a step, like the renderer sees it', () => {
+  expect(stepTitles('## A\n\nSome text\n---\n')).toEqual(['A', 'Some text']);
+});
+
+test('## inside a JSX block is not a step', () => {
+  expect(stepTitles('## A\n\n<Callout kind="rule">\n## x\n</Callout>\n')).toEqual(['A']);
+});
+
+test('indented ## is still a step (MDX has no indented code)', () => {
+  expect(stepTitles('## A\n\n  ## B\n')).toEqual(['A', 'B']);
+});
+
+test('a 4-backtick fence containing ``` does not leak steps', () => {
+  expect(stepTitles('## A\n\n````md\n```\n## fake\n```\n````\n')).toEqual(['A']);
+});
+
+test('step titles are plain text (inline markup stripped, trailing # kept when not a closing sequence)', () => {
+  expect(stepTitles('## The **fast** way\n\n## The `O(n)` way\n\n## See [docs](x)\n\n## Big-O in C#\n')).toEqual([
+    'The fast way',
+    'The O(n) way',
+    'See docs',
+    'Big-O in C#',
+  ]);
+});
+
+test('<Diagram> written in inline code is not counted', () => {
+  expect(diagramsPerStep('## A\n\nUse `<Diagram>` once, not `<Diagram>` twice.\n')).toEqual([0]);
+});
+
+test('invalid MDX throws so the index can report it', () => {
+  expect(() => stepTitles('## A\n\n<Box\n')).toThrow();
+});

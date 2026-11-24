@@ -14,7 +14,15 @@ export function loadProgress(): Progress {
   try {
     const raw = localStorage.getItem(PROGRESS_KEY);
     const parsed: unknown = raw ? JSON.parse(raw) : {};
-    return parsed && typeof parsed === 'object' && !Array.isArray(parsed) ? (parsed as Progress) : {};
+    if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) return {};
+    // Keep only well-formed entries; anything else (old formats, hand edits) is dropped.
+    const out: Progress = {};
+    for (const [k, v] of Object.entries(parsed as Record<string, unknown>)) {
+      const e = v as Partial<LessonProgress> | null;
+      if (e && typeof e === 'object' && typeof e.done === 'boolean' && typeof e.lastStep === 'number')
+        out[k] = { done: e.done, lastStep: e.lastStep, ...(typeof e.at === 'number' && { at: e.at }) };
+    }
+    return out;
   } catch {
     return {};
   }

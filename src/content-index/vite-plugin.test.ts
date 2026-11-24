@@ -54,3 +54,18 @@ test('a missing content dir yields an empty index', () => {
   const code = call(p.load, ctx(), RESOLVED_ID) as string;
   expect(code).toContain('"tracks":[]');
 });
+
+test('dev server start does not fail on invalid content (it warns; load shows the overlay)', () => {
+  const p = contentPlugin({ root: fixture('invalid') });
+  call(p.configResolved, ctx(), { root: '/', command: 'serve' });
+  const c = { ...ctx(), warn: vi.fn() };
+  expect(() => call(p.buildStart, c)).not.toThrow();
+  expect(c.warn.mock.calls[0][0]).toMatch(/duplicate slug/);
+  expect(() => call(p.load, c, RESOLVED_ID)).toThrow(/duplicate slug/);
+});
+
+test('production build still fails on invalid content', () => {
+  const p = contentPlugin({ root: fixture('invalid') });
+  call(p.configResolved, ctx(), { root: '/', command: 'build' });
+  expect(() => call(p.buildStart, { ...ctx(), warn: vi.fn() })).toThrow(/duplicate slug/);
+});

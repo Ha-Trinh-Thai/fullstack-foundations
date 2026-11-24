@@ -66,3 +66,16 @@ test('lastVisited returns the most recent entry', () => {
     }),
   ).toEqual({ track: 'b', slug: 'y', step: 4 });
 });
+
+test('loadProgress drops entries that are not progress objects', () => {
+  localStorage.setItem(
+    PROGRESS_KEY,
+    JSON.stringify({ 'a/null': null, 'a/num': 3, 'a/bad': { lastStep: 'x' }, 'a/ok': { done: true, lastStep: 2 } }),
+  );
+  expect(loadProgress()).toEqual({ 'a/ok': { done: true, lastStep: 2 } });
+});
+
+test('lastVisited survives storage with a null entry', () => {
+  localStorage.setItem(PROGRESS_KEY, JSON.stringify({ 'b/x': null, 'b/y': { done: false, lastStep: 1, at: 5 } }));
+  expect(lastVisited(loadProgress())).toEqual({ track: 'b', slug: 'y', step: 1 });
+});
