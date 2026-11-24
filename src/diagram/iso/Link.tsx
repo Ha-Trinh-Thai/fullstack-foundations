@@ -6,6 +6,7 @@ import { EXIT, useScene, useSceneValues, type SceneValues } from './registry';
 import s from './iso.module.css';
 
 export type LinkStatus = 'normal' | 'failed';
+export type LinkKind = 'request' | 'response' | 'handshake' | 'event' | 'data';
 
 export interface LinkProps {
   from: string;
@@ -15,6 +16,8 @@ export interface LinkProps {
   /** Flowing request dots: true = 1.5 dots/s, a number = that many dots/s. */
   packets?: boolean | number;
   status?: LinkStatus;
+  /** What the dots carry; sets their colour and the scene legend entry. */
+  kind?: LinkKind;
 }
 
 type Seg = { x1: number; y1: number; x2: number; y2: number };
@@ -64,14 +67,14 @@ function useEnds(from: string, to: string) {
 }
 
 /** A floor-level arrow between two pieces that stays attached while they move. */
-export function Link({ from, to, id, label, packets, status = 'normal' }: LinkProps) {
+export function Link({ from, to, id, label, packets, status = 'normal', kind = 'request' }: LinkProps) {
   const { ends, a, present } = useEnds(from, to);
   if (!ends) {
     if (present) warnOnce(`<Link from="${from}" to="${to}">: unknown id "${a ? to : from}"`);
     return null;
   }
   const rate = packets === true ? DEFAULT_RATE : typeof packets === 'number' && packets > 0 ? packets : 0;
-  return <LinkShape id={id ?? `${from}->${to}`} a={ends[0]} b={ends[1]} label={label} rate={rate} status={status} />;
+  return <LinkShape id={id ?? `${from}->${to}`} a={ends[0]} b={ends[1]} label={label} rate={rate} status={status} kind={kind} />;
 }
 Link.layer = 'links' as const;
 
@@ -82,9 +85,10 @@ interface ShapeProps {
   label?: string;
   rate: number;
   status: LinkStatus;
+  kind: LinkKind;
 }
 
-function LinkShape({ id, a, b, label, rate, status }: ShapeProps) {
+function LinkShape({ id, a, b, label, rate, status, kind }: ShapeProps) {
   const scene = useScene();
   const markerId = `iso-link-${useId().replace(/:/g, '')}`;
   const seg = useTransform(() => linkSegment(read(a), read(b)));
@@ -94,6 +98,7 @@ function LinkShape({ id, a, b, label, rate, status }: ShapeProps) {
     <motion.g
       data-id={id}
       data-status={status}
+      data-kind={kind}
       className={s.link}
       initial={{ opacity: 0 }}
       animate={{ opacity: 1 }}

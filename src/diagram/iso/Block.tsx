@@ -3,7 +3,16 @@ import { boxCorners, C, project, type Footprint, type Pt } from './geometry';
 import { ENTER, EXIT, useLive, useScene, usePieceValues, type SceneValues } from './registry';
 import s from './iso.module.css';
 
-export type BlockVariant = 'plain' | 'hatched' | 'server' | 'db' | 'cache' | 'queue' | 'client';
+export type BlockVariant = 'plain' | 'hatched' | 'server' | 'db' | 'cache' | 'queue'
+  | 'client'
+  | 'phone'
+  | 'browser'
+  | 'cdn'
+  | 'gateway'
+  | 'worker'
+  | 'bucket'
+  | 'lock'
+  | 'dns';
 export type BlockStatus = 'normal' | 'hot' | 'down';
 
 export interface BlockProps {
@@ -37,10 +46,59 @@ const ICONS: Partial<Record<BlockVariant, [number, number][][]>> = {
     [[6, 5], [9, 5], [9, 11], [6, 11], [6, 5]],
     [[11, 5], [14, 5], [14, 11], [11, 11], [11, 5]],
   ],
+  // client is a laptop
   client: [
-    [[2, 2], [14, 2], [14, 11], [2, 11], [2, 2]],
-    [[8, 11], [8, 14]],
-    [[5, 14], [11, 14]],
+    [[3, 3], [13, 3], [13, 10], [3, 10], [3, 3]],
+    [[1, 12], [15, 12], [14, 14], [2, 14], [1, 12]],
+  ],
+  phone: [
+    [[5, 1], [11, 1], [11, 15], [5, 15], [5, 1]],
+    [[7, 13], [9, 13]],
+  ],
+  browser: [
+    [[1, 3], [15, 3], [15, 13], [1, 13], [1, 3]],
+    [[1, 6], [15, 6]],
+    [[3, 4.5], [4, 4.5]],
+  ],
+  // a globe
+  cdn: [
+    [[8, 2], [12.2, 3.8], [14, 8], [12.2, 12.2], [8, 14], [3.8, 12.2], [2, 8], [3.8, 3.8], [8, 2]],
+    [[2, 8], [14, 8]],
+    [[8, 2], [8, 14]],
+  ],
+  // two gate posts with an arrow passing between them
+  gateway: [
+    [[3, 2], [3, 14]],
+    [[13, 2], [13, 14]],
+    [[5, 8], [11, 8]],
+    [[9, 6], [11, 8], [9, 10]],
+  ],
+  // a cog: a ring with four teeth
+  worker: [
+    [[8, 4], [10.8, 5.2], [12, 8], [10.8, 10.8], [8, 12], [5.2, 10.8], [4, 8], [5.2, 5.2], [8, 4]],
+    [[8, 1], [8, 4]],
+    [[8, 12], [8, 15]],
+    [[1, 8], [4, 8]],
+    [[12, 8], [15, 8]],
+  ],
+  bucket: [
+    [[2, 4], [14, 4], [12, 14], [4, 14], [2, 4]],
+    [[3, 7], [13, 7]],
+  ],
+  lock: [
+    [[3, 7], [13, 7], [13, 14], [3, 14], [3, 7]],
+    [[5, 7], [5, 4], [6.5, 2], [9.5, 2], [11, 4], [11, 7]],
+    [[8, 10], [8, 12]],
+  ],
+  // a name tree: a root over two children
+  dns: [
+    [[6, 1], [10, 1], [10, 4], [6, 4], [6, 1]],
+    [[8, 4], [8, 7]],
+    [[3, 7], [13, 7]],
+    [[3, 7], [3, 10]],
+    [[13, 7], [13, 10]],
+    [[1, 10], [5, 10], [5, 14], [1, 14], [1, 10]],
+    [[11, 10], [15, 10], [15, 14], [11, 14], [11, 10]],
   ],
 };
 

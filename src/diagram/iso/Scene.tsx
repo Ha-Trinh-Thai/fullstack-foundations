@@ -13,6 +13,8 @@ import {
 import { keyById, warnOnce } from '../geometry';
 import { bounds, C, changedStats, frame, paintOrder, project, type Footprint } from './geometry';
 import { MOVE, SceneContext, type IsoLayer, type IsoPiece, type SceneState, type SceneValues } from './registry';
+import { Legend } from './Legend';
+import { Link, type LinkKind } from './Link';
 import { Stat } from './Stat';
 import s from './iso.module.css';
 
@@ -249,10 +251,16 @@ export function Scene({ label, w, d, children }: SceneProps) {
 
   const layers = new Map<IsoLayer, Entry[]>(PAINTED.map((l) => [l, []]));
   const stats: Entry[] = [];
+  // The legend follows the entries on screen (the previous scene's while Replay snaps), so it never lags the dots.
+  const kinds = new Set<LinkKind>();
   const notes: Entry[] = [];
   for (const e of entries) {
     if (e.layer !== 'html') layers.get(e.layer)!.push(e);
     else (e.el.type === Stat ? stats : notes).push(e);
+  }
+  for (const e of entries) {
+    const p = e.el.props as { packets?: boolean | number; kind?: LinkKind };
+    if (e.el.type === Link && p.packets) kinds.add(p.kind ?? 'request');
   }
   layers.get('pieces')!.sort((a, b) => (a.fp && b.fp ? paintOrder(a.fp, b.fp) : a.fp ? -1 : b.fp ? 1 : 0));
 
@@ -319,6 +327,7 @@ export function Scene({ label, w, d, children }: SceneProps) {
                 ))}
               </ReleaseCtx.Provider>
             </motion.svg>
+            <Legend kinds={kinds} />
             {notes.map((e) => e.el)}
           </div>
         </div>

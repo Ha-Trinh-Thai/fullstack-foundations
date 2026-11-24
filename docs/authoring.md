@@ -163,15 +163,18 @@ widen the view, so a small scene on a big floor still fills the frame and stays 
 | Component | Props |
 |---|---|
 | `Scene` | `label` (read by screen readers), `w`, `d` (minimum floor size; the view frames the pieces, not the floor) |
-| `Block` | `id`, `x`, `y`, `z`=0, `w`=2, `d`=2, `h`=1, `label`, `variant`: `plain` \| `hatched` \| `server` \| `db` \| `cache` \| `queue` \| `client`, `status`: `normal` \| `hot` \| `down` (`db` is a cylinder, the rest are boxes) |
+| `Block` | `id`, `x`, `y`, `z`=0, `w`=2, `d`=2, `h`=1, `label`, `variant`: `plain` \| `hatched` \| `server` \| `db` \| `cache` \| `queue` \| `client` (laptop) \| `phone` \| `browser` \| `cdn` \| `gateway` \| `worker` \| `bucket` \| `lock` \| `dns`, `status`: `normal` \| `hot` \| `down` (`db` is a cylinder, the rest are boxes) |
 | `Cubes` | `id`, `x`, `y`, `z`=0, `count`, `cols`=4, `tone`: `plain` \| `hatched` (unit cubes in rows of `cols`, stacking up when a layer is full) |
 | `Crowd` | `id`, `x`, `y`, `count`, `cols`=4 (small people, laid out like `Cubes`) |
 | `Tiles` | `id`, `x`, `y`, `values` (array), `highlight` (indexes, they rise), `pointers` (`{ name: index }`, pins that glide) |
 | `Zone` | `id`, `x`, `y`, `w`, `d`, `title` (a dashed floor area) |
-| `Link` | `from`, `to` (ids), `id`, `label`, `packets` (`true`, or dots per second), `status`: `normal` \| `failed` |
+| `Link` | `from`, `to` (ids), `id`, `label`, `packets` (`true`, or dots per second), `kind`: `request` (default) \| `response` \| `handshake` \| `event` \| `data` (dot colour), `status`: `normal` \| `failed` (failed dots are red whatever the kind) |
 | `Tag` | `for` (an id), `tone`: `plain` \| `hot` \| `down` \| `good`, children (a pill above the piece; its width counts text children only, so keep them plain text) |
 | `Stat` | `id`, `label`, `value` (a number card above the scene) |
 | `Note` | `title`, `corner`: `top-left` \| `top-right` \| `bottom-left` \| `bottom-right` (default), children (a card pinned over the scene) |
+
+A `Scene` shows a legend (dot + word) bottom-left for each `kind` used by a `Link` with `packets`, in the
+order request, response, handshake, event, data; none when no link has packets.
 
 `Link` and `Tag` take the `id` of any `Block`, `Cubes`, `Crowd`, `Tiles` or `Zone`.
 

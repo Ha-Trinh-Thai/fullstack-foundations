@@ -1,0 +1,59 @@
+import { render } from '@testing-library/react';
+import { describe, expect, it } from 'vitest';
+import { Block, Link, Scene } from '.';
+import type { BlockVariant } from './Block';
+
+const items = (c: HTMLElement) => [...c.querySelectorAll('[data-legend] li')].map((li) => li.textContent);
+
+describe('link kinds and legend', () => {
+  it('lists exactly the kinds used by packet links, in fixed order', () => {
+    const { container } = render(
+      <Scene label="s">
+        <Block id="a" x={0} y={0} />
+        <Block id="b" x={6} y={0} />
+        <Link from="b" to="a" kind="response" packets />
+        <Link from="a" to="b" kind="request" packets id="req" />
+        <Link from="a" to="b" kind="data" id="quiet" />
+      </Scene>,
+    );
+    expect(items(container)).toEqual(['request', 'response']);
+  });
+
+  it('has no legend without packets', () => {
+    const { container } = render(
+      <Scene label="s">
+        <Block id="a" x={0} y={0} />
+        <Block id="b" x={6} y={0} />
+        <Link from="a" to="b" />
+      </Scene>,
+    );
+    expect(container.querySelector('[data-legend]')).toBeNull();
+  });
+
+  it('defaults link kind to request and exposes it', () => {
+    const { container } = render(
+      <Scene label="s">
+        <Block id="a" x={0} y={0} />
+        <Block id="b" x={6} y={0} />
+        <Link from="a" to="b" id="l" packets />
+        <Link from="b" to="a" id="h" kind="handshake" />
+      </Scene>,
+    );
+    expect(container.querySelector('[data-id="l"]')?.getAttribute('data-kind')).toBe('request');
+    expect(container.querySelector('[data-id="h"]')?.getAttribute('data-kind')).toBe('handshake');
+  });
+});
+
+describe('new block icons', () => {
+  const variants: BlockVariant[] = ['client', 'phone', 'browser', 'cdn', 'gateway', 'worker', 'bucket', 'lock', 'dns'];
+  it.each(variants)('%s renders an icon', (variant) => {
+    const { container } = render(
+      <Scene label="s">
+        <Block id="a" x={0} y={0} variant={variant} />
+      </Scene>,
+    );
+    const block = container.querySelector('[data-id="a"]');
+    expect(block?.getAttribute('data-variant')).toBe(variant);
+    expect(block?.querySelector('path[class*="icon"]')).not.toBeNull();
+  });
+});
