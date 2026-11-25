@@ -79,3 +79,25 @@ test('lastVisited survives storage with a null entry', () => {
   localStorage.setItem(PROGRESS_KEY, JSON.stringify({ 'b/x': null, 'b/y': { done: false, lastStep: 1, at: 5 } }));
   expect(lastVisited(loadProgress())).toEqual({ track: 'b', slug: 'y', step: 1 });
 });
+
+test('markStep keeps the furthest step in maxStep while lastStep follows the reader', () => {
+  const { result } = renderHook(() => useProgress());
+  act(() => result.current.markStep('t/m', 5));
+  act(() => result.current.markStep('t/m', 2));
+  expect(loadProgress()['t/m']).toMatchObject({ lastStep: 2, maxStep: 5 });
+  act(() => result.current.setDone('t/m', true));
+  expect(loadProgress()['t/m']).toMatchObject({ done: true, lastStep: 2, maxStep: 5 });
+});
+
+test('an old entry without maxStep loads, and markStep starts maxStep from its lastStep', () => {
+  localStorage.setItem(PROGRESS_KEY, JSON.stringify({ 't/o': { done: false, lastStep: 4, at: 1 } }));
+  expect(loadProgress()['t/o']).toEqual({ done: false, lastStep: 4, at: 1 });
+  const { result } = renderHook(() => useProgress());
+  act(() => result.current.markStep('t/o', 1));
+  expect(loadProgress()['t/o']).toMatchObject({ lastStep: 1, maxStep: 4 });
+});
+
+test('a non-numeric maxStep is dropped on load', () => {
+  localStorage.setItem(PROGRESS_KEY, JSON.stringify({ 't/p': { done: false, lastStep: 2, maxStep: 'x' } }));
+  expect(loadProgress()['t/p']).toEqual({ done: false, lastStep: 2 });
+});

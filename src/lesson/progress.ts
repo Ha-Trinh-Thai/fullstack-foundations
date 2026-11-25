@@ -4,7 +4,10 @@ export const PROGRESS_KEY = 'foundations:progress';
 
 export interface LessonProgress {
   done: boolean;
+  /** The step to resume at: the one viewed last. */
   lastStep: number;
+  /** The furthest step ever reached; older entries lack it (fall back to lastStep). */
+  maxStep?: number;
   /** epoch ms of the last visit; used for "Continue" */
   at?: number;
 }
@@ -20,7 +23,12 @@ export function loadProgress(): Progress {
     for (const [k, v] of Object.entries(parsed as Record<string, unknown>)) {
       const e = v as Partial<LessonProgress> | null;
       if (e && typeof e === 'object' && typeof e.done === 'boolean' && typeof e.lastStep === 'number')
-        out[k] = { done: e.done, lastStep: e.lastStep, ...(typeof e.at === 'number' && { at: e.at }) };
+        out[k] = {
+          done: e.done,
+          lastStep: e.lastStep,
+          ...(typeof e.maxStep === 'number' && { maxStep: e.maxStep }),
+          ...(typeof e.at === 'number' && { at: e.at }),
+        };
     }
     return out;
   } catch {
@@ -69,7 +77,8 @@ export function useProgress() {
   const markStep = useCallback((key: string, step: number) => {
     update((p) => {
       const prev = p[key];
-      return { ...p, [key]: { done: prev?.done ?? false, lastStep: step, at: Date.now() } };
+      const maxStep = Math.max(prev?.maxStep ?? prev?.lastStep ?? 0, step);
+      return { ...p, [key]: { done: prev?.done ?? false, lastStep: step, maxStep, at: Date.now() } };
     });
   }, []);
   const setDone = useCallback((key: string, done: boolean) => {

@@ -1,4 +1,4 @@
-import { act, fireEvent, render, screen, within } from '@testing-library/react';
+import { act, cleanup, fireEvent, render, screen, within } from '@testing-library/react';
 import userEvent from '@testing-library/user-event';
 import { useContext, useLayoutEffect } from 'react';
 import { createMemoryRouter, RouterProvider } from 'react-router-dom';
@@ -127,6 +127,13 @@ describe('stepper', () => {
     expect(stepper()).toHaveTextContent('Step 2 of 3');
   });
 
+  test('comes after the step card in the DOM, so Tab reaches the card first', async () => {
+    renderAt('/system-design/meta/1');
+    await screen.findByText('Body of step one.');
+    expect(card().compareDocumentPosition(stepper()) & Node.DOCUMENT_POSITION_FOLLOWING).toBeTruthy();
+    expect(screen.getByTestId('stage').compareDocumentPosition(card()) & Node.DOCUMENT_POSITION_FOLLOWING).toBeTruthy();
+  });
+
   test('clicking circle 3 goes to step 3', async () => {
     const router = renderAt('/system-design/meta/1');
     await screen.findByText('Body of step one.');
@@ -213,6 +220,28 @@ describe('you’ll learn', () => {
       ['Learn C', 'false'],
     ]);
     expect(items()[0]).toHaveAttribute('aria-readonly', 'true');
+  });
+
+  test('ticks follow the stored furthest step (maxStep), not the resume step', async () => {
+    setProgress({ 'system-design/meta': { done: false, lastStep: 2, maxStep: 3, at: 1 } });
+    renderAt('/system-design/meta/1');
+    await screen.findByText('Body of step one.');
+    expect(items().map((i) => i.getAttribute('aria-checked'))).toEqual(['true', 'true', 'true']);
+    expect(within(stepper()).getAllByRole('link').map((a) => a.dataset.done)).toEqual(['false', 'true', 'true']);
+  });
+
+  test('ticks survive going back and coming back to the lesson', async () => {
+    const router = renderAt('/system-design/meta/3');
+    await screen.findByText('Body of step three.');
+    await act(() => router.navigate('/system-design/meta/1'));
+    await screen.findByText('Body of step one.');
+    // Mark incomplete so "done" does not tick everything by itself.
+    await userEvent.click(screen.getByRole('button', { name: /Mark incomplete/ }));
+    cleanup();
+    resetProgressCache();
+    renderAt('/system-design/meta/1');
+    await screen.findByText('Body of step one.');
+    expect(items().map((i) => i.getAttribute('aria-checked'))).toEqual(['true', 'true', 'true']);
   });
 
   test('every item is ticked when the lesson is done', async () => {

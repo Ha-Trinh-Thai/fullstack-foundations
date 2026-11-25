@@ -89,11 +89,10 @@ function Reader({ lesson, current }: { lesson: LessonMeta; current: number }) {
   const next = nextReadableLesson(index, lesson);
   const done = !!progress[key]?.done;
 
-  // The furthest step reached: where the reader had got to before opening the lesson, or any step
-  // visited since (markStep overwrites lastStep with the current step, so it is read once here).
-  const [reached, setReached] = useState(() => Math.max(progress[key]?.lastStep ?? 0, current));
-  if (current > reached) setReached(current);
-  const isReached = (n: number) => done || n <= reached;
+  // Ticks and filled circles: the furthest step ever reached (stored), or the one on screen.
+  const entry = progress[key];
+  const furthest = Math.max(entry?.maxStep ?? entry?.lastStep ?? 0, current);
+  const isReached = (n: number) => done || n <= furthest;
 
   useEffect(() => {
     markStep(key, current);
@@ -130,19 +129,11 @@ function Reader({ lesson, current }: { lesson: LessonMeta; current: number }) {
   return (
     <ReaderContext.Provider value={{ current, setDiagram, setSceneControls }}>
       <article className={s.lesson} style={accent(track.color)}>
-        <div className={s.middle}>
-          <LessonHeader lesson={lesson} track={track} />
-          <div className={s.stage} data-testid="stage" hidden={!diagram}>
-            {diagram}
-          </div>
-          {total > 0 && (
-            <Stepper
-              steps={lesson.stepInfo}
-              current={current}
-              isDone={(n) => n !== current && isReached(n)}
-              stepUrl={stepUrl}
-            />
-          )}
+        {/* DOM order is the reading and Tab order at every width: header, stage, step card,
+            learn card, stepper. Wide screens place them with grid areas. */}
+        <LessonHeader lesson={lesson} track={track} />
+        <div className={s.stage} data-testid="stage" hidden={!diagram}>
+          {diagram}
         </div>
         <div className={s.side}>
           <StepCard
@@ -164,6 +155,14 @@ function Reader({ lesson, current }: { lesson: LessonMeta; current: number }) {
           </StepCard>
           <LearnCard items={lesson.learn} isReached={isReached} />
         </div>
+        {total > 0 && (
+          <Stepper
+            steps={lesson.stepInfo}
+            current={current}
+            isDone={(n) => n !== current && isReached(n)}
+            stepUrl={stepUrl}
+          />
+        )}
       </article>
     </ReaderContext.Provider>
   );
