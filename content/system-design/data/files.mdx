@@ -1,6 +1,311 @@
 ---
 title: "Files & Media"
 order: 11
-summary: "Object storage for large blobs."
-status: stub
+summary: "Keep big files in object storage, upload straight to it, process them in the background and serve them through a CDN."
+minutes: 12
+level: intermediate
+status: ready
+learn:
+  - text: Why photos and videos do not belong in the database or on one server's disk
+    step: 1
+  - text: How object storage and a metadata row (key, size, status) fit together
+    step: 3
+  - text: How pre-signed URLs keep the app server out of the upload path
+    step: 4
+  - text: How multipart uploads survive a dropped connection
+    step: 5
+  - text: How a queue and workers make thumbnails and transcodes off the request path
+    step: 6
+  - text: How a CDN, cache-friendly keys and storage classes cut load and cost
+    step: 8
 ---
+
+import { Block, Cubes, Crowd, Link, Note, Stat, Tag, Zone } from '/src/diagram/iso';
+
+{/*
+  Helper: the four number cards above the scenes. "—" means "not worked out yet".
+  Stat ids are prefixed with stat- so they never clash with piece ids.
+*/}
+
+export const stats = (day, year, std, tier) => (
+  <>
+    <Stat id="stat-day" label="Uploads / day" value={day} />
+    <Stat id="stat-year" label="Stored after 1 year" value={year} />
+    <Stat id="stat-std" label="All standard / month" value={std} />
+    <Stat id="stat-tier" label="Tiered / month" value={tier} />
+  </>
+);
+
+export const sum = (title, lines) => (
+  <Note title={title}>
+    {lines.map((line) => (
+      <div key={line}>{line}</div>
+    ))}
+  </Note>
+);
+
+Photos and videos are the heaviest thing most apps ever store. A profile row is a few hundred
+bytes; one video is tens of megabytes. That difference changes where the bytes should live, how
+they get in, and how they get out again.
+
+We'll follow a clip-sharing app. Assumptions (round numbers): **50,000 uploads a day**, each
+**20 MB** on average.
+
+## Where do the bytes go?
+<StepMeta short="Bytes problem" kind="problem" />
+
+<Scene w={16} d={12} label="A phone uploads a video to the app server, which keeps the file on its own disk and also writes bytes into the database. Both are tagged as full or huge.">
+  {stats('50,000', '365 TB', '—', '—')}
+  <Block id="phone" x={0} y={5} variant="phone" label="phone" />
+  <Block id="app" x={6} y={1} variant="server" label="app server" status="hot" />
+  <Block id="db" x={11} y={1} variant="db" label="database" status="hot" />
+  <Link from="phone" to="app" kind="data" packets={3} />
+  <Link from="app" to="db" kind="data" packets={3} />
+  <Tag for="app" tone="hot">disk full</Tag>
+  <Tag for="db" tone="hot">365 TB</Tag>
+  {sum('Napkin math', ['50,000 × 20 MB = 1,000,000 MB = 1 TB / day', '1 TB × 365 = 365 TB / year (one copy)'])}
+</Scene>
+
+The first instinct is to save the file where the code runs. Two common versions, both painful:
+
+- **In the database.** Every backup, replica and restore now copies 365 TB. Big blobs also push the hot rows out of memory, so ordinary queries slow down.
+- **On the app server's disk.** One server holds only some of the files. If it dies, those files are gone; if you add a second server, requests must find the right one.
+
+<Callout kind="watch-out">
+  Databases are for small, queryable facts. Files are big, rarely edited and read whole. They need
+  a different home.
+</Callout>
+
+## Object storage
+<StepMeta short="Object storage" kind="idea" />
+
+<Scene w={16} d={12} label="The bytes now go from the app server into a bucket. The database and app server are back to normal. The bucket is tagged as replicated.">
+  {stats('50,000', '365 TB', '—', '—')}
+  <Block id="phone" x={0} y={5} variant="phone" label="phone" />
+  <Block id="app" x={6} y={1} variant="server" label="app server" />
+  <Block id="db" x={11} y={1} variant="db" label="database" />
+  <Block id="bucket" x={11} y={7} variant="bucket" label="bucket" />
+  <Link from="phone" to="app" kind="data" packets={3} />
+  <Link from="app" to="bucket" kind="data" packets={3} />
+  <Tag for="db" tone="good">small rows</Tag>
+  <Tag for="bucket" tone="good">replicated</Tag>
+  <Note title="Object storage">A flat store of objects. Each is bytes plus a key and metadata. Add capacity without moving servers.</Note>
+</Scene>
+
+**Object storage** (S3, GCS, Azure Blob and similar) keeps objects in **buckets**. You write a whole
+object under a key, read it back by key, or delete it. There are no folders (a `/` in a key is just
+a character) and no partial edits: to change a file you upload a new one.
+
+The service stores each object in several places (copies or erasure-coded fragments across
+machines and zones). That is why providers describe it as **designed for** very high durability,
+far beyond one disk or one server. Capacity is effectively "add more".
+
+## A row that points to the object
+<StepMeta short="Key in the DB" kind="technique" />
+
+<Scene w={16} d={12} label="The database holds a small metadata row with the object key. The bucket holds the bytes. A zone groups the storage side.">
+  {stats('50,000', '365 TB', '—', '—')}
+  <Zone id="store" x={9.5} y={0} w={5} d={9.5} title="what is stored" />
+  <Block id="phone" x={0} y={5} variant="phone" label="phone" />
+  <Block id="app" x={6} y={1} variant="server" label="app server" />
+  <Block id="db" x={11} y={1} variant="db" label="database" />
+  <Block id="bucket" x={11} y={7} variant="bucket" label="bucket" />
+  <Link from="phone" to="app" kind="data" packets={2} />
+  <Link from="app" to="bucket" kind="data" packets={2} />
+  <Link from="app" to="db" kind="request" packets={2} />
+  <Tag for="db" tone="plain">key + size</Tag>
+  <Tag for="bucket" tone="plain">bytes</Tag>
+  <Note title="One metadata row">clip 8841 · owner 17 · key `clips/8841/original.mp4` · 20 MB · status `ready`</Note>
+</Scene>
+
+The database keeps a **metadata row**: who owns the file, its size and type, its **object key**, and
+a status. The bucket keeps the bytes. To show a clip, you read the row (cheap, indexed, queryable)
+and use the key to fetch the object.
+
+Choose keys on purpose. Keys with an id and a version, like `clips/8841/original.mp4`, avoid
+collisions and make it easy to find everything for one clip.
+
+## Upload without the middleman
+<StepMeta short="Pre-signed URL" kind="technique" />
+
+<Scene w={16} d={12} label="The phone asks the app server for permission, receives a signed URL, then sends the file straight to the bucket. The app server carries no file bytes.">
+  {stats('50,000', '365 TB', '—', '—')}
+  <Zone id="store" x={9.5} y={0} w={5} d={9.5} title="what is stored" />
+  <Block id="phone" x={0} y={5} variant="phone" label="phone" />
+  <Block id="app" x={6} y={1} variant="server" label="app server" />
+  <Block id="db" x={11} y={1} variant="db" label="database" />
+  <Block id="bucket" x={11} y={7} variant="bucket" label="bucket" />
+  <Link from="phone" to="app" kind="request" packets={1} label="1 ask" />
+  <Link from="app" to="phone" kind="response" packets={1} label="signed URL" />
+  <Link from="phone" to="bucket" kind="data" packets={5} />
+  <Tag for="app" tone="good">no bytes</Tag>
+  <Tag for="phone" tone="plain">direct</Tag>
+  <Note title="Pre-signed URL">A time-limited link, signed by the app, that allows one upload to one key. Say 15 minutes.</Note>
+</Scene>
+
+Sending 1 TB a day through your app servers wastes their CPU, memory and bandwidth just to copy
+bytes. Instead:
+
+1. The client asks the app: "I want to upload a clip."
+2. The app checks who they are, creates the metadata row (status `pending`) and returns a **pre-signed URL** for one key.
+3. The client uploads straight to the bucket with that URL.
+
+The signature proves the app allowed it, so the bucket stays private. The app handles one tiny
+request per upload, not 20 MB.
+
+## Big files and bad networks
+<StepMeta short="Multipart" kind="technique" />
+
+<Scene w={16} d={12} label="A larger video is split into ten parts that stream to the bucket. The phone is tagged as able to resume, and the parts are tagged as ten parts.">
+  {stats('50,000', '365 TB', '—', '—')}
+  <Zone id="store" x={9.5} y={0} w={5} d={9.5} title="what is stored" />
+  <Block id="phone" x={0} y={5} variant="phone" label="phone" />
+  <Block id="app" x={6} y={1} variant="server" label="app server" />
+  <Block id="db" x={11} y={1} variant="db" label="database" />
+  <Block id="bucket" x={11} y={7} variant="bucket" label="bucket" />
+  <Cubes id="parts" x={4.5} y={8.5} count={10} cols={5} />
+  <Link from="phone" to="bucket" kind="data" packets={6} />
+  <Tag for="parts" tone="plain">10 parts</Tag>
+  <Tag for="phone" tone="good">resumes</Tag>
+  <Note title="Parts">100 MB ÷ 10 MB = 10 parts. Drop after part 6, resend only parts 7 to 10 (4 × 10 MB, not 100 MB).</Note>
+</Scene>
+
+A single request for a 100 MB video on a phone network will fail sometimes. **Multipart** (or
+resumable) uploads split the file into parts, say 10 MB each. Parts go up independently, the
+bucket remembers which ones arrived, and a final "complete" call stitches them together. After a
+dropped connection the client resends only what is missing.
+
+<Callout kind="watch-out">
+  An abandoned multipart upload keeps its parts, and you pay for them. Add a lifecycle rule that
+  aborts incomplete uploads after a few days, and a sweeper that deletes `pending` rows with no
+  object after, say, 24 hours.
+</Callout>
+
+## Processing in the background
+<StepMeta short="Queue + workers" kind="technique" />
+
+<Scene w={16} d={12} label="When an upload finishes, the bucket sends an event into a queue. Two workers pick jobs up, make thumbnails and transcodes and write them back to the bucket.">
+  {stats('50,000', '365 TB', '—', '—')}
+  <Block id="phone" x={0} y={1} variant="phone" label="phone" />
+  <Block id="app" x={6} y={1} variant="server" label="app server" />
+  <Block id="db" x={11} y={1} variant="db" label="database" />
+  <Block id="bucket" x={11} y={7} variant="bucket" label="bucket" />
+  <Block id="q" x={6} y={7} variant="queue" label="queue" />
+  <Block id="w1" x={3} y={10} variant="worker" label="worker" />
+  <Block id="w2" x={7} y={10} variant="worker" label="worker" />
+  <Link from="bucket" to="q" kind="event" packets={2} />
+  <Link from="q" to="w1" kind="request" packets={2} />
+  <Link from="q" to="w2" kind="request" packets={2} />
+  <Link from="w2" to="bucket" kind="data" packets={2} />
+  <Tag for="q" tone="plain">jobs</Tag>
+  <Tag for="w1" tone="plain">thumbnails</Tag>
+  <Note title="Why async">Transcoding a minute of video can take many seconds. The user sees `processing`, then `ready` once the row flips.</Note>
+</Scene>
+
+Users should not wait while you resize photos or transcode video. When the upload completes, the
+bucket emits an event, a **queue** holds the job, and **workers** pull jobs, make a thumbnail and
+a few video sizes, write them under new keys, and mark the row `ready`.
+
+If a worker crashes, the job goes back to the queue. Make jobs **idempotent** (same input, same
+output key) so a retry does no harm. The same event confirms the upload really happened, which
+is how `pending` rows become `ready`.
+
+## Serving through a CDN
+<StepMeta short="CDN" kind="solution" />
+
+<Scene w={16} d={12} label="Viewers request the video from a CDN edge. Most requests are answered there. Only misses travel on to the bucket.">
+  {stats('50,000', '365 TB', '—', '—')}
+  <Crowd id="viewers" x={0} y={7} count={8} />
+  <Block id="cdn" x={6} y={7} variant="cdn" label="CDN edge" />
+  <Block id="bucket" x={11} y={7} variant="bucket" label="bucket" />
+  <Block id="app" x={6} y={1} variant="server" label="app server" />
+  <Block id="db" x={11} y={1} variant="db" label="database" />
+  <Block id="phone" x={0} y={1} variant="phone" label="phone" />
+  <Link from="viewers" to="cdn" kind="request" packets={5} />
+  <Link from="cdn" to="viewers" kind="response" packets={5} />
+  <Link from="cdn" to="bucket" kind="data" packets={1} />
+  <Link from="phone" to="app" kind="request" packets={1} />
+  <Link from="app" to="db" kind="request" packets={1} />
+  <Tag for="cdn" tone="good">95% hits</Tag>
+  <Note title="Cache-friendly keys">`clips/8841/v3/720p.mp4`: never overwrite, new version means new key, so the cache can keep it for a long time.</Note>
+</Scene>
+
+Viewers should not read from the bucket directly. A **CDN** keeps copies of popular files at edge
+locations near viewers, so most requests never reach the bucket and play faster.
+
+For that to work, treat published objects as **immutable**: a new version gets a new key, and
+the CDN can cache it with a long lifetime. Overwriting the same key means stale copies or manual
+cache purges. Private media can use signed URLs or cookies at the edge.
+
+## Cold data costs less
+<StepMeta short="Storage classes" kind="technique" />
+
+<Scene w={16} d={12} label="After 30 days, a lifecycle rule moves old objects from the standard bucket to a cheaper cold bucket. Cost cards show 8,395 dollars a month if everything stays standard, against 2,030 tiered.">
+  {stats('50,000', '365 TB', '$8,395', '$2,030')}
+  <Block id="bucket" x={3} y={4} variant="bucket" label="standard" />
+  <Block id="cold" x={10} y={4} variant="bucket" label="cold" />
+  <Link from="bucket" to="cold" kind="event" packets={2} label="after 30 days" />
+  <Tag for="bucket" tone="plain">30 TB</Tag>
+  <Tag for="cold" tone="good">335 TB</Tag>
+  {sum('Illustrative prices', ['standard $23 / TB-month, cold $4 / TB-month', 'all standard: 365 × 23 = $8,395', 'tiered: 30 × 23 + 335 × 4 = 690 + 1,340 = $2,030', 'saves about 76%'])}
+</Scene>
+
+Most clips are watched a lot in their first weeks and then rarely. Providers offer **storage
+classes**: hot ones cost more to store and less to read; cold ones the opposite, and may add a
+retrieval fee or delay. A **lifecycle rule** moves objects automatically by age.
+
+The prices above are round, made-up numbers to show the shape. Check real ones before you plan.
+After a year at 1 TB a day, only the last 30 TB are fresh, so most of the 365 TB can sit cold.
+
+<Callout kind="cost" title="Check the access pattern">
+  Cold tiers punish reads. Move data only when it really is rarely touched, and keep original
+  uploads safe even after you have made smaller versions.
+</Callout>
+
+## Case: one clip goes viral
+<StepMeta short="Viral clip" kind="case" />
+
+<Scene w={16} d={12} label="A huge crowd watches one clip. The CDN edge answers almost every request and is tagged at 98 percent hits, while only a thin stream reaches the bucket.">
+  <Stat id="stat-views" label="Views in 1 hour" value="100,000" />
+  <Stat id="stat-out" label="Bytes served" value="4 TB" />
+  <Stat id="stat-origin" label="Reached bucket" value="80 GB" />
+  <Crowd id="viewers" x={0} y={6} count={30} cols={6} />
+  <Block id="cdn" x={7} y={7} variant="cdn" label="CDN edge" />
+  <Block id="bucket" x={12} y={7} variant="bucket" label="bucket" />
+  <Link from="viewers" to="cdn" kind="request" packets={8} />
+  <Link from="cdn" to="viewers" kind="response" packets={8} />
+  <Link from="cdn" to="bucket" kind="data" packets={1} />
+  <Tag for="cdn" tone="good">98% hits</Tag>
+  {sum('The arithmetic', ['100,000 views × 40 MB = 4,000,000 MB = 4 TB', '4 TB per hour ≈ 8.9 Gbps if the bucket served it', '2% misses: 4 TB × 0.02 = 80 GB ≈ 0.18 Gbps'])}
+</Scene>
+
+A 40 MB clip gets **100,000 views in an hour**. Served only from the bucket, that is about 8.9
+gigabits per second of reads on a few hot keys. With a **98% hit ratio**, only 80 GB comes through
+(roughly 0.18 Gbps), and viewers get it from a nearby edge.
+
+This is a simplification: real CDNs have many edges, each fetching its own first copy, and
+sometimes a middle tier to shield the bucket. The app servers and database never saw any of it.
+
+## Recap
+<StepMeta short="Recap" kind="recap" />
+
+<Scene w={16} d={12} label="Summary: the phone uploads straight to the bucket, a worker processes it, the database holds the key, and viewers watch through the CDN.">
+  <Block id="phone" x={0} y={1} variant="phone" label="uploader" />
+  <Block id="db" x={11} y={1} variant="db" label="metadata" />
+  <Block id="bucket" x={11} y={7} variant="bucket" label="bucket" />
+  <Block id="w1" x={7} y={10} variant="worker" label="worker" />
+  <Block id="cdn" x={6} y={5} variant="cdn" label="CDN edge" />
+  <Crowd id="viewers" x={0} y={7} count={6} />
+  <Link from="phone" to="bucket" kind="data" packets={3} />
+  <Link from="bucket" to="w1" kind="event" packets={1} />
+  <Link from="cdn" to="bucket" kind="data" packets={1} />
+  <Link from="viewers" to="cdn" kind="request" packets={3} />
+  <Note title="Remember">Bytes in a bucket, a key in the DB, upload direct, process async, serve from the edge, age data to cold.</Note>
+</Scene>
+
+- Do not store big files in the database or on one server's disk.
+- Put them in **object storage**; keep a metadata row with the **key** and status.
+- Upload with **pre-signed URLs**, and **multipart** for big files. Clean up orphans.
+- Use a **queue and workers** for thumbnails and transcodes.
+- Serve through a **CDN** using immutable, versioned keys.
+- Use **lifecycle rules** to move cold data to cheaper classes.
