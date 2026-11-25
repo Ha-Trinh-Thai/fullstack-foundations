@@ -104,8 +104,29 @@ describe('Note', () => {
     const note = container.querySelector('[data-scene] aside')!;
     expect(note).toContainElement(getByText('Servers'));
     expect(note).toContainElement(getByText('6,000 ÷ 1,000 = 6, plus headroom → 9'));
-    expect(note.getAttribute('data-corner')).toBe('bottom-right');
     expect(container.querySelector('svg aside')).toBeNull();
+  });
+
+  it('notes and legend sit in a footer after the svg, not over it', () => {
+    const { container } = render(
+      <Scene label="s">
+        <Block id="a" x={0} y={0} />
+        <Block id="b" x={6} y={0} />
+        <Link from="a" to="b" packets />
+        <Note title="Servers" corner="top-left">hi</Note>
+      </Scene>,
+    );
+    const card = container.querySelector('[data-scene]')!;
+    const svg = card.querySelector('svg')!;
+    const footer = card.querySelector<HTMLElement>('[data-footer]')!;
+    const note = card.querySelector<HTMLElement>('aside')!;
+    const legend = card.querySelector<HTMLElement>('[data-legend]')!;
+    expect(svg.compareDocumentPosition(footer) & Node.DOCUMENT_POSITION_FOLLOWING).toBeTruthy();
+    expect(footer).toContainElement(note);
+    expect(footer).toContainElement(legend);
+    expect(legend.compareDocumentPosition(note) & Node.DOCUMENT_POSITION_FOLLOWING).toBeTruthy();
+    expect(note.hasAttribute('data-corner')).toBe(false);
+    expect(card.querySelector('[data-corner]')).toBeNull();
   });
 });
 

@@ -341,9 +341,14 @@ export function Scene({ label, w, d, children }: SceneProps) {
                 ))}
               </ReleaseCtx.Provider>
             </motion.svg>
-            <Legend kinds={kinds} />
-            {notes.map((e) => e.el)}
           </div>
+          {(kinds.size > 0 || notes.length > 0) && (
+            // Below the svg, never over the drawing: legend left, notes right (stacked on narrow screens).
+            <div data-footer className={s.footer}>
+              <Legend kinds={kinds} />
+              {notes.length > 0 && <div className={s.notes}>{notes.map((e) => e.el)}</div>}
+            </div>
+          )}
         </div>
       </SceneContext.Provider>
     </MotionConfig>

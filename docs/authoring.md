@@ -171,9 +171,9 @@ widen the view, so a small scene on a big floor still fills the frame and stays 
 | `Link` | `from`, `to` (ids), `id`, `label`, `packets` (`true`, or dots per second), `kind`: `request` (default) \| `response` \| `handshake` \| `event` \| `data` (dot colour), `status`: `normal` \| `failed` (failed dots are red whatever the kind) |
 | `Tag` | `for` (an id), `tone`: `plain` \| `hot` \| `down` \| `good`, children (a pill above the piece; its width counts text children only, so keep them plain text) |
 | `Stat` | `id`, `label`, `value` (a number card above the scene) |
-| `Note` | `title`, `corner`: `top-left` \| `top-right` \| `bottom-left` \| `bottom-right` (default), children (a card pinned over the scene) |
+| `Note` | `title`, children (a card in the footer strip under the scene, never over the drawing; `corner` is still accepted but ignored) |
 
-A `Scene` shows a legend (dot + word) bottom-left for each `kind` used by a `Link` with `packets`, in the
+A `Scene` shows a legend (dot + word) in the footer strip under the scene (notes sit on its right) for each `kind` used by a `Link` with `packets`, in the
 order request, response, handshake, event, data; none when no link has packets.
 
 `Link` and `Tag` take the `id` of any `Block`, `Cubes`, `Crowd`, `Tiles` or `Zone`.
