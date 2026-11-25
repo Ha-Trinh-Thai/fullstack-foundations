@@ -1,6 +1,421 @@
 ---
 title: "Message Queues"
 order: 2
-summary: "Decoupling producers from consumers."
-status: stub
+summary: "Hand slow work to a queue so the user gets an answer now and workers catch up at their own pace."
+minutes: 12
+level: intermediate
+status: ready
+learn:
+  - text: Why slow work inside a web request hurts users and breaks under spikes
+    step: 1
+  - text: How producer, queue and consumer split the work
+    step: 2
+  - text: How to work out queue depth and drain time from arrival and processing rates
+    step: 3
+  - text: Why at-least-once delivery means duplicates, and how acks and visibility timeouts cause them
+    step: 5
+  - text: How idempotent consumers with dedupe keys give effectively-once results
+    step: 6
+  - text: What poison messages and dead-letter queues are for
+    step: 7
 ---
+
+import { Block } from '/src/diagram/iso';
+
+{/*
+  workers(n, status, down): n worker blocks w1..wn. Up to 8 they sit in two columns; for more
+  they pack into four narrow columns so 16 still fit beside the queue. `down` is the number of
+  the one worker that is crashed.
+*/}
+
+export const workers = (n, status = 'normal', down) => {
+  const big = n > 8;
+  const cols = big ? 4 : 2;
+  const step = big ? 1.3 : 2;
+  const size = big ? 1.2 : 1.5;
+  const x0 = big ? 10.9 : 12.5;
+  const y0 = big ? 0.8 : 0.6;
+  return (
+    <>
+      {Array.from({ length: n }, (_, i) => (
+        <Block
+          key={i}
+          id={`w${i + 1}`}
+          x={x0 + step * (i % cols)}
+          y={y0 + step * Math.floor(i / cols)}
+          w={size}
+          d={size}
+          variant="worker"
+          status={i + 1 === down ? 'down' : status}
+        />
+      ))}
+    </>
+  );
+};
+
+A customer clicks "Place order". Behind that one click sit a confirmation email, a PDF invoice and
+a warehouse notification. None of it has to finish before the customer sees "Thanks!" — but if
+you do it all inside the request, they wait for every bit of it.
+
+A **message queue** is the fix: a holding area between the code that creates work and the code
+that does it.
+
+## Slow work inside a request
+<StepMeta short="Slow request" kind="problem" />
+
+<Scene w={16} d={12} label="A crowd of shoppers sends orders to one web server, which also talks to a slow email and PDF service. The server is red and tagged busy. Arrivals 10 per second, capacity 8 per second.">
+  <Stat id="stat-in" label="Arrive" value="10/s" />
+  <Stat id="stat-out" label="Handle" value="8/s" />
+  <Stat id="stat-depth" label="Backlog" value="—" />
+  <Crowd id="users" x={0} y={3.5} count={12} cols={3} />
+  <Block id="web" x={4} y={4} label="web server" variant="server" status="hot" />
+  <Block id="mail" x={10} y={4} label="email + PDF" variant="plain" />
+  <Link from="users" to="web" kind="request" packets={5} />
+  <Link from="web" to="mail" kind="request" packets={3} />
+  <Tag for="web" tone="hot">8 busy</Tag>
+  <Note title="Why it hurts">
+    <div>Email + PDF = 1 s of work per order</div>
+    <div>8 request threads → at most 8 orders/s</div>
+    <div>Spike: 10 orders/s → 2/s pile up</div>
+  </Note>
+</Scene>
+
+Say sending the email and building the PDF takes about **1 second**, and the web server has
+**8 threads**, each held for the whole second. The server can finish at most 8 ÷ 1 s = **8 orders per second**.
+
+On a quiet day (3 orders/s) nobody notices, except that every customer stares at a spinner for a
+second. During a flash sale 10 orders/s arrive. The extra 2 per second queue up inside the server,
+response times climb, and soon the gateway's timeout fires and customers see errors. (Simplified:
+real servers also slow down as they fill.) If the email provider has a bad minute, **orders fail
+too**, though the order itself was fine.
+
+<Callout kind="watch-out">
+  A slow step that the user does not need to wait for should not run inside the request.
+</Callout>
+
+## Put a job on the queue
+<StepMeta short="Producer, queue, consumer" kind="idea" />
+
+<Scene w={16} d={12} label="The web server now drops a job message into a queue and answers the shoppers straight away. A worker takes jobs from the queue and sends the email. The server is no longer red.">
+  <Stat id="stat-in" label="Arrive" value="3/s" />
+  <Stat id="stat-out" label="Handle" value="4/s" />
+  <Stat id="stat-depth" label="Backlog" value="0" />
+  <Crowd id="users" x={0} y={3.5} count={12} cols={3} />
+  <Block id="web" x={4} y={4} label="producer" variant="server" />
+  <Block id="q" x={7.5} y={4} label="queue" variant="queue" />
+  <Zone id="pool" x={11.5} y={0} w={4.5} d={2.8} title="consumers" />
+  {workers(1)}
+  <Link from="users" to="web" kind="request" packets={3} />
+  <Link from="web" to="q" kind="event" packets={3} />
+  <Link from="q" to="w1" kind="event" packets={3} />
+  <Tag for="web" tone="good">50 ms</Tag>
+  <Note title="Two jobs, split">
+    <div>Producer: save order, enqueue job, reply (~50 ms)</div>
+    <div>Consumer: pull job, send email + PDF (1 s)</div>
+    <div>The customer never waits for the second part</div>
+  </Note>
+</Scene>
+
+The web server now does only what the customer must wait for: save the order and **enqueue a job**
+such as `send-confirmation(order 1042)`. That costs a few milliseconds, so the reply comes back in
+about 50 ms.
+
+A separate **consumer** (a worker process) pulls jobs off the queue and does the 1-second work.
+The producer neither knows nor cares who consumes, or how fast. That is the **decoupling**: the two
+sides can be deployed, scaled and broken independently.
+
+<Callout kind="insight">
+  The queue turns "do this now, or fail" into "do this soon, and don't lose it". The price: the
+  email is no longer instant, and the customer is told so honestly ("confirmation on its way").
+</Callout>
+
+## Smoothing a burst
+<StepMeta short="Smooth a burst" kind="technique" />
+
+<Scene w={16} d={12} label="A sale burst. Orders arrive at 10 per second but four workers handle 4 per second, so cubes pile up beside the queue: 360 waiting jobs, tagged as such. The workers are busy but healthy.">
+  <Stat id="stat-in" label="Arrive" value="10/s" />
+  <Stat id="stat-out" label="Handle" value="4/s" />
+  <Stat id="stat-depth" label="Backlog" value="360 jobs" />
+  <Crowd id="users" x={0} y={3.5} count={12} cols={3} />
+  <Block id="web" x={4} y={4} label="producer" variant="server" />
+  <Block id="q" x={7.5} y={4} label="queue" variant="queue" />
+  <Zone id="pool" x={11.5} y={0} w={4.5} d={4.8} title="consumers" />
+  {workers(4)}
+  <Cubes id="msgs" x={7.5} y={7.5} count={18} cols={6} />
+  <Link from="users" to="web" kind="request" packets={5} />
+  <Link from="web" to="q" kind="event" packets={5} />
+  <Link from="q" to="pool" kind="event" packets={3} />
+  <Tag for="msgs" tone="hot">360 jobs</Tag>
+  <Note title="Queue arithmetic">
+    <div>Burst: 10/s for 60 s = 600 jobs in</div>
+    <div>4 workers × 1 job/s × 60 s = 240 out</div>
+    <div>600 - 240 = 360 waiting (1 cube = 20 jobs)</div>
+    <div>Drain after: 360 ÷ (4 - 3) = 360 s = 6 min</div>
+  </Note>
+</Scene>
+
+During the burst, 10 jobs/s go in and 4 jobs/s come out. The difference, **6 per second**, becomes
+queue depth: over 60 s that is 600 in, 240 out, **360 waiting**. No order failed and no server
+fell over; the spike was turned into a short delay.
+
+Once the burst ends, normal traffic is still 3 jobs/s, so the queue drains only at 4 - 3 =
+1 job/s: **360 ÷ 1 = 360 s, about 6 minutes**. The newest job at the end of the burst waits roughly 360 ÷ 4 = 90 s
+before a worker reaches it.
+
+<Callout kind="rule">
+  A queue absorbs bursts, not overload. If arrivals stay above processing capacity, the queue
+  just grows forever.
+</Callout>
+
+## Add consumers
+<StepMeta short="Scale consumers" kind="technique" />
+
+<Scene w={16} d={12} label="The same burst with eight workers instead of four. The pile of waiting jobs is much smaller: 120 jobs, tagged good.">
+  <Stat id="stat-in" label="Arrive" value="10/s" />
+  <Stat id="stat-out" label="Handle" value="8/s" />
+  <Stat id="stat-depth" label="Backlog" value="120 jobs" />
+  <Crowd id="users" x={0} y={3.5} count={12} cols={3} />
+  <Block id="web" x={4} y={4} label="producer" variant="server" />
+  <Block id="q" x={7.5} y={4} label="queue" variant="queue" />
+  <Zone id="pool" x={11.5} y={0} w={4.5} d={8.5} title="consumers" />
+  {workers(8)}
+  <Cubes id="msgs" x={7.5} y={7.5} count={6} cols={6} />
+  <Link from="users" to="web" kind="request" packets={5} />
+  <Link from="web" to="q" kind="event" packets={5} />
+  <Link from="q" to="pool" kind="event" packets={5} />
+  <Tag for="msgs" tone="good">120 jobs</Tag>
+  <Note title="More consumers">
+    <div>Burst: 600 in, 8 × 60 = 480 out → 120 waiting</div>
+    <div>Drain: 120 ÷ (8 - 3) = 24 s</div>
+    <div>Margin 1/s → 5/s: 6 min → 24 s</div>
+  </Note>
+</Scene>
+
+Consumers are independent, so you scale them by running **more copies** that all pull from the same
+queue. Going from 4 to 8 workers halves the backlog (360 → 120) and, because the spare capacity rises from
+1/s to 5/s, cuts the drain time from 6 minutes to **24 seconds**.
+
+Two limits. Workers only help if what they call can keep up (the email provider may rate-limit
+you, and then more workers just fail faster), and some work must stay in order, which we'll get to.
+
+## At-most-once or at-least-once
+<StepMeta short="Delivery guarantees" kind="technique" />
+
+<Scene w={16} d={12} label="One worker has crashed halfway through a job and is red. The queue still holds the job, with a 30 second visibility timeout, and a second worker is about to receive it again.">
+  <Stat id="stat-vis" label="Visibility timeout" value="30 s" />
+  <Stat id="stat-tries" label="Max tries" value="5" />
+  <Crowd id="users" x={0} y={3.5} count={12} cols={3} />
+  <Block id="web" x={4} y={4} label="producer" variant="server" />
+  <Block id="q" x={7.5} y={4} label="queue" variant="queue" />
+  <Zone id="pool" x={11.5} y={0} w={4.5} d={2.8} title="consumers" />
+  {workers(2, 'normal', 1)}
+  <Cubes id="msgs" x={7.5} y={7.5} count={3} cols={6} />
+  <Link from="web" to="q" kind="event" packets={2} />
+  <Link from="q" to="w1" kind="event" status="failed" packets={2} />
+  <Link from="q" to="w2" kind="event" packets={2} />
+  <Tag for="w1" tone="down">crashed</Tag>
+  <Tag for="q" tone="plain">30 s timeout</Tag>
+  <Note title="Ack after the work">
+    <div>At-most-once: delete on receive. Crash = job lost.</div>
+    <div>At-least-once: delete on ack, after the work.</div>
+    <div>No ack in 30 s → job reappears → redelivered</div>
+    <div>(Here 1 cube = 1 job)</div>
+  </Note>
+</Scene>
+
+When a worker takes a job, the queue has to decide when it counts as done. Two choices:
+
+- **At-most-once**: remove it the moment it is handed out. If the worker crashes, the job is gone. No
+  duplicates, but silent loss.
+- **At-least-once**: hide it for a **visibility timeout** (30 s here) and remove it only when the worker
+  **acknowledges** (acks) success. No ack in time (crash, slow, lost ack) and it reappears for another worker.
+  Nothing is lost, but a job can run **more than once**.
+
+Most queues (SQS, RabbitMQ, Kafka consumers committing offsets after processing) default to at-least-once, because
+losing a customer's confirmation is usually worse than sending it twice.
+
+## Effectively once
+<StepMeta short="Idempotent consumer" kind="solution" />
+
+<Scene w={16} d={12} label="A worker checks a database of already-done order ids before sending. The second delivery of order 1042 is recognised as a duplicate and skipped. The worker is tagged skipped.">
+  <Stat id="stat-vis" label="Visibility timeout" value="30 s" />
+  <Stat id="stat-tries" label="Max tries" value="5" />
+  <Crowd id="users" x={0} y={3.5} count={12} cols={3} />
+  <Block id="web" x={4} y={4} label="producer" variant="server" />
+  <Block id="q" x={7.5} y={4} label="queue" variant="queue" />
+  <Zone id="pool" x={11.5} y={0} w={4.5} d={2.8} title="consumers" />
+  {workers(2)}
+  <Block id="db" x={12} y={9.5} label="done keys" variant="db" />
+  <Cubes id="msgs" x={7.5} y={7.5} count={3} cols={6} />
+  <Link from="web" to="q" kind="event" packets={2} />
+  <Link from="q" to="w2" kind="event" packets={2} />
+  <Link from="w2" to="db" kind="data" packets={2} />
+  <Tag for="w2" tone="good">skipped</Tag>
+  <Note title="Dedupe key">
+    <div>Job carries key: send-confirmation-1042</div>
+    <div>1. Is the key in the done table? Yes → ack, skip</div>
+    <div>2. No → send, record key, ack</div>
+    <div>(Record and send ideally in one step)</div>
+  </Note>
+</Scene>
+
+Real exactly-once delivery across machines is not something a plain queue gives you. What you can have
+is **exactly-once processing in effect**: allow duplicate deliveries, but make the consumer
+**idempotent**, so running a job twice has the same result as running it once.
+
+The usual tool is a **dedupe key**: every job carries a stable id (here the order number). Before
+doing the work, the consumer checks a table of done keys. Seen it? Ack and skip. Otherwise do the
+work and record the key.
+
+A gap remains: crash after sending but before recording and you may still send twice. Closing it
+needs the email provider to accept your key too, or sending and recording in a single transaction
+where possible.
+
+## Poison messages
+<StepMeta short="Dead letters" kind="technique" />
+
+<Scene w={16} d={12} label="A single bad job keeps crashing the worker, which is red and tagged five tries. After the retry limit the job is moved into a dead-letter queue, shown as two parked cubes beside it, so the main queue keeps flowing.">
+  <Stat id="stat-vis" label="Visibility timeout" value="30 s" />
+  <Stat id="stat-tries" label="Max tries" value="5" />
+  <Crowd id="users" x={0} y={3.5} count={12} cols={3} />
+  <Block id="web" x={4} y={4} label="producer" variant="server" />
+  <Block id="q" x={7.5} y={4} label="queue" variant="queue" />
+  <Zone id="pool" x={11.5} y={0} w={4.5} d={2.8} title="consumers" />
+  {workers(2, 'normal')}
+  <Block id="dlq" x={7.5} y={9.5} label="dead letters" variant="queue" status="hot" />
+  <Cubes id="msgs" x={7.5} y={7.5} count={3} cols={6} />
+  <Cubes id="poison" x={11} y={10} count={2} cols={2} tone="hatched" />
+  <Link from="web" to="q" kind="event" packets={2} />
+  <Link from="q" to="w1" kind="event" packets={2} />
+  <Link from="q" to="dlq" kind="event" packets={2} />
+  <Tag for="w1" tone="hot">5 tries</Tag>
+  <Tag for="poison" tone="hot">2 parked</Tag>
+  <Note title="Poison message">
+    <div>Bad data crashes the consumer every time</div>
+    <div>Retry forever = queue stuck behind it</div>
+    <div>After 5 tries: move to the dead-letter queue</div>
+    <div>Alert, inspect, fix, replay</div>
+  </Note>
+</Scene>
+
+Some jobs will never succeed: a malformed payload, or an order whose customer was deleted. Retried
+forever, such a **poison message** burns worker time (and can block everything behind it).
+
+Set a **maximum number of tries**, say 5. After that the queue moves the job to a **dead-letter
+queue (DLQ)**: a side queue where failures wait for a human or a repair script. The main queue keeps
+flowing, and a DLQ that is **not empty** is a signal worth an alert.
+
+## Order and partitions
+<StepMeta short="Ordering" kind="technique" />
+
+<Scene w={16} d={12} label="The queue is split into two partitions, A and B, each read by one worker. Customer A's events A1 A2 A3 sit in order in partition A and customer B's events in partition B. The producer picks the partition from the customer id.">
+  <Stat id="stat-vis" label="Visibility timeout" value="30 s" />
+  <Stat id="stat-tries" label="Max tries" value="5" />
+  <Crowd id="users" x={0} y={3.5} count={12} cols={3} />
+  <Block id="web" x={4} y={4} label="producer" variant="server" />
+  <Block id="q" x={7.5} y={1.5} label="partition A" variant="queue" />
+  <Block id="q2" x={7.5} y={6} label="partition B" variant="queue" />
+  <Zone id="pool" x={11.5} y={0.5} w={4.5} d={8} title="consumers" />
+  <Block id="w1" x={12.5} y={1.8} w={1.5} d={1.5} variant="worker" />
+  <Block id="w2" x={12.5} y={6.2} w={1.5} d={1.5} variant="worker" />
+  <Tiles id="seqA" x={4.5} y={9.5} values={['A1', 'A2', 'A3']} />
+  <Tiles id="seqB" x={9} y={9.5} values={['B1', 'B2', 'B3']} />
+  <Link from="users" to="web" kind="request" packets={3} />
+  <Link from="web" to="q" kind="event" packets={2} />
+  <Link from="web" to="q2" kind="event" packets={2} />
+  <Link from="q" to="w1" kind="event" packets={2} />
+  <Link from="q2" to="w2" kind="event" packets={2} />
+  <Tag for="seqA" tone="plain">customer A</Tag>
+  <Tag for="seqB" tone="plain">customer B</Tag>
+  <Note title="Per-key order">
+    <div>partition = hash(customer id) mod 2</div>
+    <div>Same customer → same partition → one reader, in order</div>
+    <div>Global order would force a single consumer</div>
+  </Note>
+</Scene>
+
+With many consumers, jobs finish in any order. If worker 1 takes "order shipped" while worker 2 takes
+"order placed" for the same customer, the shipping email can go out first. Retries also reorder.
+
+The fix is **ordering per key, not globally**. Split the queue into **partitions**, send every
+message with the same key (customer id) to the same partition, and let **one consumer** read each
+partition in sequence. Order is kept where it matters, and you still scale by adding partitions.
+Strict global order needs one consumer, and that wipes out the scaling.
+
+<Callout kind="remember">
+  Queues are usually only roughly ordered. Either partition by key, or make consumers cope with
+  out-of-order and repeated messages.
+</Callout>
+
+## Sale-day backlog
+<StepMeta short="Sale-day backlog" kind="case" />
+
+<Scene w={16} d={12} label="Sale day. Sixteen workers in four narrow columns work through a large pile of waiting jobs, about 6,400, tagged hot. The producer is tagged limiting. Arrivals are 25 per second and capacity is 16 per second.">
+  <Stat id="stat-in" label="Arrive" value="25/s" />
+  <Stat id="stat-out" label="Handle" value="16/s" />
+  <Stat id="stat-depth" label="Backlog" value="6,360 jobs" />
+  <Crowd id="users" x={0} y={3.5} count={12} cols={3} />
+  <Block id="web" x={4} y={4} label="producer" variant="server" status="hot" />
+  <Block id="q" x={7.5} y={4} label="queue" variant="queue" status="hot" />
+  <Zone id="pool" x={10.5} y={0} w={5.5} d={6.5} title="consumers" />
+  {workers(16)}
+  <Cubes id="msgs" x={4} y={8} count={32} cols={8} />
+  <Link from="users" to="web" kind="request" packets={5} />
+  <Link from="web" to="q" kind="event" packets={5} />
+  <Link from="q" to="pool" kind="event" packets={5} />
+  <Tag for="msgs" tone="hot">6,360 jobs</Tag>
+  <Tag for="web" tone="plain">shed extras</Tag>
+  <Note title="Sale-day numbers">
+    <div>Burst 25/s for 10 min; 8 workers at the start</div>
+    <div>Min 0-2: +17/s × 120 s = 2,040</div>
+    <div>Alert fires; double to 16 workers</div>
+    <div>Min 2-10: +9/s × 480 s = 4,320 → 6,360</div>
+    <div>Drain: 6,360 ÷ (16 - 3) ≈ 490 s ≈ 8 min</div>
+    <div>1 cube ≈ 200 jobs</div>
+  </Note>
+</Scene>
+
+A sale starts: 25 jobs/s for 10 minutes, with 8 workers (8 jobs/s). The backlog grows by 17/s. The
+alert that fires on **age of the oldest message** passes 2 minutes with 2,040 jobs waiting, and on-call doubles the
+pool to 16. Growth slows to 9/s, giving **6,360 jobs** at the end of the burst, which then drain in about **8 minutes**.
+
+That is **backpressure** in practice. Watch queue age, not just depth. Scale consumers (if
+the downstream can take it). Put urgent mail (password resets) on its own queue so it isn't stuck behind marketing. If
+depth hits a hard cap, make producers slow down or drop the least important jobs, rather than letting the queue eat all memory.
+
+<Callout kind="in-real-life">
+  The scariest queue is the one nobody looks at. Alert on oldest-message age and on a non-empty
+  dead-letter queue.
+</Callout>
+
+## Recap
+<StepMeta short="Recap" kind="recap" />
+
+<Scene w={16} d={12} label="A compact summary: shoppers, a producer, a queue with a few waiting jobs, a small pool of consumers, a dedupe table and a dead-letter queue, all connected by event links.">
+  <Stat id="stat-in" label="Arrive" value="3/s" />
+  <Stat id="stat-out" label="Handle" value="4/s" />
+  <Stat id="stat-depth" label="Backlog" value="0" />
+  <Crowd id="users" x={0} y={3.5} count={12} cols={3} />
+  <Block id="web" x={4} y={4} label="producer" variant="server" />
+  <Block id="q" x={7.5} y={4} label="queue" variant="queue" />
+  <Zone id="pool" x={11.5} y={0} w={4.5} d={4.8} title="consumers" />
+  {workers(4)}
+  <Block id="db" x={12} y={6.5} label="done keys" variant="db" />
+  <Block id="dlq" x={7.5} y={8} label="dead letters" variant="queue" />
+  <Link from="users" to="web" kind="request" packets={3} />
+  <Link from="web" to="q" kind="event" packets={3} />
+  <Link from="q" to="pool" kind="event" packets={3} />
+  <Link from="q" to="dlq" kind="event" packets={1} />
+  <Note title="Remember">
+    <div>Reply now, work later</div>
+    <div>Drain time = backlog ÷ (out - in)</div>
+    <div>At-least-once + idempotent consumers</div>
+    <div>Retry limit → DLQ; order per key</div>
+  </Note>
+</Scene>
+
+- Move work the user does not need to wait for onto a **queue**: producer, queue, consumer.
+- A queue turns a burst into a **delay**; backlog is arrival minus processing rate times time, and drain time is backlog ÷ spare capacity.
+- **At-least-once** delivery with acks and visibility timeouts never loses jobs but duplicates them, so make consumers **idempotent** with dedupe keys.
+- Cap retries and send poison messages to a **dead-letter queue**. Keep order **per key** with partitions.
+- Watch queue depth and oldest-message age, because a queue hides trouble until it is big.
