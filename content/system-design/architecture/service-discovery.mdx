@@ -1,6 +1,342 @@
 ---
 title: "Service Discovery"
 order: 2
-summary: "Finding services that move around."
-status: stub
+summary: "How services find healthy instances of each other when addresses keep changing."
+minutes: 12
+level: intermediate
+status: ready
+learn:
+  - text: Why hard-coded addresses break as soon as instances are replaced or autoscaled
+    step: 1
+  - text: How a registry stays accurate with register, heartbeat, TTL and deregister
+    step: 3
+  - text: The difference between client-side and server-side discovery
+    step: 5
+  - text: Why DNS-based discovery is simple but lags behind because of TTLs
+    step: 6
+  - text: How to work out how long a dead instance stays visible
+    step: 8
+  - text: How a rolling deploy replaces every instance with zero errors
+    step: 9
 ---
+
+import { Block } from '/src/diagram/iso';
+
+{/*
+  inst(id, y, status, x): one inventory instance in the fleet column.
+  Old fleet sits at x=10, the new version (deploy steps) at x=13.
+*/}
+
+export const inst = (id, y, status = 'normal', x = 10) => (
+  <Block id={id} x={x} y={y} w={1.5} d={1.5} variant="server" status={status} />
+);
+
+A service that calls another service needs an address to call. In a small system you paste it into
+a config file and forget about it. In a system where instances are started, replaced and scaled all
+day, that address is a moving target, and **service discovery** is how callers keep up.
+
+We'll follow an `orders` service that has to call an `inventory` service with several instances.
+
+## Addresses that go stale
+<StepMeta short="Stale address" kind="problem" />
+
+<Scene w={16} d={12} label="The orders service sends requests to a hard-coded inventory instance, which has crashed, so the link is red. Two other healthy instances receive nothing.">
+  <Stat id="stat-changes" label="Address changes / day" value="18" />
+  <Block id="orders" x={0} y={4} label="orders" variant="server" />
+  {inst('i1', 0, 'down')}
+  {inst('i2', 3)}
+  {inst('i3', 6)}
+  <Link from="orders" to="i1" packets status="failed" />
+  <Tag for="i1" tone="down">dead IP</Tag>
+  <Note title="Hard-coded address">
+    Config says `10.0.4.17`. That instance was replaced, and its replacement has a new IP.
+    6 deploys a day × 3 instances = 18 address changes a day.
+  </Note>
+</Scene>
+
+The first version of `orders` has the inventory address in its config: `10.0.4.17`. It works until
+that machine is replaced. A deploy, a crash or the autoscaler hands out **a new IP**, and every
+caller still points at the old one.
+
+Editing config files by hand cannot keep up. With 6 deploys a day and 3 instances each, that is
+18 address changes a day, and each one is a chance for an outage.
+
+## A registry of who is alive
+<StepMeta short="Registry" kind="idea" />
+
+<Scene w={16} d={12} label="A registry sits below the fleet. Each inventory instance sends a registration to it, and orders sends a lookup request. The crashed instance is gone and a new instance has dropped in.">
+  <Stat id="stat-reg" label="Instances listed" value="3" />
+  <Block id="orders" x={0} y={4} label="orders" variant="server" />
+  <Block id="reg" x={5} y={9} label="registry" variant="db" />
+  {inst('i4', 0)}
+  {inst('i2', 3)}
+  {inst('i3', 6)}
+  <Link from="i4" to="reg" kind="handshake" packets />
+  <Link from="i2" to="reg" kind="handshake" packets />
+  <Link from="i3" to="reg" kind="handshake" packets />
+  <Link from="orders" to="reg" packets />
+  <Tag for="i4" tone="good">new</Tag>
+  <Note title="Names, not addresses">
+    `orders` asks for `inventory` and gets the current list of IPs. Nobody edits a config.
+  </Note>
+</Scene>
+
+Instead of baking addresses into config, add a **service registry**: a small, highly available
+store that maps a service name (`inventory`) to the addresses of its **healthy** instances.
+
+When an instance **starts**, it registers its name and address. Callers ask the registry for the
+list instead of reading a file. The dead instance disappears from the list and the replacement
+shows up in it, without anyone touching `orders`.
+
+## Heartbeats and TTL
+<StepMeta short="Heartbeat" kind="technique" />
+
+<Scene w={16} d={12} label="Two instances send heartbeat events to the registry. The third instance has crashed and its link is red, so the registry will drop it after its time to live runs out.">
+  <Stat id="stat-beat" label="Heartbeat every" value="5 s" />
+  <Stat id="stat-evict" label="Evict after" value="15 s" />
+  <Block id="orders" x={0} y={4} label="orders" variant="server" />
+  <Block id="reg" x={5} y={9} label="registry" variant="db" />
+  {inst('i4', 0)}
+  {inst('i2', 3)}
+  {inst('i3', 6, 'down')}
+  <Link from="i4" to="reg" kind="event" packets />
+  <Link from="i2" to="reg" kind="event" packets />
+  <Link from="i3" to="reg" kind="event" packets status="failed" />
+  <Tag for="i3" tone="down">no beat</Tag>
+  <Note title="Missed beats">
+    Beat every 5 s. 3 misses in a row = 15 s of silence, so the entry expires.
+  </Note>
+</Scene>
+
+A registry that only ever adds entries would fill up with dead instances. So an entry has a
+**time to live (TTL)**: the instance must keep renewing it with a **heartbeat**, a tiny periodic
+message.
+
+Say the heartbeat is every **5 s** and the registry evicts after **3 missed beats**. A crashed
+instance stops beating, and 3 × 5 s = **15 s** later it is removed. A clean shutdown does better:
+the instance **deregisters** itself on the way out, so it leaves at once.
+
+<Callout kind="insight">
+  The three events are register on start, heartbeat while alive, deregister on stop. The TTL is the
+  safety net for the case where the instance never gets to say goodbye.
+</Callout>
+
+## Client-side discovery
+<StepMeta short="Client-side" kind="technique" />
+
+<Scene w={16} d={12} label="Orders asks the registry for the list once, then sends requests directly to two instances. A third new instance has registered and dropped in. The crashed one has been evicted.">
+  <Stat id="stat-cache" label="Lookup cache" value="10 s" />
+  <Block id="orders" x={0} y={4} label="orders" variant="server" />
+  <Block id="reg" x={5} y={9} label="registry" variant="db" />
+  {inst('i4', 0)}
+  {inst('i2', 3)}
+  {inst('i5', 6)}
+  <Link from="orders" to="reg" packets={0.5} />
+  <Link from="reg" to="orders" kind="response" packets={0.5} />
+  <Link from="orders" to="i4" kind="data" packets />
+  <Link from="orders" to="i2" kind="data" packets />
+  <Link from="orders" to="i5" kind="data" packets />
+  <Tag for="i5" tone="good">scaled up</Tag>
+  <Note title="Client does the work">
+    `orders` caches the list for 10 s and picks an instance itself, for example round robin.
+  </Note>
+</Scene>
+
+In **client-side discovery**, the caller does everything. It asks the registry for the list, keeps
+it in a local **cache** (so it is not one extra network call per request), and chooses an
+instance itself.
+
+The upside is no extra hop and full control over the choice. The downside is that every client, in
+every language, needs this logic, and every client has its own cache that can go stale.
+
+## Server-side discovery
+<StepMeta short="Server-side" kind="technique" />
+
+<Scene w={16} d={12} label="Orders now sends every request to a load balancer. The load balancer reads the registry and spreads requests over the three instances.">
+  <Stat id="stat-hops" label="Network hops" value="2" />
+  <Block id="orders" x={0} y={4} label="orders" variant="server" />
+  <Block id="lb" x={5} y={4} label="load balancer" variant="gateway" />
+  <Block id="reg" x={5} y={9} label="registry" variant="db" />
+  {inst('i4', 0)}
+  {inst('i2', 3)}
+  {inst('i5', 6)}
+  <Link from="orders" to="lb" packets />
+  <Link from="lb" to="i4" packets />
+  <Link from="lb" to="i2" packets />
+  <Link from="lb" to="i5" packets />
+  <Link from="reg" to="lb" kind="event" packets={0.5} />
+  <Note title="Callers stay simple">
+    `orders` knows one stable address, the load balancer. The balancer tracks the instances.
+  </Note>
+</Scene>
+
+In **server-side discovery**, the caller talks to one fixed address, a **load balancer** or proxy.
+That proxy watches the registry (or runs the health checks itself) and forwards each request to a
+healthy instance.
+
+Clients become trivial, and policy lives in one place. The price is an extra network hop and one
+more component that must itself be highly available.
+
+## DNS as a registry
+<StepMeta short="DNS" kind="technique" />
+
+<Scene w={16} d={12} label="Orders asks a DNS server for the inventory name, gets a list of IPs, and then calls instances directly. The DNS answer is tagged with a 30 second TTL. The registry feeds the DNS server.">
+  <Stat id="stat-dnsttl" label="DNS TTL" value="30 s" />
+  <Block id="orders" x={0} y={4} label="orders" variant="server" />
+  <Block id="dns" x={0} y={9} label="DNS" variant="dns" />
+  <Block id="reg" x={5} y={9} label="registry" variant="db" />
+  {inst('i4', 0)}
+  {inst('i2', 3)}
+  {inst('i5', 6)}
+  <Link from="orders" to="dns" packets={0.5} />
+  <Link from="dns" to="orders" kind="response" packets={0.5} />
+  <Link from="reg" to="dns" kind="event" packets={0.5} />
+  <Link from="orders" to="i4" kind="data" packets />
+  <Link from="orders" to="i2" kind="data" packets />
+  <Link from="orders" to="i5" kind="data" packets />
+  <Tag for="dns" tone="plain">TTL 30 s</Tag>
+  <Note title="Everyone speaks DNS">
+    `inventory.internal` returns several IPs. No client library, but answers get cached.
+  </Note>
+</Scene>
+
+The most widely supported registry is **DNS**. Every language and tool can resolve
+`inventory.internal`, and the answer can list several IPs.
+
+The catch is **caching**. Each answer carries a TTL, say 30 s, and resolvers, operating systems and
+some runtimes cache it, sometimes for longer than the TTL says. A dead IP can linger well past the
+moment you removed it. Dropping the TTL shortens that lag but raises the load on the DNS server.
+
+<Callout kind="watch-out">
+  DNS is a hint with an expiry date, not a live view. Pair it with retries, and know which of your
+  clients ignore the TTL.
+</Callout>
+
+## Platform-provided discovery
+<StepMeta short="Platform" kind="solution" />
+
+<Scene w={16} d={12} label="Inside a cluster zone, orders calls a stable service name. A virtual-IP service piece forwards to the three instances, and the platform control plane keeps its endpoint list updated.">
+  <Stat id="stat-vip" label="Stable addresses" value="1" />
+  <Zone id="cluster" x={4} y={0} w={11} d={10} title="cluster" />
+  <Block id="orders" x={0} y={4} label="orders" variant="server" />
+  <Block id="svc" x={6} y={4} label="inventory service" variant="gateway" />
+  <Block id="reg" x={5} y={7.5} label="control plane" variant="db" />
+  {inst('i4', 0, 'normal', 11)}
+  {inst('i2', 3, 'normal', 11)}
+  {inst('i5', 6, 'normal', 11)}
+  <Link from="orders" to="svc" packets />
+  <Link from="svc" to="i4" packets />
+  <Link from="svc" to="i2" packets />
+  <Link from="svc" to="i5" packets />
+  <Link from="reg" to="svc" kind="event" packets={0.5} />
+  <Tag for="svc" tone="good">stable name</Tag>
+  <Note title="Done for you">
+    A Kubernetes Service gives one stable name and virtual IP. The platform tracks which pods are
+    ready.
+  </Note>
+</Scene>
+
+Most teams today do not run a registry by hand. Orchestrators build discovery in. In
+**Kubernetes**, a `Service` gets a stable DNS name and a **virtual IP**, and the platform keeps its
+list of ready pods up to date, using the pods' readiness checks as the health signal.
+
+A **service mesh** goes one step further: a small **sidecar proxy** next to each instance handles
+discovery, load balancing, retries and TLS, so application code does none of it. That is
+server-side discovery, pushed to the edge of every instance.
+
+## When entries go stale
+<StepMeta short="Stale entries" kind="problem" />
+
+<Scene w={16} d={12} label="One instance has just crashed but is still in the caller's cached list. Orders sends a third of its requests to it and they fail, the red link, while the other two links work. A retry covers the failures.">
+  <Stat id="stat-failing" label="Failing" value="33 req/s" />
+  <Stat id="stat-window" label="Worst stale window" value="25 s" />
+  <Block id="orders" x={0} y={4} label="orders" variant="server" />
+  <Block id="reg" x={5} y={9} label="registry" variant="db" />
+  {inst('i4', 0)}
+  {inst('i2', 3, 'down')}
+  {inst('i5', 6)}
+  <Link from="orders" to="i4" kind="data" packets />
+  <Link from="orders" to="i2" kind="data" packets status="failed" />
+  <Link from="orders" to="i5" kind="data" packets />
+  <Tag for="i2" tone="down">crashed</Tag>
+  <Note title="How long is it stale?">
+    Registry eviction: 5 s × 3 misses = 15 s. Then a client cache of up to 10 s. Worst case about
+    25 s, and 100 req/s ÷ 3 instances ≈ 33 req/s fail.
+  </Note>
+</Scene>
+
+No discovery system is instantaneous. Say `inventory` takes 100 req/s over 3 instances and one
+crashes right after a heartbeat. The registry only notices after **15 s** (3 missed beats of 5 s),
+and a client that cached the list just before that can keep it for another **10 s**: about
+**25 s** in the worst case. A simplification: this ignores the network delay of each step.
+
+Until the entry expires, one request in three goes to a dead instance, roughly **33 req/s**. So
+discovery is never enough alone. Callers need **timeouts and retries**: when a call fails, mark
+that instance as bad for a while and retry on another one. Only retry operations that are safe to
+repeat.
+
+## Case: a rolling deploy
+<StepMeta short="Rolling deploy" kind="case" />
+
+<Scene w={16} d={12} label="A rolling deploy in progress. A new version instance has registered and is healthy. One old instance is draining, still finishing requests but not getting new ones. Two old instances and the new one serve traffic. Errors stay at zero.">
+  <Stat id="stat-errors" label="Errors" value="0" />
+  <Stat id="stat-serving" label="Serving" value="3 of 4" />
+  <Block id="orders" x={0} y={4} label="orders" variant="server" />
+  <Block id="reg" x={5} y={9} label="registry" variant="db" />
+  {inst('i4', 0)}
+  {inst('i2', 3)}
+  {inst('i5', 6)}
+  {inst('j1', 0, 'normal', 13)}
+  <Link from="orders" to="i2" kind="data" packets />
+  <Link from="orders" to="i5" kind="data" packets />
+  <Link from="orders" to="j1" kind="data" packets />
+  <Link from="j1" to="reg" kind="handshake" packets />
+  <Tag for="i4" tone="plain">draining</Tag>
+  <Tag for="j1" tone="good">v2 ready</Tag>
+  <Note title="One at a time">
+    Per instance: start, wait ready (10 s), register, deregister the old one, drain 15 s.
+    3 × 25 s = 75 s for the whole fleet.
+  </Note>
+</Scene>
+
+Discovery is what makes a **rolling deploy** invisible. For each old instance, in turn:
+
+1. Start a new one and wait until its health check passes (about 10 s).
+2. Let it **register**, so callers can find it.
+3. **Deregister** the old one so no new requests arrive.
+4. **Drain**: keep it running for 15 s, longer than the 10 s client cache, so callers with a stale
+   list and in-flight requests still succeed. Then stop it.
+
+The order matters: capacity never drops below 3 serving instances, and an instance leaves the list
+before it leaves the network. Three rounds of about 25 s is roughly 75 s, with **zero errors**.
+
+## Recap
+<StepMeta short="Recap" kind="recap" />
+
+<Scene w={16} d={12} label="Summary: the old fleet has been replaced by three new version instances. Orders looks them up through the registry and calls them directly, with zero errors.">
+  <Stat id="stat-errors" label="Errors" value="0" />
+  <Stat id="stat-evict" label="Evict after" value="15 s" />
+  <Block id="orders" x={0} y={4} label="orders" variant="server" />
+  <Block id="reg" x={5} y={9} label="registry" variant="db" />
+  {inst('j1', 0, 'normal', 13)}
+  {inst('j2', 3, 'normal', 13)}
+  {inst('j3', 6, 'normal', 13)}
+  <Link from="orders" to="reg" packets={0.5} />
+  <Link from="j1" to="reg" kind="event" packets={0.5} />
+  <Link from="j2" to="reg" kind="event" packets={0.5} />
+  <Link from="j3" to="reg" kind="event" packets={0.5} />
+  <Link from="orders" to="j1" kind="data" packets />
+  <Link from="orders" to="j2" kind="data" packets />
+  <Link from="orders" to="j3" kind="data" packets />
+  <Note title="Remember">
+    Names over addresses. Register, heartbeat, expire. Expect staleness and retry.
+  </Note>
+</Scene>
+
+- **Hard-coded addresses** break whenever instances change. Use a name and a **registry**.
+- Entries are kept honest by **register, heartbeat with TTL, deregister**.
+- **Client-side** discovery: the caller looks up and picks, with a cache. **Server-side**: a load
+  balancer or proxy does it.
+- **DNS** works everywhere but caches. **Kubernetes Services** and **meshes** do it for you.
+- Staleness is bounded by heartbeat interval × misses plus cache TTL (here 15 s + 10 s). Cover it
+  with retries and draining.
