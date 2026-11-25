@@ -1,6 +1,356 @@
 ---
 title: "Real-time Updates"
 order: 4
-summary: "Polling, long polling, SSE and WebSockets."
-status: stub
+summary: "How a page learns about news the moment it happens: polling, long polling, SSE and WebSockets, and what changes at 100,000 viewers."
+minutes: 12
+level: intermediate
+status: ready
+learn:
+  - text: Why short polling wastes most of its requests, with the arithmetic
+    step: 2
+  - text: How SSE and WebSockets differ (one-way stream vs upgraded two-way socket)
+    step: 4
+  - text: How to choose between the four techniques
+    step: 6
+  - text: How much memory and how many servers 100,000 open connections need
+    step: 7
+  - text: Why a pub/sub backplane lets any server push to any user
+    step: 8
+  - text: How jittered backoff stops a reconnect storm
+    step: 9
 ---
+
+import { Block, Link, Note, Stat, Tag } from '/src/diagram/iso';
+
+{/*
+  Helper: the six web servers (ids s1 to s6) in two columns of three, inside the web tier zone.
+  Used from the scaling step onwards so the pieces keep their places.
+*/}
+
+export const servers = (status = 'normal') => (
+  <>
+    {Array.from({ length: 6 }, (_, i) => (
+      <Block
+        key={i}
+        id={`s${i + 1}`}
+        x={10 + 2 * (i % 2)}
+        y={1 + 2 * Math.floor(i / 2)}
+        w={1.5}
+        d={1.5}
+        variant="server"
+        status={status}
+      />
+    ))}
+  </>
+);
+
+A score on a football page changes a few times a match. A delivery map moves every few seconds. The
+page has to find out **without the person pressing refresh**. The web was built for the browser
+asking and the server answering, so pushing news the other way takes a trick.
+
+We'll build a live match page with **100,000 people watching**, and a goal about **once every 2
+minutes** (120 seconds) on average. Same page, four techniques, one growing bill.
+
+## The page that must stay current
+<StepMeta short="Live page" kind="problem" />
+
+<Scene w={16} d={12} label="A crowd of fans, an API server and a score feed. The feed sends the server a score event. Stat cards show 100,000 viewers and one goal per 2 minutes.">
+  <Stat id="stat-viewers" label="Viewers" value="100,000" />
+  <Stat id="stat-goals" label="Goal every" value="~120 s" />
+  <Crowd id="viewers" x={0} y={4} count={8} />
+  <Block id="api" x={7} y={4} variant="server" label="API" />
+  <Block id="feed" x={12} y={4} variant="worker" label="score feed" />
+  <Link from="feed" to="api" kind="event" packets={1} />
+  <Note title="The gap">The feed knows about the goal at once. The fans' browsers do not, and a server cannot dial a browser by itself.</Note>
+</Scene>
+
+HTTP is **request, then response**. The client speaks first, always. When a goal happens, the
+server holds the news and has no way to hand it over until the browser asks.
+
+So everything in this lesson is a way to close that gap: either the client asks cleverly, or the
+connection is kept open so the server can speak whenever it likes.
+
+## Short polling
+<StepMeta short="Short polling" kind="technique" />
+
+<Scene w={16} d={12} label="Every fan sends a request to the API every 5 seconds and gets an answer straight back. The API is tagged 20,000 req/s and runs hot. Stat cards show 20,000 req/s and about 96% empty answers.">
+  <Stat id="stat-viewers" label="Viewers" value="100,000" />
+  <Stat id="stat-goals" label="Poll every" value="5 s" />
+  <Stat id="stat-rate" label="Requests" value="20,000/s" />
+  <Stat id="stat-empty" label="Empty answers" value="~96%" />
+  <Crowd id="viewers" x={0} y={4} count={8} />
+  <Block id="api" x={7} y={4} variant="server" label="API" status="hot" />
+  <Block id="feed" x={12} y={4} variant="worker" label="score feed" />
+  <Link id="ask" from="viewers" to="api" kind="request" packets={5} />
+  <Link id="answer" from="api" to="viewers" kind="response" packets={5} />
+  <Link from="feed" to="api" kind="event" packets={1} />
+  <Tag for="api" tone="hot">20,000 req/s</Tag>
+  <Note title="Wasted requests">100,000 viewers ÷ 5 s = 20,000 req/s. One goal per 120 s = one poll in 24 has news, so 23 of 24 (about 96%) come back empty.</Note>
+</Scene>
+
+The simplest approach: the page runs `fetch('/score')` on a timer. Every **5 seconds**, every
+viewer asks "anything new?".
+
+100,000 ÷ 5 = **20,000 requests per second**, and with a goal every 120 s, a poll finds news
+only 5 ÷ 120, about 1 time in 24. Roughly **19,000 of those 20,000 requests are empty**. Worse,
+a fan can wait up to 5 seconds to see a goal.
+
+<Callout kind="watch-out">
+  Polling faster cuts the delay but multiplies the empty requests. Polling slower saves the
+  server but makes the page feel dead. You cannot win with a timer.
+</Callout>
+
+## Long polling
+<StepMeta short="Long polling" kind="technique" />
+
+<Scene w={16} d={12} label="Each fan's request now waits at the API. A goal event arrives from the feed and answers are released to the fans. Stat cards show 100,000 held requests, about 3,300 req/s when quiet, and instant delivery.">
+  <Stat id="stat-viewers" label="Held requests" value="100,000" />
+  <Stat id="stat-goals" label="Timeout" value="30 s" />
+  <Stat id="stat-rate" label="Quiet req/s" value="~3,300" />
+  <Stat id="stat-empty" label="Delay" value="~0 s" />
+  <Crowd id="viewers" x={0} y={4} count={8} />
+  <Block id="api" x={7} y={4} variant="server" label="API" />
+  <Block id="feed" x={12} y={4} variant="worker" label="score feed" />
+  <Link id="ask" from="viewers" to="api" kind="request" packets={1} />
+  <Link id="answer" from="api" to="viewers" kind="response" packets={2} />
+  <Link from="feed" to="api" kind="event" packets={2} />
+  <Tag for="api" tone="plain">100,000 waiting</Tag>
+  <Note title="Hold, then answer">Quiet match: each request times out after 30 s, so 100,000 ÷ 30 ≈ 3,300 req/s. On a goal, all 100,000 get an answer at once and re-ask.</Note>
+</Scene>
+
+**Long polling** keeps the request, but the server **does not answer right away**. It holds the
+request open until there is news or a timeout (say 30 seconds), then responds. The client
+immediately sends the next request.
+
+The delay drops to nearly zero, and a quiet match costs 100,000 ÷ 30, about **3,300
+requests per second** instead of 20,000. The price: 100,000 requests are now parked on your
+servers, and every answer is followed by a fresh request with full headers.
+
+## Server-Sent Events
+<StepMeta short="SSE" kind="technique" />
+
+<Scene w={16} d={12} label="Each fan opens one request to the API that stays open. The API pushes score events down it, one way, to the fans. Stat cards show 100,000 open streams and one request per fan.">
+  <Stat id="stat-viewers" label="Open streams" value="100,000" />
+  <Stat id="stat-goals" label="Requests per fan" value="1" />
+  <Stat id="stat-rate" label="Direction" value="server to client" />
+  <Stat id="stat-empty" label="Delay" value="~0 s" />
+  <Crowd id="viewers" x={0} y={4} count={8} />
+  <Block id="api" x={7} y={4} variant="server" label="API" />
+  <Block id="feed" x={12} y={4} variant="worker" label="score feed" />
+  <Link id="ask" from="viewers" to="api" kind="request" packets={0.5} />
+  <Link id="answer" from="api" to="viewers" kind="event" packets={2} />
+  <Link from="feed" to="api" kind="event" packets={2} />
+  <Tag for="api" tone="plain">100,000 streams</Tag>
+  <Note title="SSE in one line">One GET with `Accept: text/event-stream`. The response never ends; each score is a small text message on it. The browser reconnects by itself and sends `Last-Event-ID` to resume.</Note>
+</Scene>
+
+**Server-Sent Events (SSE)** turn one ordinary HTTP response into a **never-ending stream**. The
+page opens an `EventSource`, the server writes `data: Arsenal 2-1` whenever something happens,
+and that is it.
+
+It is one-way, server to client, plain HTTP, so proxies, auth cookies and HTTP/2 all just work.
+The browser **reconnects automatically** and tells the server the last event it saw. A scoreboard
+needs nothing more.
+
+<Callout kind="remember">
+  SSE is text only and one-way. If the client needs to send a lot back, it still uses normal
+  requests next to the stream.
+</Callout>
+
+## WebSockets
+<StepMeta short="WebSockets" kind="technique" />
+
+<Scene w={16} d={12} label="One fan's browser opens a handshake to the API, upgrades the connection, and then messages flow both ways: events down to the fans and requests up. The API is tagged upgraded.">
+  <Stat id="stat-viewers" label="Open sockets" value="100,000" />
+  <Stat id="stat-goals" label="Handshakes per fan" value="1" />
+  <Stat id="stat-rate" label="Direction" value="both ways" />
+  <Stat id="stat-empty" label="Delay" value="~0 s" />
+  <Crowd id="viewers" x={0} y={4} count={8} />
+  <Block id="api" x={7} y={4} variant="server" label="API" />
+  <Block id="feed" x={12} y={4} variant="worker" label="score feed" />
+  <Link id="ask" from="viewers" to="api" kind="handshake" packets={1} />
+  <Link id="answer" from="api" to="viewers" kind="event" packets={2} />
+  <Link id="up" from="viewers" to="api" kind="request" packets={1} />
+  <Link from="feed" to="api" kind="event" packets={2} />
+  <Tag for="api" tone="good">upgraded</Tag>
+  <Note title="The upgrade">A normal GET with `Upgrade: websocket`. The server answers `101 Switching Protocols`, and the same TCP connection now carries small frames in both directions.</Note>
+</Scene>
+
+A **WebSocket** starts as an HTTP request that asks to **upgrade**. After the `101` reply, HTTP is
+gone and both sides can send messages at any time over one persistent connection, with only a few
+bytes of framing each.
+
+That is the right tool when the client talks a lot too: chat, multiplayer games, collaborative
+editing. It also costs more: you handle your own reconnects, heartbeats and message format, and
+some proxies need extra setup.
+
+<Callout kind="insight">
+  Both SSE and WebSockets mean the same thing for your servers: **one open connection per
+  viewer, held for minutes or hours**. That changes how you scale.
+</Callout>
+
+## Choosing between them
+<StepMeta short="Choosing" kind="idea" />
+
+<Scene w={16} d={12} label="Four options laid out in a row: short polling, long polling, SSE and WebSockets. SSE is highlighted with a pointer for the live score page.">
+  <Stat id="stat-viewers" label="Score page" value="one-way" />
+  <Stat id="stat-goals" label="Chat or game" value="two-way" />
+  <Stat id="stat-rate" label="Rare, low stakes" value="polling" />
+  <Stat id="stat-empty" label="Behind old proxies" value="long poll" />
+  <Crowd id="viewers" x={0} y={1} count={4} />
+  <Block id="api" x={7} y={1} variant="server" label="API" />
+  <Block id="feed" x={12} y={1} variant="worker" label="score feed" />
+  <Tiles id="options" x={4} y={7} values={['poll', 'long', 'SSE', 'WS']} highlight={[2]} pointers={{ score: 2 }} />
+  <Link from="feed" to="api" kind="event" packets={1} />
+  <Note title="Rule of thumb">News flows one way (scores, tracking dots, notifications): SSE. Both ways and chatty: WebSocket. Simple and rare: poll. Hostile network: long poll.</Note>
+</Scene>
+
+A quick way to decide, starting from **who talks**:
+
+- **Data changes every few minutes or less**, and a short delay is fine: plain polling, every 30 to 60 s. No special servers.
+- **Server to client only**, frequent: SSE. A score, a delivery driver's dot, a build log.
+- **Both directions, frequent**: WebSocket. Chat, games, shared cursors.
+- **Something in the path breaks streaming**: long polling still works almost anywhere.
+
+Our match page is one-way, so we pick **SSE**. The rest of the lesson holds for WebSockets too.
+
+## 100,000 open connections
+<StepMeta short="Scaling sockets" kind="technique" />
+
+<Scene w={16} d={12} label="The single API is replaced by a gateway and a web tier of six servers, each holding about 16,700 connections. The score feed sends a goal to only one server, s6. Stat cards show 100,000 connections and about 2 GB of memory.">
+  <Stat id="stat-viewers" label="Connections" value="100,000" />
+  <Stat id="stat-goals" label="Memory each" value="~20 KB" />
+  <Stat id="stat-rate" label="Memory total" value="~2 GB" />
+  <Stat id="stat-empty" label="Servers" value="6" />
+  <Zone id="web" x={9} y={0} w={5} d={7} title="web tier" />
+  <Crowd id="viewers" x={0} y={4} count={8} />
+  <Block id="lb" x={5} y={4} variant="gateway" label="gateway" />
+  {servers()}
+  <Block id="feed" x={13} y={9} variant="worker" label="score feed" />
+  <Link from="viewers" to="lb" kind="request" packets={1} />
+  <Link from="lb" to="web" kind="event" packets={2} />
+  <Link from="feed" to="s6" kind="event" packets={2} />
+  <Tag for="s1" tone="plain">16,700 conns</Tag>
+  <Note title="Arithmetic">20 KB × 100,000 = 2 GB in all. One server safely holds about 25,000 (500 MB). At 70% load: 100,000 ÷ 17,500 ≈ 5.7, so 6 servers, about 16,700 each.</Note>
+</Scene>
+
+An idle connection is cheap but not free: buffers, TLS state and a file descriptor. Assume **about
+20 KB each** (a round number; real figures vary with buffers and language). That is only 2 GB
+for 100,000, so the limit is usually **file descriptors, CPU for TLS and heartbeats, and what you
+can afford to lose in a crash**.
+
+Plan for **about 25,000 connections per server**, keep 30% spare, and you need **6 servers**.
+The load balancer must tolerate **long-lived connections**: raise its idle timeout, balance by
+least connections, and do not close sockets just to rebalance. The connection itself pins the
+user to one server, so sticky sessions are not needed.
+
+Now see the new problem: the feed tells **only s6** about the goal, so only its 16,700 viewers
+would see it.
+
+## A pub/sub backplane
+<StepMeta short="Backplane" kind="solution" />
+
+<Scene w={16} d={12} label="The score feed publishes one goal event to a pub/sub bus. The bus delivers it to all six servers, and each pushes it down its own connections to its viewers. Stat cards show one publish, six deliveries and 100,000 pushes.">
+  <Stat id="stat-viewers" label="Published" value="1 event" />
+  <Stat id="stat-goals" label="Delivered to" value="6 servers" />
+  <Stat id="stat-rate" label="Pushed to" value="100,000" />
+  <Stat id="stat-empty" label="Servers" value="6" />
+  <Zone id="web" x={9} y={0} w={5} d={7} title="web tier" />
+  <Crowd id="viewers" x={0} y={4} count={8} />
+  <Block id="lb" x={5} y={4} variant="gateway" label="gateway" />
+  {servers()}
+  <Block id="bus" x={9} y={9} variant="queue" label="pub/sub" />
+  <Block id="feed" x={13} y={9} variant="worker" label="score feed" />
+  <Link from="viewers" to="lb" kind="request" packets={1} />
+  <Link from="lb" to="web" kind="event" packets={2} />
+  <Link from="feed" to="bus" kind="event" packets={2} />
+  <Link from="bus" to="web" kind="event" packets={2} />
+  <Tag for="bus" tone="good">1 publish</Tag>
+  <Note title="Backplane">Each server subscribes to the `match-42` channel. One publish reaches all 6, and each writes to its own sockets: 6 × 16,700 ≈ 100,000.</Note>
+</Scene>
+
+The fix is a **backplane**: a shared pub/sub channel (Redis pub/sub, NATS, Kafka or similar, see
+the Pub/Sub lesson). The feed publishes **once**. Every web server is subscribed, and each forwards
+the message to the connections **it** holds.
+
+Now any server can push to any user, and servers stay interchangeable. A per-user message (a
+private notification) works the same way: publish to a channel for that user, and whichever
+server holds their socket delivers it.
+
+<Callout kind="remember">
+  A connection lives on one server. The backplane is how the rest of the fleet reaches it.
+</Callout>
+
+## The reconnect storm
+<StepMeta short="Reconnect storm" kind="case" />
+
+<Scene w={16} d={12} label="All six servers have restarted at once for a deploy and are shown down. All 100,000 viewers retry at the same moment; their handshakes fail and the gateway is tagged with 100,000 retries. Stat cards show 100,000 handshakes at once versus about 3,300 per second with jitter.">
+  <Stat id="stat-viewers" label="Retry together" value="100,000/s" />
+  <Stat id="stat-goals" label="With jitter over 30 s" value="~3,300/s" />
+  <Stat id="stat-rate" label="Backoff" value="1 s, 2 s, 4 s..." />
+  <Stat id="stat-empty" label="Servers" value="6 down" />
+  <Zone id="web" x={9} y={0} w={5} d={7} title="web tier" />
+  <Crowd id="viewers" x={0} y={4} count={8} />
+  <Block id="lb" x={5} y={4} variant="gateway" label="gateway" status="hot" />
+  {servers('down')}
+  <Block id="bus" x={9} y={9} variant="queue" label="pub/sub" />
+  <Block id="feed" x={13} y={9} variant="worker" label="score feed" />
+  <Link from="viewers" to="lb" kind="handshake" packets={6} />
+  <Link from="lb" to="web" kind="handshake" packets={6} status="failed" />
+  <Link from="feed" to="bus" kind="event" packets={1} />
+  <Tag for="lb" tone="hot">100,000 retries</Tag>
+  <Note title="Jittered backoff">Wait a random time up to min(30 s, 1 s × 2^n) before retry n. 100,000 spread over 30 s ≈ 3,300 handshakes per second, not 100,000 at once.</Note>
+</Scene>
+
+A deploy restarts the servers and **every socket drops at the same instant**. All 100,000 clients
+notice together and reconnect together: a wall of TLS handshakes that knocks over the fresh
+servers, which drops them again, and so on.
+
+The cure is on the **client**: **exponential backoff with jitter**. Wait a random time, doubling
+the ceiling each failure up to a cap. The randomness is the point; without it, everyone still
+retries in lockstep. On the server side, deploy **one server at a time** and **drain** it first,
+asking clients to reconnect gradually.
+
+<Callout kind="watch-out">
+  Reconnect logic is part of your capacity plan. Test it by killing servers on purpose, not only
+  by reading the code.
+</Callout>
+
+## Recap and offline users
+<StepMeta short="Recap" kind="recap" />
+
+<Scene w={16} d={12} label="Recap: online fans connect through the gateway to the servers fed by the pub/sub bus. A phone that is offline is reached by a separate push service instead.">
+  <Stat id="stat-viewers" label="Online viewers" value="SSE, 100,000" />
+  <Stat id="stat-goals" label="Fan-out" value="pub/sub" />
+  <Stat id="stat-rate" label="Reconnect" value="jittered" />
+  <Stat id="stat-empty" label="Offline" value="push" />
+  <Crowd id="viewers" x={0} y={4} count={8} />
+  <Block id="lb" x={5} y={4} variant="gateway" label="gateway" />
+  <Block id="s1" x={10} y={4} w={1.5} d={1.5} variant="server" />
+  <Block id="bus" x={9} y={9} variant="queue" label="pub/sub" />
+  <Block id="feed" x={13} y={9} variant="worker" label="score feed" />
+  <Block id="push" x={13} y={1} variant="plain" label="push service" />
+  <Block id="phone" x={5} y={9} variant="phone" label="offline phone" />
+  <Link from="viewers" to="lb" kind="request" packets={1} />
+  <Link from="lb" to="s1" kind="event" packets={2} />
+  <Link from="feed" to="bus" kind="event" packets={2} />
+  <Link from="bus" to="s1" kind="event" packets={2} />
+  <Link from="push" to="phone" kind="event" packets={1} />
+  <Tag for="phone" tone="down">asleep</Tag>
+  <Note title="Recap">Poll when rare, SSE for one-way, WebSocket for two-way. Plan memory and servers, add a backplane, and reconnect with jitter.</Note>
+</Scene>
+
+An open socket only reaches people **who are looking**. For a closed app or a sleeping phone, use
+**mobile push** (APNs on iOS, FCM on Android): the operating system keeps one shared connection
+and wakes your app with a notification. Use push for "your goal was scored", sockets for the live
+view.
+
+- **Short polling**: simple, but 100,000 ÷ 5 s = 20,000 req/s, about 96% empty.
+- **Long polling**: parks requests until news or a timeout; about 3,300 req/s when quiet.
+- **SSE**: one-way stream with automatic reconnect. **WebSocket**: upgraded, two-way.
+- **At scale**: about 20 KB per connection, 25,000 per server, 6 servers for 100,000, a pub/sub backplane, jittered backoff.
+
+<Callout kind="remember">
+  Pick the simplest technique that fits the direction and the frequency of the data, then budget
+  for connections, fan-out and reconnects.
+</Callout>
