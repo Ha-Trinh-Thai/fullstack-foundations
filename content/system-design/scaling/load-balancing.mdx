@@ -1,6 +1,349 @@
 ---
 title: "Load Balancing"
 order: 2
-summary: "Spreading requests across servers."
-status: stub
+summary: One front door for many servers, and the rules that decide which server gets each request.
+minutes: 12
+level: intermediate
+status: ready
+learn:
+  - text: Why clients need one address even when there are many servers
+    step: 1
+  - text: How round robin works and why equal request counts can still mean uneven load
+    step: 3
+  - text: Why least connections copes better with mixed workloads
+    step: 4
+  - text: How health checks take a dead server out of rotation
+    step: 6
+  - text: What an L4 balancer can see compared with an L7 one
+    step: 7
+  - text: How to avoid making the balancer a single point of failure, and why sticky sessions hurt
+    step: 8
 ---
+
+A single server has a ceiling, and a pool of servers is only useful if traffic reaches all of
+them evenly. The **load balancer** is the piece that sits in front and hands each request to one
+server in the pool.
+
+We'll follow a ticket-shop checkout API that has to survive an on-sale rush of **2,400 requests
+per second**, where one server handles about **1,000**.
+
+## One front door
+<StepMeta short="Front door" kind="problem" />
+
+<Scene label="A crowd of shoppers sends requests to a single server, which is red and tagged overloaded at 240 percent of its capacity.">
+  <Stat id="peak" label="Peak req/s" value="2,400" />
+  <Stat id="cap" label="One server handles" value="1,000" />
+  <Crowd id="users" x={0} y={3} count={12} />
+  <Block id="s1" x={9} y={4} w={1.5} d={1.5} variant="server" status="hot" />
+  <Link from="users" to="s1" packets={5} />
+  <Tag for="s1" tone="hot">240%</Tag>
+  <Note title="Overload">2,400 ÷ 1,000 = 2.4 servers' worth of traffic on one machine</Note>
+</Scene>
+
+The checkout API gets **2,400 req/s** at peak, and one server tops out near 1,000. We need at
+least three servers, and more once we leave headroom.
+
+But clients only know one address, like `shop.example.com`. We can't ask them to pick a server.
+Something has to stand at that address and spread the work.
+
+## Round robin
+<StepMeta short="Round robin" kind="technique" />
+
+<Scene label="A load balancer drops in between the crowd and three servers. Requests are dealt out in turn, so each server is tagged 80 percent.">
+  <Stat id="peak" label="Peak req/s" value="2,400" />
+  <Stat id="cap" label="One server handles" value="1,000" />
+  <Zone id="web" x={8} y={0} w={4} d={10} title="web tier" />
+  <Crowd id="users" x={0} y={3} count={12} />
+  <Block id="lb" x={4} y={4} label="load balancer" />
+  <Block id="s1" x={9} y={1} w={1.5} d={1.5} variant="server" />
+  <Block id="s2" x={9} y={4} w={1.5} d={1.5} variant="server" />
+  <Block id="s3" x={9} y={7} w={1.5} d={1.5} variant="server" />
+  <Link from="users" to="lb" packets={5} />
+  <Link from="lb" to="s1" packets={2} />
+  <Link from="lb" to="s2" packets={2} />
+  <Link from="lb" to="s3" packets={2} />
+  <Tag for="s1" tone="good">800</Tag>
+  <Tag for="s2" tone="good">800</Tag>
+  <Tag for="s3" tone="good">800</Tag>
+  <Note title="Round robin">Request 1 to s1, 2 to s2, 3 to s3, 4 to s1 again. 2,400 ÷ 3 = 800 each.</Note>
+</Scene>
+
+The simplest rule is **round robin**: deal requests out in turn, like cards. No state beyond "whose
+turn is next", and it's fast.
+
+Each server now sees 800 req/s, which is 80% of what it can take. If every request costs about
+the same, this is a fine place to stop.
+
+## When "equal" isn't even
+<StepMeta short="Uneven load" kind="problem" />
+
+<Scene label="Same layout, but the middle server is red and tagged 58 connections while the others hold 12 and 14. Round robin kept handing it new work.">
+  <Stat id="peak" label="Peak req/s" value="2,400" />
+  <Stat id="cap" label="One server handles" value="1,000" />
+  <Zone id="web" x={8} y={0} w={4} d={10} title="web tier" />
+  <Crowd id="users" x={0} y={3} count={12} />
+  <Block id="lb" x={4} y={4} label="load balancer" />
+  <Block id="s1" x={9} y={1} w={1.5} d={1.5} variant="server" />
+  <Block id="s2" x={9} y={4} w={1.5} d={1.5} variant="server" status="hot" />
+  <Block id="s3" x={9} y={7} w={1.5} d={1.5} variant="server" />
+  <Link from="users" to="lb" packets={5} />
+  <Link from="lb" to="s1" packets={2} />
+  <Link from="lb" to="s2" packets={2} />
+  <Link from="lb" to="s3" packets={2} />
+  <Tag for="s1" tone="plain">12 conns</Tag>
+  <Tag for="s2" tone="hot">58 conns</Tag>
+  <Tag for="s3" tone="plain">14 conns</Tag>
+  <Note title="Same count, different work">Each server got 800 req/s, but s2 drew the slow report exports. Still 58 + 12 + 14 = 84 open connections.</Note>
+</Scene>
+
+Round robin counts **requests**, not **work**. Suppose a few shoppers export their order history,
+a slow request that holds a connection open for seconds. By bad luck the turns line up and server
+2 collects most of them.
+
+It now has 58 open connections while the others have 12 and 14, yet the balancer keeps sending it a
+full share of new arrivals. Its latency climbs while two servers sit comfortable.
+
+<Callout kind="watch-out">
+  Equal request counts only mean equal load when requests cost the same. Slow or long-lived
+  requests break that assumption.
+</Callout>
+
+## Least connections
+<StepMeta short="Least connections" kind="solution" />
+
+<Scene label="The middle server cools down. The balancer sends fewer new requests to it, and the open connections even out to about 28 on each server.">
+  <Stat id="peak" label="Peak req/s" value="2,400" />
+  <Stat id="cap" label="One server handles" value="1,000" />
+  <Zone id="web" x={8} y={0} w={4} d={10} title="web tier" />
+  <Crowd id="users" x={0} y={3} count={12} />
+  <Block id="lb" x={4} y={4} label="load balancer" />
+  <Block id="s1" x={9} y={1} w={1.5} d={1.5} variant="server" />
+  <Block id="s2" x={9} y={4} w={1.5} d={1.5} variant="server" />
+  <Block id="s3" x={9} y={7} w={1.5} d={1.5} variant="server" />
+  <Link from="users" to="lb" packets={5} />
+  <Link from="lb" to="s1" packets={3} />
+  <Link from="lb" to="s2" packets={1} />
+  <Link from="lb" to="s3" packets={3} />
+  <Tag for="s1" tone="good">28 conns</Tag>
+  <Tag for="s2" tone="good">28 conns</Tag>
+  <Tag for="s3" tone="good">28 conns</Tag>
+  <Note title="Least connections">New request goes to whoever has the fewest open. 84 ÷ 3 = 28 each.</Note>
+</Scene>
+
+**Least connections** sends each new request to the server with the fewest open connections right
+now. A busy server is skipped until it catches up, so slow requests stop piling up on one machine.
+
+The balancer has to track a counter per server, which is cheap. For short, uniform requests it
+behaves like round robin; for mixed workloads it is usually the better default.
+
+## Weights
+<StepMeta short="Weights" kind="technique" />
+
+<Scene label="The third server is replaced by a bigger machine with weight 2, while the first two have weight 1. Loads are 600, 600 and 1,200, all at 60 percent.">
+  <Stat id="peak" label="Peak req/s" value="2,400" />
+  <Stat id="cap" label="Pool capacity" value="4,000" />
+  <Zone id="web" x={8} y={0} w={4} d={10} title="web tier" />
+  <Crowd id="users" x={0} y={3} count={12} />
+  <Block id="lb" x={4} y={4} label="load balancer" />
+  <Block id="s1" x={9} y={1} w={1.5} d={1.5} variant="server" />
+  <Block id="s2" x={9} y={4} w={1.5} d={1.5} variant="server" />
+  <Block id="s3" x={9} y={7} w={2.5} d={2.5} h={1.5} variant="server" />
+  <Link from="users" to="lb" packets={5} />
+  <Link from="lb" to="s1" packets={1} />
+  <Link from="lb" to="s2" packets={1} />
+  <Link from="lb" to="s3" packets={3} />
+  <Tag for="s1" tone="good">w1: 600</Tag>
+  <Tag for="s2" tone="good">w1: 600</Tag>
+  <Tag for="s3" tone="good">w2: 1,200</Tag>
+  <Note title="Weighted share">Capacity 1,000 + 1,000 + 2,000 = 4,000. Load 2,400 at 60%: 600, 600, 1,200.</Note>
+</Scene>
+
+Servers in a pool aren't always equal. If the third machine is twice the size, give it **weight
+2** and the others weight 1. The balancer then offers it twice the share, in round robin or in
+least connections (usually called weighted least connections).
+
+Capacity is 1,000 + 1,000 + 2,000 = 4,000, so 2,400 req/s is 60% everywhere. Without weights, plain
+round robin would give all three 800: the small ones at 80%, the big one idling at 40%.
+
+## Health checks
+<StepMeta short="Health checks" kind="technique" />
+
+<Scene label="The balancer probes each server. The middle server is down and its probe fails, so no requests reach it. The other two take its share and are tagged 80 percent.">
+  <Stat id="peak" label="Peak req/s" value="2,400" />
+  <Stat id="cap" label="Pool capacity" value="3,000" />
+  <Zone id="web" x={8} y={0} w={4} d={10} title="web tier" />
+  <Crowd id="users" x={0} y={3} count={12} />
+  <Block id="lb" x={4} y={4} label="load balancer" />
+  <Block id="s1" x={9} y={1} w={1.5} d={1.5} variant="server" />
+  <Block id="s2" x={9} y={4} w={1.5} d={1.5} variant="server" status="down" />
+  <Block id="s3" x={9} y={7} w={2.5} d={2.5} h={1.5} variant="server" />
+  <Link from="users" to="lb" packets={5} />
+  <Link from="lb" to="s1" packets={2} />
+  <Link from="lb" to="s3" packets={4} />
+  <Link id="hc1" from="lb" to="s1" kind="event" label="GET /health" packets={1} />
+  <Link id="hc2" from="lb" to="s2" kind="event" status="failed" packets={1} />
+  <Link id="hc3" from="lb" to="s3" kind="event" packets={1} />
+  <Tag for="s1" tone="hot">800</Tag>
+  <Tag for="s2" tone="down">out</Tag>
+  <Tag for="s3" tone="hot">1,600</Tag>
+  <Note title="Rotation">Capacity 1,000 + 2,000 = 3,000. Load 2,400 at 80%: 800 and 1,600 by weight.</Note>
+</Scene>
+
+Servers die. Without a check, the balancer keeps sending a share of requests into the void and
+one in three shoppers sees an error.
+
+So the balancer **probes** every server on a timer, for example `GET /health` every 5 seconds. After
+2 failures in a row it marks the server out of rotation; after 2 passes it lets it back in. That
+takes about 10 seconds to notice, so a few requests can still fail in the gap.
+
+The survivors now run at 80%. Taking a server out only works if you have the spare capacity, which
+is the headroom from last lesson again.
+
+<Callout kind="insight">
+  Keep `/health` cheap and honest: "can I serve traffic?", not a deep check of every dependency.
+  Otherwise one slow database can make every server look dead at once.
+</Callout>
+
+## L4 and L7
+<StepMeta short="L4 vs L7" kind="idea" />
+
+<Scene label="The balancer is now tagged L7. It reads each request's path and sends api requests to the first two servers and image requests to the third, which is back to normal.">
+  <Stat id="peak" label="Peak req/s" value="2,400" />
+  <Stat id="cap" label="Pool capacity" value="4,000" />
+  <Zone id="web" x={8} y={0} w={4} d={10} title="web tier" />
+  <Crowd id="users" x={0} y={3} count={12} />
+  <Block id="lb" x={4} y={4} label="load balancer" />
+  <Block id="s1" x={9} y={1} w={1.5} d={1.5} variant="server" />
+  <Block id="s2" x={9} y={4} w={1.5} d={1.5} variant="server" />
+  <Block id="s3" x={9} y={7} w={2.5} d={2.5} h={1.5} variant="server" />
+  <Link from="users" to="lb" packets={5} />
+  <Link from="lb" to="s1" packets={2} />
+  <Link from="lb" to="s2" packets={2} />
+  <Link from="lb" to="s3" packets={2} />
+  <Tag for="lb" tone="plain">L7</Tag>
+  <Tag for="s1" tone="plain">/api</Tag>
+  <Tag for="s2" tone="plain">/api</Tag>
+  <Tag for="s3" tone="plain">/images</Tag>
+  <Note title="What each layer sees">L4: IP addresses, ports, TCP. L7: HTTP method, path, headers, cookies.</Note>
+</Scene>
+
+A **layer 4** balancer works on TCP connections. It sees addresses and ports, and forwards bytes
+without understanding them. That makes it very fast and protocol-agnostic, but it can't tell
+`/api` from `/images`.
+
+A **layer 7** balancer parses HTTP. It can route by path or header, ends TLS for you, retry on
+another server, and add headers. It costs more CPU per request and has to understand the protocol.
+
+Most web apps use L7 at the edge. L4 shows up for raw TCP (databases, game servers) or as a very
+fast first hop in front of L7 balancers.
+
+## The balancer can fail too
+<StepMeta short="Balancer SPOF" kind="problem" />
+
+<Scene label="Two balancers now sit in front of the web tier, with a DNS record above pointing at both. The first balancer has failed, its link is red, and the second carries all the traffic.">
+  <Stat id="peak" label="Peak req/s" value="2,400" />
+  <Stat id="lbs" label="Balancers" value="2" />
+  <Zone id="web" x={9} y={0} w={4} d={10} title="web tier" />
+  <Crowd id="users" x={0} y={4} count={12} />
+  <Block id="dns" x={0} y={9} w={1.5} d={1.5} variant="dns" label="DNS" />
+  <Block id="lb1" x={5} y={1} variant="server" label="lb 1" status="down" />
+  <Block id="lb2" x={5} y={6} label="lb 2" />
+  <Block id="s1" x={10} y={1} w={1.5} d={1.5} variant="server" />
+  <Block id="s2" x={10} y={4} w={1.5} d={1.5} variant="server" />
+  <Block id="s3" x={10} y={7} w={2.5} d={2.5} h={1.5} variant="server" />
+  <Link from="users" to="dns" kind="handshake" label="lookup" packets={1} />
+  <Link from="users" to="lb1" status="failed" packets={1} />
+  <Link from="users" to="lb2" packets={5} />
+  <Link from="lb2" to="web" packets={5} />
+  <Tag for="lb1" tone="down">failed</Tag>
+  <Tag for="lb2" tone="good">all traffic</Tag>
+  <Note title="Two doors">Active-passive: a standby takes over a shared IP. Active-active: DNS lists both, clients retry the other.</Note>
+</Scene>
+
+We fixed the pool, but everything still goes through one balancer. If it dies, the whole shop is
+down no matter how many healthy servers sit behind it.
+
+Run **two**. In **active-passive**, a standby watches the active one and takes over a shared
+virtual IP when it stops responding (a protocol like VRRP does this). In **active-active**, DNS
+returns both addresses and clients try the other when one doesn't answer, with the catch that
+DNS caching slows changes.
+
+Managed cloud balancers do this for you across several machines; you just see one name.
+
+## Sticky sessions
+<StepMeta short="Sticky trap" kind="case" />
+
+<Scene label="Mid-sale a third server is added, but shoppers are pinned to their servers. The first two are red with 1,400 pinned users each, while the new one has only 200.">
+  <Stat id="peak" label="Shoppers" value="3,000" />
+  <Stat id="lbs" label="Balancers" value="1" />
+  <Zone id="web" x={8} y={0} w={4} d={10} title="web tier" />
+  <Crowd id="users" x={0} y={3} count={12} />
+  <Block id="lb" x={4} y={4} label="load balancer" />
+  <Block id="s1" x={9} y={1} w={1.5} d={1.5} variant="server" status="hot" />
+  <Block id="s2" x={9} y={4} w={1.5} d={1.5} variant="server" status="hot" />
+  <Block id="s3" x={9} y={7} w={1.5} d={1.5} variant="server" />
+  <Link from="users" to="lb" packets={5} />
+  <Link from="lb" to="s1" packets={3} />
+  <Link from="lb" to="s2" packets={3} />
+  <Link from="lb" to="s3" packets={1} />
+  <Tag for="lb" tone="plain">sticky</Tag>
+  <Tag for="s1" tone="hot">1,400</Tag>
+  <Tag for="s2" tone="hot">1,400</Tag>
+  <Tag for="s3" tone="good">200</Tag>
+  <Note title="Pinned">1,400 + 1,400 + 200 = 3,000 shoppers. The new server only gets new arrivals.</Note>
+</Scene>
+
+Sometimes a request must land on the same server as the last one, because the **cart lives in that
+server's memory**. The balancer can pin a client by a cookie, or by hashing its IP address (`hash
+mod 3`), so the same client keeps hitting the same machine. That's **sticky sessions**.
+
+It works until the sale gets busy. The shop adds a third server mid-rush, but the 3,000 shoppers are
+already pinned: the old servers keep 1,400 each and the new one gets just 200. And if a server
+dies, its pinned carts vanish with it.
+
+IP hashing has another quirk: an office behind one NAT looks like a single client, so one server
+gets all of it.
+
+<Callout kind="watch-out">
+  Stickiness couples load to who arrived first and ties users' data to one machine. Prefer to keep
+  session state outside the server so any server can answer.
+</Callout>
+
+## Recap
+<StepMeta short="Recap" kind="recap" />
+
+<Scene label="The cart moves into a shared session store. Stickiness is gone, and each of the three servers holds 1,000 shoppers.">
+  <Stat id="peak" label="Shoppers" value="3,000" />
+  <Stat id="lbs" label="Balancers" value="1" />
+  <Zone id="web" x={8} y={0} w={4} d={10} title="web tier" />
+  <Crowd id="users" x={0} y={3} count={12} />
+  <Block id="lb" x={4} y={4} label="load balancer" />
+  <Block id="s1" x={9} y={1} w={1.5} d={1.5} variant="server" />
+  <Block id="s2" x={9} y={4} w={1.5} d={1.5} variant="server" />
+  <Block id="s3" x={9} y={7} w={1.5} d={1.5} variant="server" />
+  <Block id="sessions" x={14} y={4} variant="cache" label="sessions" />
+  <Link from="users" to="lb" packets={5} />
+  <Link from="lb" to="s1" packets={2} />
+  <Link from="lb" to="s2" packets={2} />
+  <Link from="lb" to="s3" packets={2} />
+  <Link from="web" to="sessions" kind="data" packets={2} />
+  <Tag for="lb" tone="plain">least conns</Tag>
+  <Tag for="s1" tone="good">1,000</Tag>
+  <Tag for="s2" tone="good">1,000</Tag>
+  <Tag for="s3" tone="good">1,000</Tag>
+  <Note title="Shared state">3,000 ÷ 3 = 1,000 each. Any server can serve any shopper, so servers are easy to add or lose.</Note>
+</Scene>
+
+With the cart in a shared store, the balancer is free to pick the least busy server every time.
+
+- **One address** in front of many servers; clients never choose.
+- **Round robin** is simple; **least connections** copes with uneven work; **weights** handle
+  uneven machines.
+- **Health checks** pull dead servers out, which needs spare capacity.
+- **L4** sees connections, **L7** sees HTTP and can route by path.
+- **Run the balancer in pairs**, and **avoid stickiness** by keeping state out of servers.
+
+<Callout kind="remember">
+  A balancer only helps if the pool is interchangeable. Make servers stateless and the choice of
+  algorithm becomes a tuning detail.
+</Callout>
