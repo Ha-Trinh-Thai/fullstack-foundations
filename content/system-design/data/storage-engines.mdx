@@ -1,6 +1,391 @@
 ---
 title: "Storage Engines"
 order: 3
-summary: "How databases lay data on disk."
-status: stub
+summary: "How a database turns writes into bytes on disk, and why B-trees and LSM-trees make opposite trade-offs."
+minutes: 13
+level: intermediate
+status: ready
+learn:
+  - text: Why a write-ahead log makes a write durable before the data files change
+    step: 2
+  - text: How a crash is repaired by replaying the log
+    step: 3
+  - text: How a B-tree updates pages in place, and where its write amplification comes from
+    step: 4
+  - text: How an LSM-tree turns random writes into sequential ones with a memtable and compaction
+    step: 5
+  - text: How bloom filters keep LSM reads cheap
+    step: 6
+  - text: How to compare read, write and space amplification, and pick an engine for a workload
+    step: 7
 ---
+
+Under every database there is a **storage engine**: the part that decides how rows become bytes on
+a disk, how they are found again, and what survives a power cut. The query language on top can
+look identical while the engine underneath behaves in opposite ways.
+
+We'll follow a delivery app with two workloads. Couriers send **20,000 location events a second**
+(200 bytes each), and customers browse a **catalogue** that is read far more than it is changed.
+
+## What sits under the database
+<StepMeta short="The engine" kind="problem" />
+
+<Scene w={16} d={11} label="A courier app sends events into a database engine. Memory holds recent changes and the disk holds 16 KB pages. Memory is tagged as lost on a crash.">
+  <Stat id="ev" label="Events / s" value="20,000" />
+  <Stat id="row" label="Row size" value="200 B" />
+  <Stat id="pg" label="Disk page" value="16 KB" />
+  <Block id="app" x={0} y={4} variant="server" label="courier app" />
+  <Zone id="eng" x={4} y={0} w={5} d={10} title="engine" />
+  <Block id="mem" x={5.5} y={4} variant="cache" label="memory" />
+  <Zone id="dsk" x={10} y={0} w={6} d={10} title="disk" />
+  <Tiles id="pages" x={11} y={4} values={['p1', 'p2', 'p3', 'p4']} />
+  <Link from="app" to="mem" packets={4} />
+  <Link from="mem" to="pages" kind="data" packets />
+  <Tag for="mem" tone="down">lost on crash</Tag>
+  <Tag for="pages" tone="plain">whole pages</Tag>
+  <Note title="Two hard facts">
+    <div>Disks read and write whole pages, not single rows.</div>
+    <div>A 200 B row lives inside a 16 KB page: 16,384 ÷ 200 ≈ 82 rows per page.</div>
+    <div>Memory is fast but forgets everything when the power goes.</div>
+  </Note>
+</Scene>
+
+A database has to do two things that pull in different directions. It must be **fast**, which
+means working in memory and touching the disk as little as possible. And it must be **durable**:
+once it says "saved", the data has to survive a crash.
+
+The engine is the layer that reconciles the two. Its main choice is how to arrange data on disk,
+and the two big families are **B-trees** and **LSM-trees**.
+
+## Write the log first
+<StepMeta short="Write-ahead log" kind="technique" />
+
+<Scene w={16} d={11} label="The app appends each event to a write-ahead log on disk, then updates memory. The log is tagged as a sequential append with one fsync per group.">
+  <Stat id="ev" label="Events / s" value="20,000" />
+  <Stat id="row" label="Row size" value="200 B" />
+  <Stat id="fs" label="fsync / s" value="1,000" />
+  <Block id="app" x={0} y={4} variant="server" label="courier app" />
+  <Zone id="eng" x={4} y={0} w={5} d={10} title="engine" />
+  <Block id="mem" x={5.5} y={4} variant="cache" label="memory" />
+  <Zone id="dsk" x={10} y={0} w={6} d={10} title="disk" />
+  <Block id="wal" x={11} y={1} w={3} d={1.5} variant="queue" label="log" />
+  <Tiles id="pages" x={11} y={6} values={['p1', 'p2', 'p3', 'p4']} />
+  <Link from="app" to="wal" kind="event" packets={4} label="append + fsync" />
+  <Link from="app" to="mem" packets={4} />
+  <Tag for="wal" tone="good">append only</Tag>
+  <Tag for="mem" tone="down">lost on crash</Tag>
+  <Note title="Group commit">
+    <div>One fsync forces the log onto the physical disk.</div>
+    <div>Batching 20 events per fsync: 20,000 ÷ 20 = 1,000 fsync / s.</div>
+    <div>Without batching it would be 20,000 fsync / s, far beyond one disk.</div>
+  </Note>
+</Scene>
+
+The fix is the **write-ahead log (WAL)**. Before the engine changes anything else, it appends a
+record of the change to the end of a log file and calls **fsync**, which tells the operating
+system to push the bytes to the physical disk. Only then does it acknowledge the write.
+
+Appending is cheap: it is one sequential write at the end of a file. The data pages can be
+updated later, lazily, because the log already holds the truth. Engines batch several writes into
+one fsync (**group commit**) so the disk is not asked to sync 20,000 times a second.
+
+<Callout kind="rule">
+  Log first, change later. A write is durable when its log record is fsynced, not when the data
+  files are updated.
+</Callout>
+
+## Crash and recovery
+<StepMeta short="Recovery" kind="solution" />
+
+<Scene w={16} d={11} label="Power is cut: memory goes down and the app waits. On restart the engine replays the log from disk back into memory, and the data pages stay untouched.">
+  <Stat id="ev" label="Events / s" value="20,000" />
+  <Stat id="row" label="Row size" value="200 B" />
+  <Stat id="fs" label="fsync / s" value="1,000" />
+  <Block id="app" x={0} y={4} variant="server" label="courier app" />
+  <Zone id="eng" x={4} y={0} w={5} d={10} title="engine" />
+  <Block id="mem" x={5.5} y={4} variant="cache" status="down" label="memory" />
+  <Zone id="dsk" x={10} y={0} w={6} d={10} title="disk" />
+  <Block id="wal" x={11} y={1} w={3} d={1.5} variant="queue" label="log" />
+  <Tiles id="pages" x={11} y={6} values={['p1', 'p2', 'p3', 'p4']} />
+  <Link from="wal" to="mem" kind="data" packets={3} label="replay" />
+  <Tag for="mem" tone="down">power cut</Tag>
+  <Tag for="wal" tone="good">survived</Tag>
+  <Note title="Recovery">
+    <div>1. Restart, read the log from the last checkpoint.</div>
+    <div>2. Re-apply every record that is not yet in the data files.</div>
+    <div>3. Open for traffic. Acknowledged writes are all back.</div>
+  </Note>
+</Scene>
+
+When the server restarts, memory is empty. The engine opens the log, finds the **last
+checkpoint** (a point after which everything earlier is known to be in the data files), and
+**replays** every record after it. Writes that were acknowledged are all in the log, so none are
+lost. A half-written record at the very end was never acknowledged, so it is simply discarded.
+
+Checkpoints keep the replay short. Without them, recovery would re-read the log from the first
+write ever made.
+
+<Callout kind="insight">
+  Both engine families below use a log like this. They differ in what they do with the data
+  files, which is where the real trade-off lives.
+</Callout>
+
+## B-trees: update in place
+<StepMeta short="B-tree" kind="technique" />
+
+<Scene w={16} d={11} label="A B-tree engine. A change finds the right 16 KB leaf page through the root and an inner page, then rewrites the whole page in place. The rewritten page is shown hot.">
+  <Stat id="ev" label="Events / s" value="20,000" />
+  <Stat id="row" label="Row size" value="200 B" />
+  <Stat id="wa" label="Write amp" value="≈ 82×" />
+  <Block id="app" x={0} y={4} variant="server" label="courier app" />
+  <Zone id="eng" x={4} y={0} w={5} d={10} title="engine" />
+  <Block id="mem" x={5.5} y={4} variant="cache" label="page cache" />
+  <Zone id="dsk" x={10} y={0} w={6} d={10} title="disk" />
+  <Block id="wal" x={11} y={1} w={3} d={1.5} variant="queue" label="log" />
+  <Tiles id="pages" x={11} y={6} values={['root', 'inner', 'leaf', 'leaf']} highlight={[2]} />
+  <Link from="app" to="mem" packets={3} />
+  <Link from="app" to="wal" kind="event" packets={3} />
+  <Link from="mem" to="pages" kind="data" packets={2} label="rewrite page" />
+  <Tag for="pages" tone="hot">16 KB per row</Tag>
+  <Note title="Write amplification">
+    <div>Change one 200 B row, rewrite a whole 16 KB page.</div>
+    <div>16,384 ÷ 200 ≈ 82 bytes written per byte changed.</div>
+    <div>Worst case, when changes scatter over many pages.</div>
+  </Note>
+</Scene>
+
+A **B-tree** keeps rows sorted in fixed-size **pages** (16 KB in InnoDB, the default engine of
+MySQL; PostgreSQL's heap and indexes use 8 KB pages and B-trees too). Inner pages hold keys and
+pointers, leaf pages hold rows. To find a row, you walk root, inner, leaf.
+
+To change a row, the engine finds its leaf, modifies it in memory and later **writes the whole
+page back in place**. Reads are excellent: with about 350M rows (70 GB) a tree is only four
+levels deep, and the top three (roughly 360 MB) stay in memory, so a lookup costs about **one
+disk read**.
+
+The price is on the write side. A 200 B change rewrites 16 KB, about **82×** the bytes, and the
+writes land at scattered places on disk. (If keys arrive in order, changes hit the same
+rightmost page again and again, and the cost falls a lot.)
+
+## LSM-trees: never overwrite
+<StepMeta short="LSM-tree" kind="technique" />
+
+<Scene w={16} d={11} label="An LSM engine. Writes go to the log and an in-memory memtable. A full memtable is flushed as an immutable sorted file at level zero, and compaction merges files into bigger ones at lower levels.">
+  <Stat id="ev" label="Events / s" value="20,000" />
+  <Stat id="row" label="Row size" value="200 B" />
+  <Stat id="wa" label="Write amp" value="≈ 10×" />
+  <Block id="app" x={0} y={4} variant="server" label="courier app" />
+  <Zone id="eng" x={4} y={0} w={5} d={10} title="engine" />
+  <Block id="mem" x={5.5} y={4} variant="cache" label="memtable" />
+  <Zone id="dsk" x={10} y={0} w={6} d={10} title="disk" />
+  <Block id="wal" x={11} y={1} w={3} d={1.5} variant="queue" label="log" />
+  <Tiles id="l0" x={11} y={4} values={['f1', 'f2', 'f3']} />
+  <Tiles id="l1" x={11} y={7} values={['L1', 'L2']} />
+  <Link from="app" to="mem" packets={3} />
+  <Link from="app" to="wal" kind="event" packets={3} />
+  <Link from="mem" to="l0" kind="data" packets label="flush" />
+  <Link from="l0" to="l1" kind="data" packets label="compact" />
+  <Tag for="l0" tone="good">sequential</Tag>
+  <Note title="The levels">
+    <div>Memtable and each flushed file: 64 MB, sorted, never edited.</div>
+    <div>L1 ≈ 640 MB, L2 ≈ 6.4 GB, L3 ≈ 64 GB (10× per level).</div>
+    <div>A byte is rewritten about 10 times on its way down.</div>
+  </Note>
+</Scene>
+
+An **LSM-tree** (log-structured merge-tree) never edits data in place. A write goes to the log and
+into a sorted in-memory structure, the **memtable**. When the memtable reaches 64 MB it is
+written out as one **immutable sorted file** in a single sequential pass. At 4 MB/s of events
+(20,000 × 200 B) that is a new file every 16 seconds.
+
+Files pile up, so a background job called **compaction** merges them into bigger sorted files on
+lower levels, dropping overwritten and deleted values as it goes. Each level is about 10× bigger
+than the one above. RocksDB, LevelDB and Cassandra use this design.
+
+Writes are cheap and sequential: about 10× rewrite over a byte's lifetime (4 MB/s becomes about
+40 MB/s of disk writes), and mostly large sequential writes, which disks like. This is leveled
+compaction; other strategies trade differently.
+
+## Reading an LSM-tree
+<StepMeta short="Bloom filters" kind="idea" />
+
+<Scene w={16} d={11} label="A read checks the memtable, then asks bloom filters in memory which files might hold the key. Most files are skipped and only one file is read from disk.">
+  <Stat id="ev" label="Events / s" value="20,000" />
+  <Stat id="row" label="Row size" value="200 B" />
+  <Stat id="ra" label="Files to check" value="7" />
+  <Block id="app" x={0} y={4} variant="server" label="courier app" />
+  <Zone id="eng" x={4} y={0} w={5} d={10} title="engine" />
+  <Block id="mem" x={5.5} y={1.5} variant="cache" label="memtable" />
+  <Block id="bloom" x={5.5} y={6} variant="cache" label="bloom filters" />
+  <Zone id="dsk" x={10} y={0} w={6} d={10} title="disk" />
+  <Block id="wal" x={11} y={1} w={3} d={1.5} variant="queue" label="log" />
+  <Tiles id="l0" x={11} y={4} values={['f1', 'f2', 'f3']} />
+  <Tiles id="l1" x={11} y={7} values={['L1', 'L2']} highlight={[1]} />
+  <Link from="app" to="mem" packets={2} />
+  <Link from="app" to="bloom" packets={2} label="get key" />
+  <Link from="bloom" to="l1" kind="data" packets label="maybe here" />
+  <Tag for="bloom" tone="good">skips most files</Tag>
+  <Note title="Why filters help">
+    <div>A read may touch the memtable, 4 level-0 files and one file per level: 7 files.</div>
+    <div>A bloom filter says "definitely not here" or "maybe here".</div>
+    <div>At 1% false positives: 1 real read + 7 × 0.01 ≈ 1.07 reads.</div>
+  </Note>
+</Scene>
+
+Because the same key can live in several files (the newest wins), a read has to look in the
+memtable and then in files from newest to oldest. With 4 level-0 files plus one on each of 3
+deeper levels, that is **7 files**. Reading all of them would be 7 disk reads for one row.
+
+A **bloom filter** is a small in-memory bit table per file that answers "is this key in the
+file?" with either **definitely not** or **maybe**. It never gives a false "no", and with about 1%
+false "maybe" answers, a lookup costs roughly 1 real read plus 7 × 0.01 wasted ones, about
+**1.07**. Range scans get less help, because filters answer exact keys.
+
+<Callout kind="remember">
+  A bloom filter can waste a read, but it can never hide data.
+</Callout>
+
+## Read, write and space amplification
+<StepMeta short="Amplification" kind="idea" />
+
+<Scene w={16} d={11} label="The LSM scene again with three cards comparing the two engines on write, read and space amplification.">
+  <Stat id="wa2" label="Write amp" value="B 82× · L 10×" />
+  <Stat id="ra2" label="Read amp" value="B 1 · L 1.07" />
+  <Stat id="sa2" label="Space amp" value="B 1.4× · L 1.1×" />
+  <Block id="app" x={0} y={4} variant="server" label="courier app" />
+  <Zone id="eng" x={4} y={0} w={5} d={10} title="engine" />
+  <Block id="mem" x={5.5} y={1.5} variant="cache" label="memtable" />
+  <Block id="bloom" x={5.5} y={6} variant="cache" label="bloom filters" />
+  <Zone id="dsk" x={10} y={0} w={6} d={10} title="disk" />
+  <Block id="wal" x={11} y={1} w={3} d={1.5} variant="queue" label="log" />
+  <Tiles id="l0" x={11} y={4} values={['f1', 'f2', 'f3']} />
+  <Tiles id="l1" x={11} y={7} values={['L1', 'L2']} />
+  <Link from="app" to="mem" packets={2} />
+  <Link from="mem" to="l0" kind="data" packets />
+  <Tag for="mem" tone="good">cheap writes</Tag>
+  <Tag for="l1" tone="plain">cheap space</Tag>
+  <Note title="B-tree (B) vs LSM (L)">
+    <div>Write: 16,384 ÷ 200 ≈ 82× vs about 10×.</div>
+    <div>Read: 1 disk read vs about 1.07 with bloom filters (up to 7 without).</div>
+    <div>Space: pages about 70% full, 1 ÷ 0.7 ≈ 1.4× vs about 1.1× (most data sits in the biggest level).</div>
+  </Note>
+</Scene>
+
+Engines are compared by three **amplification** factors: how much more you write, read or store
+than the data itself needs.
+
+**Write amplification** is bytes written to disk per byte of user data. **Read amplification** is
+disk reads per lookup. **Space amplification** is disk used per byte of live data. You cannot
+push all three to the best value at once; each design buys one by paying with another.
+
+The figures here are approximate, from a simplified model (leveled compaction, uniform random
+keys, 16 KB pages). Real numbers depend on the engine, its settings and the workload.
+
+## Pick for the workload
+<StepMeta short="Choosing" kind="solution" />
+
+<Scene w={16} d={11} label="The courier app now writes 20,000 events a second to an LSM-based event store and a catalogue is served from a B-tree database. Disk write rates are shown as stats.">
+  <Stat id="evw" label="Event store" value="4 MB/s in" />
+  <Stat id="evd" label="LSM disk writes" value="≈ 40 MB/s" />
+  <Stat id="cat" label="Catalogue reads" value="50,000/s" />
+  <Block id="app" x={0} y={4} variant="server" label="courier app" />
+  <Block id="events" x={7} y={0.5} w={3} d={2.5} variant="db" label="event log" />
+  <Block id="catalogue" x={7} y={6.5} w={3} d={2.5} variant="db" label="catalogue" />
+  <Link from="app" to="events" kind="event" packets={5} />
+  <Link from="app" to="catalogue" packets={3} />
+  <Tag for="events" tone="good">LSM</Tag>
+  <Tag for="catalogue" tone="good">B-tree</Tag>
+  <Note title="Two workloads, two engines">
+    <div>Event log: 20,000 writes/s, rare lookups. B-tree worst case: 4 × 82 ≈ 330 MB/s of random page writes. LSM: about 40 MB/s sequential.</div>
+    <div>Catalogue: 50,000 reads/s, about 50 updates/s. B-tree: 1 disk read per miss and little write cost, so it wins.</div>
+  </Note>
+</Scene>
+
+**Write-heavy event log.** At 4 MB/s of data, a B-tree with scattered keys could generate
+4 × 82 ≈ **330 MB/s** of random page writes, close to what one SSD can take. An LSM-tree turns the
+same load into about **40 MB/s** of sequential writes and leaves room to spare. Pick **LSM**.
+
+**Read-heavy catalogue.** 50,000 reads a second with only a few dozen updates means write
+amplification barely matters, while predictable reads do. A **B-tree** gives about one disk read
+per lookup and no background merging to compete with queries. Pick **B-tree**.
+
+<Callout kind="rule">
+  Start from the workload. Writes far outnumber reads, think LSM. Reads dominate, think B-tree.
+  Mixed or unsure, measure with your own data.
+</Callout>
+
+## When compaction falls behind
+<StepMeta short="Compaction debt" kind="case" />
+
+<Scene w={16} d={11} label="The LSM event store 16 minutes into a burst. Level zero has piled up to 20 files, compaction cannot keep up, and the engine slows down the app's writes, shown as failed packets.">
+  <Stat id="debt" label="Compaction debt" value="+60 MB/min" />
+  <Stat id="l0n" label="Level-0 files" value="20" />
+  <Stat id="p99" label="Write latency" value="spiking" />
+  <Block id="app" x={0} y={4} variant="server" status="hot" label="courier app" />
+  <Zone id="eng" x={4} y={0} w={5} d={10} title="engine" />
+  <Block id="mem" x={5.5} y={1.5} variant="cache" status="hot" label="memtable" />
+  <Block id="bloom" x={5.5} y={6} variant="cache" label="bloom filters" />
+  <Zone id="dsk" x={10} y={0} w={6} d={10} title="disk" />
+  <Block id="wal" x={11} y={1} w={3} d={1.5} variant="queue" label="log" />
+  <Tiles id="l0" x={11} y={4} values={['f1', 'f2', 'f3', 'f4', 'f5']} highlight={[0, 1, 2, 3, 4]} />
+  <Tiles id="l1" x={11} y={7} values={['L1', 'L2']} />
+  <Link from="app" to="mem" status="failed" packets={3} label="stalled" />
+  <Link from="l0" to="l1" kind="data" packets={1} label="too slow" />
+  <Tag for="l0" tone="hot">20 files</Tag>
+  <Tag for="app" tone="hot">throttled</Tag>
+  <Note title="The arithmetic">
+    <div>Compaction gets 30 MB/s of disk. At 10× rewrite, that clears 30 ÷ 10 = 3 MB/s of data.</div>
+    <div>Events arrive at 4 MB/s, so the backlog grows 1 MB/s = 60 MB/min, about one 64 MB file a minute.</div>
+    <div>4 files + 16 minutes of growth = 20, the slowdown threshold.</div>
+  </Note>
+</Scene>
+
+Suppose compaction is given a **30 MB/s** disk budget (the rest serves reads). Leveled compaction
+at about 10× rewrite can only absorb **3 MB/s** of new data, but events arrive at **4 MB/s**.
+
+The shortfall is 1 MB/s, so the backlog grows by about one level-0 file a minute. Three things
+follow: **reads slow down** because each lookup has more files to check, **disk use climbs**
+because overwritten and deleted values are not yet purged, and at about 20 level-0 files (the
+default slowdown trigger in RocksDB) the engine **throttles writes** to let compaction catch up.
+That is the latency spike users feel.
+
+The fixes: give compaction more disk throughput and threads (at least 40 MB/s here), use larger
+memtables to cut flush count, spread load over more nodes, or smooth the ingest rate. Alert on
+level-0 file count and pending compaction bytes before the stall happens.
+
+<Callout kind="watch-out">
+  An LSM-tree can look healthy until compaction debt builds up. Watch the backlog, not just
+  average latency.
+</Callout>
+
+## Recap
+<StepMeta short="Recap" kind="recap" />
+
+<Scene w={16} d={11} label="The healthy LSM scene with the three amplification cards, as a summary of the lesson.">
+  <Stat id="wa2" label="Write amp" value="B 82× · L 10×" />
+  <Stat id="ra2" label="Read amp" value="B 1 · L 1.07" />
+  <Stat id="sa2" label="Space amp" value="B 1.4× · L 1.1×" />
+  <Block id="app" x={0} y={4} variant="server" label="courier app" />
+  <Zone id="eng" x={4} y={0} w={5} d={10} title="engine" />
+  <Block id="mem" x={5.5} y={1.5} variant="cache" label="memtable" />
+  <Block id="bloom" x={5.5} y={6} variant="cache" label="bloom filters" />
+  <Zone id="dsk" x={10} y={0} w={6} d={10} title="disk" />
+  <Block id="wal" x={11} y={1} w={3} d={1.5} variant="queue" label="log" />
+  <Tiles id="l0" x={11} y={4} values={['f1', 'f2', 'f3']} />
+  <Tiles id="l1" x={11} y={7} values={['L1', 'L2']} />
+  <Link from="app" to="mem" packets={2} />
+  <Link from="mem" to="l0" kind="data" packets />
+  <Tag for="wal" tone="good">durable first</Tag>
+  <Note title="Remember">
+    <div>Log first, then change data: that is durability.</div>
+    <div>B-tree: in place, read-friendly, costly writes.</div>
+    <div>LSM: sorted files and compaction, cheap writes, more to read.</div>
+  </Note>
+</Scene>
+
+- A storage engine decides how data sits on disk and survives crashes.
+- A **write-ahead log** appended and fsynced first makes writes durable; recovery replays it from the last checkpoint.
+- **B-trees** (InnoDB, PostgreSQL) update pages in place: great reads, write amplification from rewriting whole pages.
+- **LSM-trees** (RocksDB, Cassandra) buffer in a memtable, flush sorted immutable files and compact them: great writes, reads helped by bloom filters.
+- Compare engines by **write, read and space amplification**, and pick for the workload.
+- Watch **compaction debt** on LSM systems: when it falls behind, reads slow, disk grows and writes stall.
