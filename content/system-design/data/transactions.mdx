@@ -1,6 +1,261 @@
 ---
 title: "Distributed Transactions & Isolation"
 order: 10
-summary: "Isolation levels and their anomalies."
-status: stub
+summary: "Make multi-step changes all-or-nothing, understand what concurrent users can see, and why crossing databases is hard."
+minutes: 13
+level: advanced
+status: ready
+learn:
+  - text: Why a transfer must be all-or-nothing, and what ACID promises
+    step: 2
+  - text: The anomalies concurrent transactions cause (dirty read, non-repeatable read)
+    step: 3
+  - text: Lost update, write skew and phantoms, each with a timeline
+    step: 5
+  - text: What each isolation level prevents, and the usual defaults
+    step: 6
+  - text: Three fixes for lost update (atomic update, FOR UPDATE, version check)
+    step: 7
+  - text: How two-phase commit works and why coordinator failure blocks it
+    step: 9
 ---
+
+A transfer is two writes: take money from one account, add it to another. If anything goes
+wrong between them, money appears or vanishes. And when many users touch the same rows at once,
+even correct-looking code can produce wrong answers.
+
+We'll use two accounts, **Ana with 100** and **Ben with 50**, a transfer of **30**, and a few
+other tiny tables, and walk from one database to many.
+
+## A transfer that half-happens
+<StepMeta short="Half a transfer" kind="problem" />
+
+<Scene w={16} d={12} label="A transfer service sends two updates to a database. The database has crashed after the first one: Ana shows 70, Ben still shows 50, so 30 has vanished.">
+  <Stat id="stat-total" label="Total money" value="120 (was 150)" />
+  <Block id="svc" x={0} y={4} variant="server" label="transfer service" />
+  <Block id="db" x={6} y={4} variant="db" label="bank db" status="down" />
+  <Tiles id="bal" x={10} y={4} values={[70, 50]} highlight={[0]} />
+  <Link id="l1" from="svc" to="db" packets kind="request" status="failed" />
+  <Tag for="db" tone="down">crashed</Tag>
+  <Note title="Two steps">1. Ana: 100 − 30 = 70 (done)<br />2. Ben: 50 + 30 = 80 (never ran)<br />Total: 70 + 50 = 120, not 150</Note>
+</Scene>
+
+Moving 30 from Ana to Ben is **two** updates. Run them one at a time and a crash, a deadlock or a
+network error between them leaves the database in a state that never should exist: 30 is gone.
+
+Retrying doesn't help either, because the first update already happened. What we want is for the
+pair to behave like **one** step: both happen, or neither does.
+
+## Transactions and ACID
+<StepMeta short="ACID" kind="idea" />
+
+<Scene w={16} d={12} label="The same transfer wrapped in a transaction. Both updates are committed together: Ana 70, Ben 80, total 150.">
+  <Stat id="stat-total" label="Total money" value="150" />
+  <Block id="svc" x={0} y={4} variant="server" label="transfer service" />
+  <Block id="db" x={6} y={4} variant="db" label="bank db" />
+  <Tiles id="bal" x={10} y={4} values={[70, 80]} highlight={[0, 1]} />
+  <Link id="l1" from="svc" to="db" packets kind="request" />
+  <Tag for="db" tone="good">committed</Tag>
+  <Note title="BEGIN ... COMMIT">Both updates sit between BEGIN and COMMIT. A crash before COMMIT rolls both back: 100 and 50 again.</Note>
+</Scene>
+
+A **transaction** groups several operations into one unit. The classic promise is **ACID**:
+
+- **Atomicity**: all of it happens or none of it does (the database undoes partial work using its log).
+- **Consistency**: the data respects your rules (for example, balances never go negative). The database enforces the constraints you declare; the rest is on your code.
+- **Isolation**: concurrent transactions don't see each other's half-finished work. How strictly is a dial, and the rest of this lesson.
+- **Durability**: once committed, it survives a crash (the change is flushed to a log on disk first).
+
+<Callout kind="remember">
+  Atomicity fixes the crash. It does nothing about two users working at the same time. That is
+  isolation, and it is where the surprises are.
+</Callout>
+
+## Dirty and non-repeatable reads
+<StepMeta short="Reading mid-flight" kind="technique" />
+
+<Scene w={16} d={12} label="Two sessions on one database. Ana's session has an uncommitted write of 70. Ben's session reads 70, a value that is later rolled back.">
+  <Block id="ana" x={0} y={0} variant="client" label="session A" />
+  <Block id="ben" x={0} y={8} variant="client" label="session B" />
+  <Block id="db" x={6} y={4} variant="db" label="bank db" />
+  <Tiles id="bal" x={10} y={4} values={[70, 50]} highlight={[0]} />
+  <Link id="la" from="ana" to="db" packets kind="request" />
+  <Link id="lb" from="db" to="ben" packets kind="response" />
+  <Tag for="ben" tone="hot">read 70</Tag>
+  <Note title="Dirty read">A: UPDATE Ana = 70 (not committed)<br />B: SELECT Ana returns 70<br />A: ROLLBACK, Ana is 100 again<br />B acted on a value that never existed.</Note>
+</Scene>
+
+**Dirty read**: you read a value another transaction wrote but hasn't committed. If that
+transaction rolls back, you used data that never officially existed. Almost every database
+forbids this, even at its weakest common level.
+
+**Non-repeatable read**: you read the same row twice in one transaction and get different
+answers. Timeline: A reads Ana = 100. B commits Ana = 70. A reads Ana again and sees 70. A report
+that adds up several reads can then be internally inconsistent.
+
+## Lost update
+<StepMeta short="Lost update" kind="technique" />
+
+<Scene w={16} d={12} label="Two sessions both read 10 seats left and both write 9. One booking is lost: the table should say 8 but says 9.">
+  <Block id="ana" x={0} y={0} variant="client" label="session A" />
+  <Block id="ben" x={0} y={8} variant="client" label="session B" />
+  <Block id="db" x={6} y={4} variant="db" label="seats db" status="hot" />
+  <Tiles id="bal" x={10} y={4} values={[9]} highlight={[0]} />
+  <Link id="la" from="ana" to="db" packets kind="request" />
+  <Link id="lb" from="ben" to="db" packets kind="request" />
+  <Tag for="db" tone="hot">8 expected</Tag>
+  <Note title="Read, then write">A: read seats = 10<br />B: read seats = 10<br />A: write 10 − 1 = 9, commit<br />B: write 10 − 1 = 9, commit<br />Two sales, one decrement.</Note>
+</Scene>
+
+Two people book a seat at the same moment. Each session **reads** the count (10), computes 9 in
+application code, and **writes** it back. The second write overwrites the first, so one booking
+silently disappears.
+
+Nothing failed and no error was raised, which is what makes this anomaly nasty. It's the classic
+read-modify-write race, and it can happen under read committed.
+
+## Write skew and phantoms
+<StepMeta short="Skew, phantoms" kind="technique" />
+
+<Scene w={16} d={12} label="Two moderators are both online and the rule says at least one must stay. Each checks the count is 2, each goes offline, and both end up offline.">
+  <Block id="mia" x={0} y={0} variant="client" label="Mia's session" />
+  <Block id="raj" x={0} y={8} variant="client" label="Raj's session" />
+  <Block id="db" x={6} y={4} variant="db" label="roster db" status="hot" />
+  <Tiles id="roster" x={10} y={4} values={['off', 'off']} highlight={[0, 1]} />
+  <Link id="la" from="mia" to="db" packets kind="request" />
+  <Link id="lb" from="raj" to="db" packets kind="request" />
+  <Tag for="db" tone="hot">0 online</Tag>
+  <Note title="Write skew">Rule: at least 1 online.<br />Mia: count online = 2, OK, set Mia off<br />Raj: count online = 2, OK, set Raj off<br />Different rows written, rule broken.</Note>
+</Scene>
+
+**Write skew**: two transactions read the same facts, then each writes a *different* row based on
+what it read. Neither overwrites the other, so lost-update protection doesn't notice, but together
+they break a rule that each one checked alone (here, "at least one moderator online").
+
+**Phantom**: a query like "any bookings for room 4 between 10:00 and 11:00?" returns nothing, so
+two sessions each insert a booking in that slot. The rows they checked didn't exist yet, so there
+was nothing to lock. A new row appearing in a range you already queried is the phantom.
+
+<Callout kind="insight">
+  Write skew and phantoms are the same idea: a decision based on a read that is no longer true by
+  commit time.
+</Callout>
+
+## Isolation levels
+<StepMeta short="Levels" kind="idea" />
+
+<Scene w={16} d={12} label="Three databases side by side labelled read committed, repeatable read and serializable, each stronger than the last, tagged with what it adds.">
+  <Block id="rc" x={0} y={4} variant="db" label="read committed" />
+  <Block id="rr" x={6} y={4} variant="db" label="repeatable read" />
+  <Block id="ser" x={12} y={4} variant="db" label="serializable" status="hot" />
+  <Link id="l1" from="rc" to="rr" kind="event" packets />
+  <Link id="l2" from="rr" to="ser" kind="event" packets />
+  <Tag for="rc" tone="plain">no dirty reads</Tag>
+  <Tag for="rr" tone="plain">stable snapshot</Tag>
+  <Tag for="ser" tone="good">no anomalies</Tag>
+  <Note title="Stronger, slower">More isolation means more waiting, or more aborted transactions to retry.</Note>
+</Scene>
+
+Databases offer **isolation levels**, a dial between speed and safety:
+
+- **Read committed**: you only see committed data, but each statement sees the latest commit. Prevents dirty reads. Allows non-repeatable reads, lost updates, write skew, phantoms.
+- **Repeatable read / snapshot**: the transaction sees one consistent snapshot taken at its start, usually built with **MVCC** (multi-version concurrency control: old row versions are kept so readers never block writers). Prevents non-repeatable reads. Write skew is still possible. The SQL standard says phantoms are allowed here, but PostgreSQL's snapshot version prevents them, so check your database.
+- **Serializable**: results are as if transactions ran one at a time. Prevents everything above. PostgreSQL does this by detecting conflicts and **aborting** one transaction, so your code must retry.
+
+Defaults, as of recent versions: **PostgreSQL, Oracle and SQL Server use read committed**; **MySQL
+InnoDB defaults to repeatable read**. Lost-update behaviour at repeatable read differs: PostgreSQL
+aborts the second writer, while MySQL does not stop a plain read-modify-write.
+
+## Fixing lost updates
+<StepMeta short="Fix lost update" kind="solution" />
+
+<Scene w={16} d={12} label="Two sessions each decrement the seat count safely. The count goes 10, then 9, then 8, with no lost update.">
+  <Block id="ana" x={0} y={0} variant="client" label="session A" />
+  <Block id="ben" x={0} y={8} variant="client" label="session B" />
+  <Block id="db" x={6} y={4} variant="db" label="seats db" />
+  <Tiles id="bal" x={10} y={4} values={[8]} highlight={[0]} />
+  <Link id="la" from="ana" to="db" packets kind="request" />
+  <Link id="lb" from="ben" to="db" packets kind="request" />
+  <Tag for="db" tone="good">8 correct</Tag>
+  <Note title="Three fixes">1. Atomic: UPDATE seats SET n = n - 1<br />2. Lock: SELECT ... FOR UPDATE, then write<br />3. Version check: WHERE version = 7, retry if 0 rows</Note>
+</Scene>
+
+Three standard fixes, simplest first:
+
+1. **Atomic update**: let the database do the arithmetic, `UPDATE seats SET n = n - 1 WHERE n > 0`. The read and write happen as one step under a row lock.
+2. **Explicit lock**: `SELECT ... FOR UPDATE` locks the row, so the second session waits until the first commits, then reads the fresh value.
+3. **Optimistic version check**: read the row with its `version`, then `UPDATE ... SET n = 9, version = 8 WHERE id = 1 AND version = 7`. If it changes 0 rows, someone else got there first, so re-read and retry. No locks held, which suits low contention.
+
+For write skew, the fix is a lock on the rows you *read* (`FOR UPDATE` on the roster), a database
+constraint, or serializable isolation.
+
+## Across two databases
+<StepMeta short="Two-phase commit" kind="technique" />
+
+<Scene w={16} d={12} label="A coordinator asks two databases, one per bank, to prepare. Both reply yes, then the coordinator tells both to commit.">
+  <Block id="coord" x={0} y={4} variant="server" label="coordinator" />
+  <Block id="bankA" x={8} y={0} variant="db" label="bank A db" />
+  <Block id="bankB" x={8} y={8} variant="db" label="bank B db" />
+  <Link id="p1" from="coord" to="bankA" kind="handshake" packets label="prepare" />
+  <Link id="p2" from="coord" to="bankB" kind="handshake" packets label="prepare" />
+  <Link id="c1" from="bankA" to="coord" kind="response" packets label="yes" />
+  <Link id="c2" from="bankB" to="coord" kind="response" packets label="yes" />
+  <Tag for="bankA" tone="good">prepared</Tag>
+  <Tag for="bankB" tone="good">prepared</Tag>
+  <Note title="Two phases">1. Prepare: each db writes the change durably, takes locks, answers yes or no.<br />2. Commit: if all said yes, coordinator says commit; else abort.</Note>
+</Scene>
+
+Now Ana's account is in bank A's database and Ben's in bank B's. One database can't make both
+updates atomic, so we need agreement between them. **Two-phase commit (2PC)** is the classic
+protocol, led by a **coordinator**:
+
+1. **Prepare**: the coordinator asks each participant "can you commit?". A participant that says yes has written the change durably and **promised** it can commit, so it keeps its locks.
+2. **Commit**: if everyone said yes, the coordinator logs the decision and tells all to commit. If anyone said no, it tells all to abort.
+
+## When the coordinator fails
+<StepMeta short="Blocked" kind="case" />
+
+<Scene w={16} d={12} label="The coordinator has crashed after both databases said yes. Both databases are stuck prepared, holding locks, waiting for a decision.">
+  <Block id="coord" x={0} y={4} variant="server" label="coordinator" status="down" />
+  <Block id="bankA" x={8} y={0} variant="db" label="bank A db" status="hot" />
+  <Block id="bankB" x={8} y={8} variant="db" label="bank B db" status="hot" />
+  <Link id="p1" from="coord" to="bankA" kind="handshake" packets label="prepare" status="failed" />
+  <Link id="p2" from="coord" to="bankB" kind="handshake" packets label="prepare" status="failed" />
+  <Tag for="coord" tone="down">crashed</Tag>
+  <Tag for="bankA" tone="hot">in doubt</Tag>
+  <Tag for="bankB" tone="hot">in doubt</Tag>
+  <Note title="Stuck">A prepared participant can't commit or abort on its own: the others might have decided the opposite. Its locks stay until the coordinator returns.</Note>
+</Scene>
+
+The weak spot is the gap between the phases. If the coordinator dies after collecting the yes
+votes, the participants are **in doubt**: they promised to commit, so they can't unilaterally
+abort, and they can't commit without knowing the decision. They hold locks and **block** other
+transactions until the coordinator recovers.
+
+Add the extra network round trips and the lock time, and many systems avoid 2PC across services.
+It is still used inside some databases and in XA-style setups. The common alternative is to give
+up one big atomic step and use a chain of local transactions with compensations, called a
+**saga** (see the Sagas lesson).
+
+<Callout kind="watch-out">
+  2PC trades availability for atomicity: one crashed coordinator can freeze rows in every
+  database involved.
+</Callout>
+
+## Recap
+<StepMeta short="Recap" kind="recap" />
+
+<Scene w={16} d={12} label="Summary: one database with a transaction gives atomic commits with a chosen isolation level; across databases, two-phase commit or sagas.">
+  <Block id="db" x={0} y={4} variant="db" label="one database" />
+  <Block id="coord" x={7} y={4} variant="server" label="many services" />
+  <Tiles id="roster" x={11} y={4} values={['txn', '2PC', 'saga']} highlight={[0]} />
+  <Link id="l1" from="db" to="coord" kind="event" packets />
+  <Tag for="db" tone="good">ACID</Tag>
+  <Note title="Remember">Pick the weakest isolation level that is still correct for each operation, and make everything else atomic with one statement or a lock.</Note>
+</Scene>
+
+- A **transaction** makes multi-step changes atomic and durable.
+- **Isolation** decides what concurrent transactions can see: dirty read, non-repeatable read, lost update, write skew and phantom are the anomalies.
+- **Read committed** (the PostgreSQL default) stops dirty reads; **repeatable read** (the MySQL InnoDB default) gives a snapshot via MVCC; **serializable** stops them all but may abort and need a retry.
+- Fix lost updates with an **atomic update**, **FOR UPDATE**, or a **version check**.
+- Across databases, **two-phase commit** gives atomicity but blocks if the coordinator fails, so many systems use **sagas** instead.
