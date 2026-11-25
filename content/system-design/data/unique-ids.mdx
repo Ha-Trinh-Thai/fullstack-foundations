@@ -1,6 +1,360 @@
 ---
 title: "Unique IDs at Scale"
 order: 7
-summary: "Generating IDs without a single counter."
-status: stub
+summary: "Generate IDs for many writers without one counter: ticket servers, UUIDs, Snowflake-style bit layouts and clock trouble."
+minutes: 12
+level: intermediate
+status: ready
+learn:
+  - text: Why one auto-increment counter breaks once there are many writers or shards
+    step: 1
+  - text: How a ticket server hands out ranges, and why it is still a hot spot
+    step: 2
+  - text: Why random UUIDv4 needs no coordination but hurts B-tree inserts
+    step: 3
+  - text: How a Snowflake-style 64-bit ID is laid out (timestamp, machine, sequence)
+    step: 4
+  - text: How to work out years of range and IDs per millisecond from the bit counts
+    step: 5
+  - text: What a generator does when the clock jumps backwards
+    step: 6
 ---
+
+Every row needs a name that no other row has. With one database, `AUTO_INCREMENT` does it for free.
+Once many servers write at once, or the data is split across shards, that free counter becomes
+the hard part.
+
+We'll give IDs to an orders platform with **20 million orders a day**. That is 20M ÷ 10⁵ s
+(one day, rounded) = **200 orders/s** on average, and about **600/s** at peak (3× the average).
+
+## One counter, many writers
+<StepMeta short="Many writers" kind="problem" />
+
+<Scene w={14} d={10} label="Two app servers write to two separate shard databases. Each shard counts on its own, so both hand out the same id, 1001, and tag it as a collision.">
+  <Block id="a1" x={0} y={0} variant="server" label="app 1" />
+  <Block id="a2" x={0} y={5} variant="server" label="app 2" />
+  <Block id="db1" x={8} y={0} variant="db" label="shard 1" status="hot" />
+  <Block id="db2" x={8} y={5} variant="db" label="shard 2" status="hot" />
+  <Link from="a1" to="db1" packets />
+  <Link from="a2" to="db2" packets />
+  <Tag for="db1" tone="hot">id 1001</Tag>
+  <Tag for="db2" tone="hot">id 1001</Tag>
+  <Note title="Two counters">
+    <div>Each shard counts 1, 2, 3 …</div>
+    <div>Merge or move rows later and 1001 exists twice.</div>
+  </Note>
+</Scene>
+
+Auto-increment is a counter inside **one** database. It is cheap, tiny (8 bytes) and sorted. It
+stops being safe the moment two databases both think they own the next number.
+
+The quick patch is for shard `k` of `n` to step by `n` (shard 1 gives 1, 9, 17 …, shard 2 gives 2,
+10, 18 …). That avoids collisions today, but adding a ninth shard means changing every step.
+
+<Callout kind="watch-out">
+  The other fix, one shared counter for all writers, makes that counter the bottleneck. Both paths
+  need a better idea.
+</Callout>
+
+## A ticket server
+<StepMeta short="Ticket server" kind="technique" />
+
+<Scene w={14} d={10} label="Both app servers ask a central ticket server for a block of ids. App 1 holds 1 to 1,000 and app 2 holds 1,001 to 2,000. The ticket server is tagged as a single point of failure.">
+  <Block id="a1" x={0} y={0} variant="server" label="app 1" />
+  <Block id="a2" x={0} y={5} variant="server" label="app 2" />
+  <Block id="db1" x={11} y={0} variant="db" label="shard 1" />
+  <Block id="db2" x={11} y={5} variant="db" label="shard 2" />
+  <Block id="tk" x={5} y={2.5} variant="db" label="ticket" status="hot" />
+  <Link from="a1" to="tk" kind="request" packets={0.5} />
+  <Link from="a2" to="tk" kind="request" packets={0.5} />
+  <Link from="a1" to="db1" kind="data" packets />
+  <Link from="a2" to="db2" kind="data" packets />
+  <Tag for="a1" tone="good">1–1,000</Tag>
+  <Tag for="a2" tone="good">1,001–2,000</Tag>
+  <Tag for="tk" tone="hot">SPOF</Tag>
+  <Note title="Batching">
+    <div>600 ids/s ÷ 1,000 per block = 0.6 calls/s</div>
+    <div>A crash loses unused ids (gaps).</div>
+  </Note>
+</Scene>
+
+A **ticket server** is one small service that owns the counter. Each app server asks for a **block**
+of, say, 1,000 IDs, then hands them out from memory with no network call.
+
+At 600 IDs/s peak, the ticket server sees only 600 ÷ 1,000 = **0.6 requests/s**, so load is not the
+problem. The problem is that it is still one box: if it is down, nobody gets new blocks. It needs
+replicas or a failover pair, and a crashed app server just loses the unused part of its block.
+
+<Callout kind="insight">
+  Batching turns "one network call per ID" into "one per thousand IDs". That trick returns in
+  every design below.
+</Callout>
+
+## Random UUIDs
+<StepMeta short="Random UUID" kind="idea" />
+
+<Scene w={14} d={10} label="The ticket server is gone. Each app server makes ids by itself. A row of tiles below shows random id prefixes landing all over an index, tagged as scattered.">
+  <Block id="a1" x={0} y={0} variant="server" label="app 1" />
+  <Block id="a2" x={0} y={5} variant="server" label="app 2" />
+  <Block id="db1" x={11} y={0} variant="db" label="shard 1" />
+  <Block id="db2" x={11} y={5} variant="db" label="shard 2" />
+  <Link from="a1" to="db1" kind="data" packets />
+  <Link from="a2" to="db2" kind="data" packets />
+  <Tiles id="keys" x={3} y={8} values={['9f', '1c', 'e7', '40', 'b2', '5a']} highlight={[0, 2, 4]} pointers={{ insert: 4 }} />
+  <Tag for="keys" tone="hot">scattered</Tag>
+  <Note title="UUIDv4">
+    <div>128 bits, 122 of them random.</div>
+    <div>Collision odds: negligible (~2⁶¹ ids for 50%).</div>
+    <div>Primary key 16 B vs 8 B.</div>
+  </Note>
+</Scene>
+
+A **UUIDv4** is made on any machine with no coordination: 122 random bits (6 bits are fixed
+version and variant marks). Collisions need around 2⁶¹ IDs, which is out of reach.
+
+The cost is **index locality**. A B-tree keeps keys sorted in pages. A random key lands on a
+random page, so once the index is larger than memory almost every insert reads a cold page from
+disk, and full pages split, leaving the tree emptier and bigger. Sorted keys instead append to the
+right-most page, which stays warm.
+
+<Callout kind="remember">
+  UUIDv4 is the right pick when writes are modest or the key is not the clustered primary key.
+  It is a poor pick for a huge, write-heavy table.
+</Callout>
+
+## Snowflake layout
+<StepMeta short="Snowflake" kind="solution" />
+
+<Scene w={14} d={10} label="Each app server now builds ids from a timestamp, its own machine number and a counter. A row of four tiles shows the 64-bit layout: sign, time, node, sequence. Cards show 41, 10 and 12 bits.">
+  <Stat id="stat-time" label="Timestamp" value="41 bits" />
+  <Stat id="stat-node" label="Machine" value="10 bits" />
+  <Stat id="stat-seq" label="Sequence" value="12 bits" />
+  <Block id="a1" x={0} y={0} variant="server" label="app 1" />
+  <Block id="a2" x={0} y={5} variant="server" label="app 2" />
+  <Block id="db1" x={11} y={0} variant="db" label="shard 1" />
+  <Block id="db2" x={11} y={5} variant="db" label="shard 2" />
+  <Link from="a1" to="db1" kind="data" packets />
+  <Link from="a2" to="db2" kind="data" packets />
+  <Tiles id="layout" x={4} y={8} values={['sign', 'time', 'node', 'seq']} highlight={[1]} />
+  <Tag for="a1" tone="good">node 1</Tag>
+  <Tag for="a2" tone="good">node 2</Tag>
+  <Note title="1 + 41 + 10 + 12">
+    <div>= 64 bits, fits a signed BIGINT.</div>
+    <div>Time on top, so ids sort by creation.</div>
+  </Note>
+</Scene>
+
+A **Snowflake-style** ID packs three fields into 64 bits:
+
+1. **1 sign bit** (always 0, so the value stays positive).
+2. **41 bits of timestamp**, in milliseconds since a custom epoch.
+3. **10 bits of machine id**, unique per generator.
+4. **12 bits of sequence**, a counter that resets every millisecond.
+
+Two machines never collide because their machine bits differ. The same machine never collides
+because the sequence differs inside one millisecond. Time sits in the high bits, so IDs are
+**roughly sorted** by creation time and inserts go to the right edge of the index.
+
+## The arithmetic
+<StepMeta short="The numbers" kind="technique" />
+
+<Scene w={14} d={10} label="Same layout, now with the arithmetic. Cards show 69 years of range, 1,024 machines and 4,096 ids per millisecond per machine.">
+  <Stat id="stat-time" label="Range" value="69 years" />
+  <Stat id="stat-node" label="Machines" value="1,024" />
+  <Stat id="stat-seq" label="Per ms / machine" value="4,096" />
+  <Block id="a1" x={0} y={0} variant="server" label="app 1" />
+  <Block id="a2" x={0} y={5} variant="server" label="app 2" />
+  <Block id="db1" x={11} y={0} variant="db" label="shard 1" />
+  <Block id="db2" x={11} y={5} variant="db" label="shard 2" />
+  <Link from="a1" to="db1" kind="data" packets />
+  <Link from="a2" to="db2" kind="data" packets />
+  <Tiles id="layout" x={4} y={8} values={['sign', 'time', 'node', 'seq']} highlight={[1, 2, 3]} />
+  <Tag for="a1" tone="good">4M ids/s</Tag>
+  <Note title="Bits to numbers">
+    <div>2⁴¹ ms = 2.2×10¹² ms ≈ 69.7 years</div>
+    <div>2¹⁰ = 1,024 machines</div>
+    <div>2¹² = 4,096 ids per ms = 4.096M/s</div>
+  </Note>
+</Scene>
+
+Each field is a power of two:
+
+- **Time:** 2⁴¹ ms ≈ 2.2 trillion ms. One year is about 3.16×10¹⁰ ms, so that is **about 69.7
+  years**. Counting from a custom epoch such as 2026-01-01, IDs last until about 2095.
+- **Machines:** 2¹⁰ = **1,024** generators.
+- **Sequence:** 2¹² = **4,096 IDs per millisecond per machine**, about 4.1 million a second.
+
+Our peak is 600/s across the whole platform, so a single machine could do it a thousand times
+over. If a millisecond's sequence runs out, the generator waits for the next millisecond.
+
+<Callout kind="rule">
+  Choose the split from your needs: more machine bits for a bigger fleet, more sequence bits for
+  hotter machines. The total is fixed, so each bit you add to one field is taken from another.
+</Callout>
+
+## Clocks go wrong
+<StepMeta short="Clock skew" kind="problem" />
+
+<Scene w={14} d={10} label="App 2 has a clock that jumped back by 5 milliseconds and is shown hot. Tiles show timestamps 100, 101, then 99, where the last one is out of order. Its link to the database fails.">
+  <Block id="a1" x={0} y={0} variant="server" label="app 1" />
+  <Block id="a2" x={0} y={5} variant="server" label="app 2" status="hot" />
+  <Block id="db1" x={11} y={0} variant="db" label="shard 1" />
+  <Block id="db2" x={11} y={5} variant="db" label="shard 2" />
+  <Link from="a1" to="db1" kind="data" packets />
+  <Link from="a2" to="db2" kind="data" packets status="failed" />
+  <Tiles id="clock" x={4} y={8} values={['t100', 't101', 't99']} highlight={[2]} pointers={{ now: 2 }} />
+  <Tag for="a2" tone="hot">clock −5 ms</Tag>
+  <Tag for="clock" tone="hot">went back</Tag>
+  <Note title="Guard rail">
+    <div>Remember the last timestamp used.</div>
+    <div>Now before last? Wait a few ms, or refuse.</div>
+  </Note>
+</Scene>
+
+Snowflake IDs trust the clock. If NTP steps a machine back by 5 ms, the generator could reuse a
+timestamp it already used, and with the sequence reset it could **repeat an ID**.
+
+The standard guard is to store the **last timestamp** used. If the clock reads earlier, a small
+gap (a few ms) is waited out; a big one makes the generator **refuse to issue IDs** and raise an
+alert, because a duplicate is worse than an error. Some designs also persist the last timestamp
+across restarts. Machine IDs need care too: two machines given the same node number will collide.
+
+<Callout kind="watch-out">
+  Skew between machines is harmless for uniqueness (the machine bits differ) but it does mean IDs
+  are only "roughly" time-ordered across machines, not exactly.
+</Callout>
+
+## UUIDv7 and ULID
+<StepMeta short="Sortable UUIDs" kind="technique" />
+
+<Scene w={14} d={10} label="Without a machine id, the app servers now make 128-bit time-ordered ids. Tiles show the UUIDv7 layout: time, version, random, variant, random. Cards show 48 bits of time, 74 random bits and 128 bits in total.">
+  <Stat id="stat-time" label="Timestamp" value="48 bits" />
+  <Stat id="stat-node" label="Random" value="74 bits" />
+  <Stat id="stat-seq" label="Total" value="128 bits" />
+  <Block id="a1" x={0} y={0} variant="server" label="app 1" />
+  <Block id="a2" x={0} y={5} variant="server" label="app 2" />
+  <Block id="db1" x={11} y={0} variant="db" label="shard 1" />
+  <Block id="db2" x={11} y={5} variant="db" label="shard 2" />
+  <Link from="a1" to="db1" kind="data" packets />
+  <Link from="a2" to="db2" kind="data" packets />
+  <Tiles id="layout" x={3} y={8} values={['time', 'ver', 'rand', 'var', 'rand']} highlight={[0]} />
+  <Tag for="layout" tone="good">sortable</Tag>
+  <Note title="v7 vs Snowflake">
+    <div>No machine id to assign.</div>
+    <div>2× the size: 16 B vs 8 B.</div>
+    <div>48-bit ms ≈ 8,900 years.</div>
+  </Note>
+</Scene>
+
+**UUIDv7** keeps the 128-bit UUID shape but starts with a **48-bit millisecond timestamp**, then
+version and variant marks, then **74 random bits**. **ULID** is similar: 48 bits of time plus 80
+random bits, written as 26 sortable text characters.
+
+You get Snowflake's insert locality without assigning machine IDs, and a standard format that
+databases and libraries already understand. The price is 16 bytes instead of 8 (every secondary
+index entry repeats the key) and uniqueness that rests on random bits, not on a machine number.
+
+<Callout kind="insight">
+  Within one millisecond the time part ties, so those IDs sort randomly among themselves. Some
+  libraries add a counter there to keep strict order.
+</Callout>
+
+## Public IDs leak
+<StepMeta short="Public IDs" kind="idea" />
+
+<Scene w={14} d={10} label="A phone belonging to a snooper requests order 1042 and then 1043 from app 1 over a public link, tagged id plus one. A card shows that two samples a week apart reveal 600 orders a week.">
+  <Stat id="stat-vol" label="Leaked volume" value="600 orders/wk" />
+  <Block id="a1" x={0} y={0} variant="server" label="app 1" status="hot" />
+  <Block id="a2" x={0} y={5} variant="server" label="app 2" />
+  <Block id="db1" x={11} y={0} variant="db" label="shard 1" />
+  <Block id="db2" x={11} y={5} variant="db" label="shard 2" />
+  <Block id="snoop" x={5} y={8} variant="phone" label="snooper" />
+  <Link from="a1" to="db1" kind="data" packets />
+  <Link from="a2" to="db2" kind="data" packets />
+  <Link from="snoop" to="a1" kind="request" packets />
+  <Tag for="snoop" tone="hot">id + 1</Tag>
+  <Note title="What IDs give away">
+    <div>Counters: guess the next one, count volume.</div>
+    <div>Time-ordered: reveal when it was made.</div>
+  </Note>
+</Scene>
+
+An ID in a URL is a message to the outside world. A **sequential** ID is guessable: try 1042, then
+1043. It also leaks volume: if one order is 1042 on Monday and 1642 the next Monday, you
+sell about **600 orders a week**.
+
+Time-ordered IDs (Snowflake, v7) reveal **when** a row was made. Random UUIDv4 reveals nothing.
+But hiding the ID is not access control: the server must still check that this user owns order
+1042.
+
+A common pattern is to keep the fast internal key and expose a **separate random token**
+(`ord_k3x9…`) in a unique column.
+
+## Case: orders on 8 shards
+<StepMeta short="8 shards" kind="case" />
+
+<Scene w={16} d={10} label="Two app servers write to a zone of eight shard databases. Cards show 600 orders per second at peak, 75 per shard, and 8 bytes per key. Ids come from the app, not from the databases.">
+  <Stat id="stat-peak" label="Peak" value="600 orders/s" />
+  <Stat id="stat-shard" label="Per shard" value="75 orders/s" />
+  <Stat id="stat-key" label="Key size" value="8 bytes" />
+  <Block id="a1" x={0} y={1} variant="server" label="app 1" />
+  <Block id="a2" x={0} y={5} variant="server" label="app 2" />
+  <Zone id="shards" x={7} y={0} w={9} d={9} title="8 shards" />
+  <Block id="db1" x={8} y={0} w={1.5} d={1.5} variant="db" />
+  <Block id="db2" x={8} y={2} w={1.5} d={1.5} variant="db" />
+  <Block id="db3" x={8} y={4} w={1.5} d={1.5} variant="db" />
+  <Block id="db4" x={8} y={6} w={1.5} d={1.5} variant="db" />
+  <Block id="db5" x={12} y={0} w={1.5} d={1.5} variant="db" />
+  <Block id="db6" x={12} y={2} w={1.5} d={1.5} variant="db" />
+  <Block id="db7" x={12} y={4} w={1.5} d={1.5} variant="db" />
+  <Block id="db8" x={12} y={6} w={1.5} d={1.5} variant="db" />
+  <Link from="a1" to="shards" kind="data" packets />
+  <Link from="a2" to="shards" kind="data" packets />
+  <Tag for="a1" tone="good">Snowflake</Tag>
+  <Note title="Decision">
+    <div>600 ÷ 8 = 75 inserts/s per shard.</div>
+    <div>Snowflake-style 64-bit key made in the app, custom epoch 2026.</div>
+    <div>7.3B orders/yr × 8 B = 58 GB/yr, half of a UUID.</div>
+    <div>Public: separate random token.</div>
+  </Note>
+</Scene>
+
+Eight shards, chosen by customer, with the app generating the key. Shard-local auto-increment
+would collide on merge and complicate resharding. A ticket server adds a dependency to every
+order. UUIDv4 doubles the key size and scatters each shard's index.
+
+So: a **Snowflake-style 64-bit ID** made in the app (node bits assigned from a lease, not by hand),
+time-ordered so each shard appends to the right edge of its index. The numbers are small: 75
+inserts/s per shard against 4.1M/s per machine. Key size matters at 20M × 365 ≈ **7.3 billion rows
+a year**, where 8 extra bytes per row is about 58 GB per index. We expose a random order token
+publicly, and alert if a generator sees its clock go back.
+
+## Recap
+<StepMeta short="Recap" kind="recap" />
+
+<Scene w={14} d={10} label="A summary scene: two app servers and two shards, each tagged with the choice made. The note lists the options side by side.">
+  <Block id="a1" x={0} y={1} variant="server" label="app 1" />
+  <Block id="a2" x={0} y={5} variant="server" label="app 2" />
+  <Block id="db1" x={9} y={1} variant="db" label="shard 1" />
+  <Block id="db2" x={9} y={5} variant="db" label="shard 2" />
+  <Link from="a1" to="db1" kind="data" packets />
+  <Link from="a2" to="db2" kind="data" packets />
+  <Tag for="a1" tone="good">64-bit</Tag>
+  <Tag for="a2" tone="good">time-ordered</Tag>
+  <Note title="Pick by need">
+    <div>Auto-increment: one DB only.</div>
+    <div>Ticket server: simple, SPOF; batch ranges.</div>
+    <div>UUIDv4: no coordination, bad locality.</div>
+    <div>Snowflake: 8 B, sorted, needs clocks and node ids.</div>
+    <div>UUIDv7/ULID: sorted, 16 B, no node ids.</div>
+  </Note>
+</Scene>
+
+- One counter works for one database. Many writers or shards need a different plan.
+- A **ticket server** is simple, and batching ranges cuts its load, but it is still a hot spot.
+- **UUIDv4** needs no coordination but scatters B-tree inserts and costs 16 bytes.
+- **Snowflake** packs 41 + 10 + 12 bits: about 69.7 years, 1,024 machines, 4,096 IDs per ms each.
+- **UUIDv7 and ULID** are sorted too, with no machine ids, at 128 bits.
+- Guard against clocks going backwards, and never treat an ID as a secret.
+
+Simplification: real systems vary the Snowflake split and the clock-skew policy.
