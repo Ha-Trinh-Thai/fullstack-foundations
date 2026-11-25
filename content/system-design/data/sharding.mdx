@@ -1,6 +1,415 @@
 ---
 title: "Sharding"
 order: 5
-summary: "Splitting data across machines."
-status: stub
+summary: Split one big database across several machines by a shard key, and live with the trade-offs.
+minutes: 12
+level: intermediate
+status: ready
+learn:
+  - text: Why read replicas cannot fix a write bottleneck
+    step: 1
+  - text: How a shard key sends each row to exactly one shard
+    step: 2
+  - text: Range versus hash sharding, and what each is good and bad at
+    step: 3
+  - text: What makes a good shard key, and how a hot key wrecks the spread
+    step: 5
+  - text: Why cross-shard queries, joins and transactions are expensive
+    step: 6
+  - text: Why hash mod N makes adding a shard painful
+    step: 8
 ---
+
+import { Block, Link, Note, Stat, Tag } from '/src/diagram/iso';
+
+{/*
+  Helper scenes for this lesson.
+
+  stats(writes, shards, busiest): four number cards above every scene. The "One leader max"
+  card is a constant (3,000 writes/s); the busiest-shard card is what changes.
+
+  shardSet(cfg): shards sh1..shn in a column at x=10, three units apart, each linked from the
+  "router". cfg[i] = { label, status, tag, tone, packets, resp }. With resp, a second link
+  carries the answer back to the router.
+*/}
+
+export const stats = (writes, shards, busiest) => (
+  <>
+    <Stat id="stat-writes" label="Peak writes/s" value={writes} />
+    <Stat id="stat-cap" label="One leader max" value="3,000" />
+    <Stat id="stat-shards" label="Shards" value={shards} />
+    <Stat id="stat-busiest" label="Busiest shard" value={busiest} />
+  </>
+);
+
+export const shardSet = (cfg) => (
+  <>
+    {cfg.map((c, i) => (
+      <Block
+        key={`b${i}`}
+        id={`sh${i + 1}`}
+        x={10}
+        y={3 * i}
+        variant="db"
+        label={c.label}
+        status={c.status || 'normal'}
+      />
+    ))}
+    {cfg.map((c, i) => (
+      <Link
+        key={`l${i}`}
+        id={`lr${i + 1}`}
+        from="router"
+        to={`sh${i + 1}`}
+        packets={c.packets || false}
+      />
+    ))}
+    {cfg.map((c, i) =>
+      c.resp ? (
+        <Link
+          key={`r${i}`}
+          id={`rr${i + 1}`}
+          from={`sh${i + 1}`}
+          to="router"
+          kind="response"
+          packets
+        />
+      ) : null
+    )}
+    {cfg.map((c, i) =>
+      c.tag ? (
+        <Tag key={`t${i}`} for={`sh${i + 1}`} tone={c.tone || 'plain'}>
+          {c.tag}
+        </Tag>
+      ) : null
+    )}
+  </>
+);
+
+Replicas copy a database. That helps with reads and with surviving a crash, but every copy still
+holds **all** the data, and every write still goes through **one leader**. When the data or the
+write rate outgrows a single machine, copying more won't help. We have to **split** the data.
+
+We'll follow a food-delivery app and its `orders` table. Numbers are rounded, and the "3,000
+writes per second per leader" limit is an assumption for this lesson, not a universal figure.
+
+## One leader, too many writes
+<StepMeta short="Write wall" kind="problem" />
+
+<Scene w={16} d={12} label="A crowd sends 9,000 writes per second to one primary database, shown overloaded. Two read replicas copy it but only serve reads. The primary can handle 3,000 writes per second.">
+  {stats('9,000', 1, '9,000')}
+  <Crowd id="users" x={0} y={4} count={12} />
+  <Block id="primary" x={7} y={4} variant="db" label="primary" status="hot" />
+  <Block id="ro1" x={12} y={0} variant="db" label="replica" />
+  <Block id="ro2" x={12} y={8} variant="db" label="replica" />
+  <Link from="users" to="primary" packets={5} />
+  <Link from="primary" to="ro1" kind="data" packets />
+  <Link from="primary" to="ro2" kind="data" packets />
+  <Tag for="primary" tone="hot">9,000 w/s</Tag>
+  <Note title="Replicas don't help writes">
+    <div>Peak: 9,000 writes/s, one leader max ≈ 3,000</div>
+    <div>9,000 ÷ 3,000 = 3× too much</div>
+    <div>Data: 2 TB, and every replica stores all of it</div>
+  </Note>
+</Scene>
+
+At the dinner peak the app takes **9,000 order writes per second**. Our leader tops out at around
+**3,000**, so it is three times overloaded. Adding read replicas doesn't change that: replicas
+only apply the leader's writes, they don't take any of them.
+
+The table is also **2 TB**, and each replica stores a full copy. Both limits, writes and disk,
+point at the same answer: no single machine should hold all of it.
+
+<Callout kind="rule">
+  Replicas scale reads. To scale writes (or size), split the data.
+</Callout>
+
+## Split rows across shards
+<StepMeta short="Shards" kind="idea" />
+
+<Scene w={16} d={12} label="The crowd now talks to a router, which sends each write to one of four shard databases. Each shard receives 2,250 writes per second.">
+  {stats('9,000', 4, '2,250')}
+  <Crowd id="users" x={0} y={4} count={12} />
+  <Block id="router" x={5} y={4} variant="gateway" label="router" />
+  <Link from="users" to="router" packets={5} />
+  {shardSet([
+    { label: 'shard 1', tag: '2,250 w/s', tone: 'good', packets: 1 },
+    { label: 'shard 2', tag: '2,250 w/s', tone: 'good', packets: 1 },
+    { label: 'shard 3', tag: '2,250 w/s', tone: 'good', packets: 1 },
+    { label: 'shard 4', tag: '2,250 w/s', tone: 'good', packets: 1 },
+  ])}
+  <Note title="Four shards">
+    <div>9,000 ÷ 4 = 2,250 writes/s each (75% of 3,000)</div>
+    <div>2 TB ÷ 4 = 500 GB each</div>
+    <div>Each row lives on exactly one shard</div>
+  </Note>
+</Scene>
+
+**Sharding** (horizontal partitioning) keeps a different slice of the rows on each machine. Each
+slice is a **shard**, and each shard is its own small database with its own leader.
+
+For every row we pick a **shard key**, a column such as `customer_id`. A function maps the key to
+a shard, and a router (or a library in the app) uses it to send each query to the right place.
+With four shards the load drops to 2,250 writes/s each, leaving headroom, and each disk holds
+about 500 GB.
+
+The whole design now rests on one choice: how the key maps to a shard.
+
+## Range sharding
+<StepMeta short="Range" kind="technique" />
+
+<Scene w={16} d={12} label="Shards are split by order date: January, February, March and April. All 9,000 writes per second go to the April shard, which is overloaded; the other three receive almost none.">
+  {stats('9,000', 4, '9,000')}
+  <Crowd id="users" x={0} y={4} count={12} />
+  <Block id="router" x={5} y={4} variant="gateway" label="router" />
+  <Link from="users" to="router" packets={5} />
+  {shardSet([
+    { label: 'Jan', tag: 'cold', packets: false },
+    { label: 'Feb', tag: 'cold', packets: false },
+    { label: 'Mar', tag: 'cold', packets: false },
+    { label: 'Apr', status: 'hot', tag: '9,000 w/s', tone: 'hot', packets: 5 },
+  ])}
+  <Note title="Range by order date">
+    <div>Each shard owns a slice of keys: Jan, Feb, ...</div>
+    <div>Good: "orders this week" reads one shard</div>
+    <div>Bad: new orders all land on the newest slice</div>
+  </Note>
+</Scene>
+
+In **range sharding** each shard owns a contiguous slice of the key space, here order date. Range
+queries are cheap: "all orders in March" touches one shard, and neighbouring rows sit together.
+
+The catch is a **hot spot**. Orders arrive in time order, so all new writes hit the newest shard
+while the older ones sit nearly idle. We're back to one overloaded machine, 9,000 writes/s
+against a 3,000 limit. Any key that grows steadily (dates, auto-increment ids) has this problem.
+
+<Callout kind="watch-out">
+  Range sharding on a time-like key concentrates today's writes on one shard.
+</Callout>
+
+## Hash sharding
+<StepMeta short="Hash" kind="technique" />
+
+<Scene w={16} d={12} label="Shards are now chosen by hashing the customer id. Writes spread evenly: each of the four shards handles 2,250 writes per second.">
+  {stats('9,000', 4, '2,250')}
+  <Crowd id="users" x={0} y={4} count={12} />
+  <Block id="router" x={5} y={4} variant="gateway" label="router" />
+  <Link from="users" to="router" packets={5} />
+  {shardSet([
+    { label: 'hash 0', tag: '2,250 w/s', tone: 'good', packets: 1 },
+    { label: 'hash 1', tag: '2,250 w/s', tone: 'good', packets: 1 },
+    { label: 'hash 2', tag: '2,250 w/s', tone: 'good', packets: 1 },
+    { label: 'hash 3', tag: '2,250 w/s', tone: 'good', packets: 1 },
+  ])}
+  <Note title="shard = hash(key) mod 4">
+    <div>A good hash scatters neighbouring keys</div>
+    <div>Good: even spread of rows and writes</div>
+    <div>Bad: "orders this week" must ask all 4</div>
+  </Note>
+</Scene>
+
+**Hash sharding** computes `shard = hash(customer_id) mod 4`. A good hash scatters keys almost
+uniformly, so rows and writes spread evenly, with no hot spot from time ordering.
+
+The price is that neighbours are no longer neighbours. A range query like "all orders from last
+week" has no single home and must ask every shard.
+
+A third option is a **directory** (lookup table): a small service stores "this key lives on
+that shard", so you can place keys however you like and move them one by one. It is flexible, but
+the lookup is one more component to keep fast, correct and highly available.
+
+## Choosing the shard key
+<StepMeta short="Hot key" kind="case" />
+
+<Scene w={16} d={12} label="The orders table is sharded by restaurant id. One huge restaurant chain lands on shard 2, which receives 4,200 writes per second and is overloaded, while the other shards get 1,600 each.">
+  {stats('9,000', 4, '4,200')}
+  <Crowd id="users" x={0} y={4} count={12} />
+  <Block id="router" x={5} y={4} variant="gateway" label="router" />
+  <Link from="users" to="router" packets={5} />
+  {shardSet([
+    { label: 'shard 1', tag: '1,600 w/s', tone: 'good', packets: 1 },
+    { label: 'shard 2', status: 'hot', tag: '4,200 w/s', tone: 'hot', packets: 4 },
+    { label: 'shard 3', tag: '1,600 w/s', tone: 'good', packets: 1 },
+    { label: 'shard 4', tag: '1,600 w/s', tone: 'good', packets: 1 },
+  ])}
+  <Note title="Key = restaurant_id">
+    <div>One chain takes 4,200 of 9,000 writes/s</div>
+    <div>Other 3 shards: 4,800 ÷ 3 = 1,600 each</div>
+    <div>4,200 vs a 3,000 limit: shard 2 is overloaded</div>
+  </Note>
+</Scene>
+
+Suppose we had picked `restaurant_id` as the key. It looks natural, but one giant chain gets
+4,200 of the 9,000 writes/s, and every one of them lands on the same shard. Hashing can't fix
+this: the same key always hashes to the same place. This is the **hot key** (celebrity) problem.
+
+A good shard key has three properties:
+
+- **High cardinality.** Many distinct values, so there is something to spread. A `country` key
+  with 30 values can never use 100 shards.
+- **Even access.** No value gets a huge share of the traffic.
+- **Matches the main query.** If most queries filter by the key ("my orders"), each one goes to a
+  single shard.
+
+`customer_id` fits all three. When one key is still too hot, you can **salt** it, for example
+`restaurant_id` plus a bucket from 0 to 3, which spreads that one chain over four shards. The
+cost is that reading it back now means asking all four.
+
+## Cross-shard work
+<StepMeta short="Cross-shard" kind="problem" />
+
+<Scene w={16} d={12} label="A query that is not filtered by customer id goes from the router to all four shards at once, and each shard sends its partial answer back. The router merges them.">
+  {stats('9,000', 4, '2,250')}
+  <Crowd id="users" x={0} y={4} count={12} />
+  <Block id="router" x={5} y={4} variant="gateway" label="router" />
+  <Link from="users" to="router" packets={2} />
+  {shardSet([
+    { label: 'shard 1', tag: 'asked', packets: 3, resp: true },
+    { label: 'shard 2', tag: 'asked', packets: 3, resp: true },
+    { label: 'shard 3', tag: 'asked', packets: 3, resp: true },
+    { label: 'shard 4', tag: 'asked', packets: 3, resp: true },
+  ])}
+  <Tag for="router" tone="plain">merge 4</Tag>
+  <Note title="Scatter-gather">
+    <div>"Top 10 dishes today" has no shard key</div>
+    <div>Ask all 4, merge 4 partial top-10s</div>
+    <div>Latency = the slowest of the 4</div>
+  </Note>
+</Scene>
+
+Now we sharded by `customer_id`. "Show my orders" is one shard. But "top 10 dishes today" has no
+key: the router does a **scatter-gather**, asking every shard and merging the partial results.
+It costs N queries instead of one, and it is as slow as the slowest shard.
+
+Joins across shards are worse: the matching rows may be on different machines. Common answers
+are to **denormalise** (store the restaurant name inside each order, so no join is needed), to
+keep small shared tables copied to every shard, or to join in the application.
+
+**Transactions** across shards are harder still. Moving money between two accounts on different
+shards needs a protocol such as two-phase commit or a saga, which is slow and has failure modes
+of its own. A good key keeps related rows on the same shard, so most transactions never leave it.
+
+## Shards need replicas too
+<StepMeta short="Replicas" kind="solution" />
+
+<Scene w={16} d={12} label="Each of the four shards now has a follower copy. Shard 2's leader has crashed, and its follower has been promoted. The other shards are healthy.">
+  {stats('9,000', 4, '2,250')}
+  <Crowd id="users" x={0} y={4} count={12} />
+  <Block id="router" x={4} y={4} variant="gateway" label="router" />
+  <Link from="users" to="router" packets={5} />
+  {shardSet([
+    { label: 'shard 1', tag: 'leader', tone: 'good', packets: 1 },
+    { label: 'shard 2', status: 'down', tag: 'crashed', tone: 'down', packets: false },
+    { label: 'shard 3', packets: 1 },
+    { label: 'shard 4', packets: 1 },
+  ])}
+  <Block id="rep1" x={14} y={0} variant="db" label="follower" />
+  <Block id="rep2" x={14} y={3} variant="db" label="promoted" />
+  <Block id="rep3" x={14} y={6} variant="db" label="follower" />
+  <Block id="rep4" x={14} y={9} variant="db" label="follower" />
+  <Link from="sh1" to="rep1" kind="data" packets />
+  <Link from="router" to="rep2" packets={2} />
+  <Link from="sh3" to="rep3" kind="data" packets />
+  <Link from="sh4" to="rep4" kind="data" packets />
+  <Tag for="rep2" tone="good">new leader</Tag>
+  <Note title="Two kinds of splitting">
+    <div>Sharding: different data on each shard</div>
+    <div>Replication: same data, several copies</div>
+    <div>4 shards × (1 leader + 1 follower) = 8 databases</div>
+  </Note>
+</Scene>
+
+Sharding spreads the data out, but it also spreads the **risk**. With four shards, there are
+four machines whose loss would destroy a quarter of the data. So every shard is itself a small
+replicated database, with a leader and one or more followers, exactly like the previous lesson.
+
+If shard 2's leader crashes, its follower is promoted and the other three shards never notice.
+Followers can also serve reads for their shard. Real systems usually keep two or more copies
+per shard, one is just the smallest picture.
+
+<Callout kind="remember">
+  Sharding scales size and writes. Replication gives safety and read capacity. You usually need both.
+</Callout>
+
+## Adding a shard hurts
+<StepMeta short="Resharding" kind="problem" />
+
+<Scene w={17} d={12} label="A fifth shard is added and the router switches from mod 4 to mod 5. Data flows from the four old shards to the new one. Most keys must move, about 80 percent, which is 1.6 terabytes.">
+  {stats('9,000', 5, '1,800')}
+  <Crowd id="users" x={0} y={4} count={12} />
+  <Block id="router" x={5} y={4} variant="gateway" label="router" />
+  <Link from="users" to="router" packets={5} />
+  {shardSet([
+    { label: 'shard 1', packets: 1 },
+    { label: 'shard 2', packets: 1 },
+    { label: 'shard 3', packets: 1 },
+    { label: 'shard 4', packets: 1 },
+  ])}
+  <Block id="sh5" x={14} y={4.5} variant="db" label="shard 5" status="hot" />
+  <Link from="router" to="sh5" id="lr5" packets />
+  <Link from="sh1" to="sh5" id="mv1" kind="data" packets />
+  <Link from="sh2" to="sh5" id="mv2" kind="data" packets />
+  <Link from="sh3" to="sh5" id="mv3" kind="data" packets />
+  <Link from="sh4" to="sh5" id="mv4" kind="data" packets />
+  <Tag for="router" tone="hot">mod 5</Tag>
+  <Tag for="sh5" tone="hot">1.6 TB in</Tag>
+  <Note title="mod 4 becomes mod 5">
+    <div>Same value mod 4 and mod 5 only for keys 0–3, out of every 20</div>
+    <div>So 4 ÷ 20 = 20% stay, 80% move</div>
+    <div>80% × 2 TB = 1.6 TB copied</div>
+  </Note>
+</Scene>
+
+Suppose traffic grows and we add a fifth shard, which would cut the busiest shard to 9,000 ÷ 5 =
+1,800 writes/s. The router must now use `hash(key) mod 5` instead of `mod 4`, and that
+changes the home of almost every key. Looking at 20 consecutive hash values, only 4 land on the
+same shard under both rules, so **about 80% of keys move**. That is 1.6 TB copied while live
+traffic keeps arriving (a simplification: real hashes are not consecutive numbers, but the
+fraction holds).
+
+Resharding like this is slow, risky and spikes load on every shard. Fixing it means choosing a
+mapping where adding a shard moves only a small slice. That idea is **consistent hashing**, and
+it is the next lesson.
+
+<Callout kind="insight">
+  The shard key decides your spread. The mapping decides how painful growth is.
+</Callout>
+
+## Recap
+<StepMeta short="Recap" kind="recap" />
+
+<Scene w={16} d={12} label="Summary: users reach a router, which sends each write by hashed customer id to one of four replicated shards. Each shard handles 2,250 writes per second, within the 3,000 limit.">
+  {stats('9,000', 4, '2,250')}
+  <Crowd id="users" x={0} y={4} count={12} />
+  <Block id="router" x={4} y={4} variant="gateway" label="router" />
+  <Link from="users" to="router" packets={5} />
+  {shardSet([
+    { label: 'shard 1', tag: '2,250 w/s', tone: 'good', packets: 1 },
+    { label: 'shard 2', tag: '2,250 w/s', tone: 'good', packets: 1 },
+    { label: 'shard 3', tag: '2,250 w/s', tone: 'good', packets: 1 },
+    { label: 'shard 4', tag: '2,250 w/s', tone: 'good', packets: 1 },
+  ])}
+  <Block id="rep1" x={14} y={0} variant="db" label="follower" />
+  <Block id="rep2" x={14} y={3} variant="db" label="follower" />
+  <Block id="rep3" x={14} y={6} variant="db" label="follower" />
+  <Block id="rep4" x={14} y={9} variant="db" label="follower" />
+  <Link from="sh1" to="rep1" kind="data" packets />
+  <Link from="sh2" to="rep2" kind="data" packets />
+  <Link from="sh3" to="rep3" kind="data" packets />
+  <Link from="sh4" to="rep4" kind="data" packets />
+  <Note title="Remember">
+    <div>Replicas copy, shards split</div>
+    <div>Range: easy scans, hot spots</div>
+    <div>Hash: even spread, scatter-gather</div>
+    <div>Key: high cardinality, even, matches queries</div>
+  </Note>
+</Scene>
+
+- **Why shard:** one leader caps write rate and disk, and replicas don't change either.
+- **How:** a shard key maps each row to one shard. Range gives easy scans but hot spots; hash
+  gives an even spread but no range scans; a directory gives control at the cost of a lookup.
+- **Pick the key** for high cardinality, even access and your main query. Watch for hot keys.
+- **Costs:** cross-shard queries, joins and transactions are slow or complex, so keep related
+  data on one shard.
+- **Growth:** `mod N` moves most keys when N changes. Consistent hashing, next, fixes that.
+- **Safety:** every shard is replicated too.
