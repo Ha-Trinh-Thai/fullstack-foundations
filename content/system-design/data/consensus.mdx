@@ -1,6 +1,340 @@
 ---
 title: "Consensus & Leaders"
 order: 9
-summary: "Getting machines to agree."
-status: stub
+summary: How a handful of machines agree on one leader and one history, even when messages vanish and nodes crash.
+minutes: 13
+level: advanced
+status: ready
+learn:
+  - text: Why a cluster needs exactly one leader, one config and one lock holder
+    step: 1
+  - text: Why agreement is hard when messages are lost and nodes crash
+    step: 2
+  - text: Why a majority quorum survives failures and two majorities always overlap
+    step: 3
+  - text: How terms and votes elect a leader
+    step: 4
+  - text: How a write commits once a majority has stored it
+    step: 5
+  - text: How a stale leader is fenced off after a partition
+    step: 7
 ---
+
+Some facts must have exactly **one** answer across many machines: who the leader is, what the
+current configuration says, who holds a lock. Getting several machines to agree on one answer, even
+while some of them fail, is called **consensus**.
+
+We'll follow a small cluster that decides who runs a nightly billing job. We'll build up a
+Raft-style protocol (Raft is a well-known consensus algorithm), and say where we simplify it.
+
+## Two leaders is one too many
+<StepMeta short="One answer" kind="problem" />
+
+<Scene w={16} d={12} label="Three nodes and a client. Two of the nodes are red and tagged leader, and the client sends writes to both. The leaders stat shows 2.">
+  <Stat id="stat-leaders" label="Leaders" value="2" />
+  <Block id="client" x={0} y={0} variant="client" label="client" />
+  <Block id="n1" x={6} y={0} variant="server" status="hot" label="n1" />
+  <Block id="n2" x={11} y={2} variant="server" status="hot" label="n2" />
+  <Block id="n3" x={11} y={7} variant="server" label="n3" />
+  <Link from="client" to="n1" packets />
+  <Link from="client" to="n2" packets />
+  <Tag for="n1" tone="hot">leader</Tag>
+  <Tag for="n2" tone="hot">leader</Tag>
+  <Note title="Split brain">n1 and n2 both bill customers tonight. Everyone is charged twice.</Note>
+</Scene>
+
+A billing job must run on **one** node. So the three nodes elect a leader and everyone else stays
+idle. Now suppose a network hiccup makes n1 and n2 each conclude that the other is gone, and each
+crowns itself.
+
+Two leaders accept different writes and do the same work twice. This is called **split brain**.
+Whenever "exactly one" matters (one leader, one config, one lock holder), the machines need a way
+to agree that survives failures.
+
+## Why agreeing is hard
+<StepMeta short="Why hard" kind="problem" />
+
+<Scene w={16} d={12} label="The same three nodes. Messages from n1 to n2 are lost, shown as red dots. Node n2 is down and tagged silent, and node n3 is also tagged silent although it is healthy.">
+  <Stat id="stat-leaders" label="Leaders" value="1?" />
+  <Block id="client" x={0} y={0} variant="client" label="client" />
+  <Block id="n1" x={6} y={0} variant="server" label="n1" />
+  <Block id="n2" x={11} y={2} variant="server" status="down" label="n2" />
+  <Block id="n3" x={11} y={7} variant="server" label="n3" />
+  <Link from="n1" to="n2" kind="event" packets status="failed" />
+  <Link from="n1" to="n3" kind="event" packets={1} />
+  <Tag for="n2" tone="down">silent</Tag>
+  <Tag for="n3" tone="plain">silent</Tag>
+  <Note title="What n1 sees">No reply from n2 or n3. One has crashed, the other is only slow. From n1 they look identical.</Note>
+</Scene>
+
+Three things make this harder than it sounds. Messages can be **lost or delayed**. Nodes can
+**crash** and come back later. And there is **no shared clock** to say whose timeout fired first.
+
+The worst part is that a node cannot tell a crashed peer from a slow one, or from a network that
+dropped its messages. Any protocol has to stay correct no matter which one it is.
+
+<Callout kind="insight">
+  Waiting for everyone is not an option, since one dead node would block the cluster forever.
+  Consensus protocols wait for a **majority** instead.
+</Callout>
+
+## Majorities that always overlap
+<StepMeta short="Quorum" kind="idea" />
+
+<Scene w={16} d={12} label="Five nodes. Two of them, n4 and n5, are down. The other three still form a majority, tagged majority 3. Stats show 5 nodes, majority 3 and 2 failures tolerated.">
+  <Stat id="stat-nodes" label="Nodes" value="5" />
+  <Stat id="stat-majority" label="Majority" value="3" />
+  <Stat id="stat-tolerated" label="Failures OK" value="2" />
+  <Block id="n1" x={6} y={0} variant="server" label="n1" />
+  <Block id="n2" x={11} y={2} variant="server" label="n2" />
+  <Block id="n3" x={11} y={7} variant="server" label="n3" />
+  <Block id="n4" x={6} y={9} variant="server" status="down" label="n4" />
+  <Block id="n5" x={1} y={5} variant="server" status="down" label="n5" />
+  <Link from="n1" to="n2" kind="event" packets />
+  <Link from="n2" to="n3" kind="event" packets />
+  <Link from="n3" to="n1" kind="event" packets />
+  <Tag for="n1" tone="good">majority 3</Tag>
+  <Tag for="n4" tone="down">crashed</Tag>
+  <Tag for="n5" tone="down">crashed</Tag>
+  <Note title="Quorum arithmetic">majority = n ÷ 2 rounded down, plus 1. 3 nodes need 2 (tolerate 1). 5 nodes need 3 (tolerate 2). Two groups of 3 out of 5 share at least 3 + 3 - 5 = 1 node.</Note>
+</Scene>
+
+A **quorum** is a majority: more than half of the nodes. With 3 nodes that is 2, so the cluster
+tolerates **1** failure. With 5 nodes it is 3, so it tolerates **2**.
+
+The key property: **any two majorities share at least one node**. So a decision made by one
+majority can never be missed by the next one, because at least one voter remembers it. That
+overlap is what stops two leaders from both being legitimate.
+
+An even number of nodes adds nothing: 4 nodes need 3, so they still tolerate only 1 failure, same
+as 3.
+
+## Elect a leader with votes
+<StepMeta short="Election" kind="technique" />
+
+<Scene w={16} d={12} label="The old leader n1 is down. Node n3, tagged term 2, sends vote requests to the other nodes. Nodes n2 and n4 answer yes, and n5 is slow. The votes stat shows 3 of 5.">
+  <Stat id="stat-term" label="Term" value="2" />
+  <Stat id="stat-votes" label="Votes for n3" value="3 of 5" />
+  <Block id="n1" x={6} y={0} variant="server" status="down" label="n1" />
+  <Block id="n2" x={11} y={2} variant="server" label="n2" />
+  <Block id="n3" x={11} y={7} variant="server" label="n3" />
+  <Block id="n4" x={6} y={9} variant="server" label="n4" />
+  <Block id="n5" x={1} y={5} variant="server" label="n5" />
+  <Link from="n3" to="n2" kind="event" packets />
+  <Link from="n3" to="n4" kind="event" packets />
+  <Link from="n3" to="n5" kind="event" packets={1} />
+  <Link from="n2" to="n3" kind="response" packets />
+  <Link from="n4" to="n3" kind="response" packets />
+  <Tag for="n1" tone="down">old leader</Tag>
+  <Tag for="n3" tone="good">term 2</Tag>
+  <Note title="Wins with 3 votes">n3 votes for itself, then n2 and n4 say yes. 3 of 5 is a majority, so n3 leads term 2.</Note>
+</Scene>
+
+Time is cut into numbered **terms**. The leader of term 1, n1, sends regular **heartbeats**. When
+n1 crashes the heartbeats stop. Each follower waits a slightly random time, and the first to give
+up, n3, becomes a **candidate**: it bumps the term to 2 and asks everyone for a vote.
+
+A node votes **at most once per term**, so two candidates cannot both collect a majority in the
+same term. n3 gets its own vote plus n2 and n4: 3 of 5, so it wins and starts sending heartbeats.
+(Simplified: real Raft also refuses to vote for a candidate whose log is behind its own.)
+
+## Replicate and commit
+<StepMeta short="Commit" kind="solution" />
+
+<Scene w={16} d={12} label="The client sends a write to leader n3. The leader copies it to n2, n4 and a slow n5, and n2 and n4 acknowledge. The acks stat shows 3 of 5 and n3 is tagged committed.">
+  <Stat id="stat-term" label="Term" value="2" />
+  <Stat id="stat-acks" label="Acks for write" value="3 of 5" />
+  <Block id="client" x={0} y={0} variant="client" label="client" />
+  <Block id="n1" x={6} y={0} variant="server" status="down" label="n1" />
+  <Block id="n2" x={11} y={2} variant="server" label="n2" />
+  <Block id="n3" x={11} y={7} variant="server" label="n3" />
+  <Block id="n4" x={6} y={9} variant="server" label="n4" />
+  <Block id="n5" x={1} y={5} variant="server" label="n5" />
+  <Link from="client" to="n3" kind="request" packets />
+  <Link from="n3" to="n2" kind="data" packets />
+  <Link from="n3" to="n4" kind="data" packets />
+  <Link from="n3" to="n5" kind="data" packets={1} />
+  <Link from="n2" to="n3" kind="response" packets />
+  <Link from="n4" to="n3" kind="response" packets />
+  <Tag for="n3" tone="good">committed</Tag>
+  <Tag for="n5" tone="plain">slow</Tag>
+  <Note title="Commit rule">Leader plus 2 followers = 3 copies = a majority. The leader answers the client without waiting for n5.</Note>
+</Scene>
+
+Only the leader accepts writes. It adds the write to its **log**, sends it to the followers, and
+waits for acknowledgements. Once a **majority** (the leader counts itself) has the entry on disk,
+it is **committed**: the leader applies it and replies to the client.
+
+Heartbeats and log entries travel in the same kind of message, so a quiet leader still proves it
+is alive. Slow n5 and dead n1 don't block anything. Any later leader must have won votes from a
+majority, which overlaps this one, so it will see the committed write. (Simplified: Raft makes
+that overlap precise by comparing logs during votes.)
+
+## A leader cut off
+<StepMeta short="Partition" kind="case" />
+
+<Scene w={16} d={12} label="A network partition. The old leader n3 can only reach n4, so its writes get 2 of 5 acks and are tagged no commit. The other side, n1, n2 and n5, has elected n2 as leader of term 3. A store on the right is tagged token 2.">
+  <Stat id="stat-term" label="Highest term" value="3" />
+  <Stat id="stat-acks" label="Acks for write" value="2 of 5" />
+  <Block id="client" x={0} y={0} variant="client" label="client" />
+  <Block id="n1" x={6} y={0} variant="server" label="n1" />
+  <Block id="n2" x={11} y={2} variant="server" label="n2" />
+  <Block id="n3" x={11} y={7} variant="server" label="n3" />
+  <Block id="n4" x={6} y={9} variant="server" label="n4" />
+  <Block id="n5" x={1} y={5} variant="server" label="n5" />
+  <Block id="store" x={14} y={4.5} variant="db" label="store" />
+  <Link from="client" to="n3" kind="request" packets />
+  <Link from="n3" to="n4" kind="data" packets />
+  <Link from="n3" to="n1" kind="data" packets status="failed" />
+  <Link from="n3" to="n5" kind="data" packets status="failed" />
+  <Link from="n2" to="n1" kind="event" packets />
+  <Link from="n2" to="n5" kind="event" packets />
+  <Tag for="n3" tone="hot">no commit</Tag>
+  <Tag for="n2" tone="good">term 3</Tag>
+  <Tag for="store" tone="plain">token 2</Tag>
+  <Note title="Two sides">n3 + n4 = 2 of 5, a minority. n1 + n2 + n5 = 3 of 5, a majority, and it elected n2 for term 3.</Note>
+</Scene>
+
+Now the failure that causes split brain. A partition cuts n3, still believing it leads term 2,
+away from three of its peers. n3 can only reach n4.
+
+The minority side **cannot commit**: n3 gets 2 acks and needs 3, so it keeps retrying and the
+client's write never succeeds. Meanwhile the majority side stops hearing n3's heartbeats, holds an
+election and picks n2 for **term 3**. Because a quorum is needed to win and to commit, only one
+side can make progress.
+
+## Step down and fence
+<StepMeta short="Fencing" kind="solution" />
+
+<Scene w={16} d={12} label="The partition heals. Node n3 hears about term 3 from n2 and steps down. A late write from n3 to the store is rejected, shown as red dots, while n2 writes with token 3 and is accepted. The store is tagged token 3.">
+  <Stat id="stat-term" label="Highest term" value="3" />
+  <Stat id="stat-acks" label="Acks for write" value="3 of 5" />
+  <Block id="client" x={0} y={0} variant="client" label="client" />
+  <Block id="n1" x={6} y={0} variant="server" label="n1" />
+  <Block id="n2" x={11} y={2} variant="server" label="n2" />
+  <Block id="n3" x={11} y={7} variant="server" label="n3" />
+  <Block id="n4" x={6} y={9} variant="server" label="n4" />
+  <Block id="n5" x={1} y={5} variant="server" label="n5" />
+  <Block id="store" x={14} y={4.5} variant="db" label="store" />
+  <Link from="client" to="n2" kind="request" packets />
+  <Link from="n2" to="n3" kind="response" packets />
+  <Link from="n2" to="n1" kind="data" packets />
+  <Link from="n2" to="n5" kind="data" packets />
+  <Link from="n2" to="store" kind="data" packets />
+  <Link from="n3" to="store" kind="data" packets status="failed" />
+  <Tag for="n3" tone="plain">steps down</Tag>
+  <Tag for="n2" tone="good">leader</Tag>
+  <Tag for="store" tone="good">token 3</Tag>
+  <Note title="Fencing token">Every write to the store carries the leader's term. The store remembers the highest term seen and rejects anything lower.</Note>
+</Scene>
+
+When the partition heals, n3's next message gets a reply carrying term 3. A node that sees a
+**higher term** immediately steps down to follower, and its uncommitted entries are replaced by
+the new leader's log. Nothing that was committed is lost.
+
+One gap remains. A paused n3 might wake up and write to an outside system before it learns it was
+deposed. The fix is a **fencing token**: a number that only increases, here the term. The store
+keeps the highest token it has seen, so n3's write with token 2 bounces and n2's write with token
+3 goes through.
+
+<Callout kind="rule">
+  Whenever a leader or lock holder writes to something outside the consensus group, attach a
+  fencing token and have that system reject lower ones.
+</Callout>
+
+## What agreement costs
+<StepMeta short="Cost" kind="idea" />
+
+<Scene w={16} d={12} label="Five nodes spread over three regions. Leader n3 reaches n4 in 1 millisecond, n1 and n2 in 70 milliseconds and n5 in 140 milliseconds. The commit latency stat shows 70 milliseconds.">
+  <Stat id="stat-commit" label="Commit latency" value="70 ms" />
+  <Stat id="stat-need" label="Acks needed" value="2 more" />
+  <Block id="n1" x={6} y={0} variant="server" label="n1" />
+  <Block id="n2" x={11} y={2} variant="server" label="n2" />
+  <Block id="n3" x={11} y={7} variant="server" label="n3" />
+  <Block id="n4" x={6} y={9} variant="server" label="n4" />
+  <Block id="n5" x={1} y={5} variant="server" label="n5" />
+  <Link from="n3" to="n4" kind="data" packets={4} />
+  <Link from="n3" to="n2" kind="data" packets={1} />
+  <Link from="n3" to="n1" kind="data" packets={1} />
+  <Link from="n3" to="n5" kind="data" packets={1} />
+  <Tag for="n3" tone="good">leader</Tag>
+  <Tag for="n4" tone="plain">1 ms</Tag>
+  <Tag for="n1" tone="plain">70 ms</Tag>
+  <Tag for="n2" tone="plain">70 ms</Tag>
+  <Tag for="n5" tone="hot">140 ms</Tag>
+  <Note title="Waiting for the 2nd ack">n3 is in region A with n4 (1 ms). n1 and n2 are in region B (70 ms round trip), n5 is in region C (140 ms). Majority = n3 + n4 + the first of n1, n2 = 70 ms per commit.</Note>
+</Scene>
+
+Every committed write costs **one round trip to a majority**. In one data centre that is about a
+millisecond. Spread across regions it is bounded by the speed of light: in our example the leader
+needs two follower acks, the closest is 1 ms away but the second is 70 ms away, so commits take
+about **70 ms**.
+
+Systems batch many writes into one round trip and pipeline them to hide some of this, but the
+floor stays. That's why consensus guards small, important data (leaders, config, locks, metadata)
+and not bulk traffic. (The latencies are round example numbers.)
+
+## Use one, don't write one
+<StepMeta short="In practice" kind="case" />
+
+<Scene w={16} d={12} label="Two application servers ask a three node consensus cluster for a lock. Leader n2 grants it to app1, which is tagged got it, and a lock block on the right is tagged held by app1. App2 is tagged waiting.">
+  <Stat id="stat-cluster" label="Cluster size" value="3" />
+  <Stat id="stat-tolerated" label="Failures OK" value="1" />
+  <Block id="app1" x={0} y={2} variant="server" label="app1" />
+  <Block id="app2" x={0} y={7} variant="server" label="app2" />
+  <Block id="n1" x={6} y={0} variant="server" label="n1" />
+  <Block id="n2" x={11} y={2} variant="server" label="n2" />
+  <Block id="n3" x={11} y={7} variant="server" label="n3" />
+  <Block id="lock" x={14} y={5} variant="lock" label="lock" />
+  <Link from="app1" to="n2" kind="request" packets />
+  <Link from="app2" to="n2" kind="request" packets />
+  <Link from="n2" to="n1" kind="data" packets />
+  <Link from="n2" to="n3" kind="data" packets />
+  <Link from="n2" to="lock" kind="data" packets />
+  <Tag for="app1" tone="good">got it</Tag>
+  <Tag for="app2" tone="plain">waiting</Tag>
+  <Tag for="lock" tone="good">held by app1</Tag>
+  <Note title="Consensus as a service">The apps never run an election. They ask a small cluster that does, and use the answer as a lock.</Note>
+</Scene>
+
+Most teams never implement consensus. They use a service built on it: **etcd**, **ZooKeeper** or
+**Consul** store configuration, elect leaders and hand out locks, typically on 3 or 5 nodes. Many
+distributed databases run consensus internally to keep copies of each data range in step.
+
+Your app calls the service, for example "give me the billing lock", and the cluster's leader
+replicates that decision to a majority. Implementing the protocol yourself is a famous source of
+subtle bugs, so reach for a proven system and its client library.
+
+<Callout kind="in-real-life">
+  Keep the locked work idempotent and send a fencing token with its writes, because a lock holder
+  can still pause and lose the lock without knowing.
+</Callout>
+
+## Recap
+<StepMeta short="Recap" kind="recap" />
+
+<Scene w={16} d={12} label="Summary: five nodes with a leader n3. Stats show majority 3 and tolerates 2 failures.">
+  <Stat id="stat-majority" label="Majority" value="3 of 5" />
+  <Stat id="stat-tolerated" label="Failures OK" value="2" />
+  <Block id="n1" x={6} y={0} variant="server" label="n1" />
+  <Block id="n2" x={11} y={2} variant="server" label="n2" />
+  <Block id="n3" x={11} y={7} variant="server" label="n3" />
+  <Block id="n4" x={6} y={9} variant="server" label="n4" />
+  <Block id="n5" x={1} y={5} variant="server" label="n5" />
+  <Link from="n3" to="n1" kind="data" packets />
+  <Link from="n3" to="n2" kind="data" packets />
+  <Link from="n3" to="n4" kind="data" packets />
+  <Link from="n3" to="n5" kind="data" packets />
+  <Tag for="n3" tone="good">leader</Tag>
+  <Note title="Remember">One leader per term. Commit on a majority ack. Higher term wins. Fence downstream writes.</Note>
+</Scene>
+
+- Consensus makes machines agree on one leader, one config or one lock, despite lost messages and
+  crashes.
+- A majority quorum (n ÷ 2 rounded down, plus 1) tolerates the rest failing, and any two majorities
+  overlap.
+- Terms and votes elect one leader per term. A write commits once a majority stores it.
+- A cut-off leader can't commit, steps down on a higher term, and fencing tokens protect outside
+  systems.
+- Each write costs a round trip to a majority, so use consensus for small critical data, and use
+  etcd, ZooKeeper or Consul rather than writing your own.
