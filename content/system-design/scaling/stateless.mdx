@@ -1,6 +1,327 @@
 ---
 title: "Stateless Services"
 order: 3
-summary: "Why servers should be interchangeable."
-status: stub
+summary: "Why any server should be able to answer any request, and where the state goes instead."
+minutes: 10
+level: intermediate
+status: ready
+learn:
+  - text: Why a cart kept in one server's memory vanishes when the next request lands elsewhere
+    step: 1
+  - text: How sticky sessions work and the ways they fail
+    step: 4
+  - text: How a shared session store fixes it, and what it costs
+    step: 5
+  - text: What a signed token carries, and why revoking one is hard
+    step: 6
+  - text: What "stateless" really means and what it buys you at scale
+    step: 7
+  - text: How a rolling deploy stays invisible to users
+    step: 8
 ---
+
+import { Block, Link, Note, Stat, Tag } from '/src/diagram/iso';
+
+{/*
+  Helper scenes.
+
+  tier(n, status): n web servers (ids s1..sn) in a column in the web zone, x=9.
+*/}
+
+export const tier = (n, statuses = []) => (
+  <>
+    {Array.from({ length: n }, (_, i) => (
+      <Block
+        key={i}
+        id={`s${i + 1}`}
+        x={9}
+        y={i * 2.5}
+        w={1.5}
+        d={1.5}
+        variant="server"
+        status={statuses[i] || 'normal'}
+      />
+    ))}
+  </>
+);
+
+A customer adds a pair of shoes to the cart, clicks "checkout", and sees an **empty cart**. Or
+worse, a login page. Nothing crashed. The site simply has more than one server, and the one that
+answered didn't know who they were.
+
+We'll follow one small shop through the bug, three fixes, and what they mean for scaling and
+deploys.
+
+## The empty cart
+<StepMeta short="Empty cart" kind="problem" />
+
+<Scene label="A phone sends two requests through a load balancer to three servers. The first reached server one, which knows the user. The second reached server two, which does not, and is tagged unknown user.">
+  <Stat id="sessions" label="Sessions in memory" value="3 servers" />
+  <Zone id="web" x={8} y={-1} w={3.5} d={8} title="web tier" />
+  <Block id="phone" x={0} y={2} w={1.5} d={1.5} variant="phone" label="Maya" />
+  <Block id="lb" x={4} y={2} w={2} d={2} variant="gateway" label="load balancer" />
+  {tier(3)}
+  <Link from="phone" to="lb" packets />
+  <Link from="lb" to="s2" packets kind="request" status="failed" />
+  <Tag for="s1" tone="good">has Maya's cart</Tag>
+  <Tag for="s2" tone="hot">who is Maya?</Tag>
+  <Note title="Two requests, two servers">
+    Request 1 hit server 1: login and cart saved in its memory. Request 2 hit server 2: empty.
+  </Note>
+</Scene>
+
+Maya logs in. Server 1 checks her password and stores `session = Maya, cart = [shoes]` in its own
+memory. It hands her a cookie with a random session id.
+
+Her next click goes through the load balancer, which sends it to server 2. Server 2 has never seen
+that session id. As far as it knows, Maya is a stranger.
+
+## Why it happens
+<StepMeta short="Local state" kind="idea" />
+
+<Scene label="Each of the three servers holds its own private pile of sessions. A request has a one in three chance of reaching the right server.">
+  <Stat id="sessions" label="Sessions per server" value="3,000" />
+  <Stat id="miss" label="Requests that miss" value="2 of 3" />
+  <Zone id="web" x={8} y={-1} w={3.5} d={8} title="web tier" />
+  <Block id="phone" x={0} y={2} w={1.5} d={1.5} variant="phone" label="Maya" />
+  <Block id="lb" x={4} y={2} w={2} d={2} variant="gateway" label="load balancer" />
+  {tier(3)}
+  <Link from="phone" to="lb" packets />
+  <Link from="lb" to="web" packets />
+  <Tag for="s1" tone="plain">3,000 sessions</Tag>
+  <Tag for="s2" tone="plain">3,000 sessions</Tag>
+  <Tag for="s3" tone="plain">3,000 sessions</Tag>
+  <Note title="The odds">
+    <div>Maya's session lives on 1 of 3 servers</div>
+    <div>A random pick is right 1 time in 3</div>
+    <div>So 2 of every 3 requests look logged out</div>
+  </Note>
+</Scene>
+
+The culprit is **state kept inside a server process**: a variable, an in-memory map, a file on
+local disk. It is only visible to that one machine.
+
+With a single server this is invisible, because every request lands there. Add a second one and the
+problem appears. With three servers and a balancer that picks evenly, a request reaches the server
+holding the session only **1 time in 3**, so about 2 in 3 look broken.
+
+## Pin the user: sticky sessions
+<StepMeta short="Sticky sessions" kind="technique" />
+
+<Scene label="The load balancer now sends all of Maya's requests to server one only, shown by a single link, tagged sticky.">
+  <Stat id="sessions" label="Sessions per server" value="3,000" />
+  <Stat id="miss" label="Requests that miss" value="0" />
+  <Zone id="web" x={8} y={-1} w={3.5} d={8} title="web tier" />
+  <Block id="phone" x={0} y={2} w={1.5} d={1.5} variant="phone" label="Maya" />
+  <Block id="lb" x={4} y={2} w={2} d={2} variant="gateway" label="load balancer" />
+  {tier(3)}
+  <Link from="phone" to="lb" packets />
+  <Link from="lb" to="s1" packets />
+  <Tag for="lb" tone="good">sticky by cookie</Tag>
+  <Tag for="s1" tone="plain">Maya lives here</Tag>
+  <Note title="How it works">
+    The balancer remembers (by cookie or client IP) which server owns each user and always sends
+    them back there.
+  </Note>
+</Scene>
+
+The quickest patch: make the **load balancer remember**. It sets a cookie, or hashes the client
+IP, so every request from Maya goes to server 1. Every request now finds its session. Nothing in
+the app changes.
+
+It works, and plenty of systems run on it. But it quietly turns each server back into something
+special, and that has a price.
+
+<Callout kind="insight">
+  Sticky sessions don't remove the state. They only make sure the user always comes back to it.
+</Callout>
+
+## When sticky breaks
+<StepMeta short="Sticky fails" kind="case" />
+
+<Scene label="Server two crashes and goes red. The three thousand users who were pinned to it are logged out, while server one runs hot with the extra load.">
+  <Stat id="sessions" label="Sessions per server" value="3,000" />
+  <Stat id="miss" label="Users logged out" value="3,000" />
+  <Zone id="web" x={8} y={-1} w={3.5} d={8} title="web tier" />
+  <Block id="phone" x={0} y={2} w={1.5} d={1.5} variant="phone" label="Maya" />
+  <Block id="lb" x={4} y={2} w={2} d={2} variant="gateway" label="load balancer" />
+  {tier(3, ['hot', 'down', 'normal'])}
+  <Link from="phone" to="lb" packets />
+  <Link from="lb" to="s1" packets />
+  <Link from="lb" to="s2" packets kind="request" status="failed" />
+  <Tag for="s2" tone="down">crashed: 3,000 sessions lost</Tag>
+  <Tag for="s1" tone="hot">popular users pile up</Tag>
+  <Note title="Failure modes">
+    <div>Crash or restart: its users lose their sessions</div>
+    <div>Uneven pinning: one server gets the heavy users</div>
+    <div>New servers start empty, so they stay idle</div>
+  </Note>
+</Scene>
+
+Say server 2 crashes during the sale. Its **3,000 pinned users** lose their carts and are bounced
+to login, out of 9,000 in total. That's a third of the shop.
+
+Other cracks show up too. A few heavy users might all be pinned to server 1, so it runs hot while
+server 3 idles. And when you add a fourth server, no existing user moves to it, so it sits mostly
+empty until new people arrive.
+
+Sticky sessions are fine as a **performance hint** (for example, to reuse a warm local cache). They
+are fragile as the **only copy** of anything you can't afford to lose.
+
+## Move the state out: a shared store
+<StepMeta short="Shared store" kind="solution" />
+
+<Scene label="A session store block appears to the right of the servers. All three servers read and write sessions in it, and requests are spread evenly again.">
+  <Stat id="sessions" label="Sessions per server" value="0" />
+  <Stat id="miss" label="Users logged out" value="0" />
+  <Zone id="web" x={8} y={-1} w={3.5} d={8} title="web tier" />
+  <Block id="phone" x={0} y={2} w={1.5} d={1.5} variant="phone" label="Maya" />
+  <Block id="lb" x={4} y={2} w={2} d={2} variant="gateway" label="load balancer" />
+  {tier(3)}
+  <Block id="store" x={14} y={1.5} w={2} d={2} variant="cache" label="session store" />
+  <Link from="phone" to="lb" packets />
+  <Link from="lb" to="web" packets />
+  <Link from="web" to="store" packets kind="data" />
+  <Tag for="store" tone="good">~1 ms lookup</Tag>
+  <Note title="The numbers">
+    <div>300,000 sessions × 2 KB = 600 MB</div>
+    <div>Fits in one small Redis-style cache</div>
+    <div>Replicate it, or it becomes the new weak spot</div>
+  </Note>
+</Scene>
+
+Put the session in **one place every server can reach**: a fast key-value store such as Redis, or
+a database table. A server looks up `session:abc123`, finds Maya and her cart, and carries on.
+
+Now the balancer can pick any server, a crash loses nothing, and a new server works from its first
+request. The cost is one extra network call per request (about **1 ms** inside a data centre), and
+a new dependency you must keep alive. Run it replicated, and decide how long sessions live so it
+doesn't grow forever.
+
+<Callout kind="watch-out">
+  The state didn't disappear, it moved. The session store is now the single thing every request
+  needs, so it must be as reliable as your database.
+</Callout>
+
+## Let the client carry it: signed tokens
+<StepMeta short="Signed tokens" kind="technique" />
+
+<Scene label="No session store this time. Maya's phone carries a signed token with every request, and each server verifies it on its own, shown by a tag on every server.">
+  <Stat id="sessions" label="Sessions per server" value="0" />
+  <Stat id="miss" label="Users logged out" value="0" />
+  <Zone id="web" x={8} y={-1} w={3.5} d={8} title="web tier" />
+  <Block id="phone" x={0} y={2} w={1.5} d={1.5} variant="phone" label="Maya" />
+  <Block id="lb" x={4} y={2} w={2} d={2} variant="gateway" label="load balancer" />
+  {tier(3)}
+  <Link from="phone" to="lb" packets kind="request" />
+  <Link from="lb" to="web" packets kind="request" />
+  <Tag for="phone" tone="good">token ~0.8 KB</Tag>
+  <Tag for="s1" tone="plain">checks signature</Tag>
+  <Tag for="s2" tone="plain">checks signature</Tag>
+  <Tag for="s3" tone="plain">checks signature</Tag>
+  <Note title="Trade-offs">
+    <div>+ No lookup: servers just verify</div>
+    <div>- 0.8 KB extra on every request</div>
+    <div>- Can't easily revoke before it expires</div>
+  </Note>
+</Scene>
+
+The other route: **don't store the session at all**. At login the server issues a token (for
+example a JWT) holding `user = Maya, role = shopper, expires = 15 min`, signed with a secret key.
+Maya's browser sends it on every request. Any server with the key can check the signature and trust
+the contents, with no lookup.
+
+Trade-offs matter here. The token rides on **every request**, so keep it small (a cart of 50 items
+does not belong in it). Contents are signed, not hidden, so don't put secrets in. And because no
+server keeps a record, you **can't revoke** one early: a stolen token works until it expires.
+Common answers are short lifetimes (minutes) plus a refresh token, or a small deny list, which
+brings a little shared state back.
+
+<Callout kind="remember">
+  Signed tokens are a good fit for identity ("who is this"). Bulky or fast-changing data such as a
+  cart usually still belongs in a store.
+</Callout>
+
+## What "stateless" means
+<StepMeta short="Stateless" kind="idea" />
+
+<Scene label="The web tier doubles from three to six servers. All servers are identical, with a database and the session store behind them, and requests flow evenly to every server.">
+  <Stat id="sessions" label="Sessions per server" value="0" />
+  <Stat id="miss" label="Users logged out" value="0" />
+  <Zone id="web" x={8} y={-1} w={3.5} d={15} title="web tier: identical, disposable" />
+  <Block id="phone" x={0} y={5} w={1.5} d={1.5} variant="phone" label="Maya" />
+  <Block id="lb" x={4} y={5} w={2} d={2} variant="gateway" label="load balancer" />
+  {tier(6)}
+  <Block id="store" x={14} y={2} w={2} d={2} variant="cache" label="session store" />
+  <Block id="db" x={14} y={8} w={2} d={2} variant="db" label="database" />
+  <Link from="phone" to="lb" packets />
+  <Link from="lb" to="web" packets />
+  <Link from="web" to="store" packets kind="data" />
+  <Link from="web" to="db" packets kind="data" />
+  <Tag for="s6" tone="good">added in seconds</Tag>
+  <Note title="The rule">
+    Any instance can serve any request. State lives in the database, the cache, or the client.
+  </Note>
+</Scene>
+
+A service is **stateless** when a request can be handled by *any* instance and nothing the
+instance remembers between requests matters. That's a simplification worth stating: servers still
+use memory and local caches while they work. What changes is that nothing in them is the only copy
+of something you'd miss.
+
+The payoffs stack up. **Scale out** by adding identical servers behind the balancer. **Autoscale**
+from 3 to 6 to 12 and back without migrating anyone. **Recover** from a crash by starting a fresh
+copy. Stateful pieces (database, cache) are still there, but they're few, specialised, and
+replicated on purpose.
+
+## A deploy, invisible
+<StepMeta short="Rolling deploy" kind="case" />
+
+<Scene label="A rolling deploy. Server one is out of service and shown down while it restarts with the new version. Traffic flows to servers two and three, and Maya keeps her cart.">
+  <Stat id="sessions" label="Sessions per server" value="0" />
+  <Stat id="miss" label="Users logged out" value="0" />
+  <Zone id="web" x={8} y={-1} w={3.5} d={8} title="web tier" />
+  <Block id="phone" x={0} y={2} w={1.5} d={1.5} variant="phone" label="Maya" />
+  <Block id="lb" x={4} y={2} w={2} d={2} variant="gateway" label="load balancer" />
+  {tier(3, ['down', 'normal', 'normal'])}
+  <Block id="store" x={14} y={1.5} w={2} d={2} variant="cache" label="session store" />
+  <Link from="phone" to="lb" packets />
+  <Link from="lb" to="s2" packets />
+  <Link from="lb" to="s3" packets />
+  <Link from="s2" to="store" packets kind="data" />
+  <Link from="s3" to="store" packets kind="data" />
+  <Tag for="s1" tone="down">restarting v2</Tag>
+  <Note title="Rolling restart">
+    <div>Drain 1 server, update, health check, repeat</div>
+    <div>3 servers: 2 serve at any moment</div>
+    <div>In-memory sessions: 9,000 lost. Shared: 0</div>
+  </Note>
+</Scene>
+
+Deploy day. You update **one server at a time**: the balancer stops sending it new requests, it
+restarts on the new version, passes a health check, and rejoins. Then the next.
+
+With state in the store, two servers always carry the traffic and Maya never notices; the sessions
+were never in the servers. With sticky in-memory sessions, restarting all three would have
+destroyed all **9,000** sessions, and every user would be logged out on every release.
+
+This is also why autoscalers and orchestrators can freely kill and replace instances: they're
+disposable only because they hold nothing precious.
+
+## Recap
+<StepMeta short="Recap" kind="recap" />
+
+The bug comes from one idea: **state living in a place the next request may not reach**. Three
+ways out:
+
+- **Sticky sessions**: route the user back to their server. Quick, but a crash, a deploy or an
+  uneven spread punishes you.
+- **Shared store**: sessions in a cache or database. Any server works; the store must be reliable
+  and adds about 1 ms.
+- **Signed tokens**: the client carries the state. No lookup, but extra bytes per request and
+  hard to revoke.
+
+<Callout kind="rule">
+  Keep application servers interchangeable and disposable. Put state where you have deliberately
+  made it durable: the database, a replicated cache, or the client.
+</Callout>
