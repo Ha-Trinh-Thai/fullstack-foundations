@@ -1,6 +1,301 @@
 ---
 title: "Authorization"
 order: 2
-summary: "Who may do what."
-status: stub
+summary: "Authentication says who you are; authorization decides what you may do, and it has to be checked on every request."
+minutes: 12
+level: intermediate
+status: ready
+learn:
+  - text: Why a logged-in user can still read someone else's data (IDOR)
+    step: 1
+  - text: Why every request is checked on the server, and why the default is deny
+    step: 2
+  - text: How role-based access works, and how roles explode
+    step: 3
+  - text: How relationship checks like "editor of this document" work
+    step: 4
+  - text: How tenant ids and row-level security keep customers apart
+    step: 5
+  - text: Where to enforce checks, and why a cached decision goes stale
+    step: 6
 ---
+
+Logging in proves **who you are**. It says nothing about **what you may do**. That second question
+is authorization, and most real data leaks come from skipping it, not from broken passwords.
+
+We'll follow an invoicing app called Ledgerly. Each customer company (a tenant) keeps its own
+invoices, and people inside a company have different powers.
+
+## The invoice that wasn't hers
+<StepMeta short="IDOR bug" kind="problem" />
+
+<Scene w={16} d={12} label="Maya's browser requests invoice 1043 from the API. The API reads it from the database and returns it, even though it belongs to another company. The counter shows 1 foreign invoice served.">
+  <Stat id="stat-leak" label="Foreign invoices served" value="1" />
+  <Block id="maya" x={0} y={4} variant="browser" label="Maya (Acme)" />
+  <Block id="api" x={6} y={4} variant="server" label="invoice API" status="hot" />
+  <Block id="db" x={12} y={4} variant="db" label="invoices" />
+  <Link from="maya" to="api" packets kind="request" label="GET /invoices/1043" />
+  <Link from="api" to="db" packets kind="data" />
+  <Tag for="api" tone="hot">200 OK</Tag>
+  <Note title="Insecure direct object reference">Maya is logged in and opens `/invoices/1042`, her own. She edits the URL to `/1043`. That invoice belongs to Bolt Co, but the server only asked "is there a valid session?", so it hands it over.</Note>
+</Scene>
+
+Maya works at Acme. Her invoice page lives at `/invoices/1042`. She changes the number to 1043 and
+sees an invoice from a different company. This bug is called an **insecure direct object
+reference (IDOR)**, and it is one form of broken access control.
+
+Authentication passed: she really is Maya. The server never asked whether Maya may see *this*
+invoice.
+
+<Callout kind="watch-out">
+  Random ids such as UUIDs make guessing harder, but they are not a fix. Ids leak through logs,
+  emails and shared links. The server must check access anyway.
+</Callout>
+
+## Check every request, deny by default
+<StepMeta short="Deny by default" kind="idea" />
+
+<Scene w={16} d={12} label="The invoice API now asks a policy lock before reading the database. The lock says no, and the API answers Maya with a failed 403 response. The counter shows 0 foreign invoices served.">
+  <Stat id="stat-leak" label="Foreign invoices served" value="0" />
+  <Block id="maya" x={0} y={4} variant="browser" label="Maya (Acme)" />
+  <Block id="api" x={6} y={4} variant="server" label="invoice API" />
+  <Block id="db" x={12} y={4} variant="db" label="invoices" />
+  <Block id="lock" x={6} y={9} variant="lock" label="policy" />
+  <Link from="maya" to="api" packets kind="request" label="GET /invoices/1043" />
+  <Link from="api" to="lock" packets kind="request" label="may Maya read 1043?" />
+  <Link from="lock" to="api" packets kind="response" label="no" />
+  <Link from="api" to="maya" packets kind="response" status="failed" />
+  <Tag for="maya" tone="down">403</Tag>
+  <Tag for="lock" tone="good">deny by default</Tag>
+  <Note title="The rule">For each request the server asks: who is the caller, what do they want to do, to which object? Only an explicit allow lets it through. If no rule matches, the answer is no.</Note>
+</Scene>
+
+The fix is a check on **every request, on the server**, before it touches the data. Hiding the
+button in the UI is not a check, because anyone can call the API directly.
+
+Two habits make this hold up. First, **deny by default**: access is granted only when a rule says
+yes, so a forgotten rule fails closed instead of open. Second, check **each object**, not just
+each route. "Can Maya call `GET /invoices/:id`?" is not the same question as "can Maya read
+invoice 1043?".
+
+## Roles
+<StepMeta short="RBAC" kind="technique" />
+
+<Scene w={16} d={12} label="Maya holds the editor role. Three roles sit between her and the policy lock: viewer with read, editor with read and edit, admin with everything. The counter shows 3 roles.">
+  <Stat id="stat-roles" label="Roles defined" value="3" />
+  <Block id="maya" x={0} y={4} variant="browser" label="Maya (Acme)" />
+  <Block id="role-viewer" x={5} y={0} w={2} d={2} label="viewer" />
+  <Block id="role-editor" x={5} y={4} w={2} d={2} label="editor" />
+  <Block id="role-admin" x={5} y={8} w={2} d={2} label="admin" />
+  <Block id="lock" x={11} y={4} variant="lock" label="policy" />
+  <Link from="maya" to="role-editor" packets kind="data" label="has role" />
+  <Link from="role-editor" to="lock" packets kind="request" />
+  <Tag for="role-viewer" tone="plain">read</Tag>
+  <Tag for="role-editor" tone="good">read, edit</Tag>
+  <Tag for="role-admin" tone="plain">everything</Tag>
+  <Note title="Role explosion">3 roles × 4 teams = 12 roles. Add 5 regions and it is 3 × 4 × 5 = 60 roles, most of them used by one or two people.</Note>
+</Scene>
+
+**Role-based access control (RBAC)** gives each person roles, and each role a set of
+permissions. Maya is an `editor`, editors can read and edit invoices, so she can. It is easy to
+explain, to audit ("who has admin?") and to review.
+
+Roles answer "what kind of person is this?", but not "which invoice?". When you try to squeeze
+that in ("editor-for-team-sales-in-EU"), you get **role explosion**: dozens of near-duplicate
+roles that nobody dares to delete.
+
+<Callout kind="insight">
+  Roles are a good fit for coarse powers (view, edit, administer). Use something finer for
+  per-object rules.
+</Callout>
+
+## Relationships and attributes
+<StepMeta short="ReBAC / ABAC" kind="technique" />
+
+<Scene w={16} d={12} label="Maya is a member of team Acme Finance. Team Acme Finance is an editor of invoice 1042, so Maya may edit it. Invoice 1043 has no path from Maya, so it is denied. The policy lock asks the team about the path.">
+  <Block id="maya" x={0} y={4} variant="browser" label="Maya" />
+  <Block id="team" x={5} y={4} w={2} d={2} label="Acme Finance" />
+  <Block id="inv1042" x={11} y={1} w={2} d={2} label="invoice 1042" />
+  <Block id="inv1043" x={11} y={7} w={2} d={2} label="invoice 1043" status="down" />
+  <Block id="lock" x={5} y={9} variant="lock" label="policy" />
+  <Link from="maya" to="team" kind="data" packets label="member" />
+  <Link from="team" to="inv1042" kind="data" packets label="editor" />
+  <Link from="lock" to="team" kind="request" packets />
+  <Tag for="inv1042" tone="good">may edit</Tag>
+  <Tag for="inv1043" tone="down">no path</Tag>
+  <Note title="Two flavours">Relationship-based (ReBAC): store facts like "Maya is a member of Acme Finance, which is an editor of 1042", then follow the path. Attribute-based (ABAC): compare attributes, such as `invoice.tenant == user.tenant and invoice.amount below user.limit`.</Note>
+</Scene>
+
+Real rules are about **relationships to a specific object**: "editors of this document", "the owner
+of this invoice", "members of the team that owns it". A relationship-based system stores those
+facts and answers by looking for a path from the person to the object.
+
+**Attribute-based** rules look at properties instead: the invoice's tenant, its amount, the time
+of day, whether the request comes from the office network. Most real systems mix roles, relations
+and a few attributes. Inside a single check, an explicit deny usually wins over an allow.
+
+## One tenant never sees another
+<StepMeta short="Tenants" kind="technique" />
+
+<Scene w={16} d={12} label="Maya's request carries her tenant id acme. The API queries the shared database filtered by tenant, and row-level security in the database also enforces it. Acme's six rows are plain, Bolt's six rows are hatched and untouched.">
+  <Block id="maya" x={0} y={4} variant="browser" label="Maya (Acme)" />
+  <Block id="api" x={5} y={4} variant="server" label="invoice API" />
+  <Block id="db" x={10} y={4} variant="db" label="invoices" />
+  <Cubes id="rows-acme" x={9} y={0} count={6} cols={3} />
+  <Cubes id="rows-bolt" x={9} y={8} count={6} cols={3} tone="hatched" />
+  <Link from="maya" to="api" packets kind="request" label="token: tenant acme" />
+  <Link from="api" to="db" packets kind="data" label="tenant_id = acme" />
+  <Tag for="rows-acme" tone="good">Acme rows</Tag>
+  <Tag for="rows-bolt" tone="plain">Bolt rows</Tag>
+  <Tag for="db" tone="good">RLS on</Tag>
+  <Note title="Backstop, not the plan">Every query includes `WHERE tenant_id = ?`, taken from the verified token, never from the request body. Row-level security (for example PostgreSQL `CREATE POLICY`) makes the database add that filter itself, so one forgotten `WHERE` returns no foreign rows. Table owners and superusers bypass it unless you force it, so the app must connect as a limited role.</Note>
+</Scene>
+
+In a **multi-tenant** system many customers share the same tables. The rule that protects them is
+blunt: **a tenant id on every row, and a tenant filter on every query**, with the id coming from
+the authenticated identity.
+
+Application code is written by humans, and one missed filter is a breach. So add a second line of
+defence: **row-level security (RLS)** in the database. The app sets the current tenant on its
+connection, and the database refuses to show other rows. If the app is correct, RLS never fires;
+if it isn't, RLS catches the bug.
+
+## Where to check
+<StepMeta short="Where to check" kind="technique" />
+
+<Scene w={16} d={12} label="Maya's request goes through the gateway, which does a coarse token check, then to the invoice API, which asks the policy lock about this exact invoice before reading the database.">
+  <Block id="maya" x={0} y={4} variant="browser" label="Maya" />
+  <Block id="gateway" x={4} y={4} variant="gateway" label="gateway" />
+  <Block id="api" x={8} y={4} variant="server" label="invoice API" />
+  <Block id="db" x={13} y={4} variant="db" label="invoices" />
+  <Block id="lock" x={8} y={9} variant="lock" label="policy" />
+  <Link from="maya" to="gateway" packets kind="request" />
+  <Link from="gateway" to="api" packets kind="request" />
+  <Link from="api" to="db" packets kind="data" />
+  <Link from="api" to="lock" packets kind="request" />
+  <Tag for="gateway" tone="plain">coarse</Tag>
+  <Tag for="api" tone="good">fine-grained</Tag>
+  <Note title="Two layers">Gateway: is the token valid, is the scope right, is this route open to this role? Service: may this caller touch this object? Only the service that owns the data knows the owner, the tenant and the state. The policy lock is a central decision point so every service uses the same rules.</Note>
+</Scene>
+
+In a distributed system, put cheap, **coarse checks at the gateway** (valid token, right scope,
+rate limit) and **fine-grained checks in the service that owns the data**. A gateway cannot know
+that invoice 1043 belongs to Bolt; the invoice service can.
+
+Rules can live in each service's code, or in one **policy engine** that services call for a
+decision (the policy decision point). A central engine gives one place to change and audit rules;
+local checks are faster and have no extra network hop. Many teams use both: a shared engine or
+library, called from inside each service.
+
+<Callout kind="remember">
+  Never rely on the gateway alone. If another service can be called internally, or the gateway is
+  bypassed, a service with no check of its own is wide open.
+</Callout>
+
+## Cached decisions go stale
+<StepMeta short="Stale cache" kind="idea" />
+
+<Scene w={16} d={12} label="The invoice API keeps recent decisions in a local cache so it does not ask the policy lock every time. After an admin removes Dan's access, the cache still says yes for up to 60 seconds, until an event from the lock clears it.">
+  <Stat id="stat-stale" label="Max stale window" value="60 s" />
+  <Block id="maya" x={0} y={4} variant="browser" label="Dan" />
+  <Block id="gateway" x={4} y={4} variant="gateway" label="gateway" />
+  <Block id="api" x={8} y={4} variant="server" label="invoice API" />
+  <Block id="db" x={13} y={4} variant="db" label="invoices" />
+  <Block id="lock" x={8} y={9} variant="lock" label="policy" />
+  <Block id="decisions" x={12} y={8} variant="cache" label="decisions" status="hot" />
+  <Link from="maya" to="gateway" packets kind="request" />
+  <Link from="gateway" to="api" packets kind="request" />
+  <Link from="api" to="db" packets kind="data" />
+  <Link from="api" to="decisions" packets kind="request" label="cached: yes" />
+  <Link from="lock" to="decisions" packets kind="event" label="revoked" />
+  <Tag for="decisions" tone="hot">60 s TTL</Tag>
+  <Note title="Revocation lag">Asking the policy engine on every request is slow, so services cache its answers. At 10:00:00 an admin removes Dan's access; an answer cached at 09:59:59 with a 60 s TTL still allows him until 10:00:59. Fix: a short TTL, plus an invalidation event, and skip the cache for risky actions like payments.</Note>
+</Scene>
+
+Calling a policy engine for every request adds latency, so services **cache decisions**. The
+price is **staleness**: after a permission is removed, cached copies keep saying yes until they
+expire.
+
+The same applies to roles stored inside a token. A token that lists roles is valid until it
+expires, so keep access tokens short (minutes, not days), and for sensitive actions check the
+live policy instead of the cache.
+
+## Services need least privilege too
+<StepMeta short="Least privilege" kind="technique" />
+
+<Scene w={16} d={12} label="The invoice API calls a PDF worker with a scoped token that can only read one invoice. The worker connects to the database as a read-only account. Every decision is written as an event to an append-only audit log bucket.">
+  <Block id="api" x={4} y={4} variant="server" label="invoice API" />
+  <Block id="pdf" x={9} y={0} variant="worker" label="PDF worker" />
+  <Block id="db" x={9} y={8} variant="db" label="invoices" />
+  <Block id="audit" x={13} y={4} variant="bucket" label="audit log" />
+  <Link from="api" to="pdf" packets kind="data" label="token: read 1043" />
+  <Link from="pdf" to="db" packets kind="data" />
+  <Link from="api" to="audit" packets kind="event" label="who, what, when" />
+  <Tag for="pdf" tone="good">read-only</Tag>
+  <Tag for="audit" tone="plain">append-only</Tag>
+  <Note title="Audit volume">2M decisions a day × 300 bytes = 600 MB a day. Over a year that is about 219 GB, cheap enough to keep.</Note>
+</Scene>
+
+Least privilege is not only for people. A PDF worker only needs to read one invoice, so give it a
+**scoped, short-lived token** for that, and a **separate service account** that can read but not
+write. If that worker is compromised, the damage stops at what its token and account allow.
+Avoid one shared super-key that every service uses.
+
+Finally, **audit logs**: record who did what to which object, when, and whether it was allowed.
+Write to a place the application cannot edit or delete, and log denials too, because a burst of
+403s is often the first sign of someone probing ids.
+
+## Case: safe support impersonation
+<StepMeta short="Impersonation" kind="case" />
+
+<Scene w={16} d={12} label="A support agent opens a time-limited, read-only session that acts as a customer. The gateway forwards it, the API checks the policy lock for the support role and a ticket, and every action is written to the audit log.">
+  <Stat id="stat-session" label="Session limit" value="15 min" />
+  <Block id="agent" x={0} y={4} variant="client" label="support agent" />
+  <Block id="gateway" x={4} y={4} variant="gateway" label="gateway" />
+  <Block id="api" x={8} y={4} variant="server" label="invoice API" />
+  <Block id="lock" x={8} y={9} variant="lock" label="policy" />
+  <Block id="audit" x={13} y={4} variant="bucket" label="audit log" />
+  <Link from="agent" to="gateway" packets kind="request" label="view as Maya" />
+  <Link from="gateway" to="api" packets kind="request" />
+  <Link from="api" to="lock" packets kind="request" label="support + ticket?" />
+  <Link from="api" to="audit" packets kind="event" />
+  <Tag for="api" tone="good">read-only</Tag>
+  <Tag for="audit" tone="plain">agent + customer</Tag>
+  <Note title="Guard rails">Needs the support role and an open ticket. The session token carries both identities (agent as actor, Maya as subject), lasts 15 minutes, cannot pay, export or change passwords, shows a banner, and tells the customer afterwards.</Note>
+</Scene>
+
+Support often needs to see what a customer sees. The unsafe way is to log in as the customer, or
+to share a password. The safe way is **impersonation as a separate, narrow permission**.
+
+Only agents with the support role, and only with an open ticket, can start it. The session token
+records **both** identities, the agent acting and the customer being viewed, so the audit log
+never blames Maya for what an agent did. Limit it to read-only, 15 minutes, block irreversible
+actions, and notify the customer.
+
+## Recap
+<StepMeta short="Recap" kind="recap" />
+
+<Scene w={16} d={12} label="Summary: the gateway does coarse checks, the invoice API does fine-grained checks with the policy lock, and the database enforces tenant rules with row-level security. The counter shows 0 foreign invoices served.">
+  <Stat id="stat-leak" label="Foreign invoices served" value="0" />
+  <Block id="maya" x={0} y={4} variant="browser" label="Maya" />
+  <Block id="gateway" x={4} y={4} variant="gateway" label="gateway" />
+  <Block id="api" x={8} y={4} variant="server" label="invoice API" />
+  <Block id="db" x={13} y={4} variant="db" label="invoices" />
+  <Block id="lock" x={8} y={9} variant="lock" label="policy" />
+  <Link from="maya" to="gateway" packets kind="request" />
+  <Link from="gateway" to="api" packets kind="request" />
+  <Link from="api" to="db" packets kind="data" />
+  <Link from="api" to="lock" packets kind="request" />
+  <Tag for="gateway" tone="plain">coarse</Tag>
+  <Tag for="api" tone="good">per object</Tag>
+  <Tag for="db" tone="good">tenant RLS</Tag>
+  <Tag for="lock" tone="good">deny default</Tag>
+  <Note title="Remember">Authentication says who; authorization says what. Check every request on the server, deny by default, and layer the checks.</Note>
+</Scene>
+
+- A logged-in user can still read other people's data if the server never checks the object (IDOR).
+- Check every request on the server; allow only on an explicit rule, deny otherwise.
+- RBAC handles coarse powers but explodes; relationship and attribute rules handle per-object ones.
+- Put a tenant id on every row and query, and add row-level security as a backstop.
+- Coarse checks at the gateway, fine-grained checks where the data lives; cached decisions go stale.
+- Give services scoped tokens and their own accounts, and keep audit logs, including for impersonation.
