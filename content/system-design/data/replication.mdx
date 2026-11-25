@@ -1,6 +1,427 @@
 ---
 title: "Replication"
 order: 4
-summary: "Copies of data for reads and safety."
-status: stub
+summary: "Keep copies of your data on several machines, for safety and for reads, and learn what goes wrong when the copies disagree."
+minutes: 12
+level: intermediate
+status: ready
+learn:
+  - text: Why a single database copy is both a single point of failure and a read bottleneck
+    step: 1
+  - text: How leader-follower replication spreads reads, and how many followers you need
+    step: 3
+  - text: What synchronous, asynchronous and semi-synchronous replication trade off
+    step: 4
+  - text: How replication lag causes stale reads, and how to fix them for one user
+    step: 6
+  - text: What happens at failover, why async writes can be lost, and how fencing stops split brain
+    step: 7
+  - text: How leaderless quorums work, and why W + R > N gives a fresh read
+    step: 8
 ---
+
+import { Block, Link, Note, Stat, Tag } from '/src/diagram/iso';
+
+{/*
+  Helper scenes for this lesson.
+
+  stats(reads, writes, copies, label, value): four number cards above every scene. The last card
+  changes its label per step (write latency, lag, quorum), so it flashes when its value changes.
+
+  note(title, lines): the arithmetic card for a step, one line per row.
+
+  Fixed floor plan: users at the left, the app server next to them, the leader in the middle and
+  followers f1-f4 in a column on the right. A phone called "me" sits under the crowd when one
+  person's story matters.
+*/}
+
+export const stats = (reads, writes, copies, label, value) => (
+  <>
+    <Stat id="reads" label="Reads/s" value={reads} />
+    <Stat id="writes" label="Writes/s" value={writes} />
+    <Stat id="copies" label="Copies" value={copies} />
+    <Stat id="extra" label={label} value={value} />
+  </>
+);
+
+export const note = (title, lines) => (
+  <Note title={title}>
+    {lines.map((line) => (
+      <div key={line}>{line}</div>
+    ))}
+  </Note>
+);
+
+A database holds the only copy of your data, and that is a risky place to be. **Replication** keeps
+the same data on several machines, so a crash doesn't lose it and the reads can be shared out.
+The price is that the copies are never perfectly in step, and a lot of the lesson is about living
+with that.
+
+We'll follow **Pantry**, a recipe app with about 9,000 reads per second and 300 writes per second
+at peak. People look at recipes far more often than they save them.
+
+## One copy is not enough
+<StepMeta short="One copy" kind="problem" />
+
+<Scene w={16} d={12} label="A crowd sends requests through an app server to a single database, which is red and overloaded. Reads per second: 9,000. Writes per second: 300. Copies: 1.">
+  {stats('9,000', '300', 1, 'One DB handles', '~3,000/s')}
+  <Crowd id="users" x={0} y={4} count={8} />
+  <Block id="app" x={4} y={5} variant="server" label="app" />
+  <Block id="leader" x={8} y={5} variant="db" status="hot" label="database" />
+  <Link from="users" to="app" packets={4} />
+  <Link from="app" to="leader" packets={5} />
+  <Tag for="leader" tone="hot">3× over</Tag>
+  {note('One copy, two problems', ['9,000 + 300 = 9,300 queries/s', 'one DB handles ~3,000/s: 3× too many', 'disk dies → the data is gone'])}
+</Scene>
+
+Say one database machine can serve about **3,000 queries per second**. Pantry sends it 9,000 reads
+plus 300 writes, so it is about three times over its limit. That is the **read bottleneck**.
+
+There is a second problem. If that machine or its disk dies, the data goes with it, apart from
+whatever the last backup holds. One copy is a **single point of failure**.
+
+<Callout kind="insight">
+  Adding copies fixes both problems at once: more machines to read from, and a spare if one is lost.
+</Callout>
+
+## Leader and followers
+<StepMeta short="Leader, followers" kind="idea" />
+
+<Scene w={16} d={12} label="The database is now called the leader. Two follower copies drop in on the right, and a stream of change events flows from the leader to each. All reads still go to the leader, which is still red. Copies: 3.">
+  {stats('9,000', '300', 3, 'Followers', 2)}
+  <Crowd id="users" x={0} y={4} count={8} />
+  <Block id="app" x={4} y={5} variant="server" label="app" />
+  <Block id="leader" x={8} y={5} variant="db" status="hot" label="leader" />
+  <Block id="f1" x={13} y={0} variant="db" label="f1" />
+  <Block id="f2" x={13} y={3} variant="db" label="f2" />
+  <Link from="users" to="app" packets={4} />
+  <Link from="app" to="leader" packets={5} />
+  <Link from="leader" to="f1" kind="event" packets={2} />
+  <Link from="leader" to="f2" kind="event" packets={2} />
+  <Tag for="f1" tone="plain">copy</Tag>
+  <Tag for="f2" tone="plain">copy</Tag>
+  {note('The change log', ['every write goes to the leader', 'the leader appends it to a log', 'followers replay the log in order'])}
+</Scene>
+
+In **leader-follower** replication (also called primary-replica), one machine is the **leader**.
+**All writes go to it.** It records each change in an ordered log and streams that log to the
+**followers**. Each follower replays the changes in the same order, so it ends up with the same
+data.
+
+Three copies already protect against a dead disk. But nobody reads from the followers yet, so the
+leader is still overloaded.
+
+## Spread the reads
+<StepMeta short="Spread reads" kind="technique" />
+
+<Scene w={16} d={12} label="Two more followers drop in, making four. The app now sends reads to the followers, about 2,250 per second each, and the leader is calm and only takes writes. Copies: 5.">
+  {stats('9,000', '300', 5, 'Reads per follower', '2,250/s')}
+  <Crowd id="users" x={0} y={4} count={8} />
+  <Block id="app" x={4} y={5} variant="server" label="app" />
+  <Block id="leader" x={8} y={5} variant="db" label="leader" />
+  <Block id="f1" x={13} y={0} variant="db" label="f1" />
+  <Block id="f2" x={13} y={3} variant="db" label="f2" />
+  <Block id="f3" x={13} y={6} variant="db" label="f3" />
+  <Block id="f4" x={13} y={9} variant="db" label="f4" />
+  <Link from="users" to="app" packets={4} />
+  <Link from="app" to="leader" kind="data" packets={1} />
+  <Link from="app" to="f1" kind="response" packets={2} />
+  <Link from="app" to="f2" kind="response" packets={2} />
+  <Link from="app" to="f3" kind="response" packets={2} />
+  <Link from="app" to="f4" kind="response" packets={2} />
+  <Link from="leader" to="f1" kind="event" packets={1} />
+  <Link from="leader" to="f2" kind="event" packets={1} />
+  <Link from="leader" to="f3" kind="event" packets={1} />
+  <Link from="leader" to="f4" kind="event" packets={1} />
+  <Tag for="leader" tone="good">writes only</Tag>
+  <Tag for="f3" tone="plain">2,250/s</Tag>
+  {note('Reads', ['9,000 reads ÷ 4 followers', '= 2,250 / follower', 'vs 3,000 limit → 75% busy'])}
+</Scene>
+
+The app sends **writes to the leader** and **reads to the followers**. With four followers,
+9,000 ÷ 4 = **2,250 reads per second** each, about 75% of what one machine can take. That leaves
+the 30% or so of headroom we want, and the leader only deals with 300 writes per second.
+
+Simplification: followers also spend a little time replaying the 300 writes per second, which is
+cheaper than running them from scratch. We ignore it here, but it is part of why 75% is a better
+target than 100%.
+
+<Callout kind="rule">
+  Replication scales reads, not writes. Every write still goes through the one leader. If writes
+  are your limit, you need sharding.
+</Callout>
+
+## Sync or async
+<StepMeta short="Sync or async" kind="technique" />
+
+<Scene w={16} d={12} label="A write travels from the app to the leader, then on to the followers. Follower f1 is tagged sync and the others async. The write takes about 10 milliseconds to be confirmed.">
+  {stats('9,000', '300', 5, 'Write confirmed in', '~10 ms')}
+  <Crowd id="users" x={0} y={4} count={8} />
+  <Block id="app" x={4} y={5} variant="server" label="app" />
+  <Block id="leader" x={8} y={5} variant="db" label="leader" />
+  <Block id="f1" x={13} y={0} variant="db" label="f1" />
+  <Block id="f2" x={13} y={3} variant="db" label="f2" />
+  <Block id="f3" x={13} y={6} variant="db" label="f3" />
+  <Block id="f4" x={13} y={9} variant="db" label="f4" />
+  <Link from="users" to="app" packets={3} />
+  <Link from="app" to="leader" kind="request" packets={3} />
+  <Link from="leader" to="app" kind="response" packets={2} />
+  <Link from="leader" to="f1" kind="handshake" packets={3} />
+  <Link from="leader" to="f2" kind="event" packets={1} />
+  <Link from="leader" to="f3" kind="event" packets={1} />
+  <Link from="leader" to="f4" kind="event" packets={1} />
+  <Tag for="f1" tone="good">sync</Tag>
+  <Tag for="f2" tone="plain">async</Tag>
+  <Tag for="f3" tone="plain">async</Tag>
+  <Tag for="f4" tone="plain">async</Tag>
+  {note('Cost of a write', ['commit on the leader: 2 ms', '+ round trip to f1: 8 ms', '= 10 ms before "saved"', 'fully async: 2 ms'])}
+</Scene>
+
+When does the leader tell the app "your write is saved"?
+
+- **Asynchronous:** straight after it commits locally, about 2 ms. Fast, but if the leader dies
+  before the log reaches a follower, that write is lost.
+- **Synchronous:** only after followers confirm they have it. If a follower sits in another zone,
+  8 ms away, a write takes about 2 + 8 = 10 ms. If you wait for all four, one slow or dead
+  follower stalls every write.
+- **Semi-synchronous:** wait for **one** follower and let the rest catch up asynchronously. You
+  always have at least two copies of every acknowledged write, and one dead follower is replaced
+  by another as the waiting one.
+
+<Callout kind="in-real-life">
+  Most setups run async followers, with a single sync or semi-sync one when losing a confirmed
+  write would be expensive, such as for payments.
+</Callout>
+
+## Replication lag
+<StepMeta short="Lag" kind="problem" />
+
+<Scene w={16} d={12} label="A phone called me joins. Its save goes to the leader, but its next read goes to follower f3, which is red and tagged five seconds behind. Follower f1 is tagged 20 milliseconds behind.">
+  {stats('9,000', '300', 5, 'Worst lag', '5 s')}
+  <Crowd id="users" x={0} y={4} count={8} />
+  <Block id="me" x={0} y={9} variant="phone" label="me" />
+  <Block id="app" x={4} y={5} variant="server" label="app" />
+  <Block id="leader" x={8} y={5} variant="db" label="leader" />
+  <Block id="f1" x={13} y={0} variant="db" label="f1" />
+  <Block id="f2" x={13} y={3} variant="db" label="f2" />
+  <Block id="f3" x={13} y={6} variant="db" status="hot" label="f3" />
+  <Block id="f4" x={13} y={9} variant="db" label="f4" />
+  <Link from="users" to="app" packets={3} />
+  <Link from="me" to="app" kind="request" packets={2} />
+  <Link from="app" to="leader" kind="request" packets={1} />
+  <Link from="app" to="f3" kind="response" packets={2} />
+  <Link from="leader" to="f1" kind="event" packets={2} />
+  <Link from="leader" to="f3" kind="event" packets={1} />
+  <Tag for="f1" tone="good">lag 20 ms</Tag>
+  <Tag for="f3" tone="hot">lag 5 s</Tag>
+  {note('Two anomalies', ['t=0 s: I save a new name → leader', 't=1 s: I reload → f3 is 5 s behind → old name', 'refresh again → f1 → new name', 'refresh again → f3 → old name'])}
+</Scene>
+
+With async followers the copies are only **eventually** consistent. The gap between the leader
+and a follower is the **replication lag**. It is usually milliseconds, but a busy follower, a slow
+network or a big batch of writes can push it to seconds.
+
+Two anomalies show up for one user:
+
+- **Read-your-own-writes broken.** You save a change and reload, but the read hits a follower that
+  hasn't seen it yet. Your edit seems to have vanished.
+- **Monotonic reads broken.** Refreshing hits different followers: you see the new data, then older
+  data, as if time ran backwards.
+
+## Fix the stale reads
+<StepMeta short="Fix stale reads" kind="solution" />
+
+<Scene w={16} d={12} label="Now the phone's reads go to the leader for a while after its write, shown by a link from the app to the leader and a tag. The follower f3 is still behind, but the phone no longer reads from it. The other users keep reading from followers.">
+  {stats('9,000', '300', 5, 'Worst lag', '5 s')}
+  <Crowd id="users" x={0} y={4} count={8} />
+  <Block id="me" x={0} y={9} variant="phone" label="me" />
+  <Block id="app" x={4} y={5} variant="server" label="app" />
+  <Block id="leader" x={8} y={5} variant="db" label="leader" />
+  <Block id="f1" x={13} y={0} variant="db" label="f1" />
+  <Block id="f2" x={13} y={3} variant="db" label="f2" />
+  <Block id="f3" x={13} y={6} variant="db" status="hot" label="f3" />
+  <Block id="f4" x={13} y={9} variant="db" label="f4" />
+  <Link from="users" to="app" packets={3} />
+  <Link from="me" to="app" kind="request" packets={2} />
+  <Link from="app" to="leader" kind="response" packets={3} />
+  <Link from="app" to="f1" kind="response" packets={2} />
+  <Link from="app" to="f2" kind="response" packets={2} />
+  <Link from="leader" to="f1" kind="event" packets={2} />
+  <Link from="leader" to="f3" kind="event" packets={1} />
+  <Tag for="leader" tone="good">my reads, 10 s</Tag>
+  <Tag for="f1" tone="plain">sticky</Tag>
+  <Tag for="f3" tone="hot">lag 5 s</Tag>
+  {note('Two small rules', ['after a write, read that user from the leader for 10 s (2 × the 5 s worst lag)', 'pin each user to one follower (hash of user id)'])}
+</Scene>
+
+You don't need perfect consistency for everyone, only for **each person's own view**.
+
+- **Read your own writes:** for a short time after a user writes, read **that user's** data from
+  the leader. Pick the window longer than the worst lag you expect: 10 s here, twice the 5 s spike.
+  (A tidier version records the log position of the write and only reads from a follower that
+  has passed it.)
+- **Monotonic reads:** keep each user on **one follower**, for example by hashing the user id. Their
+  reads may be old, but they never go backwards.
+
+<Callout kind="watch-out">
+  Other people may still see the old value for a few seconds. That is usually fine for a recipe
+  name and not fine for a bank balance. Decide per feature.
+</Callout>
+
+## When the leader dies
+<StepMeta short="Failover" kind="technique" />
+
+<Scene w={16} d={12} label="The leader is down and red. Follower f1, the sync follower, is tagged promoted and relabelled new leader. Writes now go from the app to f1, and f1 streams changes to f2, f3 and f4. The old leader is tagged fenced.">
+  {stats('9,000', '300', 4, 'Failover gap', '~10 s')}
+  <Crowd id="users" x={0} y={4} count={8} />
+  <Block id="app" x={4} y={5} variant="server" label="app" />
+  <Block id="leader" x={8} y={5} variant="db" status="down" label="old leader" />
+  <Block id="f1" x={13} y={0} variant="db" label="new leader" />
+  <Block id="f2" x={13} y={3} variant="db" label="f2" />
+  <Block id="f3" x={13} y={6} variant="db" label="f3" />
+  <Block id="f4" x={13} y={9} variant="db" label="f4" />
+  <Link from="users" to="app" packets={3} />
+  <Link from="app" to="f1" kind="request" packets={2} />
+  <Link from="app" to="f2" kind="response" packets={2} />
+  <Link from="app" to="f3" kind="response" packets={2} />
+  <Link from="app" to="f4" kind="response" packets={2} />
+  <Link from="leader" to="f1" kind="event" status="failed" packets={1} />
+  <Link from="f1" to="f2" kind="event" packets={1} />
+  <Tag for="leader" tone="down">fenced</Tag>
+  <Tag for="f1" tone="good">promoted</Tag>
+  {note('Failover', ['heartbeat every 2 s; dead after 5 missed = 10 s', 'promote f1 (it has every acked write)', 'async-only: 40 ms lag × 300/s ≈ 12 writes lost'])}
+</Scene>
+
+Failover has three parts:
+
+1. **Detect.** Followers expect a heartbeat from the leader every 2 s. After 5 missed beats, 10 s,
+   they declare it dead. Shorter means faster recovery, but a slow network then triggers false
+   failovers.
+2. **Promote.** Choose the follower with the most complete log, here the sync one, and point the
+   app and the other followers at it. Writes pause during this gap.
+3. **Fence.** The old leader may come back still believing it leads, giving you **two leaders**,
+   or **split brain**. Each leadership term gets a number (term 8 replaces term 7), and anything
+   holding an older term is refused or shut down.
+
+With an async-only setup, a 40 ms lag at 300 writes per second means 0.04 × 300 = **about 12
+acknowledged writes** missing on the new leader. With a sync follower to promote, that number is 0.
+
+<Callout kind="watch-out">
+  Split brain is worse than downtime: two leaders accept different writes and the data forks.
+  Prefer being briefly unavailable to having two leaders.
+</Callout>
+
+## Other shapes
+<StepMeta short="Other shapes" kind="idea" />
+
+<Scene w={16} d={12} label="The leader and two of the followers are now three equal nodes in a column. The app writes to two of them, and the third is unreachable and red. A read from two nodes still hits one with the latest value. Write quorum 2, read quorum 2, nodes 3.">
+  {stats('9,000', '300', 3, 'W + R > N', '2 + 2 > 3')}
+  <Crowd id="users" x={0} y={4} count={8} />
+  <Block id="app" x={4} y={5} variant="server" label="app" />
+  <Block id="leader" x={13} y={0} variant="db" label="node 1" />
+  <Block id="f1" x={13} y={4} variant="db" label="node 2" />
+  <Block id="f2" x={13} y={8} variant="db" status="down" label="node 3" />
+  <Link from="users" to="app" packets={3} />
+  <Link from="app" to="leader" kind="request" packets={2} />
+  <Link from="app" to="f1" kind="request" packets={2} />
+  <Link from="app" to="f2" kind="request" status="failed" packets={1} />
+  <Tag for="leader" tone="good">W ack</Tag>
+  <Tag for="f1" tone="good">W ack</Tag>
+  <Tag for="f2" tone="down">missed</Tag>
+  {note('Quorum', ['N = 3 copies, write waits for W = 2', 'read asks R = 2', 'W + R = 4 > 3 → any 2 overlap on 1 fresh node'])}
+</Scene>
+
+One leader is simple, but it is also a bottleneck for writes and a stop at failover. Two other
+shapes:
+
+- **Multi-leader:** a leader in each region, each taking local writes and sharing them with the
+  others. Writes stay fast near the user and a region can fail alone, but two leaders can change
+  the same row at once, so you need a rule to **resolve conflicts**.
+- **Leaderless:** the client (or a coordinator) writes to **N** nodes and waits for **W**
+  acknowledgements, and reads from **R** nodes. If **W + R > N**, every read set overlaps every
+  write set in at least one node, so a read sees the latest value. With N=3, W=2, R=2, one node
+  can be down and it still works.
+
+<Callout kind="remember">
+  Quorums reduce stale reads but don't remove every edge case, such as concurrent writes or a
+  write that fails after reaching only some nodes. Treat W + R > N as a good default, not a proof.
+</Callout>
+
+## The edit that disappeared
+<StepMeta short="Vanishing edit" kind="case" />
+
+<Scene w={16} d={12} label="Back to one leader and four followers. A phone saves a profile change to the leader, then reads from follower f3, which is red and three seconds behind, and sees the old name. A stat shows that an alert fires when lag passes one second.">
+  {stats('9,000', '300', 5, 'Lag alert', '> 1 s')}
+  <Crowd id="users" x={0} y={4} count={8} />
+  <Block id="me" x={0} y={9} variant="phone" label="me" />
+  <Block id="app" x={4} y={5} variant="server" label="app" />
+  <Block id="leader" x={8} y={5} variant="db" label="leader" />
+  <Block id="f1" x={13} y={0} variant="db" label="f1" />
+  <Block id="f2" x={13} y={3} variant="db" label="f2" />
+  <Block id="f3" x={13} y={6} variant="db" status="hot" label="f3" />
+  <Block id="f4" x={13} y={9} variant="db" label="f4" />
+  <Link from="users" to="app" packets={3} />
+  <Link from="me" to="app" kind="request" packets={2} />
+  <Link from="app" to="leader" kind="request" packets={1} />
+  <Link from="app" to="f3" kind="response" packets={2} />
+  <Link from="leader" to="f1" kind="event" packets={2} />
+  <Link from="leader" to="f3" kind="event" packets={1} />
+  <Tag for="f3" tone="hot">lag 3 s</Tag>
+  <Tag for="me" tone="plain">old name?</Tag>
+  {note('Timeline', ['12:00:00 save name "Mai" → leader', '12:00:01 reload → f3 (3 s behind) → "May"', '12:00:02 save again, sure it failed', '12:00:03 f3 catches up: both saves apply'])}
+</Scene>
+
+A support ticket arrives: "I changed my display name and it went back to the old one." The save
+did work. Right after it, the profile page was read from a follower that was 3 s behind, which
+still showed the old name, so the user typed it again.
+
+The fix is the one from earlier: for 10 s after a write, serve that user's own profile from the
+leader. Beyond that, **watch the lag itself**. Alert when any follower is more than 1 s behind, and
+take a lagging follower out of the read pool until it recovers, so the problem shows up on a
+dashboard instead of in a support queue.
+
+<Callout kind="insight">
+  Replication bugs rarely look like errors. They look like data that is briefly wrong, which is
+  why lag belongs on a dashboard next to CPU and disk.
+</Callout>
+
+## Recap
+<StepMeta short="Recap" kind="recap" />
+
+<Scene w={16} d={12} label="The healthy setup: users and an app server, one leader tagged writes, and four followers tagged reads, with the log flowing from the leader to each.">
+  {stats('9,000', '300', 5, 'Reads per follower', '2,250/s')}
+  <Crowd id="users" x={0} y={4} count={8} />
+  <Block id="app" x={4} y={5} variant="server" label="app" />
+  <Block id="leader" x={8} y={5} variant="db" label="leader" />
+  <Block id="f1" x={13} y={0} variant="db" label="f1" />
+  <Block id="f2" x={13} y={3} variant="db" label="f2" />
+  <Block id="f3" x={13} y={6} variant="db" label="f3" />
+  <Block id="f4" x={13} y={9} variant="db" label="f4" />
+  <Link from="users" to="app" packets={3} />
+  <Link from="app" to="leader" kind="request" packets={1} />
+  <Link from="app" to="f1" kind="response" packets={2} />
+  <Link from="app" to="f2" kind="response" packets={2} />
+  <Link from="app" to="f3" kind="response" packets={2} />
+  <Link from="app" to="f4" kind="response" packets={2} />
+  <Link from="leader" to="f1" kind="event" packets={1} />
+  <Link from="leader" to="f2" kind="event" packets={1} />
+  <Link from="leader" to="f3" kind="event" packets={1} />
+  <Link from="leader" to="f4" kind="event" packets={1} />
+  <Tag for="leader" tone="good">writes</Tag>
+  <Tag for="f1" tone="plain">reads</Tag>
+</Scene>
+
+- Replication gives you **safety** (spare copies) and **read scale** (spread reads over followers).
+  It does not scale writes.
+- Writes go to the **leader**, which streams an ordered log to the **followers**.
+- **Async** is fast but can lose recent writes; **sync** is safe but slow and fragile;
+  **semi-sync** waits for one follower.
+- **Lag** breaks read-your-own-writes and monotonic reads. Fix with a short window of
+  reading from the leader, and by pinning users to a follower.
+- **Failover** means detect, promote, fence. Use term numbers so an old leader can't cause
+  split brain.
+- **Leaderless** quorums need **W + R > N**; multi-leader needs conflict rules.
+
+<Callout kind="remember">
+  Every replicated system decides, per feature, how stale a read may be. Decide on purpose.
+</Callout>
