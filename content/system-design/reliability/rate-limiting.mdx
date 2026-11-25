@@ -1,6 +1,261 @@
 ---
 title: "Rate Limiting"
 order: 2
-summary: "Protecting a service from too many requests."
-status: stub
+summary: Stop one noisy client from hurting everyone, with limits, 429s and a handful of counting tricks.
+minutes: 12
+level: intermediate
+status: ready
+learn:
+  - text: Why one flooding client hurts every other client
+    step: 1
+  - text: How a limit per key turns into a 429 with Retry-After
+    step: 2
+  - text: Why a fixed window lets a client send double the limit
+    step: 3
+  - text: How a token bucket allows bursts but caps the average rate
+    step: 5
+  - text: How several gateways share one counter without a race
+    step: 7
+  - text: How clients should back off when they get a 429
+    step: 9
 ---
+
+A small parcel-tracking API serves a few thousand people. One afternoon a customer's script, stuck in a loop, starts calling it as fast as it can. Nobody attacked anything. It was just a bug. Even so, everybody else's requests start timing out.
+
+**Rate limiting** is the habit of saying "that's enough for now" to a client before it can use up what the others need. We'll build it up from one rule to a shared, distributed limiter.
+
+## One client floods the API
+<StepMeta short="The flood" kind="problem" />
+
+<Scene w={16} d={10} label="Normal users and one buggy script all send requests straight to a single API server. The script sends 900 requests per second, the users 40, and the API is overloaded.">
+  <Stat id="stat-cap" label="API capacity" value="500 req/s" />
+  <Stat id="stat-load" label="Arriving" value="940 req/s" />
+  <Crowd id="users" x={0} y={0} count={6} cols={3} />
+  <Block id="script" x={0} y={6} variant="client" label="script" />
+  <Block id="api" x={13} y={4} variant="server" status="hot" label="API" />
+  <Link id="l-users-api" from="users" to="api" packets={2} />
+  <Link id="l-script-api" from="script" to="api" packets={10} />
+  <Tag for="users" tone="plain">40 req/s</Tag>
+  <Tag for="script" tone="hot">900 req/s</Tag>
+  <Tag for="api" tone="hot">overloaded</Tag>
+  <Note title="Why everyone suffers">40 + 900 = 940 req/s arrive, but the API handles 500. About half of all requests, from anyone, slow down or time out.</Note>
+</Scene>
+
+The API can do about **500 requests per second**. The normal users add up to 40 req/s, which is easy. The script adds **900 req/s**, so 940 arrive and the server can only keep up with a little over half of them.
+
+The servers don't know who is "good". They are shared, so one client's flood becomes everyone's outage.
+
+<Callout kind="insight">
+  A shared resource needs a per-client budget. Without one, the loudest client decides the quality of service for everyone.
+</Callout>
+
+## A limit per key, answered with 429
+<StepMeta short="Limit per key" kind="idea" />
+
+<Scene w={16} d={10} label="A gateway now sits in front of the API. Normal users pass through, while the script's requests are turned back and shown as failed. The API is healthy again.">
+  <Stat id="stat-cap" label="API capacity" value="500 req/s" />
+  <Stat id="stat-load" label="Reaching API" value="42 req/s" />
+  <Crowd id="users" x={0} y={0} count={6} cols={3} />
+  <Block id="script" x={0} y={6} variant="client" label="script" />
+  <Block id="gw" x={7} y={4} variant="gateway" label="gateway" />
+  <Block id="api" x={13} y={4} variant="server" label="API" />
+  <Link id="l-users-gw" from="users" to="gw" packets={2} />
+  <Link id="l-script-gw" from="script" to="gw" packets={10} status="failed" />
+  <Link id="l-gw-api" from="gw" to="api" packets={2} />
+  <Tag for="script" tone="hot">900 req/s</Tag>
+  <Tag for="gw" tone="good">100 / min</Tag>
+  <Note title="The rejection">HTTP 429 Too Many Requests, with the header Retry-After: 30. The script gets at most 100 requests through per minute, which is about 1.7 req/s.</Note>
+</Scene>
+
+Put the rule at the front door. The gateway identifies each caller by a **key**: an API key, a user id, or (for anonymous traffic) an IP address. Each key gets a budget, here **100 requests per minute**.
+
+Over budget, the gateway answers right away with **429 Too Many Requests** and a `Retry-After` header saying how many seconds to wait. The rejection is cheap, and the API never sees the request. Now 40 + about 2 = **42 req/s** reach the API.
+
+<Callout kind="remember">
+  Key choice matters. IP addresses are easy to see but several people can share one (an office), while one person can use many. Prefer an API key or user id once you have one.
+</Callout>
+
+## Fixed window
+<StepMeta short="Fixed window" kind="technique" />
+
+<Scene w={16} d={10} label="The script sends 100 requests just before a minute boundary and 100 more just after it. Two stacks of four cubes each stand for 100 requests, and the gateway lets all of them through.">
+  <Stat id="stat-limit" label="Limit" value="100 / min" />
+  <Stat id="stat-sent" label="Allowed in 2 s" value="200" />
+  <Block id="script" x={0} y={4} variant="client" label="script" />
+  <Cubes id="late" x={3} y={0} count={4} cols={2} />
+  <Cubes id="early" x={3} y={8} count={4} cols={2} />
+  <Block id="gw" x={7} y={4} variant="gateway" label="gateway" status="hot" />
+  <Block id="api" x={13} y={4} variant="server" label="API" />
+  <Link id="l-script-gw" from="script" to="gw" packets={6} />
+  <Link id="l-gw-api" from="gw" to="api" packets={6} />
+  <Tag for="late" tone="plain">100 at 0:59</Tag>
+  <Tag for="early" tone="plain">100 at 1:00</Tag>
+  <Note title="The edge problem">Each cube is 25 requests. Window 0:00 to 1:00 sees 100, window 1:00 to 2:00 sees 100, and both are within the limit, yet 200 requests arrived within about 2 seconds.</Note>
+</Scene>
+
+The simplest limiter is a **fixed window**: count requests per key per calendar minute and reset the counter when the minute changes. It needs one number per key, so it's cheap.
+
+The weakness is the edge. A client can spend its whole budget in the last second of one window and its whole budget again in the first second of the next. The limit says 100 per minute, but for a moment the real rate is **double**.
+
+## Sliding window
+<StepMeta short="Sliding window" kind="technique" />
+
+<Scene w={16} d={10} label="Two tiles show the previous minute with 80 requests and the current minute with 30. A pointer marks the current moment, and the gateway tag shows an estimate of 90 out of 100.">
+  <Stat id="stat-limit" label="Limit" value="100 / min" />
+  <Stat id="stat-est" label="Estimate now" value="90" />
+  <Block id="script" x={0} y={4} variant="client" label="script" />
+  <Tiles id="counts" x={3} y={4} values={['80', '30']} highlight={[1]} pointers={{ now: 1 }} />
+  <Block id="gw" x={7} y={4} variant="gateway" label="gateway" />
+  <Block id="api" x={13} y={4} variant="server" label="API" />
+  <Link id="l-script-gw" from="script" to="gw" packets={2} />
+  <Link id="l-gw-api" from="gw" to="api" packets={2} />
+  <Tag for="gw" tone="good">90 of 100</Tag>
+  <Note title="Sliding window counter">It is 1:15, so 25% of the current minute is gone and 75% of the previous minute still overlaps the last 60 s. Estimate = 80 × 0.75 + 30 = 60 + 30 = 90. Under 100, so allow.</Note>
+</Scene>
+
+A **sliding window** always looks at "the last 60 seconds", not "this calendar minute". There are two ways to do it:
+
+- **Log:** keep a timestamp for every request and count those from the last 60 s. It is exact, but it stores up to 100 timestamps per key.
+- **Counter:** keep just two counters (previous and current window) and weight the previous one by how much of it still overlaps. It is an approximation that assumes requests were spread evenly inside the previous window, but it needs two numbers per key and removes the edge burst.
+
+## Token bucket
+<StepMeta short="Token bucket" kind="technique" />
+
+<Scene w={16} d={10} label="Inside the gateway a bucket zone holds four cubes, the tokens left after a burst of six requests. The refill is 2 tokens per second and the capacity is 10.">
+  <Stat id="stat-cap" label="Capacity" value="10 tokens" />
+  <Stat id="stat-refill" label="Refill" value="2 / s" />
+  <Block id="script" x={0} y={6} variant="client" label="script" />
+  <Zone id="bucket" x={3} y={1} w={3.5} d={5} title="token bucket" />
+  <Cubes id="tokens" x={3} y={2} count={4} cols={3} />
+  <Block id="gw" x={7} y={4} variant="gateway" label="gateway" />
+  <Block id="api" x={13} y={4} variant="server" label="API" />
+  <Link id="l-script-gw" from="script" to="gw" packets={5} />
+  <Link id="l-gw-api" from="gw" to="api" packets={5} />
+  <Tag for="tokens" tone="good">4 tokens</Tag>
+  <Note title="The arithmetic">Full bucket: 10 tokens. A burst of 6 requests takes 6, leaving 4. Three seconds later, +2 × 3 = 6 tokens, so 4 + 6 = 10, capped at the capacity. Long-run average: 2 req/s = 120 per minute.</Note>
+</Scene>
+
+A **token bucket** holds up to **capacity** tokens and gets **refilled** at a steady rate. Each request takes one token. No token means 429.
+
+That gives two knobs: the **refill rate** (2 per second) sets the long-run average, and the **capacity** (10) sets how big a burst is allowed. A client that has been quiet can send 10 at once, then is held to 2 per second. Real clients are bursty, so this is the most common choice. Many cloud APIs use it.
+
+## Leaky bucket
+<StepMeta short="Leaky bucket" kind="technique" />
+
+<Scene w={16} d={10} label="The same gateway, but requests now wait in a queue of six cubes and flow out toward the API at a constant 2 per second. A burst of 14 would fill the queue of 10 and reject 4.">
+  <Stat id="stat-size" label="Queue size" value="10" />
+  <Stat id="stat-drain" label="Drain" value="2 / s" />
+  <Block id="script" x={0} y={6} variant="client" label="script" />
+  <Zone id="bucket" x={3} y={1} w={3.5} d={5} title="leaky bucket" />
+  <Cubes id="waiting" x={3} y={2} count={6} cols={3} tone="hatched" />
+  <Block id="gw" x={7} y={4} variant="gateway" label="gateway" />
+  <Block id="api" x={13} y={4} variant="server" label="API" />
+  <Link id="l-script-gw" from="script" to="gw" packets={8} />
+  <Link id="l-gw-api" from="gw" to="api" packets={2} kind="data" />
+  <Tag for="waiting" tone="plain">6 waiting</Tag>
+  <Note title="Smooth output">A burst of 14 arrives. 10 fit in the queue and 4 get a 429. The queue drains at 2 per second, so the last one waits 10 ÷ 2 = 5 s.</Note>
+</Scene>
+
+A **leaky bucket** is the mirror image. Requests drop into a queue (the bucket) and leak out at a **constant rate**. If the queue is full, new requests get 429.
+
+The difference from the token bucket is the output. A token bucket lets a burst **through** immediately. A leaky bucket **smooths** it, so the API behind it sees a flat 2 req/s no matter how spiky the input. Pick it when the thing behind is fragile (a payment provider with a hard rate), and accept that requests wait.
+
+<Callout kind="watch-out">
+  Names get mixed up. Some libraries call the token-bucket algorithm a leaky bucket "as a meter". The test is simple: do bursts pass through at once, or wait in line?
+</Callout>
+
+## Counting across many gateways
+<StepMeta short="Shared counter" kind="solution" />
+
+<Scene w={16} d={12} label="Three gateway nodes all send count updates to one shared Redis store in the middle. The Redis tag says INCR, an atomic increment. The API stands to the right.">
+  <Stat id="stat-limit" label="Limit" value="100 / min" />
+  <Stat id="stat-node" label="Per node" value="33 / min" />
+  <Block id="script" x={0} y={4} variant="client" label="script" />
+  <Block id="gw" x={5} y={0} variant="gateway" label="gateway 1" />
+  <Block id="gw2" x={5} y={4} variant="gateway" label="gateway 2" />
+  <Block id="gw3" x={5} y={8} variant="gateway" label="gateway 3" />
+  <Block id="redis" x={10} y={4} variant="cache" label="Redis" />
+  <Block id="api" x={14} y={8} variant="server" label="API" />
+  <Link id="l-script-gw" from="script" to="gw2" packets={3} />
+  <Link id="l-gw-redis" from="gw" to="redis" packets={2} kind="data" />
+  <Link id="l-gw2-redis" from="gw2" to="redis" packets={2} kind="data" />
+  <Link id="l-gw3-redis" from="gw3" to="redis" packets={2} kind="data" />
+  <Tag for="redis" tone="good">INCR</Tag>
+  <Note title="The race, and the fix">Counter is at 99. Two gateways both read 99, both see "under 100", both write 100, and 101 requests got in. Fix: one atomic INCR (or a small Lua script) that adds 1 and returns the new value in a single step. Reject if it returns more than 100.</Note>
+</Scene>
+
+Real gateways run as several nodes. If each node counts alone, a client's total is spread across them. Splitting the limit evenly (100 ÷ 3 ≈ **33 per node**) is a rough fix. It only works if the load balancer spreads each client evenly, and a client stuck to one node gets only a third of its budget.
+
+The usual answer is a **shared store** such as Redis, keyed by client and window. But "read the count, check it, write it back" is a **race**. Use an **atomic increment** instead, with an expiry of 60 s so old counters clean themselves up.
+
+Calling Redis adds about a millisecond to each request. A common trade-off is to keep small local counters and sync them to Redis in batches, accepting that the limit may be exceeded a little.
+
+## Limits as product, limits as protection
+<StepMeta short="Tiers and shedding" kind="idea" />
+
+<Scene w={16} d={10} label="Free users and a few pro users send requests to the gateway. The API is running hot at 90 percent. The free-user link is partly failing while the pro users go through.">
+  <Stat id="stat-free" label="Free tier" value="100 / min" />
+  <Stat id="stat-pro" label="Pro tier" value="1,000 / min" />
+  <Crowd id="users" x={0} y={0} count={6} cols={3} />
+  <Crowd id="pro" x={0} y={6} count={3} cols={3} />
+  <Block id="gw" x={7} y={4} variant="gateway" label="gateway" />
+  <Block id="api" x={13} y={4} variant="server" status="hot" label="API" />
+  <Link id="l-users-gw" from="users" to="gw" packets={4} status="failed" />
+  <Link id="l-pro-gw" from="pro" to="gw" packets={2} />
+  <Link id="l-gw-api" from="gw" to="api" packets={3} />
+  <Tag for="users" tone="plain">free</Tag>
+  <Tag for="pro" tone="good">pro</Tag>
+  <Tag for="api" tone="hot">90% load</Tag>
+  <Note title="Two jobs">Quotas follow the plan (100 vs 1,000 per minute) and are the same on a quiet day. Load shedding follows the system: above 90% load, drop free-tier and background traffic first, keep checkout and pro traffic.</Note>
+</Scene>
+
+Limits do two different jobs. As a **product decision**, they are quotas: free gets 100 a minute, pro gets 1,000, and the limit is part of what a customer pays for. They are predictable and the same whether the system is quiet or busy.
+
+As **protection**, they are **load shedding**. When the whole system is overloaded, even well-behaved clients can add up to too much. Then the gateway drops the least important traffic first (bulk exports, free tier, retries) to keep the important requests, such as payments, working. The signal is the system's load, not any one key.
+
+## Case: the retry storm
+<StepMeta short="Retry storm" kind="case" />
+
+<Scene w={16} d={10} label="A crowd of 12 phone users, standing for 1,000 phones, keeps sending requests that the gateway rejects. The failed link carries many packets and the gateway is hot.">
+  <Stat id="stat-limit" label="Allowed" value="200 req/s" />
+  <Stat id="stat-retries" label="Retries arriving" value="1,000 req/s" />
+  <Crowd id="phones" x={0} y={3} count={12} cols={4} />
+  <Block id="gw" x={7} y={4} variant="gateway" status="hot" label="gateway" />
+  <Block id="api" x={13} y={4} variant="server" label="API" />
+  <Link id="l-phones-gw" from="phones" to="gw" packets={10} status="failed" />
+  <Link id="l-gw-api" from="gw" to="api" packets={2} />
+  <Tag for="gw" tone="hot">800 rejected</Tag>
+  <Note title="The fix">Honour Retry-After, then back off: wait 1 s, 2 s, 4 s, 8 s, plus random jitter. If 1,000 phones each retry once somewhere in a 30 s window, that is 1,000 ÷ 30 ≈ 33 req/s, not 1,000.</Note>
+</Scene>
+
+A mobile app is released with a bug: when a request fails, it retries after exactly 1 second. At peak, 1,000 phones hit a 200 req/s limit. 800 are rejected, and **all 800 retry together** one second later, plus new traffic. The rejected requests are cheap, but 1,000 req/s still loads the gateway.
+
+The rules for a well-behaved client are short. Read `Retry-After` and **wait at least that long**. Without it, back off exponentially (1, 2, 4, 8 s, with a cap). Add **jitter** so phones don't retry in step. And only retry what is safe to repeat.
+
+<Callout kind="rule">
+  A 429 is a conversation, not a failure. Servers say how long to wait, and clients that listen are the ones that don't get banned.
+</Callout>
+
+## Recap
+<StepMeta short="Recap" kind="recap" />
+
+<Scene w={16} d={10} label="Summary: a client sends requests to a gateway that holds a token bucket and talks to a shared Redis counter before passing allowed requests to the API.">
+  <Stat id="stat-limit" label="Per key" value="100 / min" />
+  <Stat id="stat-burst" label="Burst" value="10 tokens" />
+  <Block id="script" x={0} y={4} variant="client" label="client" />
+  <Cubes id="tokens" x={4} y={0} count={4} cols={2} />
+  <Block id="gw" x={7} y={4} variant="gateway" label="gateway" />
+  <Block id="redis" x={10} y={0} variant="cache" label="Redis" />
+  <Block id="api" x={13} y={4} variant="server" label="API" />
+  <Link id="l-script-gw" from="script" to="gw" packets={3} />
+  <Link id="l-gw-redis" from="gw" to="redis" packets={2} kind="data" />
+  <Link id="l-gw-api" from="gw" to="api" packets={2} />
+  <Tag for="gw" tone="good">429 if over</Tag>
+  <Note title="Remember">Per key, answer 429 with Retry-After. Fixed window: cheap but doubles at the edge. Token bucket: bursts up to capacity, steady average. Leaky bucket: smooth output. Count atomically in a shared store. Shed load when the system is hot. Clients back off.</Note>
+</Scene>
+
+- One flooding client hurts everyone, so give each **key** a budget and answer extra requests with **429 and Retry-After**.
+- **Fixed window** is cheapest but allows double at the edge. **Sliding window** fixes that. **Token bucket** allows bursts up to capacity. **Leaky bucket** smooths output.
+- Across several gateways, count in a **shared store** with an **atomic increment**, not read-then-write.
+- Quotas are product; **load shedding** is protection.
+- Good clients **honour Retry-After, back off and add jitter**.
