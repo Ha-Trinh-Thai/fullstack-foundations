@@ -1,6 +1,6 @@
 # Reference look: palette, page frame, icons and kit shapes (design)
 
-Date: 2026-11-27 · Status: draft, awaiting approval · Builds on the isometric-kit, reader-layout and
+Date: 2026-11-27 · Status: approved 2026-11-27 · Builds on the isometric-kit, reader-layout and
 Generic CS designs.
 
 ## Intent
