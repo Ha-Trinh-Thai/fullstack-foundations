@@ -86,7 +86,10 @@ To avoid repeating a scene, export a **function that returns a fragment** and *c
 it as a `<Component />`: the diagram can only see elements it is given directly, so arrows can't
 find boxes hidden inside a component, and those boxes won't animate.
 
-Code inside an `export` doesn't get the automatic components, so import what it uses:
+Kit components (`Scene`, `Block`, `Tiles`, `Link`, `Tag`, `Stat`, `Note`, `Zone`, `Cubes`, `Crowd`,
+`Callout`, `StepMeta`) are available in MDX without importing them, including inside `export`
+helpers (MDX supplies them at runtime). Importing them is allowed but not required. Only `screen`
+(a function, not a component) must always be imported. Example:
 
 ```mdx
 import { Box } from '/src/diagram';
@@ -206,8 +209,8 @@ are no flowing dots, and Replay and Pause are disabled.
 
 ### Helper scenes
 
-Same rule as for `Diagram`: export a **function that returns a fragment**, *call* it, and import
-what it uses from `/src/diagram/iso`:
+Same rule as for `Diagram`: export a **function that returns a fragment**, *call* it, and use the
+components directly (importing them is optional):
 
 ```mdx
 import { Block } from '/src/diagram/iso';
@@ -372,7 +375,8 @@ its own label and colour. `title` overrides the label.
 ## MDX gotchas
 
 - `{` and `<` start JSX in MDX. Inside prose, write them in backticks (`` `a < b` ``), or use words.
-- Components (`Diagram`, `Box`, `Scene`, `Block`, `Callout`, …) are available without imports.
+- Components (`Diagram`, `Box`, `Scene`, `Block`, `Callout`, …) are available without imports, even
+  inside `export` helpers. Only `screen` must be imported.
 
 ## Build errors
 
