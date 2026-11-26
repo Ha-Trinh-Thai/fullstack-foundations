@@ -8,6 +8,7 @@ import {
   memberSlots,
   paintOrder,
   project,
+  screen,
   staggerDelay,
   type Footprint,
 } from './geometry'
@@ -172,5 +173,17 @@ describe('changedStats', () => {
   })
   it('flags a stat row that first appears after a scene with no stats', () => {
     expect([...changedStats(new Map(), new Map([['a', '1']]))]).toEqual(['a'])
+  })
+})
+
+describe('screen', () => {
+  it('turns screen columns and rows into floor x, y', () => {
+    const a = screen(0, 0)
+    const right = screen(2, 0)
+    const down = screen(0, 3)
+    expect(project(right.x, right.y).sx - project(a.x, a.y).sx).toBeCloseTo(2 * 28)
+    expect(project(right.x, right.y).sy).toBeCloseTo(project(a.x, a.y).sy)
+    expect(project(down.x, down.y).sy - project(a.x, a.y).sy).toBeCloseTo(3 * 28)
+    expect(project(down.x, down.y).sx).toBeCloseTo(project(a.x, a.y).sx)
   })
 })

@@ -151,3 +151,13 @@ export function changedStats(prev: Map<string, string> | null, next: Map<string,
   for (const [id, v] of next) if (prev.get(id) !== v) out.add(id)
   return out
 }
+
+/**
+ * Floor x, y for a spot `col` units right and `row` units down the screen (one unit = C pixels),
+ * so trees and level diagrams can be laid out straight on screen instead of along the floor's
+ * diagonals. Results may be negative; the scene frames whatever it is given.
+ */
+export function screen(col: number, row: number): { x: number; y: number } {
+  const across = col / COS30
+  return { x: (across + 2 * row) / 2, y: (2 * row - across) / 2 }
+}

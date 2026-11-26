@@ -289,6 +289,36 @@ the node being visited now, `done` for the ones already visited:
 </Scene>
 ```
 
+**Lay trees and levels out on screen, not on the floor.** Floor `x` runs down-right and `y` runs
+down-left, so a tree placed with `y` = depth slides off along a diagonal and its root ends up at
+one side. Use `screen(col, row)` (import it with the pieces): it returns the floor `{ x, y }` of a
+spot `col` units right and `row` units down **the screen**. Add a constant offset so every
+coordinate stays ≥ 0 and inside the Scene `w` × `d`:
+
+```mdx
+import { Block, Link, Scene, screen } from '/src/diagram/iso';
+
+export const node = (id, label, col, row, status) => {
+  const p = screen(col, row);
+  return <Block id={id} x={p.x + 6} y={p.y} w={1} d={1} label={label} status={status} />;
+};
+
+<Scene label="A root with two children">
+  {node('r', '10', 0, 0)}
+  {node('a', '4', -3, 3)}
+  {node('b', '17', 3, 3)}
+  <Link from="r" to="a" arrow={false} />
+  <Link from="r" to="b" arrow={false} />
+</Scene>
+```
+
+Rows 3 apart and siblings ≥ 2 columns apart keep blocks and their labels clear. A `Tiles` row
+always runs down-right; for levels of arrays (divide and conquer, merge sort), start each level's
+row at `screen(col, row)` with rows ≥ 2 apart, so levels stack down the screen without touching.
+Never pile labelled Blocks on top of each other with `z` (the upper one hides the lower one's
+label); lay a call stack out as a column with `screen(0, i * 1.5)` instead, top of the stack at
+the top.
+
 **Weighted graph.** The edge weight is the link `label`; a `Tag` holds a node's current distance:
 
 ```mdx
