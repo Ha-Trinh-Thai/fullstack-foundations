@@ -404,5 +404,6 @@ Before you finish a lesson, check:
 - `Tag` text is 1-3 words; put details in the `Note`.
 - Footprints (including `Cubes` cols x rows) fit inside the Scene `w` x `d`.
 - No double quotes inside attribute values.
+- Never write a set like `{A, B}` as bare text in the lesson body or in JSX children: MDX runs it as JavaScript (letters crash the page; numbers show only the last one). Use inline code or `{'{A, B}'}`. A test checks this.
 - Never put a `//` comment line directly above an `export` (MDX then reads the block as page text and the helper is undefined at runtime); use `{/* … */}` with a blank line after it. A test checks this.
 - Run `npm run build` after editing.

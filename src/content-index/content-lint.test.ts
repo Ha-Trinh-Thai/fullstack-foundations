@@ -43,4 +43,25 @@ describe('lesson sources', () => {
     });
     expect(offenders).toEqual([]);
   });
+
+  // In MDX body text a set like {A, C, E} is a JavaScript expression: letters crash the page and
+  // numbers silently render only the last one. Sets belong in inline code or {'{A, C, E}'}.
+  it('never writes brace sets as bare text in the lesson body', () => {
+    const offenders = mdxFiles(CONTENT).flatMap((file) => {
+      const parts = readFileSync(file, 'utf8').split(/^---$/m);
+      const body = parts.slice(2).join('---')
+        .replace(/\{\/\*[\s\S]*?\*\/\}/g, '')
+        .replace(/^export [\s\S]*?^[)\]}];?\s*$/gm, '')
+        .replace(/^(import|export) [\s\S]*?(?=\n\s*\n|$)/gm, '')
+        .replace(/```[\s\S]*?```/g, '')
+        .replace(/`[^`\n]*`/g, '')
+        .replace(/\{'[^'\n]*'\}/g, '')
+        .replace(/\{"[^"\n]*"\}/g, '');
+      return body.split('\n').flatMap((line) =>
+        /(^|[^=\w$({[])\{\s*[A-Za-z0-9]+\s*(,\s*[A-Za-z0-9]+\s*)+\}/.test(line) ? [`${file.slice(CONTENT.length + 1)}: ${line.trim().slice(0, 60)}`] : [],
+      );
+    });
+    expect(offenders).toEqual([]);
+  });
 });
+
