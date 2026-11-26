@@ -272,3 +272,17 @@ its own label and colour. `title` overrides the label.
 | `lessons must live inside a module folder` | Move the file into `content/<track>/<module>/` |
 | `track folder has no _track.yaml` | Add `_track.yaml` to the new track folder |
 | `invalid frontmatter YAML` | Fix the YAML between the `---` lines (quote strings that contain `:`) |
+
+## Lesson checklist
+
+Before you finish a lesson, check:
+
+- 7-10 `##` steps, each with one `<StepMeta short="..." kind="..." />`: `short` is 1-3 words and `kind` is a valid kind. Use string literals only; expressions like `kind={"x"}` are ignored.
+- The `learn` list has 4-6 items, each pointing at the step that first teaches it.
+- Every step has its own `<Scene>`.
+- `Stat` ids start with `stat-`, and one id keeps one meaning (label and unit) across all steps.
+- Piece ids are never reused for a different person or kind.
+- `Tag` text is 1-3 words; put details in the `Note`.
+- Footprints (including `Cubes` cols x rows) fit inside the Scene `w` x `d`.
+- No double quotes inside attribute values.
+- Run `npm run build` after editing.

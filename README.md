@@ -12,6 +12,8 @@ from one step to the next, plus callout cards. Your progress and theme are saved
 
 ## Run it
 
+Node 22.12+ is required (see `.nvmrc`).
+
 ```bash
 npm install
 npm run dev      # http://localhost:5173
