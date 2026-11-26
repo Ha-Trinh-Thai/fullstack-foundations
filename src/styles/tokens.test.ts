@@ -75,6 +75,16 @@ describe('palette tokens', () => {
     expect(light['--font-sans']).toContain('JetBrains Mono');
     expect(light['--font-mono']).toContain('JetBrains Mono');
   });
+  it('link dot colours: request orange, response green, data violet, each with a dark value', () => {
+    expect(light['--dot-response']).toBe('var(--green-3)');
+    expect(light['--dot-event']).toBe('var(--muted)');
+    expect(light['--dot-handshake']).toBe('var(--card)');
+    for (const name of ['--dot-request', '--dot-data']) {
+      expect(light[name], name + ' light').toMatch(/^#[0-9a-f]{6}$/);
+      expect(dark[name], name + ' dark').toMatch(/^#[0-9a-f]{6}$/);
+      expect(dark[name]).not.toBe(light[name]);
+    }
+  });
   it('every palette token exists in both blocks', () => {
     for (const [name] of palette) {
       expect(light[name], name + ' light').toBeTruthy();

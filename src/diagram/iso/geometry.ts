@@ -244,3 +244,141 @@ export function softSides(f: Footprint, r: number): { left: string; right: strin
     left: sweep(half(front, false), half(left, true), f.h),
   }
 }
+
+// ---- Link routes: straight, or along the floor axes with one rounded elbow ----
+
+/** A floor point; `z` (default 0) lifts it, e.g. for a piece stacked on another. */
+export type Pt3 = { x: number; y: number; z?: number }
+
+/** A link's path on screen. `length` is in floor units; `at(t)` walks it by length (t in 0..1). */
+export interface Route {
+  d: string
+  length: number
+  at(t: number): Pt
+}
+
+/** Corner radius of an elbow link, in floor units (clamped to the shorter leg). */
+export const ELBOW_RADIUS = 0.6
+/** Straight pieces the elbow's curve is cut into for walking it by length. */
+const CURVE_STEPS = 16
+/** Offsets smaller than this count as zero (floor units). */
+const EPS = 1e-6
+
+type F3 = { x: number; y: number; z: number }
+const sp = (p: F3) => project(p.x, p.y, p.z)
+const fmt = (p: F3) => spt([p.x, p.y, p.z])
+const mix3 = (a: F3, b: F3, t: number): F3 => ({ x: a.x + (b.x - a.x) * t, y: a.y + (b.y - a.y) * t, z: a.z + (b.z - a.z) * t })
+
+/** Walks a polyline of floor points by floor length; the projection is affine, so screen lerp is exact. */
+function walker(pts: F3[]): { length: number; at(t: number): Pt } {
+  const cum = [0]
+  for (let i = 1; i < pts.length; i++) cum.push(cum[i - 1] + Math.hypot(pts[i].x - pts[i - 1].x, pts[i].y - pts[i - 1].y))
+  const length = cum[cum.length - 1]
+  return {
+    length,
+    at(t) {
+      const s = Math.min(1, Math.max(0, t)) * length
+      let i = 1
+      while (i < pts.length - 1 && cum[i] < s) i++
+      const span = cum[i] - cum[i - 1]
+      return sp(mix3(pts[i - 1], pts[i], span > 0 ? (s - cum[i - 1]) / span : 0))
+    },
+  }
+}
+
+const lift = (p: Pt3): F3 => ({ x: p.x, y: p.y, z: p.z ?? 0 })
+
+/** A single straight segment between two floor points. */
+export function straightRoute(a: Pt3, b: Pt3): Route {
+  const p = lift(a)
+  const q = lift(b)
+  return { d: `M${fmt(p)} L${fmt(q)}`, ...walker([p, q]) }
+}
+
+/**
+ * Floor path from `a` along x then y (or y then x with `first = 'y'`) to `b`, the turn rounded by
+ * a quadratic curve with legs of `radius` floor units (clamped to the shorter leg; a leg used up
+ * by the curve draws no zero-length line). Ends that share an axis give one straight segment.
+ * Height is spread evenly along the sharp path, so pieces at different heights still join.
+ */
+export function elbowRoute(a: Pt3, b: Pt3, radius: number, first: 'x' | 'y' = 'x'): Route {
+  const p = lift(a)
+  const q = lift(b)
+  const dx = q.x - p.x
+  const dy = q.y - p.y
+  if (Math.abs(dx) < EPS || Math.abs(dy) < EPS) return straightRoute(p, q)
+  const leg1 = first === 'x' ? Math.abs(dx) : Math.abs(dy)
+  const leg2 = first === 'x' ? Math.abs(dy) : Math.abs(dx)
+  const total = leg1 + leg2
+  const zAt = (s: number) => p.z + (q.z - p.z) * (s / total)
+  const corner: F3 = first === 'x' ? { x: q.x, y: p.y, z: zAt(leg1) } : { x: p.x, y: q.y, z: zAt(leg1) }
+  const r = Math.max(0, Math.min(radius, leg1, leg2))
+  const c1 = { ...mix3(p, corner, (leg1 - r) / leg1), z: zAt(leg1 - r) }
+  const c2 = { ...mix3(corner, q, r / leg2), z: zAt(leg1 + r) }
+  const curve = Array.from({ length: CURVE_STEPS - 1 }, (_, i) => {
+    const t = (i + 1) / CURVE_STEPS
+    return mix3(mix3(c1, corner, t), mix3(corner, c2, t), t)
+  })
+  let d = `M${fmt(p)}`
+  if (leg1 - r > EPS) d += ` L${fmt(c1)}`
+  d += ` Q${fmt(corner)} ${fmt(c2)}`
+  if (leg2 - r > EPS) d += ` L${fmt(q)}`
+  return { d, ...walker([p, c1, ...curve, c2, q]) }
+}
+
+/** The open interval two ranges share, or null when they only touch or are apart. */
+function shared(a0: number, a1: number, b0: number, b1: number): [number, number] | null {
+  const lo = Math.max(a0, b0)
+  const hi = Math.min(a1, b1)
+  return hi - lo > EPS ? [lo, hi] : null
+}
+
+/**
+ * Screen route from the floor centre of `a` to where the floor line towards it meets `b`'s
+ * footprint edge (both at the footprints' base height). The default link look.
+ */
+export function straightBetween(a: Footprint, b: Footprint): Route {
+  const ax = a.x + a.w / 2
+  const ay = a.y + a.d / 2
+  const bx = b.x + b.w / 2
+  const by = b.y + b.d / 2
+  const dx = ax - bx
+  const dy = ay - by
+  const t = dx === 0 && dy === 0 ? 0 : Math.min(dx ? b.w / 2 / Math.abs(dx) : Infinity, dy ? b.d / 2 / Math.abs(dy) : Infinity)
+  return straightRoute({ x: ax, y: ay, z: a.z }, { x: bx + dx * t, y: by + dy * t, z: b.z })
+}
+
+/**
+ * Elbow route from the edge of `a`'s footprint to the edge of `b`'s:
+ * - footprints sharing a y range (x range): one straight segment along x (y), through the middle
+ *   of the shared range;
+ * - otherwise leave `a` along the axis of the larger centre offset, from the middle of its facing
+ *   edge, turn once on `b`'s centre line and enter `b` through the middle of its facing edge;
+ * - overlapping footprints fall back to the straight look.
+ */
+export function elbowBetween(a: Footprint, b: Footprint, radius = ELBOW_RADIUS): Route {
+  const acx = a.x + a.w / 2
+  const acy = a.y + a.d / 2
+  const bcx = b.x + b.w / 2
+  const bcy = b.y + b.d / 2
+  const xs = shared(a.x, a.x + a.w, b.x, b.x + b.w)
+  const ys = shared(a.y, a.y + a.d, b.y, b.y + b.d)
+  if (xs && ys) return straightBetween(a, b)
+  const right = bcx > acx
+  const down = bcy > acy
+  const ax = right ? a.x + a.w : a.x
+  const bx = right ? b.x : b.x + b.w
+  const ay = down ? a.y + a.d : a.y
+  const by = down ? b.y : b.y + b.d
+  if (ys) {
+    const y = (ys[0] + ys[1]) / 2
+    return straightRoute({ x: ax, y, z: a.z }, { x: bx, y, z: b.z })
+  }
+  if (xs) {
+    const x = (xs[0] + xs[1]) / 2
+    return straightRoute({ x, y: ay, z: a.z }, { x, y: by, z: b.z })
+  }
+  return Math.abs(bcx - acx) >= Math.abs(bcy - acy)
+    ? elbowRoute({ x: ax, y: acy, z: a.z }, { x: bcx, y: by, z: b.z }, radius, 'x')
+    : elbowRoute({ x: acx, y: ay, z: a.z }, { x: bx, y: bcy, z: b.z }, radius, 'y')
+}

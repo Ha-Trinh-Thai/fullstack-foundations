@@ -171,13 +171,23 @@ widen the view, so a small scene on a big floor still fills the frame and stays 
 | `Crowd` | `id`, `x`, `y`, `count`, `cols`=4 (small people, laid out like `Cubes`) |
 | `Tiles` | `id`, `x`, `y`, `values` (array), `keys` (optional, one unique key per value: a tile follows its key, so a key at a new index slides there), `highlight` (indexes, they rise), `pointers` (`{ name: index }`, pins that glide; pins on the same slot stack upwards in the order listed) |
 | `Zone` | `id`, `x`, `y`, `w`, `d`, `title` (a dashed floor area) |
-| `Link` | `from`, `to` (ids), `id`, `label`, `packets` (`true`, or dots per second), `kind`: `request` (default) \| `response` \| `handshake` \| `event` \| `data` (dot colour), `status`: `normal` \| `failed` (failed dots are red whatever the kind), `arrow`=`true` (`false` draws the line with no arrowhead, for undirected edges; dots still flow `from` → `to`) |
+| `Link` | `from`, `to` (ids), `id`, `label`, `packets` (`true`, or dots per second), `kind`: `request` (default) \| `response` \| `handshake` \| `event` \| `data` (dot colour), `status`: `normal` \| `failed` (failed dots are red whatever the kind), `arrow`=`true` (`false` draws the line with no arrowhead, for undirected edges; dots still flow `from` → `to`), `route`: `straight` \| `elbow` (default from the lesson's track, see below), `dashed` (dashed line, e.g. a cached or optional path) |
 | `Tag` | `for` (an id), `tone`: `plain` \| `hot` \| `down` \| `good`, children (a pill above the piece; its width counts text children only, so keep them plain text) |
 | `Stat` | `id`, `label`, `value` (a number card above the scene) |
 | `Note` | `title`, children (a card in the footer strip under the scene, never over the drawing; `corner` is still accepted but ignored) |
 
 A `Scene` shows a legend (dot + word) in the footer strip under the scene (notes sit on its right) for each `kind` used by a `Link` with `packets`, in the
 order request, response, handshake, event, data; none when no link has packets.
+Dot colours: request orange, response green, handshake outlined, event muted, data violet.
+
+**Link routes.** `route="elbow"` runs the link along the floor axes with one rounded turn: it
+leaves its `from` piece along the axis of the larger offset, from the middle of the facing edge,
+turns once and enters the `to` piece through the middle of its facing edge. Pieces that share a
+floor row or column get one straight segment instead (no corner). `route="straight"` is the old
+centre-to-edge line. The default comes from the lesson's track: **System Design** lessons use
+`elbow`, every other track (trees, graphs, lists placed with `screen()`) and scenes outside a
+lesson use `straight`. A `route` on a single `Link` overrides it. The label sits in a pill at the
+middle of the route; packets walk the route at an even speed, round the corner too.
 
 `Link` and `Tag` take the `id` of any `Block`, `Cubes`, `Crowd`, `Tiles` or `Zone`.
 

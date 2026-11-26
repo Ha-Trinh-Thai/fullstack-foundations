@@ -4,6 +4,7 @@ import { useContext, useLayoutEffect } from 'react';
 import { createMemoryRouter, RouterProvider } from 'react-router-dom';
 import { resetProgressCache } from './progress';
 import { ReaderContext } from './StepContext';
+import { DiagramDefaultsContext } from '../diagram/iso/DiagramDefaults';
 
 const controls = { replay: vi.fn(), togglePause: vi.fn() };
 
@@ -14,7 +15,8 @@ function FakeScene() {
     setSceneControls?.(controls);
     return () => setSceneControls?.(null);
   }, [setSceneControls]);
-  return <div data-testid="fake-scene" />;
+  const { linkRoute } = useContext(DiagramDefaultsContext);
+  return <div data-testid="fake-scene" data-link-route={linkRoute} />;
 }
 
 vi.mock('../mdx/components', async (importOriginal) => {
@@ -213,6 +215,13 @@ describe('step card', () => {
       'href',
       '/system-design',
     );
+  });
+});
+
+describe('diagram defaults', () => {
+  test('a System Design lesson gives its scenes elbow links', async () => {
+    renderAt('/system-design/scene/1');
+    expect(await screen.findByTestId('fake-scene')).toHaveAttribute('data-link-route', 'elbow');
   });
 });
 

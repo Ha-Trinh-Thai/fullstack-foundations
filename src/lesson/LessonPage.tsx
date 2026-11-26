@@ -1,4 +1,4 @@
-import { useEffect, useState } from 'react';
+import { useEffect, useMemo, useState } from 'react';
 import type { ReactNode } from 'react';
 import type { MDXContent } from 'mdx/types';
 import { Navigate, useNavigate, useParams } from 'react-router-dom';
@@ -14,6 +14,7 @@ import type { LessonMeta } from '../content-index/types';
 import { NotFound } from '../app/NotFound';
 import { accent } from '../app/accent';
 import { mdxComponents } from '../mdx/components';
+import { DiagramDefaultsContext, linkRouteFor } from '../diagram/iso/DiagramDefaults';
 import { ReaderContext, type SceneControls } from './StepContext';
 import { LessonHeader } from './LessonHeader';
 import { LearnCard } from './LearnCard';
@@ -88,6 +89,8 @@ function Reader({ lesson, current }: { lesson: LessonMeta; current: number }) {
   const stepUrl = (n: number) => (n === 0 ? base : `${base}/${n}`);
   const next = nextReadableLesson(index, lesson);
   const done = !!progress[key]?.done;
+  const linkRoute = linkRouteFor(lesson.track);
+  const diagramDefaults = useMemo(() => ({ linkRoute }), [linkRoute]);
 
   // Ticks and filled circles: the furthest step ever reached (stored), or the one on screen.
   const entry = progress[key];
@@ -128,42 +131,44 @@ function Reader({ lesson, current }: { lesson: LessonMeta; current: number }) {
 
   return (
     <ReaderContext.Provider value={{ current, setDiagram, setSceneControls }}>
-      <article className={s.lesson} style={accent(track.color)}>
-        {/* DOM order is the reading and Tab order at every width: header, stage, step card,
+      <DiagramDefaultsContext.Provider value={diagramDefaults}>
+        <article className={s.lesson} style={accent(track.color)}>
+          {/* DOM order is the reading and Tab order at every width: header, stage, step card,
             learn card, stepper. Wide screens place them with grid areas. */}
-        <LessonHeader lesson={lesson} track={track} />
-        <div className={s.stage} data-testid="stage" hidden={!diagram}>
-          {diagram}
-        </div>
-        <div className={s.side}>
-          <StepCard
-            current={current}
-            total={total}
-            info={info}
-            back={current > 0 ? stepUrl(current - 1) : undefined}
-            next={nextLink}
-            sceneKeys={!!sceneControls}
-            onMarkIncomplete={done ? () => setDone(key, false) : undefined}
-          >
-            {error ? (
-              <p role="alert">Couldn’t load this lesson.</p>
-            ) : Content ? (
-              <Content components={mdxComponents} />
-            ) : (
-              <p className={s.muted}>Loading…</p>
-            )}
-          </StepCard>
-          <LearnCard items={lesson.learn} isReached={isReached} />
-        </div>
-        {total > 0 && (
-          <Stepper
-            steps={lesson.stepInfo}
-            current={current}
-            isDone={(n) => n !== current && isReached(n)}
-            stepUrl={stepUrl}
-          />
-        )}
-      </article>
+          <LessonHeader lesson={lesson} track={track} />
+          <div className={s.stage} data-testid="stage" hidden={!diagram}>
+            {diagram}
+          </div>
+          <div className={s.side}>
+            <StepCard
+              current={current}
+              total={total}
+              info={info}
+              back={current > 0 ? stepUrl(current - 1) : undefined}
+              next={nextLink}
+              sceneKeys={!!sceneControls}
+              onMarkIncomplete={done ? () => setDone(key, false) : undefined}
+            >
+              {error ? (
+                <p role="alert">Couldn’t load this lesson.</p>
+              ) : Content ? (
+                <Content components={mdxComponents} />
+              ) : (
+                <p className={s.muted}>Loading…</p>
+              )}
+            </StepCard>
+            <LearnCard items={lesson.learn} isReached={isReached} />
+          </div>
+          {total > 0 && (
+            <Stepper
+              steps={lesson.stepInfo}
+              current={current}
+              isDone={(n) => n !== current && isReached(n)}
+              stepUrl={stepUrl}
+            />
+          )}
+        </article>
+      </DiagramDefaultsContext.Provider>
     </ReaderContext.Provider>
   );
 }
