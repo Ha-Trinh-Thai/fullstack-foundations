@@ -64,12 +64,17 @@ function Tile({ k, i, value, on }: TileProps) {
   );
 }
 
-function Pin({ name, index }: { name: string; index: number }) {
-  const at = project(index + 0.5, 0.5, THICK + PIN);
+/** Vertical gap between pins that point at the same slot, in pixels. */
+const PIN_STACK = 16;
+
+function Pin({ name, index, stack }: { name: string; index: number; stack: number }) {
+  const base = project(index + 0.5, 0.5, THICK + PIN);
+  const at = { sx: base.sx, sy: base.sy - stack * PIN_STACK };
   return (
     <motion.g
       data-pointer={name}
       data-index={index}
+      data-stack={stack}
       className={s.pin}
       initial={{ x: r1(at.sx), y: r1(at.sy) - 2 * C, opacity: 0 }}
       animate={{ x: r1(at.sx), y: r1(at.sy), opacity: 1, transition: MOVE }}
@@ -81,6 +86,16 @@ function Pin({ name, index }: { name: string; index: number }) {
       </text>
     </motion.g>
   );
+}
+
+/** Pins on the same slot get increasing stack levels in the order they are listed. */
+function stackPins(pointers: Record<string, number>): [string, number, number][] {
+  const seen = new Map<number, number>();
+  return Object.entries(pointers).map(([name, index]) => {
+    const stack = seen.get(index) ?? 0;
+    seen.set(index, stack + 1);
+    return [name, index, stack];
+  });
 }
 
 type RowProps = Required<Pick<TilesProps, 'values' | 'highlight' | 'pointers'>> & { v: SceneValues; keys: (string | number)[] };
@@ -97,8 +112,8 @@ function Row({ v, values, keys, highlight, pointers }: RowProps) {
         ))}
       </AnimatePresence>
       <AnimatePresence initial={initial}>
-        {Object.entries(pointers).map(([name, index]) => (
-          <Pin key={name} name={name} index={index} />
+        {stackPins(pointers).map(([name, index, stack]) => (
+          <Pin key={name} name={name} index={index} stack={stack} />
         ))}
       </AnimatePresence>
     </motion.g>

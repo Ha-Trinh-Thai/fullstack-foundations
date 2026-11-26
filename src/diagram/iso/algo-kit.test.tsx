@@ -126,3 +126,17 @@ describe('Block algorithm states', () => {
     expect(container.querySelector('[data-id="n"]')!.getAttribute('data-status')).toBe(status);
   });
 });
+
+describe('Tiles pointers on one slot', () => {
+  it('stacks pins that share an index instead of drawing them on top of each other', () => {
+    const { container } = render(
+      <Scene label="s">
+        <Tiles id="ring" x={0} y={0} values={[1, 2, 3]} pointers={{ head: 1, tail: 1, k: 2 }} />
+      </Scene>,
+    );
+    const rank = (name: string) => container.querySelector(`[data-pointer="${name}"]`)!.getAttribute('data-stack');
+    expect(rank('head')).toBe('0');
+    expect(rank('tail')).toBe('1');
+    expect(rank('k')).toBe('0');
+  });
+});
