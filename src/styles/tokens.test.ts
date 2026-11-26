@@ -1,10 +1,23 @@
-import css from './tokens.css?raw';
+import { readFileSync } from 'node:fs';
+import { join } from 'node:path';
 import { describe, expect, it } from 'vitest';
+
+const css = readFileSync(join(__dirname, 'tokens.css'), 'utf8');
 
 function block(selector: string): Record<string, string> {
   const start = css.indexOf(selector + ' {');
   if (start < 0) throw new Error('missing ' + selector);
-  const body = css.slice(css.indexOf('{', start) + 1, css.indexOf('}', start));
+  const open = css.indexOf('{', start);
+  let depth = 0;
+  let end = open;
+  for (let i = open; i < css.length; i++) {
+    if (css[i] === '{') depth++;
+    else if (css[i] === '}' && --depth === 0) {
+      end = i;
+      break;
+    }
+  }
+  const body = css.slice(open + 1, end);
   const out: Record<string, string> = {};
   for (const m of body.matchAll(/(--[\w-]+)\s*:\s*([^;]+);/g)) out[m[1]] = m[2].trim();
   return out;
@@ -62,9 +75,10 @@ describe('palette tokens', () => {
     expect(light['--font-sans']).toContain('JetBrains Mono');
     expect(light['--font-mono']).toContain('JetBrains Mono');
   });
-  it('keeps every light token defined in dark when overridden by value', () => {
-    for (const k of ['--focus', '--track-generic-cs', '--track-frontend', '--track-backend', '--track-system-design', '--diagram-active', '--diagram-done']) {
-      expect(dark[k]).toBeTruthy();
+  it('every palette token exists in both blocks', () => {
+    for (const [name] of palette) {
+      expect(light[name], name + ' light').toBeTruthy();
+      expect(dark[name], name + ' dark').toBeTruthy();
     }
   });
 });
