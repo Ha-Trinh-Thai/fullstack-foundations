@@ -11,9 +11,9 @@ learn:
   - text: How napkin math sizes connections, gateways and storage
     step: 3
   - text: How a connection registry finds the gateway that holds a user
-    step: 4
-  - text: Why the send path persists a message before delivering it
     step: 5
+  - text: Why the send path persists a message before delivering it
+    step: 6
   - text: How an offline user catches up by last-seen sequence
     step: 6
   - text: How client message ids make retries safe
@@ -40,8 +40,8 @@ Alice taps send. Half a second later her friend Bob's phone buzzes. Behind that 
 a system that holds millions of open connections, never loses a message, keeps a conversation in
 order, and still works when Bob's phone is off.
 
-This lesson designs it with the method from **HLD & LLD**: clarify, estimate, draw the boxes, then
-deep-dive the risk. It also reuses earlier ideas: real-time connections, a pub/sub backplane,
+This lesson designs it with the method from [HLD & LLD](#/system-design/hld-lld): clarify, estimate, API and data, draw the boxes,
+then deep-dive the risk. It also reuses earlier ideas: real-time connections, a pub/sub backplane,
 sharding by key, unique ids and queues.
 
 ## Why not poll?
@@ -116,13 +116,42 @@ tuned gateway holds about 100,000 idle connections, so we need **100 gateway ser
 is small, about 200 bytes with metadata: 2B × 200 B = 400 GB a day, **146 TB a year, about 440 TB
 with 3 copies**.
 
-Simplification: round numbers, text only. Photos and video go to object storage and chat carries
+Simplification: round numbers, text only, and 60,000 counts *sends*; a group message multiplies deliveries (see groups). Phones reach gateways through a load balancer, left out of the pictures.
+
+Photos and video go to object storage and chat carries
 just a link.
 
 <Callout kind="insight">
   The hard parts are the **10 million open connections** and **60,000 durable writes a second**,
   not the bytes per message.
 </Callout>
+
+## API and data model
+<StepMeta short="API + data" kind="technique" />
+
+<Scene w={16} d={12} label="Alice's phone sends a frame to the chat service, which answers with an acknowledgement carrying a sequence number. Tiles list the two main records, conversation and message, with message raised.">
+  {stats('50M', '10M', '60k', '440 TB')}
+  <Block id="alice" x={0} y={1} variant="phone" label="Alice" />
+  <Block id="chat" x={8} y={4} variant="server" label="chat" />
+  <Block id="db" x={12} y={8} variant="db" label="database" />
+  <Tiles id="rec" x={0} y={8} values={['conversation', 'message']} highlight={[1]} />
+  <Link from="alice" to="chat" packets={2} />
+  <Link from="chat" to="alice" kind="response" packets={1} />
+  <Link from="chat" to="db" kind="data" packets={1} />
+  <Note title="Three messages">
+    <div>send: conv, client id, text. Ack: seq (after saving)</div>
+    <div>deliver: conv, seq, sender, text</div>
+    <div>history: conv, after seq, limit</div>
+  </Note>
+</Scene>
+
+Chat runs over a socket, so the contract is **messages**, not URLs. The client sends a frame with
+the conversation, a **client message id** it made up, and the text. The server answers with an
+**ack carrying the sequence number**. Delivery pushes the stored message to recipients, and a
+**history** call asks for "conversation 7, after seq 41, limit 50".
+
+Two records hold it all: a `conversation` (its members) and a `message` (conversation, seq,
+client id, sender, text, time). We return to the client id when we handle retries.
 
 ## Persistent connections
 <StepMeta short="Connections" kind="idea" />
@@ -154,45 +183,8 @@ The catch: Bob is connected to *one* gateway out of 100, and the chat service mu
 **connection registry** (a fast key-value store such as Redis) maps `user → gateway`. A gateway
 writes the entry when Bob connects and refreshes it while he stays; if he vanishes it expires.
 
-## The send path
-<StepMeta short="Send path" kind="solution" />
-
-<Scene w={16} d={12} label="Alice's message flows from her phone to her gateway, to the chat service, which saves it in the database first and looks up Bob's gateway in the registry. It then pushes the message through Bob's gateway to his phone.">
-  {stats('50M', '10M', '60k', '440 TB')}
-  <Block id="alice" x={0} y={0} variant="phone" label="Alice" />
-  <Block id="g1" x={4} y={0} variant="gateway" label="gateway" />
-  <Block id="chat" x={8} y={4} variant="server" label="chat" />
-  <Block id="db" x={12} y={0} variant="db" label="database" />
-  <Block id="registry" x={12} y={8} variant="cache" label="registry" />
-  <Block id="g2" x={4} y={8} variant="gateway" label="gateway" />
-  <Block id="bob" x={0} y={8} variant="phone" label="Bob" />
-  <Link from="alice" to="g1" packets={2} />
-  <Link from="g1" to="chat" packets={2} />
-  <Link from="chat" to="db" kind="data" packets={2} />
-  <Link from="chat" to="registry" kind="data" packets={1} />
-  <Link from="chat" to="g2" kind="event" packets={2} />
-  <Link from="g2" to="bob" kind="event" packets={2} />
-  <Tag for="chat" tone="plain">seq 42</Tag>
-  <Tag for="db" tone="good">saved first</Tag>
-  <Note title="Five hops">1 gateway receives. 2 chat service assigns seq 42 for this conversation. 3 persist it. 4 look up Bob's gateway. 5 push it down Bob's connection.</Note>
-</Scene>
-
-Alice's phone sends the message over her connection. Her gateway hands it to the **chat service**,
-which does the important work in order. It gives the message the next **sequence number in that
-conversation** (42), **writes it to the database first**, and only then looks up Bob's gateway and
-pushes it. Persisting first means a crash after the write loses nothing; Bob just gets it later.
-
-Different gateways need a way to reach each other. Chat services send to the target gateway
-through a **pub/sub backplane** (a topic per gateway) or direct calls, which is how one box talks to
-the specific machine holding a connection.
-
-<Callout kind="rule">
-  Acknowledge Alice only after the message is stored. A fast "sent" that can be lost is worse than
-  a slightly slower one that cannot.
-</Callout>
-
-## When Bob is offline
-<StepMeta short="Offline path" kind="technique" />
+## Send path and offline
+<StepMeta short="Send, offline" kind="solution" />
 
 <Scene w={16} d={12} label="Bob's phone is offline and marked down. The registry has no entry for him, so the chat service sends the stored message to a push service instead. Tiles show messages 41, 42 and 43 with Bob's last seen pointer on 41.">
   {stats('50M', '10M', '60k', '440 TB')}
@@ -213,17 +205,26 @@ the specific machine holding a connection.
   <Link from="push" to="bob" kind="event" packets={1} />
   <Tag for="bob" tone="down">offline</Tag>
   <Tag for="push" tone="plain">notify</Tag>
-  <Note title="Catch up">On reconnect Bob sends last seen = 41 for this conversation. The server returns 42, 43 in order. No per-user queue of undelivered messages is needed.</Note>
+  <Note title="Order of work">Online: assign seq 42, persist, look up gateway, push. Offline: no registry entry, so persist, then push notification. On reconnect Bob sends last seen = 41 and gets 42, 43.</Note>
 </Scene>
 
-The registry has no entry for Bob, so the chat service skips delivery. The message is already
-stored. It enqueues a **push notification** (through the phone platform's push service) so his
-screen lights up with a preview.
+Alice's phone sends the message over her connection. Her gateway hands it to the **chat service**,
+which works in order: give it the next **sequence number in that conversation** (42), **write it
+to the database first**, then look up Bob's gateway in the registry and push it. Persisting first
+means a crash after the write loses nothing; Bob just gets it later. Gateways are reached through a
+**pub/sub backplane** (a topic per gateway) or direct calls.
 
-When Bob opens the app, his phone reconnects and tells the server, per conversation, the **last
-sequence number it has** (41). The server reads everything after it (42, 43) from the database
-and sends it in order. Because sequence numbers are per conversation, "what did I miss?" is one
-range read, and it also works for fetching old history by scrolling.
+**If Bob is offline** the registry has no entry, so the chat service skips delivery and enqueues a
+**push notification** with a preview. When Bob reconnects he sends the **last sequence he has**
+per conversation (41) and the server returns 42, 43 in order. Simplification: this assumes the
+phone knows which conversations to ask about; real clients first fetch a small list of
+conversations with new activity. Also, the registry entry lasts up to 90 s after a crash, so a
+push can go to a dead connection and fail silently; the sync on reconnect repairs it.
+
+<Callout kind="rule">
+  Acknowledge Alice only after the message is stored. A fast "sent" that can be lost is worse than
+  a slightly slower one that cannot.
+</Callout>
 
 ## Storage and groups
 <StepMeta short="Storage, groups" kind="technique" />
@@ -251,7 +252,8 @@ range read, and it also works for fetching old history by scrolling.
 seq 41". So we use **conversation id as the partition key** (shard by it, as in the sharding
 lesson) and the **sequence number as the sort key**, giving time-ordered keys in one place. A
 wide-column or key-value store handles 60,000 writes a second by adding shards; a single SQL
-primary would not.
+primary would be tight (sharded SQL works too). A busy conversation grows forever, so we also
+**bucket the partition by month** (conversation id plus month).
 
 **Groups** use **fan-out per member**: store the message once, then push to each member's
 gateway. A group of 500 means one write and up to 500 deliveries, so we **cap group size**.
@@ -260,7 +262,7 @@ Huge channels need a different design (pull-based, like a feed).
 ## Receipts and presence
 <StepMeta short="Receipts, presence" kind="idea" />
 
-<Scene w={16} d={12} label="Alice and Bob each connect through a gateway. Gateways send batched heartbeats to a presence store tagged with a thirty second expiry. Bob's phone sends a read receipt back through the chat service, shown as an event. Tiles show the receipt states sent, delivered and read.">
+<Scene w={16} d={12} label="Alice and Bob each connect through a gateway. Both gateways send batched heartbeats to a presence store tagged with a ninety second expiry. Bob's phone sends a read receipt back through the chat service and Alice's gateway to her phone, shown as events. Tiles show the receipt states sent, delivered and read.">
   {stats('50M', '10M', '60k', '440 TB')}
   <Block id="alice" x={0} y={0} variant="phone" label="Alice" />
   <Block id="g1" x={4} y={0} variant="gateway" label="gateway" />
@@ -271,9 +273,11 @@ Huge channels need a different design (pull-based, like a feed).
   <Tiles id="ticks" x={8} y={9} values={['sent', 'delivered', 'read']} highlight={[2]} />
   <Link from="alice" to="g1" kind="event" packets={1} />
   <Link from="g1" to="presence" kind="data" packets={1} />
+  <Link from="g2" to="presence" kind="data" packets={1} />
   <Link from="bob" to="g2" kind="event" packets={2} />
   <Link from="g2" to="chat" kind="event" packets={2} />
   <Link from="chat" to="g1" kind="event" packets={1} />
+  <Link from="g1" to="alice" kind="event" packets={1} />
   <Tag for="g1" tone="plain">batch 30 s</Tag>
   <Tag for="presence" tone="plain">TTL 90 s</Tag>
   <Note title="Cheap on purpose">Phones ping their gateway every 30 s. Each gateway refreshes its 100k users in one batched call: 100 gateways ÷ 30 s ≈ 3 calls a second, not 330k.</Note>
@@ -315,8 +319,9 @@ holds the message once and receives it twice. The fix is **idempotency**: the ph
 conversation, so a retry finds the existing row and returns the same sequence number.
 
 That makes delivery **at least once** on the wire and **effectively once** on screen. For order,
-**one chat service owns each conversation at a time**, so it hands out sequence numbers without
-gaps or races, and clients sort by seq, never by device clock.
+**one chat service owns each conversation at a time** (a lease with fencing, so a stale owner cannot
+write), so it hands out **increasing** sequence numbers. They are gap-free only if assigned
+atomically with the write; a crash in between can leave a gap, which clients tolerate, and clients sort by seq, never by device clock.
 
 ## The method in one line
 <StepMeta short="Recap" kind="recap" />
