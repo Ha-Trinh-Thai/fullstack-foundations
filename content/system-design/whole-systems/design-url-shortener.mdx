@@ -1,6 +1,382 @@
 ---
 title: "Design a URL Shortener"
 order: 2
-summary: "A small system end to end."
-status: stub
+summary: "Walk the design method end to end: requirements, numbers, API, keys, storage, caching and abuse."
+minutes: 14
+level: intermediate
+status: ready
+learn:
+  - text: How to turn a vague product into requirements and a read/write ratio
+    step: 1
+  - text: How to size writes, reads, peak and five years of storage
+    step: 2
+  - text: Why a redirect should be a 302, and what a 301 would cost you
+    step: 3
+  - text: How to choose short keys (hash, counter + base62, random) and check the length
+    step: 4
+  - text: Why a cache in front of a key-value store carries almost all the traffic
+    step: 6
+  - text: How to keep analytics and abuse checks off the redirect path
+    step: 8
 ---
+
+import { Block, Link, Note, Stat, Tag } from '/src/diagram/iso';
+
+{/*
+  Helper scenes for this lesson.
+
+  stats(...): four number cards. "—" means "not worked out yet", so each card fills in (and
+  flashes) on the step that computes it. Ids are prefixed stat- so they never clash with pieces.
+
+  sum(title, lines): the arithmetic card for a step, one line per row.
+*/}
+
+export const stats = (writes, reads, peak, storage) => (
+  <>
+    <Stat id="stat-writes" label="New links/s" value={writes} />
+    <Stat id="stat-reads" label="Redirects/s avg" value={reads} />
+    <Stat id="stat-peak" label="Redirects/s peak" value={peak} />
+    <Stat id="stat-storage" label="Storage, 5 years" value={storage} />
+  </>
+);
+
+export const sum = (title, lines) => (
+  <Note title={title}>
+    {lines.map((line) => (
+      <div key={line}>{line}</div>
+    ))}
+  </Note>
+);
+
+A URL shortener turns `https://example.com/blog/2026/a-very-long-title?utm=x` into
+`sho.rt/aZ3kP9q`. It looks tiny, which makes it a good practice problem: small enough to finish,
+big enough to need most of what you've learned.
+
+We'll follow the method from [HLD and LLD](#/system-design/hld-lld): clarify, estimate, API and
+data, high-level design, deep dives, trade-offs.
+
+## Clarify the requirements
+<StepMeta short="Requirements" kind="problem" />
+
+<Scene w={16} d={12} label="A crowd of people sends requests to one app server, which reads and writes one database. No numbers are filled in yet.">
+  {stats('—', '—', '—', '—')}
+  <Crowd id="users" x={0} y={4} count={8} />
+  <Block id="app1" x={8} y={4} w={1.5} d={1.5} variant="server" label="app" />
+  <Block id="db" x={12.5} y={7} w={2.5} d={2.5} h={1.5} variant="db" label="links" />
+  <Link from="users" to="app1" kind="request" packets />
+  <Link from="app1" to="db" kind="data" packets />
+  {sum('Must do', ['create a short link', 'redirect to the long URL', 'optional: custom alias, expiry'])}
+</Scene>
+
+Start by asking, not drawing. The core is two actions: **create** a short link, and **redirect**
+when someone opens it. Optional extras: a custom alias (`sho.rt/summer`) and an expiry date.
+
+Then the qualities that shape the design:
+
+- **Reads far outnumber writes.** A link is created once and clicked many times. We'll assume
+  100 clicks per link.
+- **Redirects must be fast.** The click is the whole product, so aim for a few milliseconds
+  of work on our side.
+- **No collisions.** Two long URLs must never get the same short code, and a code must never
+  change what it points to.
+
+<Callout kind="insight">
+  Say the read/write ratio out loud. It is the one assumption that tells you where to spend
+  effort later.
+</Callout>
+
+## Estimate the load
+<StepMeta short="Estimate" kind="technique" />
+
+<Scene w={16} d={12} label="The same crowd and server, now with numbers. New links per second is 40, average redirects per second 4,000, peak 12,000, and five years of storage about 3 terabytes.">
+  {stats('40', '4,000', '12,000', '~3 TB')}
+  <Crowd id="users" x={0} y={4} count={12} />
+  <Block id="app1" x={8} y={4} w={1.5} d={1.5} variant="server" label="app" />
+  <Block id="db" x={12.5} y={7} w={2.5} d={2.5} h={1.5} variant="db" label="links" />
+  <Link from="users" to="app1" kind="request" packets={3} />
+  <Link from="app1" to="db" kind="data" packets={2} />
+  {sum('Napkin math', ['100M links / month ÷ 2.5M s = 40 writes/s', '× 100 reads = 4,000 redirects/s', 'peak × 3 = 12,000/s', '100M × 60 months = 6B links × 500 B = 3 TB'])}
+</Scene>
+
+Assume **100 million new links a month**. A month is about 2.5 million seconds (30 × 86,400,
+rounded), so that's **40 writes per second**.
+
+At 100 reads per write: 40 × 100 = **4,000 redirects per second** on average, and about
+**12,000 at peak** (3 × the average, as in [Napkin Math](#/system-design/napkin-math)).
+
+Keep links for 5 years: 100M × 60 = **6 billion links**. At about 500 bytes each (code, long URL,
+timestamps, owner), that's 6B × 500 B = **3 TB**. It fits on one big disk, but not comfortably on
+one machine's memory.
+
+<Callout kind="remember">
+  40 writes per second is tiny. This is a read-heavy system: 12,000 redirects per second is
+  where the design pressure is.
+</Callout>
+
+## Design the API
+<StepMeta short="API" kind="idea" />
+
+<Scene w={16} d={12} label="A create request flows from the crowd to the app server and into the database. A redirect response flows back to the crowd. The app server is tagged 302.">
+  {stats('40', '4,000', '12,000', '~3 TB')}
+  <Crowd id="users" x={0} y={4} count={12} />
+  <Block id="app1" x={8} y={4} w={1.5} d={1.5} variant="server" label="app" />
+  <Block id="db" x={12.5} y={7} w={2.5} d={2.5} h={1.5} variant="db" label="links" />
+  <Link from="users" to="app1" kind="request" packets={2} />
+  <Link from="app1" to="users" kind="response" packets={2} />
+  <Link from="app1" to="db" kind="data" packets={2} />
+  <Tag for="app1" tone="good">302</Tag>
+  {sum('Two endpoints', ['POST /links  body: url, alias?, expires?', '→ 201 with the short code', 'GET /{code} → 302 Location: long URL'])}
+</Scene>
+
+Two endpoints are enough. `POST /links` takes the long URL (and optionally an alias and expiry)
+and returns the short code. `GET /{code}` answers with a redirect.
+
+The status code is a real decision:
+
+- **301 (permanent)**: browsers and CDNs may remember it forever. Fewer requests reach us, but we
+  never see those clicks (no analytics), and we can't change or expire the link for people who
+  already cached it.
+- **302 (temporary)**: every click comes back to us. A little more load, but we keep analytics,
+  expiry and the ability to disable a link.
+
+We choose **302**. Simplification: 307 is the stricter cousin that also keeps the HTTP method;
+for a plain GET redirect the two behave the same.
+
+## Generate short keys
+<StepMeta short="Short keys" kind="technique" />
+
+<Scene w={16} d={12} label="Two app servers each hold a block of one million ids from a small id service, and turn the next number into a seven character code. The id service sits in the middle.">
+  {stats('40', '4,000', '12,000', '~3 TB')}
+  <Block id="app1" x={8} y={1} w={1.5} d={1.5} variant="server" label="app 1" />
+  <Block id="app2" x={8} y={7} w={1.5} d={1.5} variant="server" label="app 2" />
+  <Block id="ids" x={3} y={4} w={2} d={2} variant="lock" label="id ranges" />
+  <Block id="db" x={12.5} y={7} w={2.5} d={2.5} h={1.5} variant="db" label="links" />
+  <Link from="ids" to="app1" kind="data" packets />
+  <Link from="ids" to="app2" kind="data" packets />
+  <Link from="app1" to="db" kind="data" packets />
+  <Link from="app2" to="db" kind="data" packets />
+  <Tag for="ids" tone="good">1M ids</Tag>
+  {sum('Length', ['62 symbols: a–z, A–Z, 0–9', '62^6 ≈ 57B, 62^7 ≈ 3.5 trillion', '6B links ≪ 3.5T → 7 characters'])}
+</Scene>
+
+How long must a code be? With 62 symbols (a–z, A–Z, 0–9), 62^6 is about 57 billion and 62^7 about
+**3.5 trillion**. We need room for 6 billion links, so **7 characters** is plenty.
+
+Three ways to pick one:
+
+- **Hash and truncate** (say MD5 of the URL, first 7 base62 characters). Needs no coordination,
+  but collisions are certain at this size: 6B² ÷ (2 × 3.5T) is about 5 million. You must check the
+  database and re-hash on a clash.
+- **Random code with retry.** At 6B of 3.5T slots the table is only 0.17% full, so a retry is
+  rare, but you still need a uniqueness check on every insert.
+- **Counter + base62.** Each app server grabs a block of 1,000,000 ids from a small id service,
+  then hands them out locally and encodes each number in base62. No collisions by construction,
+  and the id service is called rarely: 1M ids ÷ 40 writes/s is 25,000 s, about 7 hours for the whole
+  fleet to use one block.
+
+We pick the **counter**. Its weakness: codes are guessable in order, so scramble the number
+(a reversible shuffle) if links are private.
+
+<Callout kind="watch-out">
+  A custom alias is the one case that needs a uniqueness check anyway: insert with a unique
+  constraint on the code and return 409 if it exists.
+</Callout>
+
+## Data model and store
+<StepMeta short="Data model" kind="technique" />
+
+<Scene w={16} d={12} label="The app server reads and writes a database drawn as a key-value store. A tag on it says 3 terabytes, and a second database for analytics is not there yet.">
+  {stats('40', '4,000', '12,000', '~3 TB')}
+  <Crowd id="users" x={0} y={4} count={12} />
+  <Block id="app1" x={8} y={4} w={1.5} d={1.5} variant="server" label="app" />
+  <Block id="db" x={12.5} y={7} w={2.5} d={2.5} h={1.5} variant="db" label="code → URL" />
+  <Link from="users" to="app1" kind="request" packets={3} />
+  <Link from="app1" to="db" kind="data" packets={3} />
+  <Tag for="db" tone="plain">3 TB</Tag>
+  {sum('One table', ['code (primary key)', 'long_url, owner, created_at, expires_at', 'lookup by code only'])}
+</Scene>
+
+The model is one table: `code` (primary key), `long_url`, `owner`, `created_at`, `expires_at`.
+The only hot query is **"give me the URL for this code"**, a primary-key lookup with no joins.
+
+That fits a **key-value or wide-column store** that scales by spreading codes over many nodes
+(see [Sharding](#/system-design/sharding)). A relational database also works at this size, with
+3 TB and 40 writes per second, if you shard or replicate reads later. State the reason either
+way: the access pattern is key lookups, not relationships.
+
+## Put it together
+<StepMeta short="High-level" kind="solution" />
+
+<Scene w={16} d={12} label="The crowd sends requests to a load balancer, then two app servers, then a cache and a database. Most redirects are answered by the cache. The cache is tagged 95% hits.">
+  {stats('40', '4,000', '12,000', '~3 TB')}
+  <Crowd id="users" x={0} y={4} count={12} />
+  <Block id="lb" x={4} y={4} w={2} d={2} variant="gateway" label="load balancer" />
+  <Block id="app1" x={8} y={2} w={1.5} d={1.5} variant="server" label="app" />
+  <Block id="app2" x={8} y={6} w={1.5} d={1.5} variant="server" label="app" />
+  <Block id="cache" x={12.5} y={1} w={2} d={2} variant="cache" label="cache" />
+  <Block id="db" x={12.5} y={7} w={2.5} d={2.5} h={1.5} variant="db" label="code → URL" />
+  <Link from="users" to="lb" kind="request" packets={3} />
+  <Link from="lb" to="app1" kind="request" packets={2} />
+  <Link from="lb" to="app2" kind="request" packets={2} />
+  <Link from="app1" to="cache" kind="data" packets={3} />
+  <Link from="app2" to="cache" kind="data" packets />
+  <Link from="app1" to="db" kind="data" />
+  <Tag for="cache" tone="good">95% hits</Tag>
+  {sum('Redirect path', ['12,000/s peak × 5% misses', '= 600/s reach the database'])}
+</Scene>
+
+The picture: **load balancer → stateless app servers → cache → database**. The app servers keep
+no state, so we add more when peak grows. A redirect asks the cache first; only a miss goes to the
+database and then fills the cache.
+
+If 95% of redirects hit the cache, the database sees 12,000 × 5% = **600 reads per second at
+peak**, far less than the raw 12,000. Create requests go straight to the database (40 per second).
+
+<Callout kind="rule">
+  Draw the read path first and make it short. The write path can afford extra steps.
+</Callout>
+
+## Hot links and caching
+<StepMeta short="Hot links" kind="case" />
+
+<Scene w={16} d={12} label="One viral link makes a crowd hammer the same cache entry. A CDN in front of the load balancer absorbs most of those clicks. The cache is tagged hot, the CDN 80% hits.">
+  {stats('40', '4,000', '12,000', '~3 TB')}
+  <Crowd id="users" x={0} y={8} count={16} />
+  <Block id="cdn" x={0} y={3} w={2} d={2} variant="cdn" label="CDN" />
+  <Block id="lb" x={4} y={4} w={2} d={2} variant="gateway" label="load balancer" />
+  <Block id="app1" x={8} y={2} w={1.5} d={1.5} variant="server" label="app" />
+  <Block id="app2" x={8} y={6} w={1.5} d={1.5} variant="server" label="app" />
+  <Block id="cache" x={12.5} y={1} w={2} d={2} variant="cache" status="hot" label="cache" />
+  <Block id="db" x={12.5} y={7} w={2.5} d={2.5} h={1.5} variant="db" label="code → URL" />
+  <Link from="users" to="cdn" kind="request" packets={5} />
+  <Link from="cdn" to="lb" kind="request" packets={2} />
+  <Link from="lb" to="app1" kind="request" packets />
+  <Link from="lb" to="app2" kind="request" packets />
+  <Link from="app1" to="cache" kind="data" packets={2} />
+  <Link from="app2" to="cache" kind="data" packets={2} />
+  <Link from="app1" to="db" kind="data" />
+  <Tag for="cdn" tone="good">80% hits</Tag>
+  <Tag for="cache" tone="hot">hot key</Tag>
+  {sum('Sizing the cache', ['10M popular links × 500 B = 5 GB', 'one node holds it; add replicas for hot keys', 'TTL: 24 h, or until expiry'])}
+</Scene>
+
+A link goes viral and one key takes thousands of clicks per second. The cache usually copes (it's
+in memory), but one cache node can still become the bottleneck.
+
+Defences, cheapest first:
+
+- Size the cache for the popular few: **10M links × 500 B = 5 GB**, which fits in one node, with
+  a replica or two for the hottest keys.
+- Cache redirects at the edge. A **CDN** can serve a 302 for a short TTL (say 60 seconds), taking
+  most of a viral link's traffic off us. The price: a disabled link may live up to a minute.
+- Give cache entries a TTL no longer than the link's own expiry.
+
+Simplification: real systems also add request coalescing, so a thousand simultaneous misses on one
+key cause one database read, not a thousand.
+
+## Count clicks without slowing them
+<StepMeta short="Analytics" kind="technique" />
+
+<Scene w={16} d={12} label="Each redirect also drops a small event onto a queue. A worker reads the queue and writes counts to an analytics database on the bottom left. The redirect path above is unchanged.">
+  {stats('40', '4,000', '12,000', '~3 TB')}
+  <Crowd id="users" x={0} y={4} count={12} />
+  <Block id="lb" x={4} y={4} w={2} d={2} variant="gateway" label="load balancer" />
+  <Block id="app1" x={8} y={2} w={1.5} d={1.5} variant="server" label="app" />
+  <Block id="app2" x={8} y={6} w={1.5} d={1.5} variant="server" label="app" />
+  <Block id="cache" x={12.5} y={1} w={2} d={2} variant="cache" label="cache" />
+  <Block id="db" x={12.5} y={7} w={2.5} d={2.5} h={1.5} variant="db" label="code → URL" />
+  <Block id="q" x={8} y={9.5} w={2} d={2} variant="queue" label="click events" />
+  <Block id="worker" x={4} y={9.5} w={2} d={2} variant="worker" label="worker" />
+  <Block id="adb" x={0} y={9.5} w={2} d={2} variant="db" label="counts" />
+  <Link from="users" to="lb" kind="request" packets={3} />
+  <Link from="lb" to="app1" kind="request" packets />
+  <Link from="lb" to="app2" kind="request" packets />
+  <Link from="app1" to="cache" kind="data" packets={2} />
+  <Link from="app2" to="cache" kind="data" packets={2} />
+  <Link from="app2" to="q" kind="event" packets={2} />
+  <Link from="q" to="worker" kind="event" packets={2} />
+  <Link from="worker" to="adb" kind="data" packets />
+  <Tag for="q" tone="plain">4,000 /s</Tag>
+  {sum('Off the hot path', ['app: send event, do not wait', 'queue absorbs bursts', 'worker batches counts per minute'])}
+</Scene>
+
+Owners want click counts, countries and referrers. Writing that inside the redirect would add a
+database write to every one of 4,000 redirects per second.
+
+Instead the app server **drops a small event on a queue and answers the redirect immediately**. A
+worker reads the queue, batches events (say one write per link per minute) and updates a separate
+analytics store. If analytics is slow or down, redirects don't notice.
+
+The price is **eventual accuracy**: counts lag by a minute, and a crash can lose a few events. For
+click counts that is acceptable. For billing it wouldn't be.
+
+## Stop abuse
+<StepMeta short="Abuse" kind="case" />
+
+<Scene w={16} d={12} label="A flood of create requests from one source hits a rate limiter at the load balancer, which turns away most of them. Surviving creates pass through a URL check before the database. The limiter is tagged blocking.">
+  {stats('40', '4,000', '12,000', '~3 TB')}
+  <Crowd id="users" x={0} y={4} count={16} />
+  <Block id="lb" x={4} y={4} w={2} d={2} variant="gateway" status="hot" label="rate limit" />
+  <Block id="app1" x={8} y={2} w={1.5} d={1.5} variant="server" label="app" />
+  <Block id="check" x={8} y={6} w={2} d={2} variant="lock" label="URL check" />
+  <Block id="db" x={12.5} y={7} w={2.5} d={2.5} h={1.5} variant="db" label="code → URL" />
+  <Link from="users" to="lb" kind="request" packets={5} />
+  <Link from="lb" to="app1" kind="request" packets />
+  <Link from="app1" to="check" kind="request" packets />
+  <Link from="check" to="db" kind="data" packets />
+  <Tag for="lb" tone="hot">blocking</Tag>
+  {sum('Guard the write path', ['10 creates / min / user', 'check against a blocklist', 'scan new links async, disable bad ones'])}
+</Scene>
+
+A free, anonymous shortener is a gift to spammers: it hides phishing URLs behind a trusted
+domain. Defences sit mostly on the **write path**, which is cheap to guard at 40 per second:
+
+- **Rate-limit creates** per user and per IP (say 10 per minute). Redirects are not limited this
+  tightly, or one popular link would be blocked.
+- **Check the long URL** against a blocklist of known-bad domains, and re-scan links after
+  creation. A flagged link is disabled in the database and the cache entry is deleted.
+- Validate input: allowed schemes only (`http`, `https`), a length limit, and no redirect to
+  your own short domain (a loop).
+
+<Callout kind="watch-out">
+  Disabling needs the 302 and a short cache TTL from earlier steps. This is why those choices
+  mattered.
+</Callout>
+
+## Trade-offs and next steps
+<StepMeta short="Recap" kind="recap" />
+
+<Scene w={16} d={12} label="A compact summary of the whole design: crowd, load balancer, two app servers, cache, database, and a click queue with a worker. Every piece is healthy.">
+  {stats('40', '4,000', '12,000', '~3 TB')}
+  <Crowd id="users" x={0} y={4} count={8} />
+  <Block id="lb" x={4} y={4} w={2} d={2} variant="gateway" label="load balancer" />
+  <Block id="app1" x={8} y={2} w={1.5} d={1.5} variant="server" label="app" />
+  <Block id="app2" x={8} y={6} w={1.5} d={1.5} variant="server" label="app" />
+  <Block id="cache" x={12.5} y={1} w={2} d={2} variant="cache" label="cache" />
+  <Block id="db" x={12.5} y={7} w={2.5} d={2.5} h={1.5} variant="db" label="code → URL" />
+  <Block id="q" x={8} y={9.5} w={2} d={2} variant="queue" label="click events" />
+  <Block id="worker" x={4} y={9.5} w={2} d={2} variant="worker" label="worker" />
+  <Link from="users" to="lb" kind="request" packets={2} />
+  <Link from="lb" to="app1" kind="request" packets />
+  <Link from="lb" to="app2" kind="request" packets />
+  <Link from="app1" to="cache" kind="data" packets />
+  <Link from="app1" to="db" kind="data" />
+  <Link from="app2" to="q" kind="event" packets />
+  <Link from="q" to="worker" kind="event" packets />
+  {sum('Choices', ['302: analytics + control, more load', 'counter ids: no collisions, guessable', 'async counts: fast, slightly stale'])}
+</Scene>
+
+What we chose, and what each choice cost:
+
+- **302** over 301: we keep analytics and control, and carry more traffic.
+- **Counter + base62**: no collisions, but ordered codes unless scrambled, and an id service to run.
+- **Cache and CDN**: cheap redirects, but a disabled link lingers for a TTL.
+- **Async analytics**: a fast redirect, but counts that lag and can lose a few events.
+
+What to add next: replicate the database across regions for latency and failure, expire and delete
+old links in a background job, and a dashboard on the analytics store.
+
+<Callout kind="remember">
+  Clarify, estimate, define the API and data, draw the simple path, then deep-dive where the
+  numbers say it hurts. Here that was the read path.
+</Callout>
