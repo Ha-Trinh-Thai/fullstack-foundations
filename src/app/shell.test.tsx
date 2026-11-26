@@ -152,3 +152,29 @@ test('menu button opens the drawer', async () => {
   await userEvent.click(screen.getByRole('button', { name: 'Open menu' }));
   expect(shell).toHaveAttribute('data-drawer', 'open');
 });
+
+describe('sidebar frame', () => {
+  test('module rows show a folder svg and colours cycle 0..5', async () => {
+    const user = userEvent.setup();
+    renderAt('/');
+    const nav = screen.getByRole('navigation', { name: 'Course' });
+    await user.click(within(nav).getByRole('button', { name: /Generic CS/ }));
+    const folders = [...nav.querySelectorAll<HTMLElement>('[data-folder-color]')];
+    expect(folders.length).toBe(2);
+    expect(folders.map((f) => f.dataset.folderColor)).toEqual(['0', '1']);
+    folders.forEach((f) => expect(f.querySelector('svg')).not.toBeNull());
+  });
+
+  test('colour index wraps after six modules', async () => {
+    const { folderColor } = await import('./accent');
+    expect([0, 5, 6, 7].map(folderColor)).toEqual([0, 5, 0, 1]);
+  });
+
+  test('each track header has an icon', () => {
+    renderAt('/');
+    const nav = screen.getByRole('navigation', { name: 'Course' });
+    for (const b of within(nav).getAllByRole('button', { expanded: false })) {
+      expect(b.querySelector('svg')).not.toBeNull();
+    }
+  });
+});

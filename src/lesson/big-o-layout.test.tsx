@@ -19,11 +19,11 @@ function sceneAt(step: number) {
 // units, so the view box must stay under ~500 units for them to render at 7.5px or more.
 test.each([1, 2, 3, 8])('the Big-O growth scene at step %i fits a phone', (step) => {
   const c = sceneAt(step);
-  expect(c.querySelector('svg')!.getAttribute('aria-label')).toMatch(/platforms/);
+  expect(c.querySelector('svg[role="img"]')!.getAttribute('aria-label')).toMatch(/platforms/);
   for (const kind of ['one', 'log', 'lin', 'sq']) {
     expect(c.querySelector(`[data-id="p-${kind}"]`)).not.toBeNull();
     expect(c.querySelector(`[data-id="c-${kind}"]`)).not.toBeNull();
   }
-  const width = Number(c.querySelector('svg')!.getAttribute('viewBox')!.split(' ')[2]);
+  const width = Number(c.querySelector('svg[role="img"]')!.getAttribute('viewBox')!.split(' ')[2]);
   expect(width).toBeLessThanOrEqual(500);
 });

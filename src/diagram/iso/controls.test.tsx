@@ -36,6 +36,18 @@ afterEach(() => {
 });
 
 describe('Stat', () => {
+  it('an icon prop renders an svg inside the stat card', () => {
+    const { container } = render(
+      <Scene label="s">
+        <Stat id="t" label="DNS lookup" value="20 ms" icon="clock" />
+        <Stat id="u" label="Plain" value="1" />
+      </Scene>,
+    );
+    expect(stat(container, 't').querySelector('svg')).not.toBeNull();
+    expect(stat(container, 'u').querySelector('svg')).toBeNull();
+    expect(stat(container, 't').querySelector('dt')!.textContent).toBe('DNS lookup');
+  });
+
   it('Stats render above the scene', () => {
     const { container } = render(
       <Scene label="s">
@@ -131,6 +143,12 @@ describe('Note', () => {
 });
 
 describe('controls', () => {
+  it('Replay and Pause buttons carry icons and keep their names', () => {
+    const { getByRole } = render(<Scene label="s"><Block id="a" x={0} y={0} /></Scene>);
+    expect(getByRole('button', { name: 'Replay' }).querySelector('svg')).not.toBeNull();
+    expect(getByRole('button', { name: 'Pause' }).querySelector('svg')).not.toBeNull();
+  });
+
   const linked = (
     <Scene label="s">
       <Block id="a" x={0} y={0} />

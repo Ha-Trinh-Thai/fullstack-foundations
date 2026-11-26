@@ -3,7 +3,8 @@ import { NavLink, useParams } from 'react-router-dom';
 import index from 'virtual:content-index';
 import { allLessons, progressKey } from '../content-index/lookup';
 import { useProgress } from '../lesson/progress';
-import { accent, moduleNum } from './accent';
+import { Icon } from '../ui/Icon';
+import { accent, folderColor, moduleNum, TRACK_ICONS } from './accent';
 import s from './Layout.module.css';
 
 export function Sidebar({ onNavigate }: { onNavigate?: () => void }) {
@@ -33,15 +34,24 @@ export function Sidebar({ onNavigate }: { onNavigate?: () => void }) {
               onClick={() => setOpen((o) => ({ ...o, [t.id]: !isOpen(t.id) }))}
             >
               <span className={s.chev} aria-hidden>
-                {isOpen(t.id) ? '▾' : '▸'}
+                <Icon name={isOpen(t.id) ? 'chevron-down' : 'chevron-right'} size={14} />
               </span>
+              <Icon name={TRACK_ICONS[t.id] ?? 'folder'} size={16} className={s.trackIcon} />
               {t.title}
             </button>
             {isOpen(t.id) &&
               t.modules.map((m, i) => (
                 <div key={m.id} className={s.navModule}>
                   <div className={s.navModuleTitle}>
-                    <span className={s.num}>{moduleNum(i)}</span> {m.title}
+                    <span className={s.folder} data-folder-color={folderColor(i)}>
+                      <Icon name="folder" size={15} />
+                    </span>
+                    <span className={s.moduleName}>
+                      <span className={s.num}>{moduleNum(i)}.</span> {m.title}
+                    </span>
+                    <span className={s.moduleCount}>
+                      {m.lessons.filter((l) => progress[progressKey(l)]?.done).length}/{m.lessons.length}
+                    </span>
                   </div>
                   {m.lessons.length === 0 ? (
                     <div className={s.navEmpty}>coming soon</div>
@@ -60,7 +70,7 @@ export function Sidebar({ onNavigate }: { onNavigate?: () => void }) {
                           onClick={onNavigate}
                         >
                           <span className={s.mark} aria-hidden>
-                            {done ? '✓' : current ? '●' : ''}
+                            <Icon name={done ? 'circle-check' : 'circle'} size={14} />
                           </span>
                           <span className={s.navLessonTitle}>{l.title}</span>
                           {l.status === 'draft' && <span className={s.badge}>draft</span>}
@@ -75,7 +85,7 @@ export function Sidebar({ onNavigate }: { onNavigate?: () => void }) {
       </nav>
       <div className={s.meter} data-testid="progress-meter">
         <div className={s.meterText}>
-          <span>Progress</span>
+          <span className={s.meterLabel}>Progress</span>
           <span>
             {doneCount} / {readable.length}
           </span>

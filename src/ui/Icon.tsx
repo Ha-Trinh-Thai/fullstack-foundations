@@ -1,5 +1,6 @@
 import {
-  Activity, AlertTriangle, AppWindow, Archive, ArrowLeft, ArrowRight, BookOpen, Check, Circle,
+  Activity, AlertTriangle, AppWindow, Archive, ArrowLeft, ArrowRight, BookOpen, Check, ChevronDown,
+  ChevronRight, Circle, CircleCheck,
   Clock, Code, Cog, Cpu, Database, DoorOpen, Folder, FolderOpen, Gauge, Globe, HardDrive, Info,
   Laptop, Layers, Lightbulb, List, ListOrdered, Lock, Network, Pause, Play, RotateCcw, Server,
   Smartphone, Sparkles, Terminal, Timer, User, Zap,
@@ -24,6 +25,9 @@ const icons = {
   'folder-open': FolderOpen,
   check: Check,
   circle: Circle,
+  'circle-check': CircleCheck,
+  'chevron-down': ChevronDown,
+  'chevron-right': ChevronRight,
   server: Server,
   database: Database,
   zap: Zap,

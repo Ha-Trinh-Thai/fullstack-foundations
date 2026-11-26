@@ -1,4 +1,5 @@
 import type { LessonMeta, TrackInfo } from '../content-index/types';
+import { Icon, type IconName } from '../ui/Icon';
 import { moduleNum } from '../app/accent';
 import s from './LessonPage.module.css';
 
@@ -9,10 +10,10 @@ export function LessonHeader({ lesson, track }: { lesson: LessonMeta; track: Tra
   const li = mod ? mod.lessons.findIndex((l) => l.slug === lesson.slug) : -1;
   const total = lesson.steps.length;
   const chips = [
-    lesson.minutes ? `${lesson.minutes} min` : null,
-    lesson.level ?? null,
-    `${total} ${total === 1 ? 'step' : 'steps'}`,
-  ].filter((c): c is string => !!c);
+    lesson.minutes ? { text: `${lesson.minutes} min`, icon: 'clock' as IconName, tone: 'time' } : null,
+    lesson.level ? { text: lesson.level, icon: 'gauge' as IconName, tone: 'level' } : null,
+    { text: `${total} ${total === 1 ? 'step' : 'steps'}`, icon: 'list-ordered' as IconName, tone: 'steps' },
+  ].filter((c): c is { text: string; icon: IconName; tone: string } => !!c);
 
   return (
     <header className={s.header}>
@@ -28,8 +29,9 @@ export function LessonHeader({ lesson, track }: { lesson: LessonMeta; track: Tra
       </h1>
       <ul className={s.chips} aria-label="About this lesson">
         {chips.map((c) => (
-          <li key={c} className={s.chip}>
-            {c}
+          <li key={c.text} className={s.chip} data-tone={c.tone}>
+            <Icon name={c.icon} size={14} />
+            {c.text}
           </li>
         ))}
       </ul>

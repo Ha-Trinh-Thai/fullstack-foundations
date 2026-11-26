@@ -15,6 +15,7 @@ import { bounds, C, changedStats, frame, paintOrder, project, type Footprint } f
 import { MOVE, SceneContext, type IsoLayer, type IsoPiece, type SceneState, type SceneValues } from './registry';
 import { Legend } from './Legend';
 import { Link, type LinkKind } from './Link';
+import { Icon } from '../../ui/Icon';
 import { Stat } from './Stat';
 import { ReaderContext } from '../../lesson/StepContext';
 import s from './iso.module.css';
@@ -295,9 +296,11 @@ export function Scene({ label, w, d, children }: SceneProps) {
             {/* Before the svg: pinned over its corner on wide screens, above it on narrow ones. */}
             <div className={s.controls}>
               <button type="button" className={s.control} onClick={replay} disabled={reduced}>
+                <Icon name="rotate-ccw" size={13} />
                 Replay
               </button>
               <button type="button" className={s.control} onClick={togglePause} disabled={reduced}>
+                <Icon name={playing ? 'pause' : 'play'} size={13} />
                 {playing ? 'Pause' : 'Play'}
               </button>
             </div>

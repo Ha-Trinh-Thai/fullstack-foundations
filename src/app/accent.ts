@@ -1,3 +1,15 @@
 import type { CSSProperties } from 'react';
+import type { IconName } from '../ui/Icon';
 export const accent = (color: string) => ({ '--accent': `var(--track-${color}, var(--text))` }) as CSSProperties;
 export const moduleNum = (i: number) => String(i + 1).padStart(2, '0');
+
+/** Module folder colour: index into a 6-colour palette (see `data-folder-color` in Layout.module.css). */
+export const folderColor = (moduleIndex: number) => moduleIndex % 6;
+
+/** One icon per track on the sidebar header. */
+export const TRACK_ICONS: Record<string, IconName> = {
+  'generic-cs': 'cpu',
+  frontend: 'app-window',
+  backend: 'server',
+  'system-design': 'network',
+};

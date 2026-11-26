@@ -2,6 +2,7 @@ import { useState } from 'react';
 import { Link, useParams } from 'react-router-dom';
 import index from 'virtual:content-index';
 import { findLesson, findTrack } from '../content-index/lookup';
+import { Icon } from '../ui/Icon';
 import { currentTheme, setTheme, type Theme } from './theme';
 import s from './Layout.module.css';
 
@@ -38,13 +39,13 @@ export function Topbar({ onMenu }: { onMenu: () => void }) {
         </Link>
         {track && (
           <>
-            <span aria-hidden>▸</span>
+            <Icon name="chevron-right" size={12} />
             <Link to={`/${track.id}`}>{track.title}</Link>
           </>
         )}
         {lesson && (
           <>
-            <span aria-hidden>▸</span>
+            <Icon name="chevron-right" size={12} />
             <span className={s.crumbCurrent}>{lesson.title}</span>
           </>
         )}

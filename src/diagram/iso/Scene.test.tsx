@@ -15,7 +15,7 @@ describe('Scene', () => {
       </Scene>,
     );
     expect(getByRole('img', { name: 'Two servers' }).tagName.toLowerCase()).toBe('svg');
-    expect(container.querySelector('[data-scene] svg')?.getAttribute('viewBox')).toMatch(/^-?[\d.]+ -?[\d.]+ [\d.]+ [\d.]+$/);
+    expect(container.querySelector('[data-scene] svg[role="img"]')?.getAttribute('viewBox')).toMatch(/^-?[\d.]+ -?[\d.]+ [\d.]+ [\d.]+$/);
   });
 
   it('frames the pieces, not the minimum floor, and the grid reaches past the frame', () => {
@@ -24,7 +24,7 @@ describe('Scene', () => {
         <Block id="a" x={0} y={0} />
       </Scene>,
     );
-    const [x, y, width, height] = container.querySelector('[data-scene] svg')!.getAttribute('viewBox')!.split(' ').map(Number);
+    const [x, y, width, height] = container.querySelector('[data-scene] svg[role="img"]')!.getAttribute('viewBox')!.split(' ').map(Number);
     // A 40 x 40 floor is about 1,900 units wide; one 2 x 2 block needs a small part of that.
     expect(width).toBeLessThan(500);
     expect(height).toBeLessThan(500);

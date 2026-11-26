@@ -89,6 +89,7 @@ function renderAt(url: string) {
 
 const stepper = () => screen.getByRole('navigation', { name: 'In this lesson' });
 const card = () => screen.getByTestId('step-card');
+
 const setProgress = (p: object) => localStorage.setItem('foundations:progress', JSON.stringify(p));
 
 beforeEach(() => {
@@ -111,6 +112,15 @@ describe('header', () => {
         .map((li) => li.textContent),
     ).toEqual(['5 min', 'beginner', '3 steps']);
     expect(screen.getByText('Summary of meta')).toBeInTheDocument();
+  });
+
+  test('each chip carries an icon', async () => {
+    renderAt('/system-design/meta/1');
+    await screen.findByText('Body of step one.');
+    const chips = screen.getByRole('list', { name: 'About this lesson' });
+    for (const li of within(chips).getAllByRole('listitem')) {
+      expect(li.querySelector('svg')).not.toBeNull();
+    }
   });
 });
 
@@ -333,4 +343,14 @@ test('sidebar shows overall progress over readable lessons', async () => {
   const meter = screen.getByTestId('progress-meter');
   expect(meter).toHaveTextContent('Progress');
   expect(meter).toHaveTextContent('1 / 3');
+});
+
+describe('step card frame', () => {
+  test('keyboard hints are kbd elements and Next has an arrow icon', async () => {
+    renderAt('/system-design/meta/1');
+    await screen.findByText('Body of step one.');
+    const keys = [...card().querySelectorAll('kbd')].map((k) => k.textContent);
+    expect(keys).toEqual(expect.arrayContaining(['←', '→']));
+    expect(within(card()).getByRole('link', { name: /Next: Third|Next:/ }).querySelector('svg')).not.toBeNull();
+  });
 });

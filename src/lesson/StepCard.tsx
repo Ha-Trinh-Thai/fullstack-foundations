@@ -1,5 +1,6 @@
 import type { ReactNode } from 'react';
 import { Link } from 'react-router-dom';
+import { Icon } from '../ui/Icon';
 import type { StepInfo } from '../content-index/types';
 import s from './LessonPage.module.css';
 
@@ -54,11 +55,13 @@ export function StepCard({
       <div className={s.buttons}>
         {back !== undefined && (
           <Link className={s.btn} to={back}>
-            ← Back
+            <Icon name="arrow-left" size={14} />
+            Back
           </Link>
         )}
         <Link className={`${s.btn} ${s.primary}`} to={next.to}>
-          {next.label} →
+          {next.label}
+          <Icon name="arrow-right" size={14} />
         </Link>
       </div>
       <p className={s.hints}>
