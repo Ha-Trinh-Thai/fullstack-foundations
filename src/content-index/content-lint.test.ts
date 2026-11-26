@@ -24,4 +24,23 @@ describe('lesson sources', () => {
     });
     expect(offenders).toEqual([]);
   });
+
+  // The lesson checklist in docs/authoring.md: a ready lesson with a learn list has 4-6 items and
+  // 7-10 steps. Splitting a learn item during a fix has pushed lessons past the limit before.
+  it('keeps ready lessons within 4-6 learn items and 7-10 steps', () => {
+    const offenders = mdxFiles(CONTENT).flatMap((file) => {
+      const text = readFileSync(file, 'utf8');
+      const front = text.split('---')[1] ?? '';
+      if (!/^status: ready$/m.test(front)) return [];
+      const learnBlock = front.split(/^learn:$/m)[1]?.split(/^[a-z]+:/m)[0] ?? '';
+      const learn = (learnBlock.match(/^\s*- text:/gm) ?? []).length;
+      const steps = (text.match(/^## /gm) ?? []).length;
+      const name = file.slice(CONTENT.length + 1);
+      const bad: string[] = [];
+      if (learn > 0 && (learn < 4 || learn > 6)) bad.push(`${name}: ${learn} learn items`);
+      if (steps < 7 || steps > 10) bad.push(`${name}: ${steps} steps`);
+      return bad;
+    });
+    expect(offenders).toEqual([]);
+  });
 });
