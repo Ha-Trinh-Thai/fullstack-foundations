@@ -14,8 +14,8 @@ clearer and nicer to learn from than ours.
 
 ## Decisions already made by the owner
 
-- **Approach B:** restyle the whole site AND rebuild the kit's shapes (soft blocks, slabs, routed
-  links, richer tags and stats). Not just a reskin (A); no new device artwork (C).
+- **Approach B + device drawings:** restyle the whole site AND rebuild the kit's shapes (soft blocks, slabs, routed
+  links, richer tags and stats), plus our own device drawings in the reference style (section E).
 - **No top bar.** The reference's top bar (logo, Learn/Practice/Design Lab/Cheatsheets tabs,
   search, language) is out of scope. The theme toggle stays where it is today.
 - The earlier "keep our colours" decision is **reversed**: adopt the reference palette.
@@ -113,6 +113,18 @@ Props stay backward compatible; looks change.
   Pause, reduced motion) and **tune** spring/timing so it feels like the reference: the builder
   compares side by side in Chrome and records the chosen values. Links draw along their route.
 
+## E. Device drawings (added 2026-11-27, owner approved)
+
+Our own isometric drawings in the reference's *style* (thick `edge` outline, warm palette fills,
+chunky proportions), never traced or copied from its files:
+- `client` (laptop with screen content bars), `phone`, `browser` (window with tab bar),
+  `person` (small figure on a base, used by `Crowd` and a new `Block variant="person"`),
+  `server` (rack with drive bays), `db` (cylinder with bands), `cache`, `queue`, `cdn`, `worker`,
+  `bucket`, `lock`, `dns`, `gateway`.
+- Device drawings (`client`, `phone`, `browser`, `person`) sit on a `platform` slab by default.
+- They replace the current flat icons on those variants; other variants keep Lucide top-face icons.
+- Drawn as SVG paths in our own code, projected with the existing isometric helpers.
+
 ## Testing
 
 - Unit: elbow route geometry (path points, rounded corner, packets follow), per-track default and
@@ -126,7 +138,7 @@ Props stay backward compatible; looks change.
 
 ## Non-goals
 
-Top bar, Practice / Design Lab / Cheatsheets pages, search, language switch, new device drawings,
+Top bar, Practice / Design Lab / Cheatsheets pages, search, language switch, copying the reference's files, name or branding,
 lesson text changes.
 
 ## Clarifications (from the builder check; my calls)
