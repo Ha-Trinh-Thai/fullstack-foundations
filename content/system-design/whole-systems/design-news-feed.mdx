@@ -1,6 +1,398 @@
 ---
 title: "Design a News Feed"
 order: 3
-summary: "Fan-out on write vs read."
-status: stub
+summary: "Build a home feed for millions of readers, and learn why where you do the work (at read time or at write time) decides everything."
+minutes: 13
+level: advanced
+status: ready
+learn:
+  - text: How to size a feed from DAU, posts a day and average follows
+    step: 3
+  - text: Why fan-out on read (pull) makes every feed load slow
+    step: 5
+  - text: How fan-out on write (push) moves the cost to the posting side
+    step: 6
+  - text: Why a 50M-follower account breaks push
+    step: 7
+  - text: How the hybrid pushes normal accounts and pulls celebrities
+    step: 8
+  - text: Why a feed uses cursors instead of page numbers
+    step: 9
 ---
+
+import { Block, Crowd, Link, Note, Stat, Tag, Tiles } from '/src/diagram/iso';
+
+{/*
+  Helper: stats(dau, posts, reads, push) is the four number card row. "—" means "not worked out
+  yet". Each card keeps one meaning in every step (all values are daily averages per second).
+*/}
+
+export const stats = (dau, posts, reads, push) => (
+  <>
+    <Stat id="stat-dau" label="Daily active users" value={dau} />
+    <Stat id="stat-posts" label="Posts/s (avg)" value={posts} />
+    <Stat id="stat-reads" label="Feed reads/s (avg)" value={reads} />
+    <Stat id="stat-push" label="Push writes/s (avg)" value={push} />
+  </>
+);
+
+Open any social app and the first thing you see is a **home feed**: the newest posts from the
+people you follow. It looks like a simple list. Behind it is one of the classic scaling puzzles,
+because the list is different for every reader and must appear instantly.
+
+This lesson follows the method from the HLD and LLD lesson (clarify, estimate, API and data,
+boxes, deep dive, trade-offs) and leans on ideas from earlier modules: caching, queues, and
+sharding.
+
+## The naive feed
+<StepMeta short="Naive feed" kind="problem" />
+
+<Scene w={16} d={12} label="A reader's phone sends a request through a gateway to a feed service, which asks one posts database for the latest posts of everyone the reader follows. The database is marked hot and the feed service is tagged slow.">
+  {stats('—', '—', '—', '—')}
+  <Block id="reader" x={0} y={4} variant="phone" label="reader" />
+  <Block id="gw" x={4} y={4} variant="gateway" label="gateway" />
+  <Block id="feed" x={8} y={4} variant="server" label="feed service" />
+  <Block id="db" x={12} y={4} variant="db" status="hot" label="posts db" />
+  <Link from="reader" to="gw" packets={1} />
+  <Link from="gw" to="feed" packets={1} />
+  <Link from="feed" to="db" kind="data" packets={3} />
+  <Tag for="feed" tone="down">slow</Tag>
+  <Note title="The obvious query">Find everyone this reader follows, fetch their recent posts, sort by time, return the top 20. Correct, but it runs on every open of the app.</Note>
+</Scene>
+
+The first idea is the honest one: when someone opens the app, look up who they follow, fetch those
+people's recent posts, sort by time and return the top 20. It is correct and it works on a laptop
+with ten test users.
+
+The trouble is that the work happens **on every read**, and reading is what users do most. The
+rest of this lesson is about where else that work could live.
+
+<Callout kind="watch-out">
+  A design that is correct on ten users can still be unaffordable on twenty million. Size it
+  before you trust it.
+</Callout>
+
+## Clarify the requirements
+<StepMeta short="Requirements" kind="technique" />
+
+<Scene w={16} d={12} label="The same path with a row of three tiles for the core features: post, follow and feed, with feed raised. A note lists the non-functional requirements.">
+  {stats('20M', '—', '—', '—')}
+  <Block id="reader" x={0} y={4} variant="phone" label="reader" />
+  <Block id="gw" x={4} y={4} variant="gateway" label="gateway" />
+  <Block id="feed" x={8} y={4} variant="server" label="feed service" />
+  <Block id="db" x={12} y={4} variant="db" label="posts db" />
+  <Tiles id="func" x={0} y={9} values={['post', 'follow', 'feed']} highlight={[2]} />
+  <Link from="reader" to="gw" packets={1} />
+  <Link from="gw" to="feed" packets={1} />
+  <Link from="feed" to="db" kind="data" packets={1} />
+  <Note title="Non-functional">Feed loads in under 200 ms. 99.9% available. A new post may show up a few seconds late. Never lose a post.</Note>
+</Scene>
+
+**Functional:** a user can **post**, **follow** someone, and open a **home feed** of the posts from
+the accounts they follow, newest first, in pages. Likes, comments, images and search are parked.
+
+**Non-functional:** the feed must load fast (under 200 ms), stay available, and never lose a post.
+The relaxation that makes the design possible: **a post may appear in followers' feeds a few
+seconds late**. If it had to be instant and exact, most of this lesson would not work.
+
+Assume **20 million daily active users (DAU)**.
+
+<Callout kind="rule">
+  Name the requirement you can relax. Here it is freshness: seconds of delay buy us the right to
+  precompute feeds.
+</Callout>
+
+## Estimate the numbers
+<StepMeta short="Estimate" kind="technique" />
+
+<Scene w={16} d={12} label="The same path with the stat cards filled in: 20 million daily users, 100 posts a second, 2,000 feed reads a second and 20,000 push writes a second. A note shows the arithmetic.">
+  {stats('20M', '100', '2,000', '20,000')}
+  <Block id="reader" x={0} y={4} variant="phone" label="reader" />
+  <Block id="gw" x={4} y={4} variant="gateway" label="gateway" />
+  <Block id="feed" x={8} y={4} variant="server" label="feed service" />
+  <Block id="db" x={12} y={4} variant="db" label="posts db" />
+  <Link from="reader" to="gw" packets={2} />
+  <Link from="gw" to="feed" packets={2} />
+  <Link from="feed" to="db" kind="data" packets={2} />
+  <Tag for="reader" tone="plain">2,000 req/s</Tag>
+  <Tag for="gw" tone="plain">100 posts/s</Tag>
+  <Note title="Napkin math">
+    <div>Posts: 20M × 0.5 = 10M/day ÷ 10⁵ s = 100/s (peak × 3 = 300/s)</div>
+    <div>Reads: 20M × 10 opens = 200M/day ÷ 10⁵ s = 2,000/s (peak 6,000/s)</div>
+    <div>Fan-out: 100 posts/s × 200 followers = 20,000 writes/s</div>
+  </Note>
+</Scene>
+
+Assume each daily user posts **0.5 times a day**: 20M × 0.5 = **10M posts a day**, which is about
+**100 a second** (one day is roughly 10⁵ seconds), and 300 a second at peak. Assume each user
+opens the feed **10 times a day**: 200M reads a day, about **2,000 a second**, 6,000 at peak.
+Reads outnumber posts **20 to 1**.
+
+Assume the average account follows **200** people, so it also has 200 followers on average. Each
+post then has to reach 200 feeds: 100 × 200 = **20,000 feed writes a second**. Post text at about
+1 KB is only 10 GB a day, so storing posts is easy. The real question is who does the 200× work,
+and when.
+
+<Callout kind="insight">
+  The ratio matters more than the totals: 20 reads for every post, and 200 followers for every
+  post, decide which side should pay.
+</Callout>
+
+## API and data model
+<StepMeta short="API + data" kind="technique" />
+
+<Scene w={16} d={12} label="The feed path with a gateway and an API server between the reader and the database. Three tiles name the tables: posts, follows and feed entries, with feed entries raised.">
+  {stats('20M', '100', '2,000', '20,000')}
+  <Block id="reader" x={0} y={4} variant="phone" label="reader" />
+  <Block id="gw" x={4} y={4} variant="gateway" label="gateway" />
+  <Block id="feed" x={8} y={4} variant="server" label="feed service" />
+  <Block id="db" x={12} y={4} variant="db" label="posts db" />
+  <Tiles id="tables" x={0} y={9} values={['posts', 'follows', 'feed']} highlight={[2]} />
+  <Link from="reader" to="gw" packets={1} />
+  <Link from="gw" to="feed" packets={1} />
+  <Link from="feed" to="db" kind="data" packets={1} />
+  <Link from="feed" to="reader" kind="response" packets={1} />
+  <Note title="Three calls, three tables">
+    <div>POST /posts (text)</div>
+    <div>POST /follows (who)</div>
+    <div>GET /feed?limit=20&cursor=… (home feed)</div>
+    <div>posts(id, author, text, time), follows(user, follows), feed(user, post_id)</div>
+  </Note>
+</Scene>
+
+Three calls cover the core: **create a post**, **follow someone**, **read my feed**. Three tables
+hold the data. `posts` stores each post once, with a time-ordered id. `follows` is the graph, one
+row per pair. `feed` is the new idea: **a list of post ids for each reader**, ready to return.
+
+The `feed` table is optional. Whether it exists, and who fills it, is the whole design.
+
+## Fan-out on read (pull)
+<StepMeta short="Pull" kind="idea" />
+
+<Scene w={16} d={12} label="The feed service sends lookups to three database shards at once, one per slice of authors. All three shards are marked hot. A tag shows 200 lookups for each feed read.">
+  {stats('20M', '100', '2,000', '20,000')}
+  <Block id="reader" x={0} y={2} variant="phone" label="reader" />
+  <Block id="gw" x={4} y={5} variant="gateway" label="gateway" />
+  <Block id="feed" x={8} y={0} variant="server" label="feed service" />
+  <Block id="shard1" x={12} y={0} variant="db" status="hot" label="shard 1" />
+  <Block id="shard2" x={12} y={4} variant="db" status="hot" label="shard 2" />
+  <Block id="shard3" x={12} y={8} variant="db" status="hot" label="shard 3" />
+  <Link from="reader" to="gw" packets={2} />
+  <Link from="gw" to="feed" packets={2} />
+  <Link from="feed" to="shard1" kind="data" packets={3} />
+  <Link from="feed" to="shard2" kind="data" packets={3} />
+  <Link from="feed" to="shard3" kind="data" packets={3} />
+  <Tag for="feed" tone="hot">200 lookups</Tag>
+  <Note title="Pull cost">
+    <div>2,000 feed reads/s × 200 follows = 400,000 lookups/s</div>
+    <div>The slowest of 200 lookups sets the latency</div>
+  </Note>
+</Scene>
+
+**Fan-out on read** means doing the merge when the reader asks. For each of the 200 accounts they
+follow, fetch the latest posts (sharded by author), merge them by time, return 20. Writing a post
+is trivial: one insert.
+
+The cost lands on reads: 2,000 × 200 = **400,000 lookups a second**, and each feed waits for the
+**slowest** of its 200 lookups. Caching helps, but the merge still runs on every open. Pull is
+simple and cheap to write, and it is exactly wrong for a read-heavy system.
+
+## Fan-out on write (push)
+<StepMeta short="Push" kind="idea" />
+
+<Scene w={16} d={12} label="An author posts. The post service stores the post in the posts database and pushes its id into the feed cache. The reader's feed service now makes one read from the feed cache. Tags show 20,000 writes a second and one read.">
+  {stats('20M', '100', '2,000', '20,000')}
+  <Block id="reader" x={0} y={2} variant="phone" label="reader" />
+  <Block id="author" x={0} y={8} variant="phone" label="author" />
+  <Block id="gw" x={4} y={5} variant="gateway" label="gateway" />
+  <Block id="feed" x={8} y={0} variant="server" label="feed service" />
+  <Block id="cache" x={12} y={0} variant="cache" label="feed cache" />
+  <Block id="post" x={8} y={8} variant="server" label="post service" />
+  <Block id="db" x={4} y={9} variant="db" label="posts db" />
+  <Link from="reader" to="gw" packets={2} />
+  <Link from="gw" to="feed" packets={2} />
+  <Link from="feed" to="cache" kind="data" packets={2} />
+  <Link from="author" to="gw" packets={1} />
+  <Link from="gw" to="post" packets={1} />
+  <Link from="post" to="db" kind="data" packets={1} />
+  <Link from="post" to="cache" kind="event" packets={3} />
+  <Tag for="cache" tone="good">1 read</Tag>
+  <Tag for="post" tone="plain">20k writes/s</Tag>
+  <Note title="Push cost">
+    <div>100 posts/s × 200 followers = 20,000 feed writes/s</div>
+    <div>Each feed read is now one lookup, not 200</div>
+  </Note>
+</Scene>
+
+**Fan-out on write** flips it. When someone posts, look up their followers and **push the post id
+into each follower's precomputed feed**, kept in a cache as a list. Opening the app is then one
+cache read: the work was done in advance.
+
+The price moves to the posting side: **20,000 feed writes a second**, against 400,000 lookups
+for pull. That is 20 times less, and a read that takes a few milliseconds. Writes are cheap here
+because each is a tiny `post_id` push, and nobody is waiting on them.
+
+<Callout kind="remember">
+  Pull pays at read time, push pays at write time. With 20 reads per post, paying at write time
+  wins, at least for ordinary accounts.
+</Callout>
+
+## The celebrity problem
+<StepMeta short="Celebrity" kind="case" />
+
+<Scene w={16} d={12} label="The author is now a celebrity with 50 million followers. One post makes the post service push into the feed cache, which turns hot and is tagged 500 seconds to finish. The reader's feed service waits behind it.">
+  {stats('20M', '100', '2,000', '20,000')}
+  <Block id="reader" x={0} y={2} variant="phone" label="reader" />
+  <Block id="author" x={0} y={8} variant="phone" label="celebrity" />
+  <Block id="gw" x={4} y={5} variant="gateway" label="gateway" />
+  <Block id="feed" x={8} y={0} variant="server" label="feed service" />
+  <Block id="cache" x={12} y={0} variant="cache" status="hot" label="feed cache" />
+  <Block id="post" x={8} y={8} variant="server" label="post service" />
+  <Block id="db" x={4} y={9} variant="db" label="posts db" />
+  <Link from="reader" to="gw" packets={1} />
+  <Link from="gw" to="feed" packets={1} />
+  <Link from="feed" to="cache" kind="data" packets={1} />
+  <Link from="author" to="gw" packets={1} />
+  <Link from="gw" to="post" packets={1} />
+  <Link from="post" to="db" kind="data" packets={1} />
+  <Link from="post" to="cache" kind="event" packets={5} />
+  <Tag for="author" tone="plain">50M followers</Tag>
+  <Tag for="cache" tone="down">500 s</Tag>
+  <Note title="One post, 50M writes">
+    <div>Fan-out budget: 100,000 writes/s (5× the 20k average)</div>
+    <div>50,000,000 ÷ 100,000 = 500 s, about 8 minutes</div>
+    <div>Everyone else's posts queue behind it</div>
+  </Note>
+</Scene>
+
+Averages hide outliers. One account with **50 million followers** posts once, and push must make
+**50,000,000 feed writes**. Say the cluster can spare 100,000 writes a second (five times the
+average). That one post takes 50,000,000 ÷ 100,000 = **500 seconds**, about 8 minutes, and every
+ordinary post waits behind it.
+
+It is also wasteful. Most of those followers will not open the app for hours, so most of those
+writes are never read in time. A few thousand such accounts is a small fraction of all accounts
+but a huge fraction of the work.
+
+## The hybrid
+<StepMeta short="Hybrid" kind="solution" />
+
+<Scene w={16} d={12} label="The full design. The post service writes the post, then drops a fan-out job on a queue. Workers read the queue and push ids into the feed cache only for normal accounts. Celebrity posts go to a separate star cache. The feed service reads the feed cache and the star cache and merges them.">
+  {stats('20M', '100', '2,000', '20,000')}
+  <Block id="reader" x={0} y={2} variant="phone" label="reader" />
+  <Block id="author" x={0} y={8} variant="phone" label="author" />
+  <Block id="gw" x={4} y={5} variant="gateway" label="gateway" />
+  <Block id="feed" x={8} y={0} variant="server" label="feed service" />
+  <Block id="cache" x={12} y={0} variant="cache" label="feed cache" />
+  <Block id="starcache" x={8} y={4} variant="cache" label="star posts" />
+  <Block id="post" x={8} y={8} variant="server" label="post service" />
+  <Block id="db" x={4} y={9} variant="db" label="posts db" />
+  <Block id="queue" x={12} y={8} variant="queue" label="fan-out queue" />
+  <Block id="worker" x={12} y={4} variant="worker" label="fan-out worker" />
+  <Link from="reader" to="gw" packets={2} />
+  <Link from="gw" to="feed" packets={2} />
+  <Link from="feed" to="cache" kind="data" packets={2} />
+  <Link from="feed" to="starcache" kind="data" packets={1} />
+  <Link from="author" to="gw" packets={1} />
+  <Link from="gw" to="post" packets={1} />
+  <Link from="post" to="db" kind="data" packets={1} />
+  <Link from="post" to="queue" kind="event" packets={2} />
+  <Link from="queue" to="worker" kind="event" packets={2} />
+  <Link from="worker" to="cache" kind="data" packets={2} />
+  <Link from="post" to="starcache" kind="data" packets={1} />
+  <Tag for="queue" tone="plain">async</Tag>
+  <Tag for="feed" tone="good">merge</Tag>
+  <Tag for="cache" tone="plain">80 GB</Tag>
+  <Note title="Hybrid rules">
+    <div>Under 100k followers: push ids (async, via queue)</div>
+    <div>Over 100k followers: store once, pull at read time</div>
+    <div>Feed per user: 500 ids × 8 B = 4 KB, × 20M = 80 GB</div>
+  </Note>
+</Scene>
+
+The fix is to use **both**. Accounts under a threshold (say 100,000 followers) use **push**: a
+worker writes their post ids into followers' feeds. Accounts over it use **pull**: their posts are
+stored once, and the feed service merges them in at read time.
+
+A reader follows maybe 5 celebrities, so the merge is **one cache read plus about 5 small ones**,
+not 200. Fan-out runs **asynchronously**: the post service saves the post, enqueues a job, and
+returns. A queue absorbs bursts, and workers push at their own pace. That is where the "a few
+seconds late" requirement pays off.
+
+The feed cache holds a **list of post ids per user, trimmed to the newest 500**: about 4 KB each,
+**80 GB** for 20M users. It is only a cache: a user missing from it (new, or inactive for weeks)
+has the feed rebuilt by pull, then cached.
+
+<Callout kind="insight">
+  The hybrid is not a compromise to be embarrassed about. It is the design that follows from the
+  arithmetic: push where the multiplier is small, pull where it is huge.
+</Callout>
+
+## Cursors and ranking
+<StepMeta short="Cursors, ranking" kind="technique" />
+
+<Scene w={16} d={12} label="The reader asks for the next page. A row of six post id tiles shows the first three highlighted as already seen, with a cursor pin on the third. The feed service reads ids from the cache and sends the top candidates to a ranker, which returns an ordered page.">
+  {stats('20M', '100', '2,000', '20,000')}
+  <Block id="reader" x={0} y={2} variant="phone" label="reader" />
+  <Block id="gw" x={4} y={5} variant="gateway" label="gateway" />
+  <Block id="feed" x={8} y={0} variant="server" label="feed service" />
+  <Block id="cache" x={12} y={0} variant="cache" label="feed cache" />
+  <Block id="ranker" x={12} y={5} variant="server" label="ranker" />
+  <Tiles id="ids" x={0} y={10} values={['p91', 'p88', 'p85', 'p80', 'p77', 'p70']} highlight={[0, 1, 2]} pointers={{ cursor: 2 }} />
+  <Link from="reader" to="gw" packets={1} />
+  <Link from="gw" to="feed" packets={1} />
+  <Link from="feed" to="cache" kind="data" packets={1} />
+  <Link from="feed" to="ranker" kind="data" packets={1} />
+  <Link from="feed" to="reader" kind="response" packets={1} />
+  <Tag for="ranker" tone="plain">200 to 20</Tag>
+  <Note title="Cursor, not page number">
+    <div>GET /feed?limit=20&cursor=p85 means 20 posts older than p85</div>
+    <div>With page numbers, new posts shift everything and you see repeats</div>
+  </Note>
+</Scene>
+
+**Pagination.** Page numbers break on a feed that keeps growing: if three new posts arrive while
+you read, page 2 repeats the last three items of page 1. Use a **cursor** instead: the client
+sends the id of the last post it saw, and the server returns the next 20 *older* than that. Post ids
+are time-ordered, so this is one range read.
+
+**Ranking.** Newest-first is the baseline. Real feeds often fetch a few hundred candidates from
+the cache, then a **ranker** scores them (recency, closeness to the author, past engagement) and
+returns the top 20. The retrieval design is the same either way, which is why we did it first.
+Ranking is a lesson of its own.
+
+## Trade-offs and recap
+<StepMeta short="Recap" kind="recap" />
+
+<Scene w={16} d={12} label="A compact summary. Three tiles name the strategies, pull, push and hybrid, with hybrid raised. Below them the reader, feed service, feed cache and fan-out worker form the small core.">
+  {stats('20M', '100', '2,000', '20,000')}
+  <Tiles id="how" x={0} y={0} values={['pull', 'push', 'hybrid']} highlight={[2]} />
+  <Block id="reader" x={0} y={5} variant="phone" label="reader" />
+  <Block id="feed" x={4} y={5} variant="server" label="feed service" />
+  <Block id="cache" x={8} y={5} variant="cache" label="feed cache" />
+  <Block id="worker" x={12} y={5} variant="worker" label="fan-out worker" />
+  <Link from="reader" to="feed" packets={1} />
+  <Link from="feed" to="cache" kind="data" packets={2} />
+  <Link from="worker" to="cache" kind="data" packets={2} />
+  <Tag for="cache" tone="good">fast read</Tag>
+  <Note title="Recap">
+    <div>Pull: cheap write, 400k lookups/s on read</div>
+    <div>Push: 20k writes/s, one read. Fails for stars</div>
+    <div>Hybrid + queue + cursors + cache of 500 ids</div>
+  </Note>
+</Scene>
+
+What we chose and what it costs. **Hybrid fan-out** makes reads fast but adds two code paths and a
+threshold to tune. **A cache of ids** gives fast feeds but means a deleted post or an unfollow must
+also be filtered at read time (hide, then clean up later). **Async fan-out** keeps posting quick
+but makes feeds eventually consistent, which we agreed to up front. Simplification: real systems
+also handle edits, blocks and muted accounts.
+
+Next steps if the numbers grow: shard the feed cache by user id, add replicas for the posts
+store, and move ranking to its own service. The method does not change: **clarify, estimate, API
+and data, boxes, deep-dive the risk, trade-offs.**
+
+<Callout kind="remember">
+  Move work from the side that happens 2,000 times a second to the side that happens 100, except
+  where the multiplier (50 million followers) says otherwise.
+</Callout>
