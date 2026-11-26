@@ -140,3 +140,16 @@ describe('Tiles pointers on one slot', () => {
     expect(rank('k')).toBe('0');
   });
 });
+
+describe('Tiles with empty props', () => {
+  it('treats null pointers and highlight like none', () => {
+    const nothing = null as unknown as undefined;
+    const { container } = render(
+      <Scene label="s">
+        <Tiles id="empty" x={0} y={0} values={[1, 2]} pointers={nothing} highlight={nothing} />
+      </Scene>,
+    );
+    expect(container.querySelectorAll('[data-key]')).toHaveLength(2);
+    expect(container.querySelector('[data-pointer]')).toBeNull();
+  });
+});

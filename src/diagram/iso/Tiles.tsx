@@ -130,12 +130,12 @@ function tileKeys(id: string, values: TilesProps['values'], keys: TilesProps['ke
 }
 
 /** A row of value tiles (an array, a sorted list) with optional raised tiles and named pins. */
-export function Tiles({ id, values, keys, highlight = [], pointers = {} }: TilesProps) {
+export function Tiles({ id, values, keys, highlight, pointers }: TilesProps) {
   const v = usePieceValues('Tiles', id);
   if (!v) return null;
   return (
     <motion.g data-id={id} animate={{ opacity: 1 }} exit={{ opacity: 0, transition: EXIT }}>
-      <Row v={v} values={values} keys={tileKeys(id, values, keys)} highlight={highlight} pointers={pointers} />
+      <Row v={v} values={values} keys={tileKeys(id, values, keys)} highlight={highlight ?? []} pointers={pointers ?? {}} />
     </motion.g>
   );
 }
