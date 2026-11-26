@@ -1,5 +1,7 @@
-import { motion } from 'motion/react';
-import { boxCorners, C, project, type Footprint, type Pt } from './geometry';
+import { useEffect, useRef, type CSSProperties } from 'react';
+import { motion, useMotionValueEvent, type MotionValue } from 'motion/react';
+import { Icon, type IconName } from '../../ui/Icon';
+import { C, project, roundedTop, softSides, type Footprint } from './geometry';
 import { ENTER, EXIT, useLive, useScene, usePieceValues, type SceneValues } from './registry';
 import s from './iso.module.css';
 
@@ -12,7 +14,9 @@ export type BlockVariant = 'plain' | 'hatched' | 'server' | 'db' | 'cache' | 'qu
   | 'worker'
   | 'bucket'
   | 'lock'
-  | 'dns';
+  | 'dns'
+  /** A low, wide slab that devices stand on (default `h` 0.3). */
+  | 'platform';
 /** `active` and `done` mark the current and the visited/settled node in algorithm scenes. */
 export type BlockStatus = 'normal' | 'hot' | 'down' | 'active' | 'done';
 
@@ -29,88 +33,58 @@ export interface BlockProps {
   status?: BlockStatus;
 }
 
-const r1 = (n: number) => Math.round(n * 10) / 10;
-const pt = (p: Pt) => `${r1(p.sx)} ${r1(p.sy)}`;
-const poly = (ps: Pt[]) => `M${ps.map(pt).join(' L')} Z`;
 
-/** Icons as polylines in a 16 x 16 box (y down), painted onto the front (y + d) face. */
-const ICONS: Partial<Record<BlockVariant, [number, number][][]>> = {
-  server: [
-    [[2, 3], [14, 3], [14, 7], [2, 7], [2, 3]],
-    [[2, 9], [14, 9], [14, 13], [2, 13], [2, 9]],
-    [[4, 5], [5, 5]],
-    [[4, 11], [5, 11]],
-  ],
-  cache: [[[9, 1], [3, 9], [8, 9], [7, 15], [13, 7], [8, 7], [9, 1]]],
-  queue: [
-    [[1, 5], [4, 5], [4, 11], [1, 11], [1, 5]],
-    [[6, 5], [9, 5], [9, 11], [6, 11], [6, 5]],
-    [[11, 5], [14, 5], [14, 11], [11, 11], [11, 5]],
-  ],
-  // client is a laptop
-  client: [
-    [[3, 3], [13, 3], [13, 10], [3, 10], [3, 3]],
-    [[1, 12], [15, 12], [14, 14], [2, 14], [1, 12]],
-  ],
-  phone: [
-    [[5, 1], [11, 1], [11, 15], [5, 15], [5, 1]],
-    [[7, 13], [9, 13]],
-  ],
-  browser: [
-    [[1, 3], [15, 3], [15, 13], [1, 13], [1, 3]],
-    [[1, 6], [15, 6]],
-    [[3, 4.5], [4, 4.5]],
-  ],
-  // a globe
-  cdn: [
-    [[8, 2], [12.2, 3.8], [14, 8], [12.2, 12.2], [8, 14], [3.8, 12.2], [2, 8], [3.8, 3.8], [8, 2]],
-    [[2, 8], [14, 8]],
-    [[8, 2], [8, 14]],
-  ],
-  // two gate posts with an arrow passing between them
-  gateway: [
-    [[3, 2], [3, 14]],
-    [[13, 2], [13, 14]],
-    [[5, 8], [11, 8]],
-    [[9, 6], [11, 8], [9, 10]],
-  ],
-  // a cog: a ring with four teeth
-  worker: [
-    [[8, 4], [10.8, 5.2], [12, 8], [10.8, 10.8], [8, 12], [5.2, 10.8], [4, 8], [5.2, 5.2], [8, 4]],
-    [[8, 1], [8, 4]],
-    [[8, 12], [8, 15]],
-    [[1, 8], [4, 8]],
-    [[12, 8], [15, 8]],
-  ],
-  bucket: [
-    [[2, 4], [14, 4], [12, 14], [4, 14], [2, 4]],
-    [[3, 7], [13, 7]],
-  ],
-  lock: [
-    [[3, 7], [13, 7], [13, 14], [3, 14], [3, 7]],
-    [[5, 7], [5, 4], [6.5, 2], [9.5, 2], [11, 4], [11, 7]],
-    [[8, 10], [8, 12]],
-  ],
-  // a name tree: a root over two children
-  dns: [
-    [[6, 1], [10, 1], [10, 4], [6, 4], [6, 1]],
-    [[8, 4], [8, 7]],
-    [[3, 7], [13, 7]],
-    [[3, 7], [3, 10]],
-    [[13, 7], [13, 10]],
-    [[1, 10], [5, 10], [5, 14], [1, 14], [1, 10]],
-    [[11, 10], [15, 10], [15, 14], [11, 14], [11, 10]],
-  ],
+/** Corner radius of a soft cube's top face, in floor units (clamped for small blocks). */
+export const CUBE_RADIUS = 0.3;
+/** A block's top face must be at least this many units on both sides to carry an icon. */
+export const ICON_MIN_SIDE = 1.5;
+/** Icon edge length on the top face, in floor units: this share of the shorter side, capped. */
+export const ICON_SHARE = 0.5;
+export const ICON_MAX = 1.2;
+/** With an icon, the label sits this many pixels below the front top corner (at most mid-height). */
+export const LABEL_DROP = 14;
+/** Default slab height for `variant="platform"`. */
+export const PLATFORM_H = 0.3;
+
+/** Fill per variant (CSS custom properties defined in tokens.css for both themes). */
+export const ROLE_FILL: Record<BlockVariant, string> = {
+  plain: 'var(--role-plain)',
+  hatched: 'var(--role-plain)',
+  server: 'var(--role-server)',
+  db: 'var(--role-db)',
+  cache: 'var(--role-cache)',
+  queue: 'var(--role-queue)',
+  client: 'var(--role-client)',
+  phone: 'var(--role-client)',
+  browser: 'var(--role-client)',
+  cdn: 'var(--role-cdn)',
+  gateway: 'var(--role-gateway)',
+  worker: 'var(--role-worker)',
+  bucket: 'var(--role-bucket)',
+  lock: 'var(--role-lock)',
+  dns: 'var(--role-dns)',
+  platform: 'var(--role-platform)',
 };
 
-function iconPath(lines: [number, number][][], f: Footprint) {
-  const size = Math.min(0.8, f.h * 0.7, f.w * 0.5);
-  const ox = f.x + (f.w - size) / 2;
-  const oz = f.z + (f.h + size) / 2;
-  return lines
-    .map((l) => `M${l.map(([u, v]) => pt(project(ox + (u / 16) * size, f.y + f.d, oz - (v / 16) * size))).join(' L')}`)
-    .join(' ');
-}
+/** Lucide icon drawn flat on the top face. */
+export const ROLE_ICON: Partial<Record<BlockVariant, IconName>> = {
+  server: 'server',
+  db: 'database',
+  cache: 'zap',
+  queue: 'list',
+  client: 'laptop',
+  phone: 'smartphone',
+  browser: 'app-window',
+  cdn: 'globe',
+  gateway: 'door-open',
+  worker: 'cog',
+  bucket: 'archive',
+  lock: 'lock',
+  dns: 'network',
+};
+
+const r1 = (n: number) => Math.round(n * 10) / 10;
+const r3 = (n: number) => Math.round(n * 1000) / 1000;
 
 function cylinder(f: Footprint) {
   const r = Math.min(f.w, f.d) / 2;
@@ -126,11 +100,25 @@ function cylinder(f: Footprint) {
   };
 }
 
+/**
+ * SVG matrix laying a 24 x 24 icon flat on the top face, centred: icon x runs along floor +x,
+ * icon y along floor +y (so it reads unmirrored, turned with the floor).
+ */
+export function topIconMatrix(f: Footprint): string {
+  const size = Math.min(ICON_MAX, Math.min(f.w, f.d) * ICON_SHARE);
+  const k = size / 24;
+  const o = project(f.x + (f.w - size) / 2, f.y + (f.d - size) / 2, f.z + f.h);
+  const ex = project(k, 0, 0);
+  const ey = project(0, k, 0);
+  return `matrix(${r3(ex.sx)} ${r3(ex.sy)} ${r3(ey.sx)} ${r3(ey.sy)} ${r1(o.sx)} ${r1(o.sy)})`;
+}
+
 function Faces({ v, hatched }: { v: SceneValues; hatched: boolean }) {
   const scene = useScene();
-  const top = useLive(v, (f) => poly(boxCorners(f).top));
-  const left = useLive(v, (f) => poly(boxCorners(f).left));
-  const right = useLive(v, (f) => poly(boxCorners(f).right));
+  const radius = (f: Footprint) => Math.min(CUBE_RADIUS, Math.min(f.w, f.d) / 4);
+  const top = useLive(v, (f) => roundedTop(f, radius(f)));
+  const left = useLive(v, (f) => softSides(f, radius(f)).left);
+  const right = useLive(v, (f) => softSides(f, radius(f)).right);
   return (
     <>
       <motion.path data-face="left" className={`${s.face} ${s.left}`} d={left} />
@@ -156,13 +144,37 @@ function Cylinder({ v }: { v: SceneValues }) {
   );
 }
 
-function Icon({ v, lines }: { v: SceneValues; lines: [number, number][][] }) {
-  const d = useLive(v, (f) => iconPath(lines, f));
-  return <motion.path className={s.icon} d={d} />;
+/** Keeps an svg attribute in step with a Motion value without re-rendering. */
+function useAttr<T extends Element>(name: string, mv: MotionValue<string>) {
+  const ref = useRef<T>(null);
+  useMotionValueEvent(mv, 'change', (val) => ref.current?.setAttribute(name, val));
+  useEffect(() => {
+    ref.current?.setAttribute(name, mv.get());
+  }, [name, mv]);
+  return ref;
 }
 
-function TopLabel({ v, text }: { v: SceneValues; text: string }) {
-  const at = (f: Footprint) => project(f.x + f.w / 2, f.y + f.d / 2, f.z + f.h);
+function TopIcon({ v, name }: { v: SceneValues; name: IconName }) {
+  const transform = useLive(v, topIconMatrix);
+  const ref = useAttr<SVGGElement>('transform', transform);
+  return (
+    <g ref={ref} data-icon={name} className={s.topIcon} transform={transform.get()}>
+      <Icon name={name} size={24} />
+    </g>
+  );
+}
+
+function BlockLabel({ v, text, front, round }: { v: SceneValues; text: string; front: boolean; round: boolean }) {
+  // Without an icon: the middle of the top face. With one: just under the front top corner (for
+  // a cylinder, the front of its rim).
+  const at = (f: Footprint) => {
+    if (!front) return project(f.x + f.w / 2, f.y + f.d / 2, f.z + f.h);
+    const reach = round ? Math.min(f.w, f.d) / 2 / Math.SQRT2 : 0;
+    const p = round
+      ? project(f.x + f.w / 2 + reach, f.y + f.d / 2 + reach, f.z + f.h)
+      : project(f.x + f.w, f.y + f.d, f.z + f.h);
+    return { sx: p.sx, sy: p.sy + Math.min(LABEL_DROP, (f.h * C) / 2) };
+  };
   const x = useLive(v, (f) => r1(at(f).sx));
   const y = useLive(v, (f) => r1(at(f).sy));
   return (
@@ -174,23 +186,40 @@ function TopLabel({ v, text }: { v: SceneValues; text: string }) {
   );
 }
 
-/** A box (or a cylinder for `db`) standing on the floor grid. */
-export function Block({ id, label, variant = 'plain', status = 'normal' }: BlockProps) {
+/**
+ * A soft cube (or a cylinder for `db`, a low slab for `platform`) standing on the floor grid,
+ * filled by its role. Blocks at least ICON_MIN_SIDE units wide and deep carry a Lucide icon on
+ * the top face, and then the label moves to the front.
+ */
+export function Block({ id, label, variant = 'plain', status = 'normal', w = 2, d = 2 }: BlockProps) {
   const v = usePieceValues('Block', id);
   if (!v) return null;
-  const icon = ICONS[variant];
+  const icon = w >= ICON_MIN_SIDE && d >= ICON_MIN_SIDE ? ROLE_ICON[variant] : undefined;
   return (
-    <g data-id={id} data-variant={variant} data-status={status} className={s.block}>
+    <g
+      data-id={id}
+      data-variant={variant}
+      data-status={status}
+      className={s.block}
+      style={{ '--block-fill': ROLE_FILL[variant] } as CSSProperties}
+    >
       <motion.g
         initial={{ y: -4 * C, opacity: 0 }}
         animate={{ y: 0, opacity: 1, transition: ENTER }}
         exit={{ y: -C, opacity: 0, transition: EXIT }}
       >
         {variant === 'db' ? <Cylinder v={v} /> : <Faces v={v} hatched={variant === 'hatched'} />}
-        {icon && <Icon v={v} lines={icon} />}
-        {label && <TopLabel v={v} text={label} />}
+        {icon && <TopIcon v={v} name={icon} />}
+        {label && <BlockLabel v={v} text={label} front={!!icon} round={variant === 'db'} />}
       </motion.g>
     </g>
   );
 }
-Block.iso = (p: BlockProps): Footprint => ({ x: p.x, y: p.y, z: p.z ?? 0, w: p.w ?? 2, d: p.d ?? 2, h: p.h ?? 1 });
+Block.iso = (p: BlockProps): Footprint => ({
+  x: p.x,
+  y: p.y,
+  z: p.z ?? 0,
+  w: p.w ?? 2,
+  d: p.d ?? 2,
+  h: p.h ?? (p.variant === 'platform' ? PLATFORM_H : 1),
+});

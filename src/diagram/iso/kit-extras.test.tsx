@@ -1,7 +1,7 @@
 import { render } from '@testing-library/react';
 import { describe, expect, it } from 'vitest';
 import { Block, Link, Scene } from '.';
-import type { BlockVariant } from './Block';
+import { ROLE_ICON, type BlockVariant } from './Block';
 
 const items = (c: HTMLElement) => [...c.querySelectorAll('[data-legend] li')].map((li) => li.textContent);
 
@@ -44,9 +44,9 @@ describe('link kinds and legend', () => {
   });
 });
 
-describe('new block icons', () => {
+describe('block icons (Lucide, on the top face)', () => {
   const variants: BlockVariant[] = ['client', 'phone', 'browser', 'cdn', 'gateway', 'worker', 'bucket', 'lock', 'dns'];
-  it.each(variants)('%s renders an icon', (variant) => {
+  it.each(variants)('%s renders its top-face icon', (variant) => {
     const { container } = render(
       <Scene label="s">
         <Block id="a" x={0} y={0} variant={variant} />
@@ -54,6 +54,7 @@ describe('new block icons', () => {
     );
     const block = container.querySelector('[data-id="a"]');
     expect(block?.getAttribute('data-variant')).toBe(variant);
-    expect(block?.querySelector('path[class*="icon"]')).not.toBeNull();
+    const icon = block?.querySelector(`[data-icon="${ROLE_ICON[variant]}"]`);
+    expect(icon?.getAttribute('transform')).toMatch(/^matrix\(/);
   });
 });

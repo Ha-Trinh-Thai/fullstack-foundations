@@ -1,0 +1,162 @@
+import { readFileSync } from 'node:fs';
+import { join } from 'node:path';
+import { render } from '@testing-library/react';
+import { describe, expect, it } from 'vitest';
+import { Block, Scene } from '.';
+import { ROLE_FILL, type BlockVariant } from './Block';
+import { boxCorners, project, roundedTop, type Footprint } from './geometry';
+
+const byId = (c: HTMLElement, id: string) => c.querySelector<SVGGElement>(`[data-id="${id}"]`);
+
+/** On-curve points of an M/L/Q/Z path (Q control points skipped). */
+function onCurve(d: string): { sx: number; sy: number }[] {
+  const out: { sx: number; sy: number }[] = [];
+  for (const m of d.matchAll(/([MLQ])([^MLQZ]*)/g)) {
+    const n = m[2].trim().split(/[\s,]+/).map(Number);
+    const [sx, sy] = m[1] === 'Q' ? [n[2], n[3]] : [n[0], n[1]];
+    out.push({ sx, sy });
+  }
+  return out;
+}
+
+/** Floor x, y (at height z) of a screen point. */
+function unproject(p: { sx: number; sy: number }, z: number) {
+  const o = project(0, 0, z);
+  const ex = project(1, 0, z);
+  const a = (p.sx - o.sx) / (ex.sx - o.sx); // x - y
+  const b = (p.sy - o.sy) / (ex.sy - o.sy); // x + y
+  return { x: (a + b) / 2, y: (b - a) / 2 };
+}
+
+describe('roundedTop', () => {
+  const f: Footprint = { x: 1, y: 2, z: 0, w: 2, d: 3, h: 1 };
+  const d = roundedTop(f, 0.3);
+
+  it('is a closed path with curve commands', () => {
+    expect(d.startsWith('M')).toBe(true);
+    expect(d.trim().endsWith('Z')).toBe(true);
+    expect(d.match(/[QCA]/g)?.length).toBeGreaterThanOrEqual(4);
+  });
+
+  it('keeps every point inside the footprint and cuts all four sharp corners', () => {
+    const pts = onCurve(d).map((p) => unproject(p, f.z + f.h));
+    for (const p of pts) {
+      expect(p.x).toBeGreaterThanOrEqual(f.x - 0.05);
+      expect(p.x).toBeLessThanOrEqual(f.x + f.w + 0.05);
+      expect(p.y).toBeGreaterThanOrEqual(f.y - 0.05);
+      expect(p.y).toBeLessThanOrEqual(f.y + f.d + 0.05);
+    }
+    for (const c of boxCorners(f).top) {
+      const hit = onCurve(d).some((p) => Math.hypot(p.sx - c.sx, p.sy - c.sy) < 1);
+      expect(hit).toBe(false);
+    }
+  });
+
+  it('clamps the radius to half the shorter side', () => {
+    const tiny = roundedTop({ x: 0, y: 0, z: 0, w: 0.4, d: 2, h: 1 }, 5);
+    for (const p of onCurve(tiny).map((q) => unproject(q, 1))) {
+      expect(p.x).toBeGreaterThanOrEqual(-0.05);
+      expect(p.x).toBeLessThanOrEqual(0.45);
+    }
+  });
+});
+
+describe('soft cube Block', () => {
+  it('a 2x2 server draws a Lucide server icon on the top face with an isometric matrix', () => {
+    const { container } = render(
+      <Scene label="s">
+        <Block id="s" x={0} y={0} variant="server" label="Web Server" />
+      </Scene>,
+    );
+    const icon = byId(container, 's')!.querySelector('[data-icon="server"]')!;
+    expect(icon).not.toBeNull();
+    expect(icon.getAttribute('transform')).toMatch(/^matrix\(/);
+    expect(icon.querySelector('svg')).not.toBeNull();
+    expect(byId(container, 's')!.textContent).toContain('Web Server');
+  });
+
+  it('a 1x1 block shows its label and no icon', () => {
+    const { container } = render(
+      <Scene label="s">
+        <Block id="n" x={0} y={0} w={1} d={1} variant="server" label="42" />
+      </Scene>,
+    );
+    const g = byId(container, 'n')!;
+    expect(g.querySelector('[data-icon]')).toBeNull();
+    expect(g.textContent).toContain('42');
+  });
+
+  it('the top face is a rounded path', () => {
+    const { container } = render(
+      <Scene label="s">
+        <Block id="a" x={0} y={0} />
+      </Scene>,
+    );
+    expect(byId(container, 'a')!.querySelector('[data-face="top"]')!.getAttribute('d')).toMatch(/Q/);
+  });
+
+  it('platform is a low slab with its own variant', () => {
+    const { container } = render(
+      <Scene label="s">
+        <Block id="p" x={0} y={0} w={6} d={3} variant="platform" />
+      </Scene>,
+    );
+    const g = byId(container, 'p')!;
+    expect(g.getAttribute('data-variant')).toBe('platform');
+    expect(g.querySelector('[data-icon]')).toBeNull();
+    expect(Block.iso({ id: 'p', x: 0, y: 0, variant: 'platform' }).h).toBe(0.3);
+    expect(Block.iso({ id: 'p', x: 0, y: 0, variant: 'platform', h: 0.5 }).h).toBe(0.5);
+    expect(Block.iso({ id: 'b', x: 0, y: 0 }).h).toBe(1);
+  });
+
+  const variants = Object.keys(ROLE_FILL) as BlockVariant[];
+  it.each(variants)('%s renders with its role fill', (variant) => {
+    const { container } = render(
+      <Scene label="s">
+        <Block id="v" x={0} y={0} variant={variant} label="x" />
+      </Scene>,
+    );
+    const g = byId(container, 'v')!;
+    expect(g.getAttribute('data-variant')).toBe(variant);
+    expect(g.style.getPropertyValue('--block-fill')).toBe(ROLE_FILL[variant]);
+    expect(g.textContent).toContain('x');
+  });
+});
+
+// ---- contrast: labels (ink) on every role / status fill, both themes ----
+
+const css = readFileSync(join(__dirname, '../../styles/tokens.css'), 'utf8');
+function tokens(selector: string): Record<string, string> {
+  const open = css.indexOf('{', css.indexOf(selector + ' {'));
+  const body = css.slice(open + 1, css.indexOf('}', open));
+  const out: Record<string, string> = {};
+  for (const m of body.matchAll(/(--[\w-]+)\s*:\s*([^;]+);/g)) out[m[1]] = m[2].trim();
+  return out;
+}
+const light = tokens(':root');
+const dark = { ...light, ...tokens(":root[data-theme='dark']") };
+
+function resolve(t: Record<string, string>, v: string): string {
+  const m = v.match(/^var\((--[\w-]+)\)$/);
+  return m ? resolve(t, t[m[1]]) : v;
+}
+function lum(hex: string): number {
+  const n = hex.replace('#', '');
+  const c = [0, 2, 4].map((i) => parseInt(n.slice(i, i + 2), 16) / 255).map((u) => (u <= 0.03928 ? u / 12.92 : ((u + 0.055) / 1.055) ** 2.4));
+  return 0.2126 * c[0] + 0.7152 * c[1] + 0.0722 * c[2];
+}
+const ratio = (a: string, b: string) => {
+  const [x, y] = [lum(a), lum(b)].sort((p, q) => q - p);
+  return (x + 0.05) / (y + 0.05);
+};
+
+describe('role fills keep labels readable (AA)', () => {
+  const fills = [...Object.values(ROLE_FILL), 'var(--status-hot)', 'var(--status-active)', 'var(--status-done)', 'var(--status-down)'];
+  it.each(fills)('%s', (fill) => {
+    for (const t of [light, dark]) {
+      const bg = resolve(t, fill);
+      expect(bg).toMatch(/^#[0-9a-f]{6}$/);
+      expect(ratio(resolve(t, 'var(--ink)'), bg)).toBeGreaterThanOrEqual(4.5);
+    }
+  });
+});

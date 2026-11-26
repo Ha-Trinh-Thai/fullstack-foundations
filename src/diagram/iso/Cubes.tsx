@@ -1,12 +1,11 @@
 import { useEffect, useRef, type ReactNode } from 'react';
 import { AnimatePresence, motion } from 'motion/react';
 import { warnOnce } from '../geometry';
-import { boxCorners, C, memberSlots, project, staggerDelay, type Footprint, type Pt } from './geometry';
+import { C, memberSlots, project, roundedTop, softSides, staggerDelay, type Footprint } from './geometry';
 import { ENTER, EXIT, useLive, useScene, usePieceValues, type SceneValues } from './registry';
 import s from './iso.module.css';
 
 const r1 = (n: number) => Math.round(n * 10) / 10;
-const poly = (ps: Pt[]) => `M${ps.map((p) => `${r1(p.sx)} ${r1(p.sy)}`).join(' L')} Z`;
 
 type Slot = { x: number; y: number; z: number };
 
@@ -81,8 +80,10 @@ export function MemberGroup({
   );
 }
 
-const UNIT = boxCorners({ x: 0, y: 0, z: 0, w: 1, d: 1, h: 1 });
-const UNIT_PATHS = { top: poly(UNIT.top), left: poly(UNIT.left), right: poly(UNIT.right) };
+/** Corner radius of a unit cube's top face, in floor units. */
+const UNIT_RADIUS = 0.12;
+const UNIT: Footprint = { x: 0, y: 0, z: 0, w: 1, d: 1, h: 1 };
+const UNIT_PATHS = { ...softSides(UNIT, UNIT_RADIUS), top: roundedTop(UNIT, UNIT_RADIUS) };
 
 function UnitCube({ hatched }: { hatched: boolean }) {
   const scene = useScene();

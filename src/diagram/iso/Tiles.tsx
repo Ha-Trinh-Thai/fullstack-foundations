@@ -1,6 +1,6 @@
 import { AnimatePresence, motion } from 'motion/react';
 import { warnOnce } from '../geometry';
-import { boxCorners, C, project, type Footprint, type Pt } from './geometry';
+import { C, project, roundedTop, softSides, type Footprint } from './geometry';
 import { EXIT, MOVE, useLive, usePieceValues, useScene, type SceneValues } from './registry';
 import s from './iso.module.css';
 
@@ -24,10 +24,12 @@ const THICK = 0.25;
 const RAISE = 0.25;
 const PIN = 0.9;
 const r1 = (n: number) => Math.round(n * 10) / 10;
-const poly = (ps: Pt[]) => `M${ps.map((p) => `${r1(p.sx)} ${r1(p.sy)}`).join(' L')} Z`;
+/** Corner radius of a tile's top face, in floor units. */
+const TILE_RADIUS = 0.12;
 
 // Every tile is drawn at slot 0 and offset to its slot, so a key that changes slot slides there.
-const corners = boxCorners({ x: 0, y: 0, z: 0, w: 1, d: 1, h: THICK });
+const SLOT: Footprint = { x: 0, y: 0, z: 0, w: 1, d: 1, h: THICK };
+const corners = { ...softSides(SLOT, TILE_RADIUS), top: roundedTop(SLOT, TILE_RADIUS) };
 const labelAt = project(0.5, 0.5, THICK);
 
 interface TileProps {
@@ -54,9 +56,9 @@ function Tile({ k, i, value, on }: TileProps) {
       animate={{ x, y: on ? y - RAISE * C : y, opacity: 1, transition: move }}
       exit={{ x, y: y - C, opacity: 0, transition: EXIT }}
     >
-      <path data-face="left" className={`${s.face} ${s.left}`} d={poly(corners.left)} />
-      <path data-face="right" className={`${s.face} ${s.right}`} d={poly(corners.right)} />
-      <path data-face="top" className={`${s.face} ${s.top}`} d={poly(corners.top)} />
+      <path data-face="left" className={`${s.face} ${s.left}`} d={corners.left} />
+      <path data-face="right" className={`${s.face} ${s.right}`} d={corners.right} />
+      <path data-face="top" className={`${s.face} ${s.top}`} d={corners.top} />
       <text className={s.label} x={r1(labelAt.sx)} y={r1(labelAt.sy)} textAnchor="middle" dominantBaseline="central">
         {value}
       </text>

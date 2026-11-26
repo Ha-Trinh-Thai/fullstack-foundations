@@ -1,5 +1,5 @@
 import { motion } from 'motion/react';
-import { project, type Footprint } from './geometry';
+import { project, roundedTop, type Footprint } from './geometry';
 import { EXIT, useLive, useSceneValues, type SceneValues } from './registry';
 import s from './iso.module.css';
 
@@ -14,10 +14,10 @@ export interface ZoneProps {
 
 const r1 = (n: number) => Math.round(n * 10) / 10;
 
-function outline(f: Footprint) {
-  const pts = [project(f.x, f.y), project(f.x + f.w, f.y), project(f.x + f.w, f.y + f.d), project(f.x, f.y + f.d)];
-  return `M${pts.map((p) => `${r1(p.sx)} ${r1(p.sy)}`).join(' L')} Z`;
-}
+/** Corner radius of a zone's floor outline, in floor units. */
+const ZONE_RADIUS = 0.4;
+
+const outline = (f: Footprint) => roundedTop({ ...f, z: 0, h: 0 }, ZONE_RADIUS);
 
 function Title({ v, text }: { v: SceneValues; text: string }) {
   // Starts a little in from the front-left corner and runs along the front (y + d) edge.
