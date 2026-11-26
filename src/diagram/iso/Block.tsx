@@ -41,8 +41,16 @@ export const ICON_MIN_SIDE = 1.5;
 /** Icon edge length on the top face, in floor units: this share of the shorter side, capped. */
 export const ICON_SHARE = 0.5;
 export const ICON_MAX = 1.2;
-/** With an icon, the label sits this many pixels below the front top corner (at most mid-height). */
-export const LABEL_DROP = 14;
+/** Label font size in px (keep in step with `.label` in iso.module.css). */
+export const LABEL_FONT = 12;
+/** With an icon, the label's centre sits this far below the front top corner (at most mid-height). */
+export const LABEL_GAP = LABEL_FONT / 2 + 3;
+/** The plate behind a label: padding around the text, corner radius (px). */
+export const PLATE_PAD_X = 4;
+export const PLATE_PAD_Y = 2;
+export const PLATE_RADIUS = 4;
+/** JetBrains Mono advances 0.6 em per character. */
+const MONO_ADVANCE = 0.6;
 /** Default slab height for `variant="platform"`. */
 export const PLATFORM_H = 0.3;
 
@@ -164,21 +172,37 @@ function TopIcon({ v, name }: { v: SceneValues; name: IconName }) {
   );
 }
 
+/**
+ * Screen point the label is centred on. Without an icon: the middle of the top face. With one:
+ * on the front faces just under the top face's front corner (for a cylinder, the front of its
+ * rim), so the bottom outline stays clear of the text.
+ */
+export function labelAnchor(f: Footprint, front: boolean, round: boolean) {
+  if (!front) return project(f.x + f.w / 2, f.y + f.d / 2, f.z + f.h);
+  const reach = round ? Math.min(f.w, f.d) / 2 / Math.SQRT2 : 0;
+  const p = round
+    ? project(f.x + f.w / 2 + reach, f.y + f.d / 2 + reach, f.z + f.h)
+    : project(f.x + f.w, f.y + f.d, f.z + f.h);
+  return { sx: p.sx, sy: p.sy + Math.min(LABEL_GAP, (f.h * C) / 2) };
+}
+
 function BlockLabel({ v, text, front, round }: { v: SceneValues; text: string; front: boolean; round: boolean }) {
-  // Without an icon: the middle of the top face. With one: just under the front top corner (for
-  // a cylinder, the front of its rim).
-  const at = (f: Footprint) => {
-    if (!front) return project(f.x + f.w / 2, f.y + f.d / 2, f.z + f.h);
-    const reach = round ? Math.min(f.w, f.d) / 2 / Math.SQRT2 : 0;
-    const p = round
-      ? project(f.x + f.w / 2 + reach, f.y + f.d / 2 + reach, f.z + f.h)
-      : project(f.x + f.w, f.y + f.d, f.z + f.h);
-    return { sx: p.sx, sy: p.sy + Math.min(LABEL_DROP, (f.h * C) / 2) };
-  };
-  const x = useLive(v, (f) => r1(at(f).sx));
-  const y = useLive(v, (f) => r1(at(f).sy));
+  const x = useLive(v, (f) => r1(labelAnchor(f, front, round).sx));
+  const y = useLive(v, (f) => r1(labelAnchor(f, front, round).sy));
+  const width = text.length * LABEL_FONT * MONO_ADVANCE + PLATE_PAD_X * 2;
+  const height = LABEL_FONT + PLATE_PAD_Y * 2;
   return (
     <motion.g style={{ x, y }}>
+      {/* A plate in the block's fill: outlines and links under the label never cut the text. */}
+      <rect
+        data-label-plate
+        className={s.labelPlate}
+        x={r1(-width / 2)}
+        y={-height / 2}
+        width={r1(width)}
+        height={height}
+        rx={PLATE_RADIUS}
+      />
       <text className={s.label} textAnchor="middle" dominantBaseline="central">
         {text}
       </text>

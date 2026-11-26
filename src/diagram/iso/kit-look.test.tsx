@@ -3,7 +3,8 @@ import { join } from 'node:path';
 import { render } from '@testing-library/react';
 import { describe, expect, it } from 'vitest';
 import { Block, Scene } from '.';
-import { ROLE_FILL, type BlockVariant } from './Block';
+import { LABEL_FONT, labelAnchor, ROLE_FILL, type BlockVariant } from './Block';
+import { C } from './geometry';
 import { boxCorners, project, roundedTop, type Footprint } from './geometry';
 
 const byId = (c: HTMLElement, id: string) => c.querySelector<SVGGElement>(`[data-id="${id}"]`);
@@ -109,6 +110,33 @@ describe('soft cube Block', () => {
     expect(Block.iso({ id: 'b', x: 0, y: 0 }).h).toBe(1);
   });
 
+  it('with an icon, the label sits just under the top face, clear of the bottom edge', () => {
+    const f: Footprint = { x: 0, y: 0, z: 0, w: 2, d: 2, h: 1 };
+    const corner = project(2, 2, 1);
+    const at = labelAnchor(f, true, false);
+    expect(at.sx).toBeCloseTo(corner.sx);
+    const half = LABEL_FONT / 2 + 2;
+    expect(at.sy - half).toBeGreaterThanOrEqual(corner.sy); // below the top face
+    expect(at.sy + half).toBeLessThanOrEqual(corner.sy + f.h * C - 6); // well above the bottom edge
+  });
+
+  it('without an icon, the label is centred on the top face', () => {
+    const f: Footprint = { x: 1, y: 1, z: 0, w: 1, d: 1, h: 1 };
+    const c = project(1.5, 1.5, 1);
+    expect(labelAnchor(f, false, false)).toEqual(c);
+  });
+
+  it('a label sits on a plate in the block fill, wide enough for its text', () => {
+    const { container } = render(
+      <Scene label="s">
+        <Block id="s" x={0} y={0} variant="server" label="web server" />
+      </Scene>,
+    );
+    const plate = byId(container, 's')!.querySelector('[data-label-plate]')!;
+    expect(plate).not.toBeNull();
+    expect(Number(plate.getAttribute('width'))).toBeGreaterThanOrEqual('web server'.length * LABEL_FONT * 0.6);
+  });
+
   const variants = Object.keys(ROLE_FILL) as BlockVariant[];
   it.each(variants)('%s renders with its role fill', (variant) => {
     const { container } = render(
@@ -151,7 +179,7 @@ const ratio = (a: string, b: string) => {
 };
 
 describe('role fills keep labels readable (AA)', () => {
-  const fills = [...Object.values(ROLE_FILL), 'var(--status-hot)', 'var(--status-active)', 'var(--status-done)', 'var(--status-down)'];
+  const fills = [...Object.values(ROLE_FILL), 'var(--role-tile)', 'var(--status-hot)', 'var(--status-active)', 'var(--status-done)', 'var(--status-down)'];
   it.each(fills)('%s', (fill) => {
     for (const t of [light, dark]) {
       const bg = resolve(t, fill);
