@@ -4,6 +4,9 @@ import { MDXProvider } from '@mdx-js/react';
 import { createHashRouter, RouterProvider } from 'react-router-dom';
 import { routes } from './app/router';
 import { mdxComponents } from './mdx/components';
+import '@fontsource/jetbrains-mono/400.css';
+import '@fontsource/jetbrains-mono/600.css';
+import '@fontsource/jetbrains-mono/700.css';
 import './styles/tokens.css';
 import './styles/global.css';
 

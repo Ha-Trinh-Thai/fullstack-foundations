@@ -1,0 +1,23 @@
+import { render } from '@testing-library/react';
+import { describe, expect, it } from 'vitest';
+import { Icon } from './Icon';
+
+describe('Icon', () => {
+  it('is decorative by default', () => {
+    const { container } = render(<Icon name="clock" />);
+    const svg = container.querySelector('svg')!;
+    expect(svg.getAttribute('aria-hidden')).toBe('true');
+    expect(svg.getAttribute('role')).toBeNull();
+  });
+  it('title makes it an img with a title element', () => {
+    const { getByRole } = render(<Icon name="folder" title="Module" size={20} />);
+    const svg = getByRole('img');
+    expect(svg.getAttribute('aria-hidden')).toBeNull();
+    expect(svg.querySelector('title')?.textContent).toBe('Module');
+    expect(svg.getAttribute('width')).toBe('20');
+  });
+  it('applies className', () => {
+    const { container } = render(<Icon name="check" className="x" />);
+    expect(container.querySelector('svg')!.classList.contains('x')).toBe(true);
+  });
+});

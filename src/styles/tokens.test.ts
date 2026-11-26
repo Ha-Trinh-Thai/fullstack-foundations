@@ -1,0 +1,70 @@
+import css from './tokens.css?raw';
+import { describe, expect, it } from 'vitest';
+
+function block(selector: string): Record<string, string> {
+  const start = css.indexOf(selector + ' {');
+  if (start < 0) throw new Error('missing ' + selector);
+  const body = css.slice(css.indexOf('{', start) + 1, css.indexOf('}', start));
+  const out: Record<string, string> = {};
+  for (const m of body.matchAll(/(--[\w-]+)\s*:\s*([^;]+);/g)) out[m[1]] = m[2].trim();
+  return out;
+}
+
+const light = block(':root');
+const dark = block(":root[data-theme='dark']");
+
+// [token, light, dark]
+const palette: [string, string, string][] = [
+  ['--paper', '#f4ebe0', '#211e1a'],
+  ['--paper-2', '#f7efe4', '#25211c'],
+  ['--sheet', '#f9f2e8', '#28241f'],
+  ['--card', '#f8f0e6', '#26231e'],
+  ['--card-2', '#f6eee3', '#24201c'],
+  ['--line', '#ddd3c5', '#342f28'],
+  ['--line-soft', '#e6ddd0', '#29251f'],
+  ['--line-strong', '#c6bbac', '#4f473d'],
+  ['--edge', '#46413b', '#c6bfb7'],
+  ['--ink', '#1d1b18', '#efe6d6'],
+  ['--ink-2', '#34302b', '#ddd3c2'],
+  ['--muted', '#6f6961', '#a3998b'],
+  ['--muted-2', '#8b847a', '#8d7f6c'],
+  ['--green', '#cfe3b2', '#3f4c2b'],
+  ['--green-2', '#b2d491', '#2e3b22'],
+  ['--green-3', '#7fc278', '#7fc278'],
+  ['--green-tile', '#e8efd9', '#505c38'],
+  ['--violet', '#e7ddf5', '#493563'],
+  ['--violet-tile', '#ebe3f1', '#4f3e5c'],
+  ['--orange', '#fcdcbd', '#5a4531'],
+  ['--mint', '#dff0de', '#3c5c3a'],
+  ['--rust', '#d0683a', '#d0683a'],
+  ['--rust-2', '#d97a4f', '#d97a4f'],
+  ['--drop', '#1d1b18', '#050403'],
+];
+
+describe('palette tokens', () => {
+  it.each(palette)('%s has the spec values', (name, l, d) => {
+    expect(light[name]).toBe(l);
+    expect(dark[name]).toBe(d);
+  });
+  it('--radius is 12px and --pop-shadow exists in both', () => {
+    expect(light['--radius']).toBe('12px');
+    expect(dark['--radius']).toBe('12px');
+    expect(light['--pop-shadow']).toBe('1.5px 2.5px 0 var(--drop)');
+    expect(dark['--pop-shadow']).toBe('1.5px 2.5px 0 var(--drop)');
+  });
+  it('re-points existing names to the palette', () => {
+    expect(light['--bg']).toBe('var(--paper)');
+    expect(light['--surface']).toBe('var(--card)');
+    expect(light['--text']).toBe('var(--ink)');
+    expect(light['--border']).toBe('var(--line)');
+  });
+  it('uses JetBrains Mono for sans and mono', () => {
+    expect(light['--font-sans']).toContain('JetBrains Mono');
+    expect(light['--font-mono']).toContain('JetBrains Mono');
+  });
+  it('keeps every light token defined in dark when overridden by value', () => {
+    for (const k of ['--focus', '--track-generic-cs', '--track-frontend', '--track-backend', '--track-system-design', '--diagram-active', '--diagram-done']) {
+      expect(dark[k]).toBeTruthy();
+    }
+  });
+});
