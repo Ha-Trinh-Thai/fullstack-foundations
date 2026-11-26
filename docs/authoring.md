@@ -404,4 +404,5 @@ Before you finish a lesson, check:
 - `Tag` text is 1-3 words; put details in the `Note`.
 - Footprints (including `Cubes` cols x rows) fit inside the Scene `w` x `d`.
 - No double quotes inside attribute values.
+- Never put a `//` comment line directly above an `export` (MDX then reads the block as page text and the helper is undefined at runtime); use `{/* … */}` with a blank line after it. A test checks this.
 - Run `npm run build` after editing.
