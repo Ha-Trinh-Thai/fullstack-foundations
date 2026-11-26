@@ -18,6 +18,8 @@ export interface LinkProps {
   status?: LinkStatus;
   /** What the dots carry; sets their colour and the scene legend entry. */
   kind?: LinkKind;
+  /** false draws the line without an arrowhead (undirected edges); packets still flow from → to. */
+  arrow?: boolean;
 }
 
 type Seg = { x1: number; y1: number; x2: number; y2: number };
@@ -67,14 +69,14 @@ function useEnds(from: string, to: string) {
 }
 
 /** A floor-level arrow between two pieces that stays attached while they move. */
-export function Link({ from, to, id, label, packets, status = 'normal', kind = 'request' }: LinkProps) {
+export function Link({ from, to, id, label, packets, status = 'normal', kind = 'request', arrow = true }: LinkProps) {
   const { ends, a, present } = useEnds(from, to);
   if (!ends) {
     if (present) warnOnce(`<Link from="${from}" to="${to}">: unknown id "${a ? to : from}"`);
     return null;
   }
   const rate = packets === true ? DEFAULT_RATE : typeof packets === 'number' && packets > 0 ? packets : 0;
-  return <LinkShape id={id ?? `${from}->${to}`} a={ends[0]} b={ends[1]} label={label} rate={rate} status={status} kind={kind} />;
+  return <LinkShape id={id ?? `${from}->${to}`} a={ends[0]} b={ends[1]} label={label} rate={rate} status={status} kind={kind} arrow={arrow} />;
 }
 Link.layer = 'links' as const;
 
@@ -86,9 +88,10 @@ interface ShapeProps {
   rate: number;
   status: LinkStatus;
   kind: LinkKind;
+  arrow: boolean;
 }
 
-function LinkShape({ id, a, b, label, rate, status, kind }: ShapeProps) {
+function LinkShape({ id, a, b, label, rate, status, kind, arrow }: ShapeProps) {
   const scene = useScene();
   const markerId = `iso-link-${useId().replace(/:/g, '')}`;
   const seg = useTransform(() => linkSegment(read(a), read(b)));
@@ -104,16 +107,18 @@ function LinkShape({ id, a, b, label, rate, status, kind }: ShapeProps) {
       animate={{ opacity: 1 }}
       exit={{ opacity: 0, transition: EXIT }}
     >
-      <defs>
-        <marker id={markerId} viewBox="0 0 10 10" refX="9" refY="5" markerWidth="6" markerHeight="6" orient="auto-start-reverse">
-          <path className={s.linkHead} d="M0 0 L10 5 L0 10 Z" />
-        </marker>
-      </defs>
+      {arrow && (
+        <defs>
+          <marker id={markerId} viewBox="0 0 10 10" refX="9" refY="5" markerWidth="6" markerHeight="6" orient="auto-start-reverse">
+            <path className={s.linkHead} d="M0 0 L10 5 L0 10 Z" />
+          </marker>
+        </defs>
+      )}
       <motion.path
         data-line
         className={s.linkLine}
         d={d}
-        markerEnd={`url(#${markerId})`}
+        markerEnd={arrow ? `url(#${markerId})` : undefined}
         initial={scene?.reduced ? false : { pathLength: 0 }}
         animate={{ pathLength: 1 }}
         transition={{ duration: 0.5, ease: 'easeOut', delay: 0.15 }}

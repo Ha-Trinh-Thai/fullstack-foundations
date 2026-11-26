@@ -1,4 +1,5 @@
 import { AnimatePresence, motion } from 'motion/react';
+import { warnOnce } from '../geometry';
 import { boxCorners, C, project, type Footprint, type Pt } from './geometry';
 import { EXIT, MOVE, useLive, usePieceValues, useScene, type SceneValues } from './registry';
 import s from './iso.module.css';
@@ -8,6 +9,11 @@ export interface TilesProps {
   x: number;
   y: number;
   values: (string | number)[];
+  /**
+   * One unique key per value: a tile follows its key, so the same key at a new index slides to
+   * the new slot. Without keys (or with bad ones) tiles are keyed by index.
+   */
+  keys?: (string | number)[];
   /** Indexes drawn raised. */
   highlight?: number[];
   /** Named pins above an index; the same name glides when its index changes. */
@@ -20,22 +26,38 @@ const PIN = 0.9;
 const r1 = (n: number) => Math.round(n * 10) / 10;
 const poly = (ps: Pt[]) => `M${ps.map((p) => `${r1(p.sx)} ${r1(p.sy)}`).join(' L')} Z`;
 
-function Tile({ i, value, on }: { i: number; value: string | number; on: boolean }) {
-  const c = boxCorners({ x: i, y: 0, z: 0, w: 1, d: 1, h: THICK });
-  const label = project(i + 0.5, 0.5, THICK);
+// Every tile is drawn at slot 0 and offset to its slot, so a key that changes slot slides there.
+const corners = boxCorners({ x: 0, y: 0, z: 0, w: 1, d: 1, h: THICK });
+const labelAt = project(0.5, 0.5, THICK);
+
+interface TileProps {
+  k: string | number;
+  i: number;
+  value: string | number;
+  on: boolean;
+}
+
+function Tile({ k, i, value, on }: TileProps) {
+  const scene = useScene();
+  const slot = project(i, 0, 0);
+  const [x, y] = [r1(slot.sx), r1(slot.sy)];
+  // Replay's snapping frame mounts tiles in place (AnimatePresence initial={false}); then they
+  // move like other pieces. Reduced motion jumps.
+  const move = scene?.reduced ? { duration: 0 } : MOVE;
   return (
     <motion.g
+      data-key={k}
       data-tile={i}
       {...(on ? { 'data-on': '' } : {})}
       className={s.tile}
-      initial={{ y: -4 * C, opacity: 0 }}
-      animate={{ y: on ? -RAISE * C : 0, opacity: 1, transition: MOVE }}
-      exit={{ y: -C, opacity: 0, transition: EXIT }}
+      initial={{ x, y: y - 4 * C, opacity: 0 }}
+      animate={{ x, y: on ? y - RAISE * C : y, opacity: 1, transition: move }}
+      exit={{ x, y: y - C, opacity: 0, transition: EXIT }}
     >
-      <path data-face="left" className={`${s.face} ${s.left}`} d={poly(c.left)} />
-      <path data-face="right" className={`${s.face} ${s.right}`} d={poly(c.right)} />
-      <path data-face="top" className={`${s.face} ${s.top}`} d={poly(c.top)} />
-      <text className={s.label} x={r1(label.sx)} y={r1(label.sy)} textAnchor="middle" dominantBaseline="central">
+      <path data-face="left" className={`${s.face} ${s.left}`} d={poly(corners.left)} />
+      <path data-face="right" className={`${s.face} ${s.right}`} d={poly(corners.right)} />
+      <path data-face="top" className={`${s.face} ${s.top}`} d={poly(corners.top)} />
+      <text className={s.label} x={r1(labelAt.sx)} y={r1(labelAt.sy)} textAnchor="middle" dominantBaseline="central">
         {value}
       </text>
     </motion.g>
@@ -61,7 +83,9 @@ function Pin({ name, index }: { name: string; index: number }) {
   );
 }
 
-function Row({ v, values, highlight, pointers }: Required<Pick<TilesProps, 'values' | 'highlight' | 'pointers'>> & { v: SceneValues }) {
+type RowProps = Required<Pick<TilesProps, 'values' | 'highlight' | 'pointers'>> & { v: SceneValues; keys: (string | number)[] };
+
+function Row({ v, values, keys, highlight, pointers }: RowProps) {
   const x = useLive(v, (f) => r1(project(f.x, f.y, f.z).sx));
   const y = useLive(v, (f) => r1(project(f.x, f.y, f.z).sy));
   const initial = !useScene()?.snapping;
@@ -69,7 +93,7 @@ function Row({ v, values, highlight, pointers }: Required<Pick<TilesProps, 'valu
     <motion.g style={{ x, y }}>
       <AnimatePresence initial={initial}>
         {values.map((value, i) => (
-          <Tile key={`tile:${i}`} i={i} value={value} on={highlight.includes(i)} />
+          <Tile key={`tile:${keys[i]}`} k={keys[i]} i={i} value={value} on={highlight.includes(i)} />
         ))}
       </AnimatePresence>
       <AnimatePresence initial={initial}>
@@ -81,13 +105,22 @@ function Row({ v, values, highlight, pointers }: Required<Pick<TilesProps, 'valu
   );
 }
 
+/** `keys` when they are one unique key per value; otherwise a warning and index keys. */
+function tileKeys(id: string, values: TilesProps['values'], keys: TilesProps['keys']) {
+  const index = values.map((_, i) => i);
+  if (!keys) return index;
+  if (keys.length === values.length && new Set(keys.map(String)).size === keys.length) return keys;
+  warnOnce(`Tiles "${id}": keys must be unique and match values (got ${keys.length} keys for ${values.length} values)`);
+  return index;
+}
+
 /** A row of value tiles (an array, a sorted list) with optional raised tiles and named pins. */
-export function Tiles({ id, values, highlight = [], pointers = {} }: TilesProps) {
+export function Tiles({ id, values, keys, highlight = [], pointers = {} }: TilesProps) {
   const v = usePieceValues('Tiles', id);
   if (!v) return null;
   return (
     <motion.g data-id={id} animate={{ opacity: 1 }} exit={{ opacity: 0, transition: EXIT }}>
-      <Row v={v} values={values} highlight={highlight} pointers={pointers} />
+      <Row v={v} values={values} keys={tileKeys(id, values, keys)} highlight={highlight} pointers={pointers} />
     </motion.g>
   );
 }

@@ -13,7 +13,8 @@ export type BlockVariant = 'plain' | 'hatched' | 'server' | 'db' | 'cache' | 'qu
   | 'bucket'
   | 'lock'
   | 'dns';
-export type BlockStatus = 'normal' | 'hot' | 'down';
+/** `active` and `done` mark the current and the visited/settled node in algorithm scenes. */
+export type BlockStatus = 'normal' | 'hot' | 'down' | 'active' | 'done';
 
 export interface BlockProps {
   id: string;

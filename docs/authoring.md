@@ -163,12 +163,12 @@ widen the view, so a small scene on a big floor still fills the frame and stays 
 | Component | Props |
 |---|---|
 | `Scene` | `label` (read by screen readers), `w`, `d` (minimum floor size; the view frames the pieces, not the floor) |
-| `Block` | `id`, `x`, `y`, `z`=0, `w`=2, `d`=2, `h`=1, `label`, `variant`: `plain` \| `hatched` \| `server` \| `db` \| `cache` \| `queue` \| `client` (laptop) \| `phone` \| `browser` \| `cdn` \| `gateway` \| `worker` \| `bucket` \| `lock` \| `dns`, `status`: `normal` \| `hot` \| `down` (`db` is a cylinder, the rest are boxes) |
+| `Block` | `id`, `x`, `y`, `z`=0, `w`=2, `d`=2, `h`=1, `label`, `variant`: `plain` \| `hatched` \| `server` \| `db` \| `cache` \| `queue` \| `client` (laptop) \| `phone` \| `browser` \| `cdn` \| `gateway` \| `worker` \| `bucket` \| `lock` \| `dns`, `status`: `normal` \| `hot` \| `down` \| `active` (the current node) \| `done` (visited, settled, in the tree) (`db` is a cylinder, the rest are boxes) |
 | `Cubes` | `id`, `x`, `y`, `z`=0, `count`, `cols`=4, `tone`: `plain` \| `hatched` (unit cubes in rows of `cols`, stacking up when a layer is full) |
 | `Crowd` | `id`, `x`, `y`, `count`, `cols`=4 (small people, laid out like `Cubes`) |
-| `Tiles` | `id`, `x`, `y`, `values` (array), `highlight` (indexes, they rise), `pointers` (`{ name: index }`, pins that glide) |
+| `Tiles` | `id`, `x`, `y`, `values` (array), `keys` (optional, one unique key per value: a tile follows its key, so a key at a new index slides there), `highlight` (indexes, they rise), `pointers` (`{ name: index }`, pins that glide) |
 | `Zone` | `id`, `x`, `y`, `w`, `d`, `title` (a dashed floor area) |
-| `Link` | `from`, `to` (ids), `id`, `label`, `packets` (`true`, or dots per second), `kind`: `request` (default) \| `response` \| `handshake` \| `event` \| `data` (dot colour), `status`: `normal` \| `failed` (failed dots are red whatever the kind) |
+| `Link` | `from`, `to` (ids), `id`, `label`, `packets` (`true`, or dots per second), `kind`: `request` (default) \| `response` \| `handshake` \| `event` \| `data` (dot colour), `status`: `normal` \| `failed` (failed dots are red whatever the kind), `arrow`=`true` (`false` draws the line with no arrowhead, for undirected edges; dots still flow `from` → `to`) |
 | `Tag` | `for` (an id), `tone`: `plain` \| `hot` \| `down` \| `good`, children (a pill above the piece; its width counts text children only, so keep them plain text) |
 | `Stat` | `id`, `label`, `value` (a number card above the scene) |
 | `Note` | `title`, children (a card in the footer strip under the scene, never over the drawing; `corner` is still accepted but ignored) |
@@ -239,6 +239,95 @@ Every piece a helper makes needs an `id`, and a `key` when it is made in a loop.
   own component draws nothing and warns once.
 - A piece stacked on another (`z` above 0) can hide the label on the face beneath it. Move the
   label to the piece on top, or shift the piece.
+- `Tiles` `keys` must have one entry per value and no repeats. Otherwise the row warns once in the
+  console and falls back to index keys (no sliding).
+
+### Algorithm scenes
+
+Recipes for the Generic CS track. Nodes are small `Block`s (`w={1} d={1}`) placed by hand; there is
+no layout engine. Edges join Blocks, never single tiles.
+
+**Array with keys (a swap that slides).** Give each value a key that travels with it. `highlight`
+and `pointers` stay **positions**, so "compare slots 1 and 2" reads the same before and after.
+
+```mdx
+<Scene label="Compare slots 1 and 2">
+  <Tiles id="arr" x={0} y={0} values={[4, 9, 6, 2]} keys={['p', 'q', 'r', 's']} highlight={[1, 2]} pointers={{ j: 1 }} />
+</Scene>
+
+<Scene label="9 > 6, so they trade places">
+  <Tiles id="arr" x={0} y={0} values={[4, 6, 9, 2]} keys={['p', 'r', 'q', 's']} highlight={[1, 2]} pointers={{ j: 1 }} />
+</Scene>
+```
+
+Use letters (or a value plus a suffix) as keys, so two equal values still get different keys.
+Without `keys`, a changed value just changes its label in place.
+
+**Linked list.** One Block per node in a row, `Link`s for `next`, a `Tag` for `head`:
+
+```mdx
+<Scene label="A three-node list">
+  <Block id="n1" x={0} y={0} w={1} d={1} label="5" />
+  <Block id="n2" x={3} y={0} w={1} d={1} label="8" />
+  <Block id="n3" x={6} y={0} w={1} d={1} label="1" />
+  <Link from="n1" to="n2" />
+  <Link from="n2" to="n3" />
+  <Tag for="n1">head</Tag>
+</Scene>
+```
+
+**Tree (undirected edges, traversal states).** `arrow={false}` for parent–child lines; `active` for
+the node being visited now, `done` for the ones already visited:
+
+```mdx
+<Scene label="Visiting the left child">
+  <Block id="r" x={3} y={0} w={1} d={1} label="10" status="done" />
+  <Block id="l" x={1} y={3} w={1} d={1} label="4" status="active" />
+  <Block id="g" x={5} y={3} w={1} d={1} label="17" />
+  <Link from="r" to="l" arrow={false} />
+  <Link from="r" to="g" arrow={false} />
+</Scene>
+```
+
+**Weighted graph.** The edge weight is the link `label`; a `Tag` holds a node's current distance:
+
+```mdx
+<Scene label="Distances after settling A">
+  <Block id="A" x={0} y={0} w={1} d={1} label="A" status="done" />
+  <Block id="B" x={4} y={0} w={1} d={1} label="B" />
+  <Block id="C" x={2} y={3} w={1} d={1} label="C" />
+  <Link from="A" to="B" label="7" arrow={false} />
+  <Link from="A" to="C" label="2" arrow={false} />
+  <Link from="C" to="B" label="3" arrow={false} />
+  <Tag for="B" tone="hot">7</Tag>
+  <Tag for="C" tone="hot">2</Tag>
+</Scene>
+```
+
+**DP table.** One `Tiles` row per table row, `y` one apart; `highlight` the cells the current cell
+reads and name the rows/columns in a `Note`:
+
+```mdx
+<Scene label="Filling row 2">
+  <Tiles id="row0" x={0} y={0} values={[0, 0, 0, 0]} />
+  <Tiles id="row1" x={0} y={1} values={[0, 1, 1, 1]} highlight={[2]} />
+  <Tiles id="row2" x={0} y={2} values={[0, 1, '?', '']} highlight={[1, 2]} pointers={{ cur: 2 }} />
+  <Note title="Rows">items 0–2; columns: capacity 0–3</Note>
+</Scene>
+```
+
+**Stack / queue.** A stack is `Cubes` (a `count` that grows and shrinks) or a keyed `Tiles` row
+whose top is its last index; a queue is a keyed `Tiles` row where a dequeue drops the first key and
+the rest slide forward:
+
+```mdx
+<Scene label="After one dequeue">
+  <Tiles id="q" x={0} y={0} values={[8, 3, 5]} keys={['k2', 'k3', 'k4']} pointers={{ front: 0, back: 2 }} />
+</Scene>
+```
+
+(The step before showed `values={[6, 8, 3, 5]} keys={['k1', 'k2', 'k3', 'k4']}`: `k1` lifts away and
+the others slide one slot left.)
 
 ## Callouts
 
