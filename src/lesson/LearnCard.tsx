@@ -19,16 +19,11 @@ export function LearnCard({
         {items.map((item, i) => {
           const on = isReached(item.step);
           return (
-            <li
-              key={i}
-              role="checkbox"
-              aria-checked={on}
-              aria-readonly="true"
-              data-on={String(on)}
-              className={s.learnItem}
-            >
-              <span className={s.tick} aria-hidden />
-              {item.text}
+            <li key={i} data-on={String(on)} className={s.learnItem}>
+              <span role="checkbox" aria-checked={on} aria-readonly="true">
+                <span className={s.tick} aria-hidden />
+                {item.text}
+              </span>
             </li>
           );
         })}

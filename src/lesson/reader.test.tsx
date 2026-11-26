@@ -210,11 +210,21 @@ describe('you’ll learn', () => {
   const items = () =>
     within(screen.getByRole('region', { name: 'You’ll learn' })).getAllByRole('checkbox');
 
+  test('keeps list semantics: each item is a listitem holding a readonly checkbox', async () => {
+    renderAt('/system-design/meta/1');
+    await screen.findByText('Body of step one.');
+    const region = within(screen.getByRole('region', { name: 'You’ll learn' }));
+    const lis = region.getAllByRole('listitem');
+    expect(lis).toHaveLength(3);
+    lis.forEach((li) => expect(li.getAttribute('role')).toBeNull());
+    expect(within(lis[0]).getByRole('checkbox', { name: 'Learn A' })).toBeInTheDocument();
+  });
+
   test('ticks items taught up to the furthest step reached', async () => {
     setProgress({ 'system-design/meta': { done: false, lastStep: 2, at: 1 } });
     renderAt('/system-design/meta/1');
     await screen.findByText('Body of step one.');
-    expect(items().map((i) => [i.textContent, i.getAttribute('aria-checked')])).toEqual([
+    expect(items().map((i) => [i.textContent?.trim(), i.getAttribute('aria-checked')])).toEqual([
       ['Learn A', 'true'],
       ['Learn B', 'true'],
       ['Learn C', 'false'],
