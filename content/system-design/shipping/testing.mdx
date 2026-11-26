@@ -1,6 +1,324 @@
 ---
 title: "Testing Distributed Systems"
 order: 1
-summary: "Confidence when many parts move."
-status: stub
+summary: "Confidence when many parts move: a pyramid, contracts, failure injection, load tests and small chaos experiments."
+minutes: 13
+level: intermediate
+status: ready
+learn:
+  - text: Why a bug can pass every unit test and still hit production
+    step: 1
+  - text: How to shape the test pyramid, with time and flakiness arithmetic
+    step: 2
+  - text: How consumer-driven contract tests catch breaking changes before deploy
+    step: 4
+  - text: How to inject timeouts and test retries and idempotency
+    step: 5
+  - text: How to find the knee of a load test and turn it into a capacity number
+    step: 6
+  - text: How to run a chaos experiment with a small blast radius
+    step: 7
 ---
+
+import { Block, Link, Note, Stat, Tag } from '/src/diagram/iso';
+
+A distributed system fails in the gaps between its parts: a timeout here, a retry there, a message
+delivered twice. Unit tests look inside one part, so they cannot see the gaps. This lesson is about
+the tests that can.
+
+We'll follow a small shop: a **checkout** service, a **payments** service and a **receipts** worker
+fed by a queue.
+
+## A bug no unit test sees
+<StepMeta short="The bug" kind="problem" />
+
+<Scene w={16} d={12} label="Checkout calls payments, but the reply is slow, so the link fails and checkout sends the call again. Payments is hot and tagged 2 charges.">
+  <Stat id="stat-charges" label="Charges for one order" value="2" />
+  <Crowd id="users" x={0} y={4} count={4} />
+  <Block id="checkout" x={4} y={4} variant="server" label="checkout" />
+  <Block id="pay" x={9} y={1} variant="server" status="hot" label="payments" />
+  <Block id="db" x={13} y={1} variant="db" label="ledger" />
+  <Block id="q" x={9} y={6} variant="queue" label="queue" />
+  <Block id="worker" x={13} y={6} variant="worker" label="receipts" />
+  <Link from="users" to="checkout" packets />
+  <Link from="checkout" to="pay" packets status="failed" />
+  <Link from="pay" to="db" kind="data" packets />
+  <Link from="checkout" to="q" kind="event" packets />
+  <Link from="q" to="worker" kind="event" packets />
+  <Tag for="checkout" tone="hot">2 s timeout</Tag>
+  <Tag for="pay" tone="down">2 charges</Tag>
+  <Note title="What happened">Payments took 3 s. Checkout gave up at 2 s and retried. The first call had already succeeded, so the customer was charged twice.</Note>
+</Scene>
+
+Payments answers in 3 seconds on a busy day. Checkout waits 2 seconds, treats the silence as a
+failure and retries. But the first charge **did** go through, so the customer pays twice.
+
+Every unit test was green. The checkout tests mocked payments to answer instantly. The payments tests
+called it once. The bug lives only in the **interaction**: a slow reply, a retry and a service that
+cannot tell a retry from a new order.
+
+<Callout kind="insight">
+  Unit tests prove each part is correct alone. Distributed bugs come from timing, ordering and
+  repeats between parts, so you need tests that put the parts together.
+</Callout>
+
+## The pyramid, adapted
+<StepMeta short="Pyramid" kind="idea" />
+
+<Scene w={16} d={12} label="Three stacks of cubes, not to scale. Many unit tests take 20 seconds, fewer integration tests take 5 minutes, a handful of end-to-end tests take 10 minutes and are tagged flaky.">
+  <Stat id="stat-suite" label="Whole suite" value="about 15 min" />
+  <Cubes id="unit" x={0} y={1} count={8} cols={4} />
+  <Cubes id="integ" x={6} y={1} count={4} cols={4} />
+  <Cubes id="e2e" x={12} y={1} count={1} />
+  <Tag for="unit" tone="good">20 s</Tag>
+  <Tag for="integ" tone="plain">5 min</Tag>
+  <Tag for="e2e" tone="hot">10 min</Tag>
+  <Note title="The arithmetic (cubes are not to scale)">
+    <div>1,000 unit tests × 20 ms = 20 s</div>
+    <div>100 integration × 3 s = 300 s = 5 min</div>
+    <div>10 end-to-end × 60 s = 600 s = 10 min</div>
+    <div>2% flaky each: 1 − 0.98^10 ≈ 18% of runs fail by luck</div>
+  </Note>
+</Scene>
+
+Keep the classic shape, with different jobs. **Many unit tests** cover logic and are nearly free.
+**Fewer integration tests** run a service against real dependencies (a real database, a real queue).
+**A few end-to-end tests** walk a whole user journey across every service.
+
+The cost grows fast. With our made-up numbers the 10 slow journeys cost twice the other two layers
+combined. If each journey flakes 2% of the time, the chance at least one fails for no reason is
+1 − 0.98^10 ≈ **18%**. People learn to rerun and ignore red builds, so keep end-to-end tests few and
+critical.
+
+## Integration tests with real parts
+<StepMeta short="Real deps" kind="technique" />
+
+<Scene w={16} d={12} label="A test runner calls checkout inside a zone of throwaway containers: real payments, a real database and a real queue and worker. Tagged 3 s per test.">
+  <Zone id="zone-ci" x={3} y={0} w={13} d={10} title="containers" />
+  <Block id="runner" x={0} y={4} variant="client" label="test runner" />
+  <Block id="checkout" x={4} y={4} variant="server" label="checkout" />
+  <Block id="pay" x={9} y={1} variant="server" label="payments" />
+  <Block id="db" x={13} y={1} variant="db" label="ledger" />
+  <Block id="q" x={9} y={6} variant="queue" label="queue" />
+  <Block id="worker" x={13} y={6} variant="worker" label="receipts" />
+  <Link from="runner" to="checkout" packets />
+  <Link from="checkout" to="pay" packets />
+  <Link from="pay" to="db" kind="data" packets />
+  <Link from="checkout" to="q" kind="event" packets />
+  <Link from="q" to="worker" kind="event" packets />
+  <Tag for="runner" tone="plain">3 s / test</Tag>
+  <Note title="Why real, not mocks">A mock does what you told it. A real queue redelivers, reorders and rejects bad messages the way production does.</Note>
+</Scene>
+
+Start the real database and the real queue in **throwaway containers** for each test run, and call
+the service through its public API. Assert on what you can observe: rows in the ledger, messages on
+the queue, emails sent.
+
+Containers start in a second or two, which is why an integration test costs about 3 s instead of
+20 ms. Reset state between tests so one test cannot poison the next.
+
+<Callout kind="remember">
+  Mock the things you do not own (a card network). Run the things you do own for real.
+</Callout>
+
+## Contract tests
+<StepMeta short="Contracts" kind="technique" />
+
+<Scene w={16} d={12} label="Checkout publishes a contract that lists the fields it reads. Payments checks that contract in its own build and is tagged verified.">
+  <Block id="checkout" x={4} y={4} variant="server" label="checkout" />
+  <Block id="pact" x={7} y={7} variant="hatched" label="contract" />
+  <Block id="pay" x={10} y={2} variant="server" label="payments" />
+  <Link from="checkout" to="pact" kind="data" packets />
+  <Link from="pact" to="pay" kind="data" packets />
+  <Tag for="pact" tone="plain">3 fields</Tag>
+  <Tag for="pay" tone="good">verified</Tag>
+  <Note title="Consumer-driven">Checkout writes down exactly what it needs: status, charge id and amount in cents. Payments runs that file on every build.</Note>
+</Scene>
+
+A **consumer-driven contract** flips the usual order. The consumer (checkout) records the requests
+it sends and the response fields it reads. The provider (payments) replays that file against its
+real code in its own pipeline.
+
+If a payments change would break checkout, payments' build fails **before deploy**, without starting
+both services together. Tools such as Pact do this. It checks the shape of messages, not business
+rules, so it complements integration tests rather than replacing them.
+
+## Test the failure paths
+<StepMeta short="Inject faults" kind="solution" />
+
+<Scene w={16} d={12} label="A fault proxy sits between checkout and payments and adds a 3 second delay. Checkout retries with the same key, and the ledger ends with one charge.">
+  <Stat id="stat-charges" label="Charges for one order" value="1" />
+  <Block id="runner" x={0} y={4} variant="client" label="test runner" />
+  <Block id="checkout" x={4} y={4} variant="server" label="checkout" />
+  <Block id="fault" x={6} y={0} variant="hatched" label="fault proxy" />
+  <Block id="pay" x={10} y={2} variant="server" label="payments" />
+  <Block id="db" x={13} y={6} variant="db" label="ledger" />
+  <Link from="runner" to="checkout" packets />
+  <Link from="checkout" to="fault" status="failed" packets />
+  <Link from="fault" to="pay" packets />
+  <Link from="pay" to="db" kind="data" packets />
+  <Tag for="fault" tone="hot">+3 s delay</Tag>
+  <Tag for="checkout" tone="plain">same key</Tag>
+  <Tag for="db" tone="good">1 charge</Tag>
+  <Note title="The fix and its test">Checkout sends an idempotency key (the order id). Payments stores key to result, so a retry returns the first answer. The test injects the delay and asserts one ledger row.</Note>
+</Scene>
+
+Put a **fault-injecting proxy** between services and make it misbehave on purpose: a delay longer
+than the timeout, an error response, a dropped connection, a very slow body. Then assert what the
+caller does.
+
+This is where our bug dies. Give each charge an **idempotency key** and test it: inject a 3 s delay,
+let checkout retry, and assert exactly **one** ledger row. Do the same for the queue: deliver one
+message to the receipts worker twice and assert one email.
+
+<Callout kind="rule">
+  Every retry needs a test that runs the same request twice and checks the effect happened once.
+</Callout>
+
+## Load tests find the knee
+<StepMeta short="Load test" kind="technique" />
+
+<Scene w={16} d={12} label="A crowd sends load to one checkout instance, which runs hot at its knee of 70 requests per second. Stats show the knee and a p95 latency of 400 milliseconds.">
+  <Stat id="stat-knee" label="Knee per instance" value="70 req/s" />
+  <Stat id="stat-p95" label="p95 at the knee" value="400 ms" />
+  <Crowd id="load" x={0} y={4} count={12} />
+  <Block id="checkout" x={6} y={4} variant="server" status="hot" label="checkout" />
+  <Link from="load" to="checkout" packets={5} />
+  <Tag for="checkout" tone="hot">70 req/s</Tag>
+  <Note title="p95 latency as load rises (one instance)">
+    <div>20 req/s → 52 ms</div>
+    <div>40 req/s → 60 ms</div>
+    <div>60 req/s → 110 ms</div>
+    <div>70 req/s → 400 ms (the knee)</div>
+    <div>80 req/s → timeouts</div>
+    <div>Need 300 req/s: 300 ÷ 70 = 4.3 → 5, plus 1 spare = 6</div>
+  </Note>
+</Scene>
+
+Many unit-green systems are slow only at volume. Test with **production-like data** (a million rows
+behaves differently from ten) and ramp load step by step while recording p95 latency.
+
+Latency stays flat, then **explodes** near full utilization, because requests start queueing. Here
+one instance handles 4 requests at once at 50 ms each, so its ceiling is 4 ÷ 0.05 = 80 req/s. The
+knee is at 70 (about 87%). Plan on the knee, never on the ceiling. The table is simplified, but the
+shape is real.
+
+## Chaos with a small blast radius
+<StepMeta short="Chaos" kind="technique" />
+
+<Scene w={16} d={12} label="A gateway spreads 300 requests per second over six checkout instances. One instance is killed and shown down. Errors rise to 17 percent for 30 seconds.">
+  <Stat id="stat-knee" label="Knee per instance" value="70 req/s" />
+  <Stat id="stat-err" label="Errors for 30 s" value="17%" />
+  <Crowd id="load" x={0} y={4} count={12} />
+  <Block id="lb" x={3} y={4} variant="gateway" label="gateway" />
+  <Block id="checkout" x={8} y={1} w={1.5} d={1.5} variant="server" label="checkout" />
+  <Block id="c2" x={10} y={1} w={1.5} d={1.5} variant="server" />
+  <Block id="c3" x={8} y={4} w={1.5} d={1.5} variant="server" />
+  <Block id="c4" x={10} y={4} w={1.5} d={1.5} variant="server" status="down" />
+  <Block id="c5" x={8} y={7} w={1.5} d={1.5} variant="server" />
+  <Block id="c6" x={10} y={7} w={1.5} d={1.5} variant="server" />
+  <Link from="load" to="lb" packets={4} />
+  <Link from="lb" to="checkout" packets />
+  <Link from="lb" to="c3" packets />
+  <Link from="lb" to="c5" packets />
+  <Tag for="c4" tone="down">killed</Tag>
+  <Tag for="lb" tone="plain">300 req/s</Tag>
+  <Note title="Hypothesis, experiment, observe, fix">
+    <div>Hypothesis: losing 1 of 6 keeps errors under 0.1%.</div>
+    <div>Result: 1 of 6 is 17% of traffic, failing until health checks notice: 3 checks × 10 s = 30 s.</div>
+    <div>Fix: 2 checks × 2 s = 4 s, and retry on another instance.</div>
+  </Note>
+</Scene>
+
+A **chaos experiment** states a hypothesis about steady state, injects one real failure, watches the
+metrics and fixes what surprised you. Start small: one instance, a slice of traffic, working hours,
+a stop button.
+
+Capacity is fine: 300 ÷ 5 = 60 req/s per survivor, under the knee of 70. The surprise was detection.
+The dead instance kept receiving a sixth of the traffic for 30 s. Shortening health checks and
+retrying elsewhere cut the bad window to about 4 s. (Errors are simplified: clients that retry hide
+some of them.)
+
+<Callout kind="watch-out">
+  Define the abort condition first (for example, errors above 5% for 1 minute) and know how to
+  undo the failure instantly.
+</Callout>
+
+## Watch production like a test
+<StepMeta short="Canaries" kind="technique" />
+
+<Scene w={16} d={12} label="A gateway sends 95 percent of requests to the stable checkout and 5 percent to a canary. A synthetic checkout probe also calls the gateway on a schedule.">
+  <Crowd id="load" x={0} y={3} count={12} />
+  <Block id="lb" x={3} y={4} variant="gateway" label="gateway" />
+  <Block id="checkout" x={9} y={1} variant="server" label="checkout" />
+  <Block id="canary" x={9} y={7} variant="server" label="canary" />
+  <Block id="probe" x={3} y={9} variant="browser" label="synthetic check" />
+  <Link from="load" to="lb" packets={4} />
+  <Link from="lb" to="checkout" packets={3} />
+  <Link from="lb" to="canary" packets={1} />
+  <Link from="probe" to="lb" kind="handshake" packets />
+  <Tag for="checkout" tone="plain">95%</Tag>
+  <Tag for="canary" tone="good">5%</Tag>
+  <Tag for="probe" tone="plain">every 1 min</Tag>
+  <Note title="Rollback rule">If the canary's error rate stays above twice the stable fleet's for 5 minutes, roll back automatically.</Note>
+</Scene>
+
+Some failures only show up with real traffic, so production monitoring is a test too. A **canary**
+sends a small share of live requests to the new version and compares its errors and latency with the
+old one. A **synthetic check** runs a scripted purchase on a schedule, so you learn the journey is
+broken before a customer tells you.
+
+This only works if you can see: error rates, p95, queue depth and traces per service. The next lesson
+covers that in depth.
+
+## Case: the renamed field
+<StepMeta short="Renamed field" kind="case" />
+
+<Scene w={16} d={12} label="Checkout publishes an order paid event on the queue for the receipts worker. A contract check from the receipts worker fails because the field total was renamed, so the build is tagged failed and nothing is deployed.">
+  <Block id="checkout" x={3} y={3} variant="server" label="checkout" />
+  <Block id="q" x={8} y={3} variant="queue" label="queue" />
+  <Block id="worker" x={12} y={3} variant="worker" label="receipts" />
+  <Block id="pact" x={7} y={8} variant="hatched" status="down" label="contract" />
+  <Link from="checkout" to="q" kind="event" packets />
+  <Link from="q" to="worker" kind="event" packets />
+  <Link from="pact" to="checkout" status="failed" packets />
+  <Tag for="pact" tone="down">build failed</Tag>
+  <Tag for="worker" tone="good">still safe</Tag>
+  <Note title="What the test caught">A developer renamed `total` to `grand_total` in the order-paid event. The receipts contract needs `total`, so checkout's build failed in minutes.</Note>
+</Scene>
+
+A tidy rename of `total` to `grand_total` passes all of checkout's own tests. Without a contract,
+the change deploys and the receipts worker reads a missing field. Every receipt would show 0.00 until
+someone noticed the complaints.
+
+With a contract, the receipts team's file says "I read `order_id` and `total`". Checkout's pipeline
+replays it, fails, and the developer fixes it the safe way: send **both** fields, migrate the
+consumer, then remove the old one.
+
+<Callout kind="in-real-life">
+  A contract test is cheapest at the exact moment someone edits a shared message shape.
+</Callout>
+
+## Recap
+<StepMeta short="Recap" kind="recap" />
+
+<Scene w={16} d={12} label="A row of five test layers: unit, contract, integration, load and chaos, each tagged with how often or how long it runs.">
+  <Block id="r-unit" x={0} y={4} variant="plain" label="unit" />
+  <Block id="r-contract" x={3} y={4} variant="hatched" label="contract" />
+  <Block id="r-integ" x={6} y={4} variant="plain" label="integration" />
+  <Block id="r-load" x={9} y={4} variant="plain" label="load" />
+  <Block id="r-chaos" x={12} y={4} variant="hatched" label="chaos" />
+  <Tag for="r-unit" tone="good">20 s</Tag>
+  <Tag for="r-contract" tone="good">each build</Tag>
+  <Tag for="r-integ" tone="plain">5 min</Tag>
+  <Tag for="r-load" tone="plain">before launch</Tag>
+  <Tag for="r-chaos" tone="hot">small blast</Tag>
+  <Note title="Remember">Test the gaps: contracts for shapes, fault injection for retries, load for capacity, chaos for surprises.</Note>
+</Scene>
+
+- Unit tests are many and fast. Integration tests use real containers. End-to-end tests are few,
+  because 10 flaky journeys fail by luck about 18% of runs.
+- Contracts catch breaking changes between services before deploy.
+- Inject delays and errors, and test every retry for idempotency.
+- Load tests find the knee (70 req/s here), and capacity is set from it with a spare.
+- Chaos experiments start small, with a hypothesis and an abort rule.
