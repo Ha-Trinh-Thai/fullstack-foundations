@@ -1,6 +1,347 @@
 ---
 title: "Design a Chat System"
 order: 4
-summary: "Real-time delivery at scale."
-status: stub
+summary: "Real-time delivery at scale: persistent connections, a send path that persists first, offline sync, and ordering without duplicates."
+minutes: 13
+level: advanced
+status: ready
+learn:
+  - text: Why polling cannot deliver messages quickly at scale
+    step: 1
+  - text: How napkin math sizes connections, gateways and storage
+    step: 3
+  - text: How a connection registry finds the gateway that holds a user
+    step: 4
+  - text: Why the send path persists a message before delivering it
+    step: 5
+  - text: How an offline user catches up by last-seen sequence
+    step: 6
+  - text: How client message ids make retries safe
+    step: 9
 ---
+
+import { Block, Crowd, Link, Note, Stat, Tag, Tiles } from '/src/diagram/iso';
+
+{/*
+  Helper: stats(dau, online, peak, store) is the four number card row. "—" means "not worked
+  out yet". Each card keeps one meaning in every step.
+*/}
+
+export const stats = (dau, online, peak, store) => (
+  <>
+    <Stat id="stat-dau" label="Daily users" value={dau} />
+    <Stat id="stat-online" label="Online at once" value={online} />
+    <Stat id="stat-peak" label="Peak msgs/s" value={peak} />
+    <Stat id="stat-store" label="Storage / year" value={store} />
+  </>
+);
+
+Alice taps send. Half a second later her friend Bob's phone buzzes. Behind that small moment sits
+a system that holds millions of open connections, never loses a message, keeps a conversation in
+order, and still works when Bob's phone is off.
+
+This lesson designs it with the method from **HLD & LLD**: clarify, estimate, draw the boxes, then
+deep-dive the risk. It also reuses earlier ideas: real-time connections, a pub/sub backplane,
+sharding by key, unique ids and queues.
+
+## Why not poll?
+<StepMeta short="Why not poll" kind="problem" />
+
+<Scene w={16} d={12} label="A crowd of phones sends a steady stream of requests to one server, which is marked hot and tagged with two million requests a second. Almost all of the answers are empty.">
+  {stats('—', '—', '—', '—')}
+  <Crowd id="users" x={0} y={4} count={8} />
+  <Block id="poll" x={8} y={4} variant="server" status="hot" label="API" />
+  <Link from="users" to="poll" packets={4} />
+  <Link from="poll" to="users" kind="response" packets={2} />
+  <Tag for="poll" tone="hot">2M req/s</Tag>
+  <Note title="Polling math">10M phones online, each asking every 5 s: 10M ÷ 5 = 2M requests a second. Nearly all answer "nothing new", and a message still waits up to 5 s.</Note>
+</Scene>
+
+The simplest idea: each phone asks the server "anything new?" every few seconds. It works for a
+demo and fails for chat in two ways. It is **wasteful**: with 10 million phones online (we will see
+why that number in a moment) asking every 5 seconds, that is 2 million requests a second, mostly
+empty. And it is **slow**: a message waits up to 5 seconds for the next poll.
+
+We want the server to **push** a message the moment it exists. That needs a connection that stays
+open, which is the core of this design.
+
+## Clarify the requirements
+<StepMeta short="Requirements" kind="technique" />
+
+<Scene w={16} d={12} label="Two phones, Alice and Bob, and a chat server. A row of five tiles lists the functional requirements: send, receive, history, receipts and presence, with send and receive raised.">
+  {stats('50M', '—', '—', '—')}
+  <Block id="alice" x={0} y={1} variant="phone" label="Alice" />
+  <Block id="bob" x={0} y={8} variant="phone" label="Bob" />
+  <Block id="chat" x={8} y={4} variant="server" label="chat" />
+  <Tiles id="func" x={4} y={10} values={['send', 'receive', 'history', 'receipts', 'presence']} highlight={[0, 1]} />
+  <Note title="Non-functional">Online delivery well under 1 s. Never lose an accepted message. Messages in one conversation arrive in order. Offline users catch up later.</Note>
+</Scene>
+
+**Functional:** one-to-one and small group chat (we cap a group at 500 members), delivery to
+online users, **delivery later plus a push notification** for offline users, message history,
+delivered and read receipts, and online presence.
+
+**Non-functional:** an online recipient sees the message well under a second after send; an
+accepted message is never lost; messages in a **conversation** arrive in the same order for
+everyone. We do **not** promise one global order across all conversations, because nobody needs it.
+
+<Callout kind="rule">
+  Say which things must be exact (no lost messages, order inside a conversation) and which may be
+  sloppy (presence, receipts). The sloppy ones are cheap; the exact ones cost real design.
+</Callout>
+
+## Estimate the numbers
+<StepMeta short="Estimate" kind="technique" />
+
+<Scene w={16} d={12} label="Alice, the chat server and a database, with stat cards filled in: 50 million daily users, 10 million online at once, 60 thousand messages a second at peak and 440 terabytes of storage a year.">
+  {stats('50M', '10M', '60k', '440 TB')}
+  <Block id="alice" x={0} y={1} variant="phone" label="Alice" />
+  <Block id="chat" x={8} y={4} variant="server" label="chat" />
+  <Block id="db" x={12} y={8} variant="db" label="database" />
+  <Link from="alice" to="chat" packets={2} />
+  <Link from="chat" to="db" kind="data" packets={2} />
+  <Note title="Napkin math">
+    <div>Writes: 50M × 40 = 2B/day ÷ 10⁵ s = 20k/s, × 3 peak = 60k/s</div>
+    <div>Online: 50M × 20% = 10M connections ÷ 100k each = 100 gateways</div>
+    <div>Storage: 2B × 200 B = 400 GB/day × 365 = 146 TB, × 3 copies ≈ 440 TB</div>
+  </Note>
+</Scene>
+
+Assume **50 million daily users** who each send **40 messages** a day: 50M × 40 = **2 billion
+messages a day**. One day is about 10⁵ seconds, so that is **20,000 writes a second** on average
+and **about 60,000 at peak** (3× the average).
+
+Assume **20% are connected at any moment**: 50M × 0.2 = **10 million concurrent connections**. A
+tuned gateway holds about 100,000 idle connections, so we need **100 gateway servers**. A message
+is small, about 200 bytes with metadata: 2B × 200 B = 400 GB a day, **146 TB a year, about 440 TB
+with 3 copies**.
+
+Simplification: round numbers, text only. Photos and video go to object storage and chat carries
+just a link.
+
+<Callout kind="insight">
+  The hard parts are the **10 million open connections** and **60,000 durable writes a second**,
+  not the bytes per message.
+</Callout>
+
+## Persistent connections
+<StepMeta short="Connections" kind="idea" />
+
+<Scene w={16} d={12} label="A crowd of phones connects to three gateway servers, each tagged with one hundred thousand connections. A registry cache to the right records which gateway holds which user.">
+  {stats('50M', '10M', '60k', '440 TB')}
+  <Crowd id="users" x={0} y={4} count={8} />
+  <Block id="g1" x={6} y={0} variant="gateway" label="gateway" />
+  <Block id="g2" x={6} y={4} variant="gateway" label="gateway" />
+  <Block id="g3" x={6} y={8} variant="gateway" label="gateway" />
+  <Block id="registry" x={12} y={4} variant="cache" label="registry" />
+  <Link from="users" to="g1" kind="handshake" packets={1} />
+  <Link from="users" to="g2" kind="handshake" packets={1} />
+  <Link from="users" to="g3" kind="handshake" packets={1} />
+  <Link from="g1" to="registry" kind="data" packets={1} />
+  <Link from="g2" to="registry" kind="data" packets={1} />
+  <Link from="g3" to="registry" kind="data" packets={1} />
+  <Tag for="g1" tone="plain">100k conns</Tag>
+  <Tag for="g2" tone="plain">100k conns</Tag>
+  <Tag for="g3" tone="plain">100k conns</Tag>
+  <Note title="Registry">user → gateway, for example alice → g1. Written when a phone connects, expires if heartbeats stop. We draw 3 of the 100 gateways.</Note>
+</Scene>
+
+Each phone opens one **WebSocket** to a **gateway** and keeps it open. Now the server can push
+down that connection any time. Gateways only hold connections and pass bytes; they hold no
+business logic, so they stay simple and easy to replace.
+
+The catch: Bob is connected to *one* gateway out of 100, and the chat service must find it. A
+**connection registry** (a fast key-value store such as Redis) maps `user → gateway`. A gateway
+writes the entry when Bob connects and refreshes it while he stays; if he vanishes it expires.
+
+## The send path
+<StepMeta short="Send path" kind="solution" />
+
+<Scene w={16} d={12} label="Alice's message flows from her phone to her gateway, to the chat service, which saves it in the database first and looks up Bob's gateway in the registry. It then pushes the message through Bob's gateway to his phone.">
+  {stats('50M', '10M', '60k', '440 TB')}
+  <Block id="alice" x={0} y={0} variant="phone" label="Alice" />
+  <Block id="g1" x={4} y={0} variant="gateway" label="gateway" />
+  <Block id="chat" x={8} y={4} variant="server" label="chat" />
+  <Block id="db" x={12} y={0} variant="db" label="database" />
+  <Block id="registry" x={12} y={8} variant="cache" label="registry" />
+  <Block id="g2" x={4} y={8} variant="gateway" label="gateway" />
+  <Block id="bob" x={0} y={8} variant="phone" label="Bob" />
+  <Link from="alice" to="g1" packets={2} />
+  <Link from="g1" to="chat" packets={2} />
+  <Link from="chat" to="db" kind="data" packets={2} />
+  <Link from="chat" to="registry" kind="data" packets={1} />
+  <Link from="chat" to="g2" kind="event" packets={2} />
+  <Link from="g2" to="bob" kind="event" packets={2} />
+  <Tag for="chat" tone="plain">seq 42</Tag>
+  <Tag for="db" tone="good">saved first</Tag>
+  <Note title="Five hops">1 gateway receives. 2 chat service assigns seq 42 for this conversation. 3 persist it. 4 look up Bob's gateway. 5 push it down Bob's connection.</Note>
+</Scene>
+
+Alice's phone sends the message over her connection. Her gateway hands it to the **chat service**,
+which does the important work in order. It gives the message the next **sequence number in that
+conversation** (42), **writes it to the database first**, and only then looks up Bob's gateway and
+pushes it. Persisting first means a crash after the write loses nothing; Bob just gets it later.
+
+Different gateways need a way to reach each other. Chat services send to the target gateway
+through a **pub/sub backplane** (a topic per gateway) or direct calls, which is how one box talks to
+the specific machine holding a connection.
+
+<Callout kind="rule">
+  Acknowledge Alice only after the message is stored. A fast "sent" that can be lost is worse than
+  a slightly slower one that cannot.
+</Callout>
+
+## When Bob is offline
+<StepMeta short="Offline path" kind="technique" />
+
+<Scene w={16} d={12} label="Bob's phone is offline and marked down. The registry has no entry for him, so the chat service sends the stored message to a push service instead. Tiles show messages 41, 42 and 43 with Bob's last seen pointer on 41.">
+  {stats('50M', '10M', '60k', '440 TB')}
+  <Block id="alice" x={0} y={0} variant="phone" label="Alice" />
+  <Block id="g1" x={4} y={0} variant="gateway" label="gateway" />
+  <Block id="chat" x={8} y={4} variant="server" label="chat" />
+  <Block id="db" x={12} y={0} variant="db" label="database" />
+  <Block id="registry" x={12} y={8} variant="cache" label="registry" />
+  <Block id="g2" x={4} y={8} variant="gateway" label="gateway" />
+  <Block id="bob" x={0} y={8} variant="phone" status="down" label="Bob" />
+  <Block id="push" x={8} y={9} variant="worker" label="push" />
+  <Tiles id="inbox" x={0} y={4} values={['#41', '#42', '#43']} highlight={[1, 2]} pointers={{ seen: 0 }} />
+  <Link from="alice" to="g1" packets={1} />
+  <Link from="g1" to="chat" packets={1} />
+  <Link from="chat" to="db" kind="data" packets={1} />
+  <Link from="chat" to="registry" kind="data" packets={1} />
+  <Link from="chat" to="push" kind="event" packets={2} />
+  <Link from="push" to="bob" kind="event" packets={1} />
+  <Tag for="bob" tone="down">offline</Tag>
+  <Tag for="push" tone="plain">notify</Tag>
+  <Note title="Catch up">On reconnect Bob sends last seen = 41 for this conversation. The server returns 42, 43 in order. No per-user queue of undelivered messages is needed.</Note>
+</Scene>
+
+The registry has no entry for Bob, so the chat service skips delivery. The message is already
+stored. It enqueues a **push notification** (through the phone platform's push service) so his
+screen lights up with a preview.
+
+When Bob opens the app, his phone reconnects and tells the server, per conversation, the **last
+sequence number it has** (41). The server reads everything after it (42, 43) from the database
+and sends it in order. Because sequence numbers are per conversation, "what did I miss?" is one
+range read, and it also works for fetching old history by scrolling.
+
+## Storage and groups
+<StepMeta short="Storage, groups" kind="technique" />
+
+<Scene w={16} d={12} label="The chat service writes to three database shards, each tagged with a conversation. Tiles show a conversation's messages in sequence order. A small crowd of group members sits on the left and receives the message from the chat service, tagged with a cap of five hundred.">
+  {stats('50M', '10M', '60k', '440 TB')}
+  <Tiles id="log" x={0} y={0} values={['#41', '#42', '#43', '#44']} highlight={[3]} />
+  <Crowd id="members" x={0} y={8} count={6} cols={3} />
+  <Block id="chat" x={6} y={5} variant="server" label="chat" />
+  <Block id="db" x={12} y={0} variant="db" label="shard 1" />
+  <Block id="db2" x={12} y={4} variant="db" label="shard 2" />
+  <Block id="db3" x={12} y={8} variant="db" label="shard 3" />
+  <Link from="chat" to="db" kind="data" packets={2} />
+  <Link from="chat" to="db2" kind="data" packets={1} />
+  <Link from="chat" to="db3" kind="data" packets={1} />
+  <Link from="chat" to="members" kind="event" packets={3} />
+  <Tag for="db" tone="plain">conv 7</Tag>
+  <Tag for="db2" tone="plain">conv 8</Tag>
+  <Tag for="db3" tone="plain">conv 9</Tag>
+  <Tag for="members" tone="plain">max 500</Tag>
+  <Note title="Key design">Partition key = conversation id, so one conversation lives on one shard. Sort key = sequence number, so history is a range read. A wide-column or key-value store fits.</Note>
+</Scene>
+
+**Storage.** The common read is "latest messages of this conversation" or "everything after
+seq 41". So we use **conversation id as the partition key** (shard by it, as in the sharding
+lesson) and the **sequence number as the sort key**, giving time-ordered keys in one place. A
+wide-column or key-value store handles 60,000 writes a second by adding shards; a single SQL
+primary would not.
+
+**Groups** use **fan-out per member**: store the message once, then push to each member's
+gateway. A group of 500 means one write and up to 500 deliveries, so we **cap group size**.
+Huge channels need a different design (pull-based, like a feed).
+
+## Receipts and presence
+<StepMeta short="Receipts, presence" kind="idea" />
+
+<Scene w={16} d={12} label="Alice and Bob each connect through a gateway. Gateways send batched heartbeats to a presence store tagged with a thirty second expiry. Bob's phone sends a read receipt back through the chat service, shown as an event. Tiles show the receipt states sent, delivered and read.">
+  {stats('50M', '10M', '60k', '440 TB')}
+  <Block id="alice" x={0} y={0} variant="phone" label="Alice" />
+  <Block id="g1" x={4} y={0} variant="gateway" label="gateway" />
+  <Block id="chat" x={8} y={4} variant="server" label="chat" />
+  <Block id="presence" x={12} y={0} variant="cache" label="presence" />
+  <Block id="g2" x={4} y={8} variant="gateway" label="gateway" />
+  <Block id="bob" x={0} y={8} variant="phone" label="Bob" />
+  <Tiles id="ticks" x={8} y={9} values={['sent', 'delivered', 'read']} highlight={[2]} />
+  <Link from="alice" to="g1" kind="event" packets={1} />
+  <Link from="g1" to="presence" kind="data" packets={1} />
+  <Link from="bob" to="g2" kind="event" packets={2} />
+  <Link from="g2" to="chat" kind="event" packets={2} />
+  <Link from="chat" to="g1" kind="event" packets={1} />
+  <Tag for="g1" tone="plain">batch 30 s</Tag>
+  <Tag for="presence" tone="plain">TTL 90 s</Tag>
+  <Note title="Cheap on purpose">Phones ping their gateway every 30 s. Each gateway refreshes its 100k users in one batched call: 100 gateways ÷ 30 s ≈ 3 calls a second, not 330k.</Note>
+</Scene>
+
+**Receipts** are small events: Bob's phone says "delivered" or "read up to seq 42", and the chat
+service pushes that to Alice. A receipt is just a high-water mark per user and conversation, so a
+lost one is repaired by the next one. They can be **lossy**.
+
+**Presence** ("online", "last seen") is the cheapest thing to get wrong and the most expensive to
+do naively. 10 million phones each pinging a shared store every 30 seconds is about 330,000
+writes a second. So gateways **batch** heartbeats and refresh whole groups of users at once, and
+the entry expires after 90 seconds (three missed beats). A user may show online for a minute
+after they leave; that is acceptable.
+
+## Retries, duplicates and order
+<StepMeta short="Retries, order" kind="case" />
+
+<Scene w={16} d={12} label="Alice sends a message and the chat service stores it, but the acknowledgement back to her is lost, shown as a failed link. Her phone is tagged retry, resends the same message, and the chat service recognises it and stores only one row. Tiles show messages 41, 42 and 43 in order.">
+  {stats('50M', '10M', '60k', '440 TB')}
+  <Block id="alice" x={0} y={4} variant="phone" label="Alice" />
+  <Block id="g1" x={4} y={4} variant="gateway" label="gateway" />
+  <Block id="chat" x={8} y={4} variant="server" label="chat" />
+  <Block id="db" x={12} y={4} variant="db" label="database" />
+  <Tiles id="log" x={8} y={0} values={['#41', '#42', '#43']} highlight={[1]} />
+  <Link from="alice" to="g1" packets={2} />
+  <Link from="g1" to="chat" packets={2} />
+  <Link from="chat" to="db" kind="data" packets={1} />
+  <Link from="chat" to="g1" kind="response" status="failed" packets={1} />
+  <Tag for="alice" tone="hot">retry</Tag>
+  <Tag for="chat" tone="good">dedupe</Tag>
+  <Tag for="db" tone="good">1 row</Tag>
+  <Note title="Same id, same row">The phone made the id c-91 before sending. Retry carries c-91; the unique key (conversation, c-91) returns seq 42 again instead of storing a copy.</Note>
+</Scene>
+
+Networks drop acknowledgements. Alice's phone sees no "sent", so it **retries**, and now the server
+holds the message once and receives it twice. The fix is **idempotency**: the phone creates a
+**client message id** (a UUID) before the first try. The server stores it with a unique key per
+conversation, so a retry finds the existing row and returns the same sequence number.
+
+That makes delivery **at least once** on the wire and **effectively once** on screen. For order,
+**one chat service owns each conversation at a time**, so it hands out sequence numbers without
+gaps or races, and clients sort by seq, never by device clock.
+
+## The method in one line
+<StepMeta short="Recap" kind="recap" />
+
+<Scene w={16} d={12} label="Five tiles list the design: connect, persist, route, store and sync, all raised. Below them Alice, the chat service and the database form the small core of the design.">
+  {stats('50M', '10M', '60k', '440 TB')}
+  <Tiles id="method" x={0} y={0} values={['connect', 'persist', 'route', 'store', 'sync']} highlight={[0, 1, 2, 3, 4]} />
+  <Block id="alice" x={0} y={5} variant="phone" label="Alice" />
+  <Block id="chat" x={6} y={5} variant="server" label="chat" />
+  <Block id="db" x={12} y={5} variant="db" label="database" />
+  <Link from="alice" to="chat" packets={1} />
+  <Link from="chat" to="db" kind="data" packets={1} />
+  <Note title="Trade-offs">At-least-once plus dedupe. Order per conversation only. Lossy presence. Capped groups. Next: end-to-end encryption (servers store ciphertext, which limits search and server-side features), media, multi-device sync.</Note>
+</Scene>
+
+**Connect** with persistent WebSockets and a registry. **Persist** before you deliver. **Route**
+through the registry and a backplane. **Store** by conversation id with sequence keys. **Sync**
+by last-seen sequence when a user returns.
+
+The costs are explicit: only per-conversation order, duplicates handled by ids rather than
+avoided, presence that can be a minute stale, and a group size cap. **End-to-end encryption**
+would be a next step: the server would carry ciphertext only, which costs server-side search and
+makes multi-device sync harder.
+
+<Callout kind="remember">
+  Chat is two problems: keep millions of connections cheaply, and never lose or reorder the
+  message. Persist first, number per conversation, and let clients retry safely.
+</Callout>
