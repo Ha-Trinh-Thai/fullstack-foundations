@@ -139,6 +139,11 @@ export function Demo({ html, css, js, height, knobs: knobsProp = [], caption, sh
   runRef.current = run;
   const logId = useRef(0);
   const knobRefs = useRef<(HTMLButtonElement | null)[][]>([]);
+  // Chrome runs a sandboxed (opaque-origin) frame in its own process. If the frame has its srcdoc
+  // when it is inserted, the script runs before the frame has been told its size, so layout reads
+  // (offsetWidth, getBoundingClientRect) return 0. JS demos therefore get their srcdoc only once
+  // the frame has been laid out. CSS-only demos have no script and render straight away.
+  const [laidOut, setLaidOut] = useState(() => !js || typeof ResizeObserver === 'undefined');
 
   /** Every rebuild (knob, theme, Run again) starts a new run and clears the log. */
   const rebuild = () => {
@@ -166,6 +171,20 @@ export function Demo({ html, css, js, height, knobs: knobsProp = [], caption, sh
       media?.removeEventListener?.('change', onMedia);
     };
   }, []);
+
+  useEffect(() => {
+    const el = frameRef.current;
+    if (laidOut || !el) return;
+    const observer = new ResizeObserver((entries) => {
+      const r = entries[entries.length - 1]?.contentRect;
+      if (r && r.width > 0 && r.height > 0) {
+        observer.disconnect();
+        setLaidOut(true);
+      }
+    });
+    observer.observe(el);
+    return () => observer.disconnect();
+  }, [laidOut]);
 
   useEffect(() => {
     if (!js) return;
@@ -259,7 +278,7 @@ export function Demo({ html, css, js, height, knobs: knobsProp = [], caption, sh
         className={s.frame}
         title={caption ?? 'Live demo'}
         sandbox={js ? 'allow-scripts' : ''}
-        srcDoc={srcdoc}
+        srcDoc={laidOut ? srcdoc : undefined}
         style={{ height: `${height}px` }}
       />
 

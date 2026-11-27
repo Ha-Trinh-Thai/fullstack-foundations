@@ -234,3 +234,51 @@ describe('Demo', () => {
 test('Demo is available in every lesson without imports', () => {
   expect(mdxComponents.Demo).toBe(Demo);
 });
+
+describe('JS demos wait for layout', () => {
+  // A sandboxed (opaque-origin) frame runs in its own process in Chrome; if it gets its srcdoc while
+  // being inserted, the script runs before the frame knows its size (offsetWidth 0).
+  type Cb = (entries: { contentRect: { width: number; height: number } }[]) => void;
+  let observers: { cb: Cb; disconnected: boolean }[] = [];
+  const resize = (width: number) =>
+    act(() => {
+      for (const o of observers) if (!o.disconnected) o.cb([{ contentRect: { width, height: 100 } }]);
+    });
+  beforeEach(() => {
+    observers = [];
+    vi.stubGlobal(
+      'ResizeObserver',
+      class {
+        o: { cb: Cb; disconnected: boolean };
+        constructor(cb: Cb) {
+          this.o = { cb, disconnected: false };
+          observers.push(this.o);
+        }
+        observe() {}
+        disconnect() {
+          this.o.disconnected = true;
+        }
+      },
+    );
+  });
+  afterEach(() => vi.unstubAllGlobals());
+
+  test('the srcdoc is set only once the frame has a size, and only once', () => {
+    const { container } = render(<Demo html="" css="" js="console.log(1)" height={100} />);
+    const f = frame(container);
+    expect(f.hasAttribute('srcdoc')).toBe(false);
+    resize(0);
+    expect(f.hasAttribute('srcdoc')).toBe(false);
+    resize(240);
+    const first = f.getAttribute('srcdoc');
+    expect(first).toContain('console.log(1)');
+    expect(runOf(f)).toBe(1);
+    resize(300);
+    expect(f.getAttribute('srcdoc')).toBe(first);
+  });
+
+  test('a CSS-only demo renders straight away', () => {
+    const { container } = render(<Demo html="<p>x</p>" css="" height={100} />);
+    expect(frame(container).getAttribute('srcdoc')).toContain('<p>x</p>');
+  });
+});
