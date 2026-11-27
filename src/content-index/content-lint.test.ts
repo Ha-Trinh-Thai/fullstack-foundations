@@ -14,6 +14,25 @@ function mdxFiles(dir: string): string[] {
 }
 
 describe('lesson sources', () => {
+  // A Demo's js={`…`} is a template literal: `\n` inside it becomes a real line break before the
+  // script runs, which breaks a quoted JS string ('a\nb'). Evaluate each prop the way MDX does,
+  // then make sure the script parses.
+  it('every Demo script parses as JavaScript', () => {
+    const bad: string[] = [];
+    for (const file of mdxFiles(CONTENT)) {
+      const src = readFileSync(file, 'utf8');
+      for (const m of src.matchAll(/\bjs=\{`((?:\\.|[^`\\])*)`\}/g)) {
+        try {
+          const script = new Function('return `' + m[1] + '`')() as string;
+          new Function(script);
+        } catch (e) {
+          bad.push(`${file.slice(CONTENT.length + 1)}: ${(e as Error).message}`);
+        }
+      }
+    }
+    expect(bad).toEqual([]);
+  });
+
   // A `// comment` line right above `export` makes MDX read the whole block as page text, so the
   // export is never defined and the lesson crashes at runtime even though the build passes.
   // Only a `//` line at column 0 directly above `export` is checked.
