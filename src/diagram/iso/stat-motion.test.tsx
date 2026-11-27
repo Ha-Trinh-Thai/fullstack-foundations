@@ -1,7 +1,7 @@
-import { act, cleanup, render } from '@testing-library/react';
+import { act, cleanup, fireEvent, render } from '@testing-library/react';
 import { MotionGlobalConfig } from 'motion/react';
 import { afterEach, describe, expect, it, vi } from 'vitest';
-import { Scene, Stat } from '.';
+import { Block, Scene, Stat } from '.';
 import { ENTER, EXIT, TAG_ENTER } from './registry';
 import { formatLike, parseLeadingNumber } from './Stat';
 
@@ -119,6 +119,26 @@ describe('Stat count-up fixes', () => {
     expect(Math.abs(first - mid)).toBeLessThan(250);
     await wait(600);
     expect(dd(container).textContent).toBe('0');
+  });
+
+  it('a Replay of a step where the stat did not change does not count up', async () => {
+    MotionGlobalConfig.skipAnimations = false;
+    const withBlock = (
+      <Scene label="x">
+        <Stat id="s" label="L" value="2,400" />
+        <Block id="b" x={0} y={0} />
+      </Scene>
+    );
+    const { container, rerender, getByRole } = render(view('1,200'));
+    rerender(view('2,400'));
+    await wait(600);
+    rerender(withBlock); // a new step; the stat keeps its value
+    await wait(600);
+    expect(container.querySelector('[data-stat="s"]')!.getAttribute('data-changed')).toBeNull();
+    fireEvent.click(getByRole('button', { name: 'Replay' }));
+    await wait(50);
+    expect(dd(container).querySelector('[aria-hidden="true"]')).toBeNull();
+    expect(dd(container).textContent).toBe('2,400');
   });
 
   it('tweens negative and decimal values', async () => {
