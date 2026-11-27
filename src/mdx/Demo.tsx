@@ -127,7 +127,10 @@ function isLog(d: unknown): d is { type: 'demo-log'; level: string; text: string
 }
 
 export function Demo({ html, css, js, height, knobs: knobsProp = [], caption, showCss }: DemoProps) {
-  if (knobsProp.length > MAX_KNOBS) console.warn(`<Demo>: at most ${MAX_KNOBS} knobs; extra knobs are ignored`);
+  const tooManyKnobs = knobsProp.length > MAX_KNOBS;
+  useEffect(() => {
+    if (tooManyKnobs) console.warn(`<Demo>: at most ${MAX_KNOBS} knobs; extra knobs are ignored`);
+  }, [tooManyKnobs]);
   const knobs = knobsProp.slice(0, MAX_KNOBS);
   const [picked, setPicked] = useState<number[]>(() => knobs.map(() => 0));
   const [tokens, setTokens] = useState(readTokens);
@@ -143,7 +146,9 @@ export function Demo({ html, css, js, height, knobs: knobsProp = [], caption, sh
   // when it is inserted, the script runs before the frame has been told its size, so layout reads
   // (offsetWidth, getBoundingClientRect) return 0. JS demos therefore get their srcdoc only once
   // the frame has been laid out. CSS-only demos have no script and render straight away.
-  const [laidOut, setLaidOut] = useState(() => !js || typeof ResizeObserver === 'undefined');
+  // Each run mounts a new iframe (see `key` below), so the wait is per run.
+  const [sizedRun, setSizedRun] = useState(0);
+  const laidOut = !js || typeof ResizeObserver === 'undefined' || sizedRun === run;
 
   /** Every rebuild (knob, theme, Run again) starts a new run and clears the log. */
   const rebuild = () => {
@@ -179,12 +184,12 @@ export function Demo({ html, css, js, height, knobs: knobsProp = [], caption, sh
       const r = entries[entries.length - 1]?.contentRect;
       if (r && r.width > 0 && r.height > 0) {
         observer.disconnect();
-        setLaidOut(true);
+        setSizedRun(run);
       }
     });
     observer.observe(el);
     return () => observer.disconnect();
-  }, [laidOut]);
+  }, [laidOut, run]);
 
   useEffect(() => {
     if (!js) return;
@@ -273,7 +278,10 @@ export function Demo({ html, css, js, height, knobs: knobsProp = [], caption, sh
         </div>
       )}
 
+      {/* A new element per run: changing srcdoc on a live iframe is a navigation that adds a
+          browser history entry, so Back would rewind the demo instead of leaving the page. */}
       <iframe
+        key={run}
         ref={frameRef}
         className={s.frame}
         title={caption ?? 'Live demo'}

@@ -220,8 +220,52 @@ describe('Demo', () => {
     post(f.contentWindow, { type: 'demo-log', level: 'log', text: 'first run', run: runOf(f) });
     expect(screen.getByRole('log')).toHaveTextContent('first run');
     fireEvent.click(screen.getByRole('button', { name: /run again/i }));
-    expect(f.getAttribute('srcdoc')).not.toBe(before);
+    expect(frame(container).getAttribute('srcdoc')).not.toBe(before);
     expect(screen.getByRole('log')).not.toHaveTextContent('first run');
+  });
+
+  // Changing srcdoc on a live iframe is a navigation that adds a history entry (Back would rewind
+  // the demo instead of the page), so every rebuild must swap in a fresh iframe element instead.
+  describe('every rebuild replaces the iframe element', () => {
+    test('after a knob change', () => {
+      const { container } = render(<Demo html="" css=".row {}" height={100} knobs={knobs} />);
+      const before = frame(container);
+      fireEvent.click(screen.getByRole('radio', { name: 'center' }));
+      expect(frame(container)).not.toBe(before);
+      expect(before.isConnected).toBe(false);
+      expect(frame(container).getAttribute('srcdoc')).toContain('justify-content: center');
+    });
+
+    test('after a theme change', async () => {
+      const { container } = render(<Demo html="" css="" height={100} />);
+      const before = frame(container);
+      await act(async () => {
+        document.documentElement.dataset.theme = 'dark';
+        await new Promise((r) => setTimeout(r, 0));
+      });
+      expect(frame(container)).not.toBe(before);
+      expect(frame(container).getAttribute('srcdoc')).toMatch(/--card:\s*#26231e/);
+    });
+
+    test('after Run again', () => {
+      const { container } = render(<Demo html="" css="" js="1" height={100} />);
+      const before = frame(container);
+      fireEvent.click(screen.getByRole('button', { name: /run again/i }));
+      expect(frame(container)).not.toBe(before);
+      expect(runOf(frame(container))).toBe(runOf(before) + 1);
+    });
+  });
+
+  test('a theme change clears the log', async () => {
+    const { container } = render(<Demo html="" css="" js="1" height={100} />);
+    const f = frame(container);
+    post(f.contentWindow, { type: 'demo-log', level: 'log', text: 'light run', run: runOf(f) });
+    expect(screen.getByRole('log')).toHaveTextContent('light run');
+    await act(async () => {
+      document.documentElement.dataset.theme = 'dark';
+      await new Promise((r) => setTimeout(r, 0));
+    });
+    expect(screen.getByRole('log')).not.toHaveTextContent('light run');
   });
 
   test('a CSS-only demo has no log and no Run again button', () => {
@@ -275,6 +319,20 @@ describe('JS demos wait for layout', () => {
     expect(runOf(f)).toBe(1);
     resize(300);
     expect(f.getAttribute('srcdoc')).toBe(first);
+  });
+
+  test('every new frame waits for its own size: Run again before and after sizing', () => {
+    const { container } = render(<Demo html="" css="" js="console.log(1)" height={100} />);
+    fireEvent.click(screen.getByRole('button', { name: /run again/i }));
+    expect(frame(container).hasAttribute('srcdoc')).toBe(false);
+    resize(240);
+    expect(runOf(frame(container))).toBe(2);
+    fireEvent.click(screen.getByRole('button', { name: /run again/i }));
+    const fresh = frame(container);
+    expect(fresh.hasAttribute('srcdoc')).toBe(false);
+    resize(240);
+    expect(frame(container)).toBe(fresh);
+    expect(runOf(fresh)).toBe(3);
   });
 
   test('a CSS-only demo renders straight away', () => {
