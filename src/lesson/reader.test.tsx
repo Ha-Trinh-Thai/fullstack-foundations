@@ -362,3 +362,24 @@ describe('step card frame', () => {
     expect(within(card()).getByRole('link', { name: /Next: Third|Next:/ }).querySelector('svg')).not.toBeNull();
   });
 });
+
+describe('side panel resizer', () => {
+  test('a separator sits between the stage and the side panel and sets the panel width', async () => {
+    renderAt('/system-design/meta/1');
+    const sep = await screen.findByRole('separator', { name: 'Resize the side panel' });
+    const lesson = sep.closest('article')!;
+    // DOM order: stage, handle, side (so Tab reaches the handle before the step card).
+    expect(sep.previousElementSibling).toBe(screen.getByTestId('stage'));
+    expect(sep.nextElementSibling).toContainElement(card());
+    fireEvent.keyDown(sep, { key: 'Home' });
+    expect(lesson.style.getPropertyValue('--side-w')).toBe('300px');
+    expect(localStorage.getItem('foundations:side-width')).toBe('300');
+  });
+
+  test('arrow keys on the separator resize instead of changing step', async () => {
+    const router = renderAt('/system-design/meta/1');
+    const sep = await screen.findByRole('separator', { name: 'Resize the side panel' });
+    fireEvent.keyDown(sep, { key: 'ArrowRight' });
+    expect(router.state.location.pathname).toBe('/system-design/meta/1');
+  });
+});

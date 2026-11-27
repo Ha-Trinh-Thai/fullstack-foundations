@@ -22,6 +22,7 @@ import { StepCard } from './StepCard';
 import { Stepper } from './Stepper';
 import { StubPage } from './StubPage';
 import { useProgress } from './progress';
+import { SideResizer, useSideWidth } from './SideResizer';
 import s from './LessonPage.module.css';
 
 export function LessonPage() {
@@ -83,6 +84,7 @@ function Reader({ lesson, current }: { lesson: LessonMeta; current: number }) {
   const [diagram, setDiagram] = useState<ReactNode | null>(null);
   const [sceneControls, setSceneControls] = useState<SceneControls | null>(null);
   const { progress, markStep, setDone } = useProgress();
+  const [sideWidth, setSideWidth] = useSideWidth();
   const key = progressKey(lesson);
   const total = lesson.steps.length;
   const base = `/${lesson.track}/${lesson.slug}`;
@@ -132,14 +134,21 @@ function Reader({ lesson, current }: { lesson: LessonMeta; current: number }) {
   return (
     <ReaderContext.Provider value={{ current, setDiagram, setSceneControls }}>
       <DiagramDefaultsContext.Provider value={diagramDefaults}>
-        <article className={s.lesson} style={accent(track.color)}>
-          {/* DOM order is the reading and Tab order at every width: header, stage, step card,
-            learn card, stepper. Wide screens place them with grid areas. */}
+        <article
+          className={s.lesson}
+          style={{
+            ...accent(track.color),
+            ...(sideWidth !== null ? { '--side-w': `${sideWidth}px` } : null),
+          }}
+        >
+          {/* DOM order is the reading and Tab order at every width: header, stage, resize
+            handle, step card, learn card, stepper. Wide screens place them with grid areas. */}
           <LessonHeader lesson={lesson} track={track} />
           <div className={s.stage} data-testid="stage" hidden={!diagram}>
             {diagram}
           </div>
-          <div className={s.side}>
+          <SideResizer width={sideWidth} onChange={setSideWidth} />
+          <div className={s.side} data-side>
             <StepCard
               current={current}
               total={total}
