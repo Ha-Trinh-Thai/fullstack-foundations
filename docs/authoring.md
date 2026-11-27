@@ -415,6 +415,10 @@ b { padding: 8px 12px; border: 1.5px solid var(--edge); border-radius: 8px; }`}
   A step with a stage demo has no `<Scene>`/`<Diagram>` of its own (one or the other, not both), and
   later steps without a diagram fall back to the last real diagram, not to the demo. Used in the CSS
   lessons, where the real rendered layout explains more than a 3D picture of it.
+- The frame's base styles set **`box-sizing: border-box` on every element** (plus 12px body padding
+  and a 13px mono font). A demo that teaches the default box model must set `box-sizing: content-box`
+  itself. Knob rules are appended after your CSS, but specificity still decides: a knob on `button`
+  loses to your `.bar > *` rule, so give knobs a selector at least as specific.
 - The frame starts with our palette as CSS variables (`--card`, `--ink`, `--muted`, `--line`,
   `--edge`, `--green`, `--green-3`, `--rust`, `--font-mono`, …), a `--card` background and `--ink`
   text, and it follows the light/dark toggle. Use those variables instead of fixed colours.
