@@ -90,3 +90,47 @@ describe('motion timings', () => {
     expect(TAG_ENTER.bounce).toBeGreaterThan(ENTER.bounce!);
   });
 });
+
+describe('Stat count-up fixes', () => {
+  const wait = (ms: number) => act(async () => void (await new Promise((r) => setTimeout(r, ms))));
+
+  it('an unchanged re-render after a change does not count up again', async () => {
+    MotionGlobalConfig.skipAnimations = false;
+    const { container, rerender } = render(view('1,200'));
+    rerender(view('2,400'));
+    await wait(600);
+    expect(dd(container).textContent).toBe('2,400');
+    rerender(view('2,400'));
+    expect(dd(container).querySelector('[aria-hidden="true"]')).toBeNull();
+    expect(dd(container).textContent).toBe('2,400');
+  });
+
+  it('a rapid second change starts from the number on screen', async () => {
+    MotionGlobalConfig.skipAnimations = false;
+    const { container, rerender } = render(view('0'));
+    rerender(view('1000'));
+    await wait(150);
+    const mid = Number(shown(container));
+    expect(mid).toBeGreaterThan(0);
+    rerender(view('0'));
+    const first = Number(shown(container));
+    expect(first).toBeGreaterThan(0); // not snapped back to 1000
+    expect(first).toBeLessThan(1000);
+    expect(Math.abs(first - mid)).toBeLessThan(250);
+    await wait(600);
+    expect(dd(container).textContent).toBe('0');
+  });
+
+  it('tweens negative and decimal values', async () => {
+    MotionGlobalConfig.skipAnimations = false;
+    const { container, rerender } = render(view('-1.0'));
+    rerender(view('-3.0'));
+    await wait(120);
+    const n = Number(shown(container));
+    expect(n).toBeLessThan(-1);
+    expect(n).toBeGreaterThan(-3);
+    expect(shown(container)).toMatch(/^-\d\.\d$/);
+    await wait(600);
+    expect(dd(container).textContent).toBe('-3.0');
+  });
+});

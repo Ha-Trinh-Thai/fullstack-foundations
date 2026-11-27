@@ -1,4 +1,4 @@
-import { useLayoutEffect, useState } from 'react';
+import { useLayoutEffect, useRef, useState, type MutableRefObject } from 'react';
 import { animate, MotionGlobalConfig } from 'motion/react';
 import { Icon, type IconName } from '../../ui/Icon';
 import { useScene } from './registry';
@@ -51,25 +51,34 @@ function tweenable(from: string, to: string) {
 }
 
 /** Shows `value`, counting up from the previous value when it changes (unless `still`). */
-function Value({ value, from, still }: { value: string; from: string; still: boolean }) {
+function Value({ value, from, still, shown }: { value: string; from: string; still: boolean; shown: MutableRefObject<number | null> }) {
   const [text, setText] = useState<string | null>(null);
 
   useLayoutEffect(() => {
     const pair = still || MotionGlobalConfig.skipAnimations ? null : tweenable(from, value);
     if (!pair) {
+      shown.current = parseLeadingNumber(value)?.n ?? null;
       setText(null);
       return;
     }
-    const { a, b } = pair;
-    setText(formatLike(b, a.n));
-    const controls = animate(a.n, b.n, {
+    const { b } = pair;
+    // Start from the number on screen (a tween may still be running), not from the old target.
+    const start = shown.current ?? pair.a.n;
+    setText(formatLike(b, start));
+    const controls = animate(start, b.n, {
       duration: COUNT_DURATION,
       ease: 'easeOut',
-      onUpdate: (v) => setText(formatLike(b, v)),
-      onComplete: () => setText(null),
+      onUpdate: (v) => {
+        shown.current = v;
+        setText(formatLike(b, v));
+      },
+      onComplete: () => {
+        shown.current = b.n;
+        setText(null);
+      },
     });
     return () => controls.stop();
-  }, [value, from, still]);
+  }, [value, from, still, shown]);
 
   if (text === null || text === value) return <>{value}</>;
   // The tween is hidden from assistive tech; the final value is announced instead.
@@ -88,6 +97,7 @@ export function Stat({ id, label, value, icon }: StatProps) {
   const text = String(value);
   // Held here, not in Value: the flash key below remounts the card, but not this component.
   const [prev, setPrev] = useState({ value: text, from: text });
+  const shown = useRef<number | null>(parseLeadingNumber(text)?.n ?? null);
   if (prev.value !== text) setPrev({ value: text, from: prev.value });
   // A new key restarts the CSS flash: on each new value, and again on Replay (epoch).
   return (
@@ -102,7 +112,9 @@ export function Stat({ id, label, value, icon }: StatProps) {
         {label}
       </dt>
       <dd>
-        <Value value={text} from={prev.value === text ? prev.from : text} still={!!scene?.reduced || !!scene?.snapping} />
+        <Value value={text} from={changed && prev.value === text ? prev.from : text}
+          still={!!scene?.reduced || !!scene?.snapping}
+          shown={shown} />
       </dd>
     </div>
   );
