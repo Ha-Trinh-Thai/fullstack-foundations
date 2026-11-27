@@ -106,7 +106,8 @@ function Pill({
           </text>
         )}
         {m !== undefined && (
-          <g data-tag-meter role="img" aria-label={`${Math.round(m * 100)}%`} transform={`translate(${r1(L.meterX)} ${-METER_H / 2})`}>
+          <g data-tag-meter transform={`translate(${r1(L.meterX)} ${-METER_H / 2})`}>
+            <title>{`${Math.round(m * 100)}%`}</title>
             <rect data-tag-meter-track className={s.tagMeterTrack} width={METER_W} height={METER_H} rx={METER_H / 2} />
             <rect data-tag-meter-fill className={s.tagMeterFill} width={r1(METER_W * m)} height={METER_H} rx={METER_H / 2} />
           </g>

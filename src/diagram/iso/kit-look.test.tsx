@@ -263,7 +263,7 @@ describe('Tag icon and meter', () => {
     const plain = tagIn({});
     const t = tagIn({ meter: 0.3 });
     const m = t.querySelector('[data-tag-meter]')!;
-    expect(m.getAttribute('aria-label')).toBe('30%');
+    expect(m.querySelector('title')!.textContent).toBe('30%');
     const fill = m.querySelector('[data-tag-meter-fill]')!;
     const track = m.querySelector('[data-tag-meter-track]')!;
     expect(Number(fill.getAttribute('width')) / Number(track.getAttribute('width'))).toBeCloseTo(0.3);
@@ -271,8 +271,24 @@ describe('Tag icon and meter', () => {
   });
 
   it('clamps the meter to 0..1', () => {
-    expect(tagIn({ meter: 2 }).querySelector('[data-tag-meter]')!.getAttribute('aria-label')).toBe('100%');
-    expect(tagIn({ meter: -1 }).querySelector('[data-tag-meter]')!.getAttribute('aria-label')).toBe('0%');
+    expect(tagIn({ meter: 2 }).querySelector('[data-tag-meter] title')!.textContent).toBe('100%');
+    expect(tagIn({ meter: -1 }).querySelector('[data-tag-meter] title')!.textContent).toBe('0%');
+  });
+
+  it('exposes the percent as text, not a nested role="img" inside the scene image', () => {
+    const t = tagIn({ meter: 0.3 }, 'cpu');
+    expect(t.querySelector('[role]')).toBeNull();
+    expect(t.querySelector('title')!.textContent).toBe('30%');
+  });
+
+  it('meter track outline is >= 3:1 against every pill fill, both themes', () => {
+    const fg = rule('diagram/iso/iso.module.css', '.tagMeterTrack', 'stroke');
+    expect(fg).toMatch(/^var\(--/);
+    for (const t of [light, dark]) {
+      const card = resolve(t, 'var(--card)');
+      const pills = [card, ...[['--orange', 30], ['--rust', 28], ['--green-3', 30]].map(([k, p]) => mix(resolve(t, `var(${k})`), p as number, card))];
+      for (const bg of pills) expect(ratio(resolve(t, fg), bg)).toBeGreaterThanOrEqual(3);
+    }
   });
 
   it('keeps plain tags structurally plain', () => {
