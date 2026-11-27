@@ -419,7 +419,8 @@ b { padding: 8px 12px; border: 1.5px solid var(--edge); border-radius: 8px; }`}
   `--edge`, `--green`, `--green-3`, `--rust`, `--font-mono`, …), a `--card` background and `--ink`
   text, and it follows the light/dark toggle. Use those variables instead of fixed colours.
 - No external URLs, fonts or CDNs inside a demo. Respect reduced motion in demo CSS that animates.
-- Limits (a test checks them): **at most 2 `<Demo>` per lesson**, and each `html`/`css`/`js` string is
+- Limits (a test checks them): **at most 2 `<Demo>` in the step text per lesson** (stage demos don't
+  count; there is at most one per step, and write `stage` as the first prop), and each `html`/`css`/`js` string is
   **at most 20 lines**.
 
 ## Code blocks

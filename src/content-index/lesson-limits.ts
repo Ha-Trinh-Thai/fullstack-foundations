@@ -65,7 +65,10 @@ export function lessonLimitProblems(name: string, text: string): string[] {
   const demos = demoElements(body);
   const problems: string[] = [];
 
-  if (demos.length > MAX_DEMOS) problems.push(`${name}: ${demos.length} <Demo> elements (max ${MAX_DEMOS})`);
+  // Stage demos replace a step's diagram (one per step, enforced by the build), so only the
+  // demos in the step text count toward the per-lesson limit.
+  const inText = demos.filter((d) => !/^<Demo\b[^>]*?\sstage(?=[\s/>=])/.test(d.source)).length;
+  if (inText > MAX_DEMOS) problems.push(`${name}: ${inText} <Demo> elements (max ${MAX_DEMOS})`);
   for (const d of demos) {
     const knobs = (/\bknobs=\{\s*\[([\s\S]*)\]\s*\}/.exec(d.source)?.[1].match(/\bselector\s*:/g) ?? []).length;
     if (knobs > MAX_DEMO_KNOBS) problems.push(`${name}: a <Demo> has ${knobs} knobs (max ${MAX_DEMO_KNOBS})`);

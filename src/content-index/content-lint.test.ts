@@ -123,6 +123,16 @@ describe('lessonLimitProblems', () => {
     );
   });
 
+  it('does not count stage Demos toward the 2-per-lesson limit (one per step is enforced by the build)', () => {
+    const stage = () => demo().replace('<Demo', '<Demo stage');
+    expect(
+      lessonLimitProblems('frontend/css/grid.mdx', lesson([stage(), stage(), stage(), stage(), demo(), demo()].join('\n\n'))),
+    ).toEqual([]);
+    expect(
+      lessonLimitProblems('frontend/css/grid.mdx', lesson([stage(), demo(), demo(), demo()].join('\n\n'))).join('\n'),
+    ).toMatch(/3 <Demo>/);
+  });
+
   it('allows 3 knobs per Demo and flags a 4th', () => {
     const k = (n: number) =>
       `<Demo height={80} html={\`<p>x</p>\`} css={\`p {}\`} knobs={[${Array.from({ length: n }, (_, i) => `{ selector: 'p', property: 'p${i}', values: ['a', 'b'] }`).join(', ')}]} />`;
