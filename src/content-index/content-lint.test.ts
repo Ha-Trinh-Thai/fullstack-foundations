@@ -1,6 +1,7 @@
 import { readdirSync, readFileSync, statSync } from 'node:fs';
 import { join } from 'node:path';
 import { describe, expect, it } from 'vitest';
+import { lessonBody, lessonLimitProblems } from './lesson-limits';
 
 const CONTENT = join(__dirname, '..', '..', 'content');
 
@@ -50,12 +51,9 @@ describe('lesson sources', () => {
   it('never writes brace sets as bare text in the lesson body', () => {
     const offenders = mdxFiles(CONTENT).flatMap((file) => {
       const name = file.slice(CONTENT.length + 1);
-      const original = readFileSync(file, 'utf8').split(/^---$/m).slice(2).join('---');
-      const stripped = original
-        .replace(/\{\/\*[\s\S]*?\*\/\}/g, '')
-        .replace(/^export [^\n]*[;\]})]\s*$/gm, '')
-        .replace(/^export [\s\S]*?^[)\]}]+;?\s*$/gm, '')
-        .replace(/^(import|export) [\s\S]*?(?=\n\s*\n|$)/gm, '');
+      const text = readFileSync(file, 'utf8');
+      const original = text.split(/^---$/m).slice(2).join('---');
+      const stripped = lessonBody(text);
       const body = stripped
         .replace(/```[\s\S]*?```/g, '')
         .replace(/`[^`\n]*`/g, '')
@@ -71,6 +69,60 @@ describe('lesson sources', () => {
         ),
       );
     });
+    expect(offenders).toEqual([]);
+  });
+});
+
+const fence = (lines: number, lang = 'css') => ['```' + lang, ...Array.from({ length: lines }, (_, i) => `line ${i}`), '```'].join('\n');
+const lesson = (body: string) => `---\ntitle: T\norder: 1\n---\n\n## Step\n\n${body}\n`;
+const demo = (htmlLines = 1) =>
+  `<Demo\n  height={120}\n  html={\`${Array.from({ length: htmlLines }, (_, i) => `<p>${i}</p>`).join('\n')}\`}\n  css={\`p { color: red; }\`}\n/>`;
+
+describe('lessonLimitProblems', () => {
+  it('allows up to 3 fences of up to 15 lines in a Frontend lesson', () => {
+    expect(lessonLimitProblems('frontend/css/flexbox.mdx', lesson([fence(15), fence(3), fence(1, 'html')].join('\n\n')))).toEqual([]);
+  });
+
+  it('flags a 4th fence and a fence longer than 15 lines in a Frontend lesson', () => {
+    const four = lessonLimitProblems('frontend/css/flexbox.mdx', lesson([fence(1), fence(1), fence(1), fence(1)].join('\n\n')));
+    expect(four.join('\n')).toMatch(/4 code blocks/);
+    const long = lessonLimitProblems('frontend/css/flexbox.mdx', lesson(fence(16)));
+    expect(long.join('\n')).toMatch(/16 lines/);
+  });
+
+  it('allows only 1 fence in other tracks', () => {
+    expect(lessonLimitProblems('generic-cs/trees/tries.mdx', lesson(fence(30, 'ts')))).toEqual([]);
+    expect(lessonLimitProblems('backend/http/x.mdx', lesson([fence(2, 'ts'), fence(2, 'ts')].join('\n\n'))).join('\n')).toMatch(
+      /2 code blocks/,
+    );
+  });
+
+  it('ignores fences inside {/* */} comments and export blocks', () => {
+    const body = ['{/*', fence(1), fence(1), '*/}', 'export const x = [', "  '```',", "  'no',", "  '```',", '];', '', fence(1, 'ts')].join('\n');
+    expect(lessonLimitProblems('system-design/data/x.mdx', lesson(body))).toEqual([]);
+  });
+
+  it('does not count triple backticks inside Demo props as fences', () => {
+    const d = '<Demo height={80} html={`<pre>```</pre><br/>`} css={`p {}`} js={`console.log("```")`} />';
+    expect(lessonLimitProblems('generic-cs/x/y.mdx', lesson([d, fence(1, 'ts')].join('\n\n')))).toEqual([]);
+  });
+
+  it('allows 2 Demos per lesson and flags a 3rd', () => {
+    expect(lessonLimitProblems('frontend/css/grid.mdx', lesson([demo(), demo()].join('\n\n')))).toEqual([]);
+    expect(lessonLimitProblems('frontend/css/grid.mdx', lesson([demo(), demo(), demo()].join('\n\n'))).join('\n')).toMatch(
+      /3 <Demo>/,
+    );
+  });
+
+  it('flags a Demo html/css/js string longer than 20 lines', () => {
+    expect(lessonLimitProblems('frontend/css/grid.mdx', lesson(demo(20)))).toEqual([]);
+    expect(lessonLimitProblems('frontend/css/grid.mdx', lesson(demo(21))).join('\n')).toMatch(/html is 21 lines/);
+  });
+});
+
+describe('code block and demo limits', () => {
+  it('every lesson keeps within its track limits', () => {
+    const offenders = mdxFiles(CONTENT).flatMap((file) => lessonLimitProblems(file.slice(CONTENT.length + 1), readFileSync(file, 'utf8')));
     expect(offenders).toEqual([]);
   });
 });

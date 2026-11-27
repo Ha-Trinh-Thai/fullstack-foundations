@@ -4,6 +4,7 @@ import mdx from '@mdx-js/rollup';
 import remarkFrontmatter from 'remark-frontmatter';
 import remarkMdxFrontmatter from 'remark-mdx-frontmatter';
 import { remarkSteps } from './src/lesson/remark-steps';
+import { rehypeCode } from './src/mdx/rehype-code';
 import { contentPlugin } from './src/content-index/vite-plugin';
 
 export default defineConfig({
@@ -15,6 +16,7 @@ export default defineConfig({
       ...mdx({
         providerImportSource: '@mdx-js/react',
         remarkPlugins: [remarkFrontmatter, remarkMdxFrontmatter, remarkSteps],
+        rehypePlugins: [rehypeCode],
       }),
     },
     react({ include: /\.(mdx|tsx?|jsx?)$/ }),

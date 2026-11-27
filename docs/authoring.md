@@ -382,10 +382,59 @@ the others slide one slot left.)
 `kind` is one of `cost`, `watch-out`, `rule`, `insight`, `remember`, `in-real-life`. Each kind has
 its own label and colour. `title` overrides the label.
 
+## Live demos
+
+`<Demo>` shows a real, sandboxed HTML/CSS (and optionally JS) example in the step card, under the
+step text. Use it where seeing the real thing helps (CSS layout, events, focus); it is available
+without imports.
+
+```mdx
+<Demo
+  height={150}
+  caption="justify-content moves the free space"
+  html={`<div class="row"><b>1</b><b>2</b><b>3</b></div>`}
+  css={`.row { display: flex; gap: 8px; }
+b { padding: 8px 12px; border: 1.5px solid var(--edge); border-radius: 8px; }`}
+  knobs={[{ selector: '.row', property: 'justify-content', values: ['flex-start', 'center', 'space-between'] }]}
+/>
+```
+
+- `html`, `css` (strings, use template literals), `height` (px, required so the panel does not jump).
+- `knobs` (optional, at most 3): each is a row of buttons; picking a value re-renders the frame with
+  `selector { property: value; }` added after your CSS. The first value is selected at the start.
+- `showCss` (optional): a read-only CSS view under the frame with the knob line highlighted. On by
+  default when there are knobs.
+- `js` (optional): runs inside the frame (`sandbox="allow-scripts"`, never same-origin).
+  `console.log`/`warn`/`error` and uncaught errors show in a small console under the frame (newest 8
+  lines); **Run again** re-runs the script. Knob changes and theme changes also re-run it.
+- `caption` (optional): shown under the demo and used as the frame title.
+- The frame starts with our palette as CSS variables (`--card`, `--ink`, `--muted`, `--line`,
+  `--edge`, `--green`, `--green-3`, `--rust`, `--font-mono`, …), a `--card` background and `--ink`
+  text, and it follows the light/dark toggle. Use those variables instead of fixed colours.
+- No external URLs, fonts or CDNs inside a demo. Respect reduced motion in demo CSS that animates.
+- Limits (a test checks them): **at most 2 `<Demo>` per lesson**, and each `html`/`css`/`js` string is
+  **at most 20 lines**.
+
+## Code blocks
+
+Fenced code blocks are highlighted at build time (light and dark themes, a small language tag, sideways
+scroll inside the block). Highlighted languages: `html`, `css`, `js`, `ts`, `jsx`, `tsx`, `json`, `bash`
+(and their usual aliases such as `javascript`, `typescript`, `sh`). Any other language, or none,
+renders as plain text.
+
+````mdx
+```css
+.card { display: grid; gap: 12px; }
+```
+````
+
+Limits (a test checks them): **Frontend lessons: at most 3 code blocks, each at most 15 lines.**
+Every other track: at most 1 code block per lesson. Code inside `<Demo>` props does not count.
+
 ## MDX gotchas
 
 - `{` and `<` start JSX in MDX. Inside prose, write them in backticks (`` `a < b` ``), or use words.
-- Components (`Diagram`, `Box`, `Scene`, `Block`, `Callout`, …) are available without imports, even
+- Components (`Diagram`, `Box`, `Scene`, `Block`, `Callout`, `Demo`, …) are available without imports, even
   inside `export` helpers. Only `screen` must be imported.
 
 ## Build errors
@@ -420,4 +469,5 @@ Before you finish a lesson, check:
 - No double quotes inside attribute values.
 - Never write a set like `{A, B}` as bare text in the lesson body or in JSX children: MDX runs it as JavaScript (letters crash the page; numbers show only the last one). Use inline code or `{'{A, B}'}`. A test checks this.
 - Never put a `//` comment line directly above an `export` (MDX then reads the block as page text and the helper is undefined at runtime); use `{/* … */}` with a blank line after it. A test checks this.
+- Code blocks and demos stay within the limits above (Frontend: 3 code blocks of 15 lines, 2 demos; other tracks: 1 code block). A test checks this.
 - Run `npm run build` after editing.

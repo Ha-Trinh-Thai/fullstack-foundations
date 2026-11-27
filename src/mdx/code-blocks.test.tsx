@@ -1,0 +1,32 @@
+import { render } from '@testing-library/react';
+import { mdxComponents } from './components';
+import Content from './__fixtures__/code-blocks.mdx';
+
+test('a ```css fence is highlighted at build time with both theme colours', () => {
+  const { container } = render(<Content components={mdxComponents} />);
+  const pre = container.querySelector('pre.shiki[data-lang="css"]') as HTMLElement;
+  expect(pre).not.toBeNull();
+  expect(pre).toHaveTextContent('.row { display: flex; gap: 8px; }');
+  const spans = [...pre.querySelectorAll('span[style]')] as HTMLElement[];
+  expect(spans.length).toBeGreaterThan(3);
+  expect(spans.some((s) => s.style.getPropertyValue('--shiki-light') && s.style.getPropertyValue('--shiki-dark'))).toBe(true);
+});
+
+test('unknown and plain fences still render their text, without a language tag', () => {
+  const { container } = render(<Content components={mdxComponents} />);
+  const pres = [...container.querySelectorAll('pre:not([data-css-view])')];
+  expect(pres).toHaveLength(3);
+  expect(pres[1]).toHaveTextContent('graph TD; A-->B');
+  expect(pres[1]).not.toHaveAttribute('data-lang');
+  expect(pres[2]).toHaveTextContent('plain fence');
+  expect(pres[2]).not.toHaveAttribute('data-lang');
+});
+
+test('the Demo example from docs/authoring.md renders from MDX', () => {
+  const { container } = render(<Content components={mdxComponents} />);
+  const frame = container.querySelector('iframe');
+  expect(frame).toHaveAttribute('sandbox', '');
+  expect(frame).toHaveAttribute('title', 'justify-content moves the free space');
+  expect(frame?.getAttribute('srcdoc')).toContain('.row { justify-content: flex-start; }');
+  expect(container.querySelectorAll('[role="radio"]')).toHaveLength(3);
+});

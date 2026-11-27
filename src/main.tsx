@@ -9,6 +9,7 @@ import '@fontsource/jetbrains-mono/600.css';
 import '@fontsource/jetbrains-mono/700.css';
 import './styles/tokens.css';
 import './styles/global.css';
+import './mdx/code.css';
 
 const router = createHashRouter(routes);
 
