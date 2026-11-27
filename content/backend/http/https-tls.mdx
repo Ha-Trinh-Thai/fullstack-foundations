@@ -1,6 +1,290 @@
 ---
 title: "HTTPS & TLS"
 order: 4
-summary: "Encrypting the connection."
-status: stub
+summary: "What TLS guarantees, how certificates and the handshake work, and what the shop API needs to serve HTTPS."
+minutes: 15
+level: intermediate
+status: ready
+learn:
+  - text: "What TLS guarantees (confidentiality, integrity, server authentication) and what it does not"
+    step: 1
+  - text: "How a certificate ties a name to a public key, and how a chain of signatures reaches a trusted root"
+    step: 2
+  - text: "How the TLS 1.3 handshake gives both sides session keys in one round trip, with forward secrecy"
+    step: 4
+  - text: "Why 0-RTT early data can be replayed, and which requests are safe to send that way"
+    step: 5
+  - text: "How ACME clients get and renew certificates automatically"
+    step: 6
+  - text: "What TLS termination at a proxy means, and how a redirect plus HSTS keeps clients on HTTPS"
+    step: 7
 ---
+
+Plain HTTP is a postcard: every machine between the client and the server can read it and rewrite it. **TLS** (Transport Layer Security) is the envelope, and **HTTPS** is simply HTTP carried inside it.
+
+This lesson follows one case: the shop API (Mug 800 cents, Cap 1200, Pen 200) going live at `https://api.shop.example`. The Frontend track's "From URL to Pixels" lesson counted the TLS handshake as one round trip from the browser's side. Here we take the operator's side: what the server must have, what TLS really promises, and what to configure around it. The exact bytes of the protocol are in RFC 8446 (TLS 1.3).
+
+import { screen } from '/src/diagram/iso';
+
+export const n = (id, label, col, row, variant, status) => {
+  const p = screen(col, row);
+  return <Block id={id} x={p.x + 6} y={p.y + 6} w={1} d={1} label={label} variant={variant} status={status} />;
+};
+
+## What TLS gives you
+<StepMeta short="Guarantees" kind="problem" />
+
+<Scene label="A browser block on the left and an api.shop.example server block on the right, joined by a link labelled encrypted with data packets. A snoop block hot in orange sits below, tagged sees noise. The server is tagged authenticated.">
+  {n('browser', 'browser', -4, 0, 'browser')}
+  {n('api', 'api.shop.example', 4, 0, 'server')}
+  {n('snoop', 'snoop', 0, 5, 'person', 'hot')}
+  <Link from="browser" to="api" label="encrypted" kind="data" packets />
+  <Tag for="api" tone="good">authenticated</Tag>
+  <Tag for="snoop" tone="hot">sees noise</Tag>
+  <Note title="Three promises">Nobody on the path can read it, change it unnoticed, or pose as the server.</Note>
+</Scene>
+
+On the open internet a request to `GET /orders/42` crosses many machines: Wi-Fi, routers, the ISP. TLS gives the connection three properties.
+
+- **Confidentiality**: the bytes are encrypted, so a snoop sees noise, not the order or the login password.
+- **Integrity**: every record carries an authentication tag, so a change in flight is detected and the connection fails.
+- **Server authentication**: the client checks it is really talking to whoever controls `api.shop.example`.
+
+What TLS does not give matters just as much. It does **not** say the site is trustworthy: a phishing site can hold a perfectly valid certificate for its own name. It does not hide *who* you talk to (IP addresses are visible, and the hostname usually is too, unless extensions such as Encrypted Client Hello are in use) or roughly how much data moves. And it protects the trip only: once the server has the request, TLS has done its job, and the server's own bugs are another matter.
+
+## Certificates: a name tied to a key
+<StepMeta short="Certificates" kind="idea" />
+
+<Scene label="Three blocks. A CA lock block on the left, a certificate lock block in the middle tagged name plus key, and an api.shop.example server block on the right. A link from CA to certificate is labelled signs, and a link from the server to the certificate is labelled presents.">
+  {n('ca', 'CA', -5, 0, 'lock', 'done')}
+  {n('cert', 'certificate', 0, 3, 'lock')}
+  {n('api', 'api.shop.example', 5, 0, 'server')}
+  <Link from="ca" to="cert" label="signs" />
+  <Link from="api" to="cert" label="presents" />
+  <Tag for="cert">name + key</Tag>
+  <Note title="Not a secret">A certificate is public. Only the matching private key stays on the server.</Note>
+</Scene>
+
+Encryption alone is not enough: you could be encrypting to an attacker. The client needs proof that this public key belongs to `api.shop.example`. That proof is a **certificate**: a small signed document holding the server's **public key**, the **names** it is valid for, and its validity dates.
+
+The signer is a **certificate authority** (CA). It checks that the requester controls the name, then signs the certificate with its own private key. A **signature** is a number only the private-key holder can produce but anyone with the public key can check. Below is a simulation of that idea (a plain ECDSA signature made in your browser, not a real certificate): sign the name once, verify it, then verify a tampered name against the same signature.
+
+<Demo
+  height={170}
+  caption="a simulation of what a CA signature proves"
+  html={`<p>Signing with ECDSA P-256 via crypto.subtle.</p>`}
+  css={`p { margin: 0; color: var(--muted); }`}
+  js={`if (!crypto || !crypto.subtle) {
+  console.log('crypto.subtle is unavailable in this frame');
+} else {
+  (async () => {
+    const enc = new TextEncoder();
+    const alg = { name: 'ECDSA', hash: 'SHA-256' };
+    const kp = await crypto.subtle.generateKey({ name: 'ECDSA', namedCurve: 'P-256' }, false, ['sign', 'verify']);
+    const msg = enc.encode('api.shop.example');
+    const sig = await crypto.subtle.sign(alg, kp.privateKey, msg);
+    console.log('signed "api.shop.example": ' + sig.byteLength + ' byte signature');
+    console.log('verify original: ' + await crypto.subtle.verify(alg, kp.publicKey, sig, msg));
+    const evil = enc.encode('api.shop.example.evil.test');
+    console.log('verify tampered name: ' + await crypto.subtle.verify(alg, kp.publicKey, sig, evil));
+  })();
+}`}
+/>
+
+Change one character and verification fails. That is why a stolen or forged certificate cannot be edited to name a different site.
+
+## The chain of trust
+<StepMeta short="Chain" kind="idea" />
+
+<Scene label="A column of three lock blocks, root CA (green, tagged in trust store), intermediate CA and leaf certificate (tagged SAN match), each joined to the next by a link labelled signs.">
+  {n('root', 'root CA', 0, 0, 'lock', 'done')}
+  {n('inter', 'intermediate', 0, 3, 'lock')}
+  {n('leaf', 'leaf cert', 0, 6, 'lock', 'active')}
+  <Link from="root" to="inter" label="signs" />
+  <Link from="inter" to="leaf" label="signs" />
+  <Tag for="root">in trust store</Tag>
+  <Tag for="leaf">SAN match</Tag>
+  <Note title="Walk up">The client follows signatures upward until it reaches a root it already trusts.</Note>
+</Scene>
+
+How does the browser know the CA's key is real? Browsers and operating systems ship a **trust store**: a list of root CA certificates they trust. Roots rarely sign server certificates directly. A root signs an **intermediate** CA, and the intermediate signs your **leaf** certificate. The client checks each signature on the way up until it reaches a root in its store.
+
+Two more checks happen. The dates must cover today. And the hostname the client asked for must appear in the certificate's **Subject Alternative Name** (SAN) list, for example `api.shop.example` or a wildcard such as `*.shop.example`. A certificate for plain `shop.example` does not cover `api.shop.example`; a wildcard `*.shop.example` does, but only one label deep. Modern clients check the SAN list, not the old Common Name field.
+
+## The TLS 1.3 handshake
+<StepMeta short="Handshake" kind="technique" />
+
+<Scene label="A browser block on the left tagged key share, an api.shop.example server block on the right tagged key share, and a session keys block in the green done state below them. A handshake link from browser to server is labelled ClientHello, and handshake links from each of them to session keys are labelled derive.">
+  {n('browser', 'browser', -4, 0, 'browser')}
+  {n('api', 'api.shop.example', 4, 0, 'server')}
+  {n('keys', 'session keys', 0, 5, 'lock', 'done')}
+  <Link from="browser" to="api" label="ClientHello" kind="handshake" packets />
+  <Link from="browser" to="keys" label="derive" kind="handshake" />
+  <Link from="api" to="keys" label="derive" kind="handshake" />
+  <Tag for="browser">key share</Tag>
+  <Tag for="api">key share</Tag>
+  <Note title="One round trip">The client's first flight already carries its half of the key exchange.</Note>
+</Scene>
+
+In TLS 1.3 the whole negotiation fits in **one round trip**:
+
+1. **ClientHello**: the client lists the ciphers it supports, names the host it wants, and sends a **key share**, its half of an ephemeral Diffie-Hellman exchange (usually elliptic-curve, "ECDHE").
+2. **ServerHello and the rest**: the server picks a cipher and sends its own key share. From here both sides can compute the same secret and derive **session keys**, and everything after ServerHello is encrypted.
+3. The server sends its certificate chain and a **signature** over the handshake transcript made with its private key. That signature is the proof: only the holder of the certificate's private key can make it, so the key-exchange really was with `api.shop.example`.
+4. Both sides send a short **Finished** message that authenticates the whole handshake. The client can send its first HTTP request right after its own Finished.
+
+Because the key shares are ephemeral and thrown away after the session, TLS 1.3 has **forward secrecy**: if the server's private key leaks next year, traffic someone recorded today still cannot be decrypted. The long-term key only signs; it never encrypts the data.
+
+## After the handshake
+<StepMeta short="Records, 0-RTT" kind="idea" />
+
+<Scene label="A browser block and an api.shop.example server block joined by a link labelled AES-GCM with data packets. Both blocks are tagged session key. Below them an orange early data block is tagged replayable, with a dashed link from the browser to it and a dashed link from it to the server.">
+  {n('browser', 'browser', -4, 0, 'browser')}
+  {n('api', 'api.shop.example', 4, 0, 'server')}
+  {n('early', 'early data', 0, 5, 'plain', 'hot')}
+  <Link from="browser" to="api" label="AES-GCM" kind="data" packets />
+  <Link from="browser" to="early" dashed />
+  <Link from="early" to="api" dashed />
+  <Tag for="browser">session key</Tag>
+  <Tag for="api">session key</Tag>
+  <Tag for="early" tone="hot">replayable</Tag>
+  <Note title="Fast path">Bulk data uses symmetric encryption, which is cheap. The costly public-key work happened once.</Note>
+</Scene>
+
+Public-key maths is slow, so it is used only to agree on keys and sign. The bytes of your requests and responses are protected with **symmetric** encryption that is fast, and often hardware-assisted: TLS 1.3 offers AES-GCM and ChaCha20-Poly1305. Each record is encrypted and authenticated in one step (an AEAD cipher).
+
+When a client has talked to the server before, TLS 1.3 can **resume** with a pre-shared key from the earlier session and send **0-RTT early data** in its very first flight, saving the round trip. The trade-off is real: early data has weaker guarantees, with no forward secrecy for those bytes, and an attacker can **replay** a recorded copy of it. So a server should accept 0-RTT only for requests that are safe to repeat, like `GET /products`, and never for `POST /orders`. Many deployments simply leave it off.
+
+## Getting a certificate: ACME
+<StepMeta short="ACME" kind="technique" />
+
+<Scene label="Three blocks. An ACME client worker block on the left tagged renews, a Let's Encrypt style CA lock block in the middle tagged CA, and an api.shop.example server block on the right. A link from the ACME client to the CA is labelled order, and a link from the CA to the server is labelled challenge.">
+  {n('acme', 'ACME client', -5, 0, 'worker')}
+  {n('ca', 'CA', 0, 3, 'lock')}
+  {n('api', 'api.shop.example', 5, 0, 'server')}
+  <Link from="acme" to="ca" label="order" />
+  <Link from="ca" to="api" label="challenge" />
+  <Tag for="acme">renews</Tag>
+  <Tag for="ca">CA</Tag>
+  <Note title="Automatic">Prove control of the name, get a signed certificate, repeat before it expires.</Note>
+</Scene>
+
+Nobody buys and installs certificates by hand any more. The **ACME** protocol (RFC 8555) lets a program on your server ask a CA, such as Let's Encrypt, for a certificate. The CA sends a **challenge**: for example, serve a given token at a known URL on port 80, or create a given DNS record. When the CA sees it, you have proved control of the name and receive a signed certificate.
+
+```bash
+# --standalone briefly listens on port 80 to answer the CA's challenge
+sudo certbot certonly --standalone -d api.shop.example
+# certbot writes fullchain.pem (leaf + intermediates) and privkey.pem here:
+ls /etc/letsencrypt/live/api.shop.example/
+sudo certbot renew --dry-run   # rehearse the automatic renewal
+```
+
+Lifetimes are short and getting shorter (Let's Encrypt certificates have lasted about 90 days, and the browser industry has agreed a schedule that steps the public maximum well below that over the next few years; check current numbers). Short lifetimes limit the damage of a leaked key but make renewal a job for a timer, never for a person with a calendar reminder.
+
+## Where TLS ends
+<StepMeta short="Termination" kind="technique" />
+
+<Scene label="A browser block on the left, a TLS-terminating load balancer gateway block in the middle tagged TLS ends, and a shop API server block on the right tagged private network. A link from browser to gateway is labelled HTTPS and a link from gateway to server is labelled HTTP.">
+  {n('browser', 'browser', -5, 0, 'browser')}
+  {n('lb', 'load balancer', 0, 3, 'gateway', 'active')}
+  {n('api', 'shop API', 5, 0, 'server')}
+  <Link from="browser" to="lb" label="HTTPS" kind="data" packets />
+  <Link from="lb" to="api" label="HTTP" kind="request" packets />
+  <Tag for="lb">TLS ends</Tag>
+  <Tag for="api">private network</Tag>
+  <Note title="Termination">The proxy holds the certificate and private key. The app may never see TLS.</Note>
+</Scene>
+
+Often your Node process is not the one speaking TLS. A **load balancer** or **reverse proxy** in front (the System Design "Load Balancing" lesson covers what it does) holds the certificate, decrypts the traffic and forwards it to the app. This is **TLS termination**. It keeps certificates in one place and spares every app instance the work.
+
+The inside hop is a choice. Plain HTTP on a private network is common, but it trusts that network completely; **re-encrypting** to the app (or using mutual TLS between services) is the safer default when the network is shared. If you do serve TLS from Node itself, it is a few lines:
+
+```ts
+import { createServer } from 'node:https';
+import { readFileSync } from 'node:fs';
+import { app } from './app'; // assumed: the shop API's request handler
+
+createServer({
+  key: readFileSync('/etc/ssl/private/api.shop.example.key'), // never commit this
+  cert: readFileSync('/etc/ssl/certs/api.shop.example.fullchain.pem'), // leaf + intermediates
+  minVersion: 'TLSv1.2',
+}, app).listen(443);
+```
+
+Behind a terminating proxy, remember that the app now sees `http`. Trust the `X-Forwarded-Proto` header only from your own proxy, or your redirects and secure-cookie logic will misjudge the request.
+
+## Redirect and HSTS
+<StepMeta short="HSTS" kind="technique" />
+
+<Scene label="A browser block on the left tagged remembers, an orange http port 80 server block on the upper right, and a green https port 443 server block on the lower right tagged HSTS. A link from browser to the http block is labelled plain GET, a link from the http block to the https block is labelled 301, and a link from browser to the https block is labelled HTTPS.">
+  {n('browser', 'browser', -5, 3, 'browser')}
+  {n('http', 'http :80', 3, 0, 'server', 'hot')}
+  {n('https', 'https :443', 3, 6, 'server', 'done')}
+  <Link from="browser" to="http" label="plain GET" />
+  <Link from="http" to="https" label="301" />
+  <Link from="browser" to="https" label="HTTPS" kind="data" packets />
+  <Tag for="browser">remembers</Tag>
+  <Tag for="https" tone="good">HSTS</Tag>
+  <Note title="First hop">The very first plain request is still exposed. HSTS removes it for later visits.</Note>
+</Scene>
+
+People type `http://` or follow old links, so port 80 should answer with a **redirect** to the HTTPS URL: `301` (permanent) or `308`. `308` keeps the method and body, which matters for a `POST`; with `301` some clients change a `POST` into a `GET`. The HTTPS response then adds the **Strict-Transport-Security** header (HSTS):
+
+```http
+GET /products HTTP/1.1
+Host: api.shop.example
+
+HTTP/1.1 301 Moved Permanently
+Location: https://api.shop.example/products
+
+HTTP/1.1 200 OK
+Strict-Transport-Security: max-age=31536000; includeSubDomains
+```
+
+The first two messages travel over plain port 80, the last one over HTTPS. `max-age` tells the browser, in seconds (31536000 is one year), to use HTTPS only for this host from now on and to refuse a click-through on certificate errors. `includeSubDomains` extends that to every subdomain. `preload` (and a request at hstspreload.org) asks for the host to be built into browsers, which protects even the first visit; treat that as a long commitment and start with a short `max-age`.
+
+For a pure API, note that the redirect is a polite fix for browsers only. A script that sent a password or token over `http://` has already leaked it, so many APIs simply refuse port 80 rather than redirect.
+
+## Common mistakes
+<StepMeta short="Mistakes" kind="case" />
+
+<Scene label="Four orange blocks in two columns: expired cert tagged outage, no intermediate tagged chain broken, mixed content tagged blocked, and key in repo tagged leaked.">
+  {n('expired', 'expired cert', -3, 0, 'lock', 'hot')}
+  {n('chain', 'no intermediate', 3, 0, 'lock', 'hot')}
+  {n('mixed', 'mixed content', -3, 4, 'browser', 'hot')}
+  {n('leak', 'key in repo', 3, 4, 'lock', 'hot')}
+  <Tag for="expired" tone="hot">outage</Tag>
+  <Tag for="chain" tone="hot">chain broken</Tag>
+  <Tag for="mixed" tone="hot">blocked</Tag>
+  <Tag for="leak" tone="hot">leaked</Tag>
+  <Note title="Mostly operations">TLS itself is sound. Most failures are a missed renewal or a bad file.</Note>
+</Scene>
+
+- **Expired certificate.** Every client refuses the connection at once. The cause is almost always a renewal that failed silently; monitor expiry dates and alert well before them.
+- **Missing intermediate.** Serving only the leaf works in some browsers (which cache intermediates) and fails in `curl` and mobile apps. Serve the full chain: `fullchain.pem`, not `cert.pem`.
+- **Mixed content.** A page on HTTPS that loads a script or image over `http://` is blocked or flagged. A frontend that calls `http://api.shop.example` has the same problem. Use HTTPS URLs everywhere.
+- **Private key in the repo.** Anyone who has the key can impersonate your server. Keep it out of version control and images, restrict file permissions, and if it ever leaks, revoke and replace the certificate.
+- **Hostname mismatch.** The name in the URL must be in the SAN list; a certificate for the wrong name is rejected.
+
+## HTTPS, in short
+<StepMeta short="Recap" kind="recap" />
+
+<Scene label="Four green done blocks: browser, load balancer and shop API joined in a chain by two links, plus a CA block joined to the load balancer by a dashed link and tagged renews.">
+  {n('browser', 'browser', -5, 0, 'browser', 'done')}
+  {n('lb', 'load balancer', -1, 3, 'gateway', 'done')}
+  {n('api', 'shop API', 3, 6, 'server', 'done')}
+  {n('ca', 'CA', -5, 6, 'lock', 'done')}
+  <Link from="browser" to="lb" />
+  <Link from="lb" to="api" />
+  <Link from="ca" to="lb" dashed />
+  <Tag for="ca">renews</Tag>
+  <Note title="Remember">TLS proves the server holds the key for the name. It says nothing about honesty.</Note>
+</Scene>
+
+- TLS gives **confidentiality, integrity and server authentication**. It does not vouch that a site is trustworthy, and it does not hide the host you connect to.
+- A **certificate** binds a name (SAN) to a public key and is signed by a CA; the client follows the **chain** to a root in its trust store.
+- The **TLS 1.3 handshake** takes one round trip: key shares (ECDHE) give both sides session keys with **forward secrecy**, and the server's signature proves it holds the private key.
+- Data then flows under fast **symmetric** encryption. **0-RTT** early data is replayable, so only safe requests belong in it.
+- **ACME** gets and renews short-lived certificates automatically.
+- TLS usually **terminates** at a load balancer or proxy; decide deliberately how the inside hop is protected.
+- Redirect HTTP to HTTPS with `301` or `308`, add **HSTS**, serve the full chain, watch expiry, and keep the private key out of the repo.
