@@ -345,13 +345,12 @@ describe('scene keys', () => {
   });
 });
 
-test('sidebar shows overall progress over readable lessons', async () => {
+test('sidebar has no overall progress card', async () => {
   setProgress({ 'system-design/meta': { done: true, lastStep: 3, at: 1 } });
   renderAt('/system-design/meta/1');
   await screen.findByText('Body of step one.');
-  const meter = screen.getByTestId('progress-meter');
-  expect(meter).toHaveTextContent('Progress');
-  expect(meter).toHaveTextContent('1 / 3');
+  expect(screen.queryByTestId('progress-meter')).not.toBeInTheDocument();
+  expect(screen.queryByText('Progress')).not.toBeInTheDocument();
 });
 
 describe('step card frame', () => {

@@ -1,7 +1,7 @@
 import { useEffect, useState } from 'react';
 import { NavLink, useParams } from 'react-router-dom';
 import index from 'virtual:content-index';
-import { allLessons, progressKey } from '../content-index/lookup';
+import { progressKey } from '../content-index/lookup';
 import { useProgress } from '../lesson/progress';
 import { Icon } from '../ui/Icon';
 import { accent, folderColor, moduleNum, TRACK_ICONS } from './accent';
@@ -18,9 +18,6 @@ export function Sidebar({ onNavigate }: { onNavigate?: () => void }) {
   }, [currentTrack]);
 
   const isOpen = (id: string) => open[id] ?? id === currentTrack;
-
-  const readable = index.tracks.flatMap(allLessons).filter((l) => l.status !== 'stub');
-  const doneCount = readable.filter((l) => progress[progressKey(l)]?.done).length;
 
   return (
     <>
@@ -83,17 +80,6 @@ export function Sidebar({ onNavigate }: { onNavigate?: () => void }) {
           </div>
         ))}
       </nav>
-      <div className={s.meter} data-testid="progress-meter">
-        <div className={s.meterText}>
-          <span className={s.meterLabel}>Progress</span>
-          <span>
-            {doneCount} / {readable.length}
-          </span>
-        </div>
-        <div className={s.meterBar} aria-hidden>
-          <div style={{ width: `${readable.length ? (100 * doneCount) / readable.length : 0}%` }} />
-        </div>
-      </div>
     </>
   );
 }
