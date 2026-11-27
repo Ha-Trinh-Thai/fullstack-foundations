@@ -1,7 +1,7 @@
-import { project, type Footprint } from './geometry';
+import type { Footprint } from './geometry';
 import { groupLayout, MemberGroup } from './Cubes';
+import { DRAWINGS } from './drawings';
 import { usePieceValues } from './registry';
-import s from './iso.module.css';
 
 export interface CrowdProps {
   id: string;
@@ -11,22 +11,15 @@ export interface CrowdProps {
   cols?: number;
 }
 
-/** A small person standing at the middle of a floor unit. */
-function Person() {
-  return (
-    <g transform={`translate(0 ${project(0.5, 0.5).sy})`} className={s.person}>
-      <path d="M-5 0 L-5 -10 Q0 -15 5 -10 L5 0 Z" />
-      <circle cx={0} cy={-19} r={4.5} />
-    </g>
-  );
-}
+/** One member: our person drawing filling a unit cell (the same drawing as `Block variant="person"`). */
+const PERSON = DRAWINGS.person({ x: 0, y: 0, z: 0, w: 1, d: 1, h: 1 });
 
 /** A crowd of people laid out like Cubes' grid, one per floor unit. */
 export function Crowd({ id, count, cols = 4 }: CrowdProps) {
   const v = usePieceValues('Crowd', id);
   if (!v) return null;
   const { slots } = groupLayout('Crowd', id, count, cols);
-  return <MemberGroup id={id} v={v} slots={slots} member={() => <Person />} />;
+  return <MemberGroup id={id} v={v} slots={slots} member={() => PERSON} />;
 }
 Crowd.iso = (p: CrowdProps): Footprint => {
   const { side, layers } = groupLayout('Crowd', p.id, p.count, p.cols ?? 4);

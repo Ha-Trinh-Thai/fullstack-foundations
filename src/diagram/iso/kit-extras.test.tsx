@@ -45,7 +45,8 @@ describe('link kinds and legend', () => {
 });
 
 describe('block icons (Lucide, on the top face)', () => {
-  const variants: BlockVariant[] = ['client', 'phone', 'browser', 'cdn', 'gateway', 'worker', 'bucket', 'lock', 'dns'];
+  // client / phone / browser / person are drawings on a slab now (drawings.test.tsx).
+  const variants: BlockVariant[] = ['cdn', 'gateway', 'worker', 'bucket', 'lock', 'dns'];
   it.each(variants)('%s renders its top-face icon', (variant) => {
     const { container } = render(
       <Scene label="s">

@@ -1,6 +1,7 @@
-import { useEffect, useRef, type CSSProperties } from 'react';
+import { useEffect, useRef, useState, type CSSProperties } from 'react';
 import { motion, useMotionValueEvent, type MotionValue } from 'motion/react';
 import { Icon, type IconName } from '../../ui/Icon';
+import { DEVICE_VARIANTS, DRAWINGS, type DeviceVariant } from './drawings';
 import { C, project, roundedTop, softSides, type Footprint } from './geometry';
 import { ENTER, EXIT, useLive, useScene, usePieceValues, type SceneValues } from './registry';
 import s from './iso.module.css';
@@ -15,6 +16,8 @@ export type BlockVariant = 'plain' | 'hatched' | 'server' | 'db' | 'cache' | 'qu
   | 'bucket'
   | 'lock'
   | 'dns'
+  /** A small figure standing on a platform slab (the same drawing as a Crowd member). */
+  | 'person'
   /** A low, wide slab that devices stand on (default `h` 0.3). */
   | 'platform';
 /** `active` and `done` mark the current and the visited/settled node in algorithm scenes. */
@@ -71,18 +74,16 @@ export const ROLE_FILL: Record<BlockVariant, string> = {
   bucket: 'var(--role-bucket)',
   lock: 'var(--role-lock)',
   dns: 'var(--role-dns)',
+  person: 'var(--role-client)',
   platform: 'var(--role-platform)',
 };
 
-/** Lucide icon drawn flat on the top face. */
+/** Lucide icon drawn flat on the top face (device variants are drawings instead). */
 export const ROLE_ICON: Partial<Record<BlockVariant, IconName>> = {
   server: 'server',
   db: 'database',
   cache: 'zap',
   queue: 'list',
-  client: 'laptop',
-  phone: 'smartphone',
-  browser: 'app-window',
   cdn: 'globe',
   gateway: 'door-open',
   worker: 'cog',
@@ -121,12 +122,25 @@ export function topIconMatrix(f: Footprint): string {
   return `matrix(${r3(ex.sx)} ${r3(ex.sy)} ${r3(ey.sx)} ${r3(ey.sy)} ${r1(o.sx)} ${r1(o.sy)})`;
 }
 
-function Faces({ v, hatched }: { v: SceneValues; hatched: boolean }) {
+/** Device variants are drawn standing on a platform slab instead of carrying a top-face icon. */
+export const isDevice = (v: BlockVariant): v is DeviceVariant => (DEVICE_VARIANTS as readonly string[]).includes(v);
+
+/** The platform slab under a device: the bottom of the block's own footprint. */
+export const deviceSlab = (f: Footprint): Footprint => ({ ...f, h: Math.min(PLATFORM_H, f.h * 0.3) });
+/** The room above the slab the device drawing fills. */
+export const deviceRoom = (f: Footprint): Footprint => {
+  const slab = deviceSlab(f).h;
+  return { ...f, z: f.z + slab, h: f.h - slab };
+};
+
+const same = (f: Footprint) => f;
+
+function Faces({ v, hatched, shape = same }: { v: SceneValues; hatched: boolean; shape?: (f: Footprint) => Footprint }) {
   const scene = useScene();
   const radius = (f: Footprint) => Math.min(CUBE_RADIUS, Math.min(f.w, f.d) / 4);
-  const top = useLive(v, (f) => roundedTop(f, radius(f)));
-  const left = useLive(v, (f) => softSides(f, radius(f)).left);
-  const right = useLive(v, (f) => softSides(f, radius(f)).right);
+  const top = useLive(v, (f) => roundedTop(shape(f), radius(f)));
+  const left = useLive(v, (f) => softSides(shape(f), radius(f)).left);
+  const right = useLive(v, (f) => softSides(shape(f), radius(f)).right);
   return (
     <>
       <motion.path data-face="left" className={`${s.face} ${s.left}`} d={left} />
@@ -139,6 +153,15 @@ function Faces({ v, hatched }: { v: SceneValues; hatched: boolean }) {
       <motion.path data-face="top" className={`${s.face} ${s.top}`} d={top} />
     </>
   );
+}
+
+/** A device drawing over the slab, redrawn as the block's live footprint moves or resizes. */
+function Device({ v, name }: { v: SceneValues; name: DeviceVariant }) {
+  // A string key: the transform is rebuilt each render, and an equal string fires no change.
+  const live = useLive(v, (f) => JSON.stringify(deviceRoom(f)));
+  const [room, setRoom] = useState(() => live.get());
+  useMotionValueEvent(live, 'change', setRoom);
+  return <>{DRAWINGS[name](JSON.parse(room) as Footprint)}</>;
 }
 
 function Cylinder({ v }: { v: SceneValues }) {
@@ -186,9 +209,21 @@ export function labelAnchor(f: Footprint, front: boolean, round: boolean) {
   return { sx: p.sx, sy: p.sy + Math.min(LABEL_GAP, (f.h * C) / 2) };
 }
 
-function BlockLabel({ v, text, front, round }: { v: SceneValues; text: string; front: boolean; round: boolean }) {
-  const x = useLive(v, (f) => r1(labelAnchor(f, front, round).sx));
-  const y = useLive(v, (f) => r1(labelAnchor(f, front, round).sy));
+function BlockLabel({
+  v,
+  text,
+  front,
+  round,
+  shape = same,
+}: {
+  v: SceneValues;
+  text: string;
+  front: boolean;
+  round: boolean;
+  shape?: (f: Footprint) => Footprint;
+}) {
+  const x = useLive(v, (f) => r1(labelAnchor(shape(f), front, round).sx));
+  const y = useLive(v, (f) => r1(labelAnchor(shape(f), front, round).sy));
   const width = text.length * LABEL_FONT * MONO_ADVANCE + PLATE_PAD_X * 2;
   const height = LABEL_FONT + PLATE_PAD_Y * 2;
   return (
@@ -213,12 +248,15 @@ function BlockLabel({ v, text, front, round }: { v: SceneValues; text: string; f
 /**
  * A soft cube (or a cylinder for `db`, a low slab for `platform`) standing on the floor grid,
  * filled by its role. Blocks at least ICON_MIN_SIDE units wide and deep carry a Lucide icon on
- * the top face, and then the label moves to the front.
+ * the top face, and then the label moves to the front. Device variants (`client`, `phone`,
+ * `browser`, `person`) are instead one of our drawings standing on a platform slab, at any size,
+ * labelled on the slab's front; their footprint (what links and tags attach to) is unchanged.
  */
 export function Block({ id, label, variant = 'plain', status = 'normal', w = 2, d = 2 }: BlockProps) {
   const v = usePieceValues('Block', id);
   if (!v) return null;
-  const icon = w >= ICON_MIN_SIDE && d >= ICON_MIN_SIDE ? ROLE_ICON[variant] : undefined;
+  const device = isDevice(variant) ? variant : undefined;
+  const icon = !device && w >= ICON_MIN_SIDE && d >= ICON_MIN_SIDE ? ROLE_ICON[variant] : undefined;
   return (
     <g
       data-id={id}
@@ -232,9 +270,28 @@ export function Block({ id, label, variant = 'plain', status = 'normal', w = 2, 
         animate={{ y: 0, opacity: 1, transition: ENTER }}
         exit={{ y: -C, opacity: 0, transition: EXIT }}
       >
-        {variant === 'db' ? <Cylinder v={v} /> : <Faces v={v} hatched={variant === 'hatched'} />}
+        {device ? (
+          <>
+            <g data-platform>
+              <Faces v={v} hatched={false} shape={deviceSlab} />
+            </g>
+            <Device v={v} name={device} />
+          </>
+        ) : variant === 'db' ? (
+          <Cylinder v={v} />
+        ) : (
+          <Faces v={v} hatched={variant === 'hatched'} />
+        )}
         {icon && <TopIcon v={v} name={icon} />}
-        {label && <BlockLabel v={v} text={label} front={!!icon} round={variant === 'db'} />}
+        {label && (
+          <BlockLabel
+            v={v}
+            text={label}
+            front={!!icon || !!device}
+            round={variant === 'db'}
+            shape={device ? deviceSlab : same}
+          />
+        )}
       </motion.g>
     </g>
   );
