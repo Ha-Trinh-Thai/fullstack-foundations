@@ -126,6 +126,17 @@ describe('soft cube Block', () => {
     expect(labelAnchor(f, false, false)).toEqual(c);
   });
 
+  it('labelAt="front" puts the label on the front of any block, even without an icon', () => {
+    const { container } = render(
+      <Scene label="s">
+        <Block id="a" x={0} y={0} variant="hatched" label="O(1)" labelAt="front" />
+        <Block id="b" x={4} y={0} variant="hatched" label="O(n)" />
+      </Scene>,
+    );
+    expect(byId(container, 'a')!.querySelector('[data-label-at]')!.getAttribute('data-label-at')).toBe('front');
+    expect(byId(container, 'b')!.querySelector('[data-label-at]')!.getAttribute('data-label-at')).toBe('top');
+  });
+
   it('a label sits on a plate in the block fill, wide enough for its text', () => {
     const { container } = render(
       <Scene label="s">
@@ -185,6 +196,43 @@ describe('role fills keep labels readable (AA)', () => {
       const bg = resolve(t, fill);
       expect(bg).toMatch(/^#[0-9a-f]{6}$/);
       expect(ratio(resolve(t, 'var(--ink)'), bg)).toBeGreaterThanOrEqual(4.5);
+    }
+  });
+});
+
+// ---- contrast: text set in accent/kind colours outside the diagram, both themes ----
+
+const rule = (file: string, selector: string, prop: string): string => {
+  const src = readFileSync(join(__dirname, '../..', file), 'utf8');
+  const m = src.match(new RegExp('(?:^|\\n)' + selector.replace(/\./g, '\\.') + '\\s*\\{([^}]*)\\}'));
+  const v = m?.[1].match(new RegExp('(?:^|[;\\s])' + prop + '\\s*:\\s*([^;]+)'));
+  return v ? v[1].trim() : '';
+};
+const mix = (a: string, pct: number, b: string) => {
+  const ch = (h: string) => [1, 3, 5].map((i) => parseInt(h.slice(i, i + 2), 16));
+  const o = ch(a).map((x, i) => Math.round((x * pct + ch(b)[i] * (100 - pct)) / 100));
+  return '#' + o.map((x) => x.toString(16).padStart(2, '0')).join('');
+};
+
+describe('accent-coloured text stays AA in both themes', () => {
+  const KINDS = ['cost', 'watch-out', 'rule', 'insight', 'remember', 'in-real-life'];
+  it.each(KINDS)('callout title (%s) on the callout tint', (kind) => {
+    for (const t of [light, dark]) {
+      const c = resolve(t, `var(--callout-${kind})`);
+      const bg = mix(c, 10, resolve(t, 'var(--card)'));
+      const fg = rule('mdx/Callout.module.css', '.title', 'color');
+      const text = fg === 'var(--c)' ? c : resolve(t, fg);
+      expect(ratio(text, bg)).toBeGreaterThanOrEqual(4.5);
+    }
+  });
+  it.each([['.num'], ['.badgeDone']])('track page %s text on sheet and card', (sel) => {
+    for (const t of [light, dark]) {
+      const fg = rule('app/pages.module.css', sel, 'color');
+      // --accent is a per-track colour: text may not use it
+      expect(fg).not.toContain('--accent');
+      for (const bg of ['--sheet', '--card']) {
+        expect(ratio(resolve(t, fg), resolve(t, `var(${bg})`))).toBeGreaterThanOrEqual(4.5);
+      }
     }
   });
 });

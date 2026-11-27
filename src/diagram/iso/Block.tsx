@@ -34,6 +34,8 @@ export interface BlockProps {
   label?: string;
   variant?: BlockVariant;
   status?: BlockStatus;
+  /** `front` puts the label on the front faces (as with an icon) for any block, e.g. under a pile on the top face. */
+  labelAt?: 'top' | 'front';
 }
 
 
@@ -227,7 +229,7 @@ function BlockLabel({
   const width = text.length * LABEL_FONT * MONO_ADVANCE + PLATE_PAD_X * 2;
   const height = LABEL_FONT + PLATE_PAD_Y * 2;
   return (
-    <motion.g style={{ x, y }}>
+    <motion.g style={{ x, y }} data-label-at={front ? 'front' : 'top'}>
       {/* A plate in the block's fill: outlines and links under the label never cut the text. */}
       <rect
         data-label-plate
@@ -252,7 +254,7 @@ function BlockLabel({
  * `browser`, `person`) are instead one of our drawings standing on a platform slab, at any size,
  * labelled on the slab's front; their footprint (what links and tags attach to) is unchanged.
  */
-export function Block({ id, label, variant = 'plain', status = 'normal', w = 2, d = 2 }: BlockProps) {
+export function Block({ id, label, variant = 'plain', status = 'normal', w = 2, d = 2, labelAt }: BlockProps) {
   const v = usePieceValues('Block', id);
   if (!v) return null;
   const device = isDevice(variant) ? variant : undefined;
@@ -287,7 +289,7 @@ export function Block({ id, label, variant = 'plain', status = 'normal', w = 2, 
           <BlockLabel
             v={v}
             text={label}
-            front={!!icon || !!device}
+            front={!!icon || !!device || labelAt === 'front'}
             round={variant === 'db'}
             shape={device ? deviceSlab : same}
           />
