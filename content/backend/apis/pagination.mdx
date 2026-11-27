@@ -2,5 +2,305 @@
 title: "Pagination"
 order: 3
 summary: "Offset vs cursor."
-status: stub
+minutes: 15
+level: intermediate
+status: ready
+learn:
+  - text: "Why every list endpoint needs a page size cap: default 20, max 100"
+    step: 1
+  - text: "How offset and limit work, and why deep pages get slower"
+    step: 2
+  - text: "Why inserts between requests make offset pages skip or repeat items"
+    step: 4
+  - text: "How keyset (cursor) pagination asks for the rows after the last one seen"
+    step: 5
+  - text: "Why a cursor is opaque, and why the sort needs a unique tie-breaker such as id"
+    step: 6
+  - text: "How to shape the response: items, nextCursor, and an optional total"
+    step: 7
 ---
+
+The shop API lists products and orders. A new shop has a handful of both, so `GET /orders` can return
+everything. A user with thousands of orders is a different story. This lesson follows one case:
+`GET /orders` for that user, newest first. The REST Design lesson showed how query parameters shape a
+collection and promised that cutting it into pages gets its own lesson. This is it.
+
+You will see two ways to cut a list into pages, why the obvious one breaks on big or busy tables, and
+what the response should look like. Indexes are covered in depth in the Databases module; here we only
+name them.
+
+## Why paginate
+<StepMeta short="Why" kind="problem" />
+
+<Scene label="A client block linked to a shop API block linked to a Postgres block. The API block is tagged 5000 rows and is orange. The client block is tagged slow.">
+  <Block id="client" x={0} y={3} label="client" variant="client" />
+  <Block id="api" x={5} y={3} label="shop API" variant="server" status="hot" />
+  <Block id="db" x={10} y={3} label="Postgres" variant="db" />
+  <Link from="db" to="api" kind="data" packets />
+  <Link from="api" to="client" kind="response" packets />
+  <Tag for="api">5000 rows</Tag>
+  <Tag for="client" tone="hot">slow</Tag>
+  <Note title="Unbounded">One request, every order. The cost grows with the data, not with the screen.</Note>
+</Scene>
+
+Imagine `GET /orders` with no limit, for a user with 5,000 orders. Everyone pays:
+
+- The **database** reads and sends 5,000 rows, even if the screen shows ten.
+- The **server** builds a huge JSON body in memory, and it can run out of memory when several such requests overlap.
+- The **client** waits for a large download and then renders a long list.
+
+The fix is to return a **page**: a bounded slice of the collection, plus a way to ask for the next one.
+Two rules apply to every list endpoint, from day one:
+
+- Pick a **default page size** (20 is common), so a request with no parameters is still bounded.
+- Enforce a **maximum** (100 is common). If a client asks for `limit=100000`, clamp it to 100 or reject it with an error. Never trust the client to be polite.
+
+## Offset and limit
+<StepMeta short="Offset, limit" kind="technique" />
+
+<Scene label="A row of ten order tiles numbered 30 down to 21 with the last five highlighted and a pointer named offset on the sixth tile. A GET /orders server block below is tagged offset=5 limit=5.">
+  <Tiles id="orders" x={0} y={3} values={[30, 29, 28, 27, 26, 25, 24, 23, 22, 21]} highlight={[5, 6, 7, 8, 9]} pointers={{ offset: 5 }} />
+  <Block id="api" x={0} y={8} label="GET /orders" variant="server" status="active" />
+  <Tag for="api">offset=5 limit=5</Tag>
+  <Note title="Skip, then take">Skip the first 5 rows, then return the next 5: orders 25 to 21.</Note>
+</Scene>
+
+The simplest scheme borrows two SQL words. The client sends `?limit=20&offset=40`, or a friendlier
+`?page=3&pageSize=20` that the server converts (`offset = (page - 1) * pageSize`). The query is almost a
+direct translation:
+
+```sql
+-- newest first; id breaks ties between orders created in the same instant
+-- $1 = user id, $2 = limit (clamped to 100), $3 = offset
+SELECT id, created_at, status
+FROM orders
+WHERE user_id = $1
+ORDER BY created_at DESC, id DESC
+LIMIT $2 OFFSET $3;   -- page 3 of 20: LIMIT 20 OFFSET 40
+```
+
+It is easy to build, easy to explain, and the client can jump straight to any page. Always include an
+`ORDER BY`: without one, SQL does not promise any particular row order, so pages could overlap.
+
+## The cost of skipping
+<StepMeta short="Cost" kind="idea" />
+
+<Scene label="A row of ten tiles numbered 1 to 10 with the last two highlighted and a pointer named skipped on the eighth tile. A Postgres block below is orange and tagged scans 10 rows.">
+  <Tiles id="rows" x={0} y={3} values={[1, 2, 3, 4, 5, 6, 7, 8, 9, 10]} highlight={[8, 9]} pointers={{ skipped: 7 }} />
+  <Block id="db" x={0} y={8} label="Postgres" variant="db" status="hot" />
+  <Tag for="db" tone="hot">scans 10 rows</Tag>
+  <Note title="Walk and drop">OFFSET 8 LIMIT 2 returns 2 rows but still walks 10.</Note>
+</Scene>
+
+`OFFSET 40` does not teleport to row 41. The database still produces the first 40 rows in order, then
+**throws them away** and returns the next 20. The work grows with the offset: page 1 reads about 20
+rows, page 500 (`OFFSET 10000`) reads about 10,020. An index on the sort columns can help it find the
+start in order, but it cannot skip counting the skipped rows. Exact timings depend on the database
+and the data, so measure yours.
+
+<Callout kind="cost" title="Work grows with the page number">Deep pages cost more than early ones, and people who crawl your API walk every page.</Callout>
+
+That is a slow-down. The next problem is about correctness.
+
+## Offset drift
+<StepMeta short="Drift" kind="problem" />
+
+<Scene label="Two rows of five order tiles. The top row shows orders 30 to 26 as page one. The bottom row shows orders 26 to 22 as page two, with order 26 highlighted and tagged duplicate. A tag on the shop API block says new order.">
+  <Tiles id="p1" x={0} y={1} values={[30, 29, 28, 27, 26]} />
+  <Tiles id="p2" x={0} y={5} values={[26, 25, 24, 23, 22]} highlight={[0]} />
+  <Block id="api" x={7} y={8} label="shop API" variant="server" status="hot" />
+  <Tag for="p2" tone="hot">duplicate</Tag>
+  <Tag for="api">new order</Tag>
+  <Note title="The list moved">A new order #31 pushed every row down one slot. Order 26 now sits on page two as well.</Note>
+</Scene>
+
+Offset pages are numbered by **position**, and positions move. A user reads page 1 (orders 30 to 26).
+Before they tap "next", a new order arrives at the top. The list is now 31, 30, 29... and `OFFSET 5`
+starts one row too early, so order 26 shows up **again**. If an order had been deleted instead, one
+item would be **skipped** and never shown. A feed that grows quickly makes this very visible.
+
+Try it. The demo below is a **simulation**: an in-memory array of 30 orders, five per page, no network
+and no database. Click "next page (offset)" twice, then "insert a new order", then "next page (offset)"
+again. Do the same with the cursor button and compare the logs, including the rows scanned.
+
+<Demo
+  height={260}
+  caption="Simulated: 30 orders, page size 5. Offset repeats an order after an insert; the cursor does not"
+  html={`<button id="o">next page (offset)</button>
+<button id="c">next page (cursor)</button>
+<button id="n">insert a new order</button>
+<p>Orders are numbered by creation, newest first. Watch the log below.</p>`}
+  css={`button { margin: 0 6px 6px 0; padding: 4px 8px; border: 1.5px solid var(--edge); border-radius: 6px; background: var(--card); color: var(--ink); font: inherit; cursor: pointer; }`}
+  js={`let orders = Array.from({ length: 30 }, (_, i) => 30 - i), next = 31, off = 0, cur = Infinity;
+const seenO = [], seenC = [];
+function show(label, rows, scanned, seen) {
+  const dup = rows.filter(id => seen.includes(id)); seen.push(...rows);
+  console.log(label + ': #' + rows.join(' #') + ' | scanned ' + scanned + (dup.length ? ' | DUPLICATE #' + dup.join(' #') : ''));
+}
+document.getElementById('o').onclick = () => {
+  const rows = orders.slice(off, off + 5);
+  show('offset ' + off, rows, Math.min(off + 5, orders.length), seenO); off += 5;
+};
+document.getElementById('c').onclick = () => {
+  const rows = orders.filter(id => id < cur).slice(0, 5);
+  show('cursor after ' + (cur === Infinity ? 'start' : '#' + cur), rows, rows.length, seenC);
+  if (rows.length) cur = rows[rows.length - 1];
+};
+document.getElementById('n').onclick = () => { orders.unshift(next); console.log('inserted order #' + next++ + ' at the top'); };`}
+/>
+
+Notice two things. After the insert, the offset button repeats the last order of the previous page.
+The cursor button does not, because it asks for orders **older than the last one it saw**, not for a
+position. And the offset line reports more rows scanned each page, while the cursor line stays flat.
+(The cursor count assumes an index to seek into, which the simulation does not model.)
+
+## Cursor (keyset) pagination
+<StepMeta short="Cursor" kind="solution" />
+
+<Scene label="A row of order tiles 30 to 21 with a pointer named last seen on tile 26. Tiles 25 to 21 are highlighted. An index block below is linked to the Postgres block and tagged seek.">
+  <Tiles id="orders" x={0} y={3} values={[30, 29, 28, 27, 26, 25, 24, 23, 22, 21]} highlight={[5, 6, 7, 8, 9]} pointers={{ 'last seen': 4 }} />
+  <Block id="idx" x={0} y={8} label="index" variant="cache" status="active" />
+  <Block id="db" x={5} y={8} label="Postgres" variant="db" />
+  <Link from="idx" to="db" kind="data" />
+  <Tag for="idx" tone="good">seek</Tag>
+  <Note title="After, not skip">Start right after order 26, wherever it is now.</Note>
+</Scene>
+
+**Keyset pagination**, often called a **cursor**, replaces "skip N rows" with "give me the rows after
+the last one I saw". The client sends the last item's sort values back, and the query filters on them:
+
+```sql
+-- $1, $2 = created_at and id of the last order the client saw
+-- $3 = user id, $4 = limit
+SELECT id, created_at, status
+FROM orders
+WHERE user_id = $3
+  AND (created_at, id) < ($1, $2)
+ORDER BY created_at DESC, id DESC
+LIMIT $4;
+```
+
+`(created_at, id) < ($1, $2)` is a **row comparison**: Postgres compares `created_at` first, then `id`
+when they tie. With an index on `(user_id, created_at, id)` (the Databases module covers how indexes
+work), the database can jump to that spot and read only the rows it returns, so page 500 costs about
+the same as page 1.
+
+Two requirements make this correct:
+
+- The sort must be **stable**, meaning the same rows always sort the same way.
+- It must be **unique**. Two orders can share a `created_at`, so the sort adds `id` as a **tie-breaker**. Without it, rows with equal values could be skipped or repeated at a page boundary.
+
+## Opaque cursors
+<StepMeta short="Opaque cursors" kind="technique" />
+
+<Scene label="A client block and a shop API block. The API block is tagged encode and the client block is tagged opaque string. A link goes from the API to the client and one comes back.">
+  <Block id="client" x={0} y={3} label="client" variant="client" />
+  <Block id="api" x={6} y={3} label="shop API" variant="server" status="active" />
+  <Link from="api" to="client" kind="response" label="cursor" packets />
+  <Link from="client" to="api" label="cursor" packets />
+  <Tag for="api">encode</Tag>
+  <Tag for="client">opaque string</Tag>
+  <Note title="Not a recipe">The client passes the string back untouched. It never builds one.</Note>
+</Scene>
+
+The client should not send `?after_created_at=...&after_id=42` and assemble that itself. Instead the
+server packs the last item's sort values into one string, a **cursor**, and the client hands it back
+unchanged. A common format is JSON encoded as **base64url** (base64 with URL-safe characters). The
+order with `id` 42 created at `2026-11-29T09:30:00Z` becomes:
+
+`eyJjIjoiMjAyNi0xMS0yOVQwOTozMDowMFoiLCJpIjo0Mn0`
+
+That is `{"c":"2026-11-29T09:30:00Z","i":42}` underneath. Base64 is **encoding, not encryption**: anyone can
+decode it, so never put secrets in it. It is **opaque** by contract: the docs tell clients not to parse
+or build cursors. That keeps you free to change the sort, add a field or switch the storage later
+without breaking anyone. On your side, validate every cursor you decode: malformed input is a `400`,
+never a crash or an injection into the query. Pass its values as query parameters, as in the SQL above.
+
+## The response shape
+<StepMeta short="Response shape" kind="technique" />
+
+<Scene label="A shop API block linked to a client block. The API block is tagged items and next cursor. The client block holds a tile row of three order ids and is tagged total optional.">
+  <Block id="api" x={0} y={3} label="shop API" variant="server" status="done" />
+  <Block id="client" x={7} y={3} label="client" variant="client" />
+  <Link from="api" to="client" kind="response" packets />
+  <Tag for="api">next cursor</Tag>
+  <Tag for="client">total optional</Tag>
+  <Tiles id="items" x={7} y={7} values={['#30', '#29', '#28']} />
+  <Note title="Last page">When there are no more rows, nextCursor is null and the client stops.</Note>
+</Scene>
+
+A page response carries the items and a way to continue. Wrapping the list in an object leaves room
+for it:
+
+```json
+{
+  "items": [
+    { "id": 30, "status": "paid", "createdAt": "2026-11-29T09:30:00Z" },
+    { "id": 29, "status": "shipped", "createdAt": "2026-11-29T08:12:41Z" }
+  ],
+  "nextCursor": "eyJjIjoiMjAyNi0xMS0yOVQwODoxMjo0MVoiLCJpIjoyOX0",
+  "hasMore": true
+}
+```
+
+To know whether another page exists without an extra query, fetch `limit + 1` rows: if you get the extra
+one, there is more, and you drop it before responding. On the last page `nextCursor` is `null`.
+
+Some APIs put the link in a header instead, `Link: </orders?cursor=...>; rel="next"` (the web linking
+standard, RFC 8288), so the body stays a plain array. Either works; pick one and use it everywhere.
+
+A **total count** (`"total": 5000`) is tempting but costly: `SELECT count(*)` on a big table can scan
+a lot of rows on every request, and the number may be stale by the time it arrives. Make it optional
+(`?includeTotal=true`), return an approximate value, or leave it out and show "load more" instead of
+"page 3 of 250".
+
+## Trade-offs
+<StepMeta short="Trade-offs" kind="idea" />
+
+<Scene label="Two blocks side by side. The left block is labelled offset and tagged jump to any page, with a note that it drifts. The right block is labelled cursor and tagged fast and stable. The cursor block is green.">
+  <Block id="offset" x={0} y={3} label="offset" status="hot" />
+  <Block id="cursor" x={6} y={3} label="cursor" status="done" />
+  <Tag for="offset">jump to page</Tag>
+  <Tag for="cursor" tone="good">fast, stable</Tag>
+  <Note title="Pick per endpoint">Not one global answer. Choose for the table and the screen.</Note>
+</Scene>
+
+Neither scheme wins everywhere:
+
+| | Offset | Cursor |
+|---|---|---|
+| Jump to page 37 | Yes | No |
+| Deep pages | Slower as offset grows | About the same cost |
+| Inserts and deletes | Skips or repeats | Stable |
+| Total and "page X of Y" | Easy to show | Hard, often dropped |
+| Sort order | Any sort works | Needs a unique, indexed sort key |
+
+A **cursor** only moves forward (or backward, if you also issue a "previous" cursor), so it suits
+infinite scroll, feeds, exports and any list that grows while it is read. It is the right default for
+`GET /orders`. **Offset** is fine for a small, slow-moving table such as an admin list of 200 products
+where people really do want "page 3 of 10" and the cost is trivial.
+
+Whichever you choose, keep the default and maximum page size, document the parameter names, and say
+what happens at the end of the list.
+
+## Recap
+<StepMeta short="Recap" kind="recap" />
+
+<Scene label="A shop API block with two tags, limit 20 and nextCursor, linked to a client block tagged next page. The API block is green.">
+  <Block id="api" x={0} y={3} label="shop API" variant="server" status="done" />
+  <Block id="client" x={6} y={3} label="client" variant="client" />
+  <Link from="api" to="client" kind="response" packets />
+  <Link from="client" to="api" label="cursor" packets />
+  <Tag for="api">limit 20</Tag>
+  <Tag for="client">next page</Tag>
+</Scene>
+
+For `GET /orders`, newest first:
+
+- Always cap the page: default 20, maximum 100.
+- Offset and limit are simple, and allow jumping to a page, but deep pages cost more and busy lists drift.
+- Cursor pagination asks for rows after the last one seen. It needs a stable, unique sort (`created_at` plus `id`) and an index to match.
+- Hand the cursor out as an opaque base64url string, and validate it when it returns.
+- Return `items` and `nextCursor`; treat a total count as optional.
+
+<Callout kind="rule">Bound every list. Prefer cursors for lists that grow; use offset only where tables are small and paging by number matters.</Callout>
