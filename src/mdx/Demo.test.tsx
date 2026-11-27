@@ -340,3 +340,20 @@ describe('JS demos wait for layout', () => {
     expect(frame(container).getAttribute('srcdoc')).toContain('<p>x</p>');
   });
 });
+
+describe('stage demos', () => {
+  test('a stage demo marks itself so the stage can let it fill the space, with height as a minimum', () => {
+    const { container } = render(<Demo stage html="<p>x</p>" css="p{}" height={180} />);
+    const fig = container.querySelector('figure')!;
+    expect(fig).toHaveAttribute('data-demo-stage');
+    const frame = container.querySelector('iframe')!;
+    expect(frame.style.minHeight).toBe('180px');
+    expect(frame.style.height).toBe('');
+  });
+
+  test('a demo in the step text keeps its fixed height and no stage mark', () => {
+    const { container } = render(<Demo html="<p>x</p>" css="p{}" height={180} />);
+    expect(container.querySelector('figure')).not.toHaveAttribute('data-demo-stage');
+    expect(container.querySelector('iframe')!.style.height).toBe('180px');
+  });
+});

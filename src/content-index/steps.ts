@@ -14,8 +14,18 @@ export const stepTitle = (node: RootContent) => toString(node);
 
 type AnyNode = { type: string; name?: string | null; attributes?: unknown[]; children?: AnyNode[] };
 
+/** A live `<Demo stage …>`: shown in the stage in place of a diagram (CSS lessons). */
+export const isStageDemo = (n: AnyNode) =>
+  (n.type === 'mdxJsxFlowElement' || n.type === 'mdxJsxTextElement') &&
+  n.name === 'Demo' &&
+  ((n.attributes ?? []) as { type: string; name?: string }[]).some(
+    (a) => a.type === 'mdxJsxAttribute' && a.name === 'stage',
+  );
+
 export const isDiagram = (n: AnyNode) =>
-  (n.type === 'mdxJsxFlowElement' || n.type === 'mdxJsxTextElement') && (n.name === 'Diagram' || n.name === 'Scene');
+  ((n.type === 'mdxJsxFlowElement' || n.type === 'mdxJsxTextElement') &&
+    (n.name === 'Diagram' || n.name === 'Scene')) ||
+  isStageDemo(n);
 
 function countDiagrams(nodes: AnyNode[]): number {
   return nodes.reduce((n, c) => n + (isDiagram(c) ? 1 : 0) + countDiagrams(c.children ?? []), 0);

@@ -1,6 +1,6 @@
 import type { Root, RootContent, Parent } from 'mdast';
 import type { VFile } from 'vfile';
-import { isDiagram, isStepHeading, stepTitle } from '../content-index/steps';
+import { isDiagram, isStageDemo, isStepHeading, stepTitle } from '../content-index/steps';
 
 /**
  * Turns a lesson's mdast into:
@@ -64,9 +64,11 @@ export function remarkSteps() {
     let previous: AnyNode | null = null;
     const steps = sections.map((section, i) => {
       const own = extractDiagrams(section.nodes);
-      if (own.length > 1) file.fail(`Step "${section.title}" has more than one <Diagram>/<Scene>`);
+      if (own.length > 1)
+        file.fail(`Step "${section.title}" has more than one <Diagram>/<Scene>/<Demo stage>`);
       const diagram: AnyNode | null = own[0] ?? (previous ? structuredClone(previous) : null);
-      if (own[0]) previous = own[0];
+      // A live stage demo belongs to its own step; later steps fall back to the last real diagram.
+      if (own[0] && !isStageDemo(own[0])) previous = own[0];
       const children = [
         ...(diagram ? [element('StepDiagram', [], [diagram])] : []),
         element('StepBody', [], section.nodes),

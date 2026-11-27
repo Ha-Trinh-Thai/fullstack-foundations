@@ -410,6 +410,11 @@ b { padding: 8px 12px; border: 1.5px solid var(--edge); border-radius: 8px; }`}
   `console.log`/`warn`/`error` and uncaught errors show in a small console under the frame (newest 8
   lines); **Run again** re-runs the script. Knob changes and theme changes also re-run it.
 - `caption` (optional): shown under the demo and used as the frame title.
+- `stage` (optional): shows the demo **in the middle stage instead of the step's diagram**, large,
+  with its knobs and CSS view; `height` becomes the frame's minimum and it grows to fill the stage.
+  A step with a stage demo has no `<Scene>`/`<Diagram>` of its own (one or the other, not both), and
+  later steps without a diagram fall back to the last real diagram, not to the demo. Used in the CSS
+  lessons, where the real rendered layout explains more than a 3D picture of it.
 - The frame starts with our palette as CSS variables (`--card`, `--ink`, `--muted`, `--line`,
   `--edge`, `--green`, `--green-3`, `--rust`, `--font-mono`, …), a `--card` background and `--ink`
   text, and it follows the light/dark toggle. Use those variables instead of fixed colours.

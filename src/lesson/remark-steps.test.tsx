@@ -121,3 +121,61 @@ test('StepMeta renders nothing in the step body', async () => {
   expect(screen.getByText('Body text')).toBeInTheDocument();
   expect(document.querySelector('.step-body')?.textContent).toBe('Body text');
 });
+
+describe('a Demo marked stage', () => {
+  function Demo({ caption }: { caption?: string; stage?: boolean }) {
+    return <div data-testid={`demo-${caption}`} />;
+  }
+  async function renderDemoAt(src: string, current: number) {
+    const Content = await compile(src);
+    const calls: (ReactNode | null)[] = [];
+    render(
+      <ReaderContext.Provider value={{ current, setDiagram: (el) => calls.push(el) }}>
+        <Content components={{ ...stepComponents, Diagram, Scene, Demo }} />
+      </ReaderContext.Provider>,
+    );
+    return calls;
+  }
+
+  const src = `Intro
+
+## One
+<Scene id="s1" />
+
+One body
+
+## Two
+<Demo stage caption="live" />
+
+Two body
+
+## Three
+Three body
+`;
+
+  test('goes to the stage instead of the step text', async () => {
+    const calls = await renderDemoAt(src, 2);
+    expect(screen.queryByTestId('demo-live')).not.toBeInTheDocument();
+    expect(renderDiagram(calls.at(-1)).getByTestId('demo-live')).toBeInTheDocument();
+  });
+
+  test('is not carried into a later step with no diagram of its own (the last scene is)', async () => {
+    const calls = await renderDemoAt(src, 3);
+    const stage = renderDiagram(calls.at(-1));
+    expect(stage.queryByTestId('demo-live')).toBeNull();
+    expect(stage.getByTestId('scene-s1')).toBeInTheDocument();
+  });
+
+  test('a Demo without stage stays in the step text', async () => {
+    const calls = await renderDemoAt(src.replace('<Demo stage caption="live" />', '<Demo caption="live" />'), 2);
+    expect(screen.getByTestId('demo-live')).toBeInTheDocument();
+    // Step two then has no diagram of its own and shows the previous scene.
+    expect(renderDiagram(calls.at(-1)).getByTestId('scene-s1')).toBeInTheDocument();
+  });
+
+  test('a step may not have both a Scene and a stage Demo', async () => {
+    await expect(compile('## A\n<Scene id="x" />\n\n<Demo stage caption="y" />\n')).rejects.toThrow(
+      /more than one/,
+    );
+  });
+});

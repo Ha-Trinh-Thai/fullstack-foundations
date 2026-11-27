@@ -13,6 +13,11 @@ export type DemoProps = {
   caption?: string;
   /** Show the read-only CSS view; default: on when there are knobs. */
   showCss?: boolean;
+  /**
+   * Show this demo in the lesson's stage instead of the step text (it replaces the step's
+   * diagram). The frame then grows to fill the stage; `height` becomes its minimum.
+   */
+  stage?: boolean;
 };
 
 const MAX_KNOBS = 3;
@@ -126,7 +131,16 @@ function isLog(d: unknown): d is { type: 'demo-log'; level: string; text: string
   return o.type === 'demo-log' && typeof o.level === 'string' && typeof o.text === 'string' && typeof o.run === 'number';
 }
 
-export function Demo({ html, css, js, height, knobs: knobsProp = [], caption, showCss }: DemoProps) {
+export function Demo({
+  html,
+  css,
+  js,
+  height,
+  knobs: knobsProp = [],
+  caption,
+  showCss,
+  stage,
+}: DemoProps) {
   const tooManyKnobs = knobsProp.length > MAX_KNOBS;
   useEffect(() => {
     if (tooManyKnobs) console.warn(`<Demo>: at most ${MAX_KNOBS} knobs; extra knobs are ignored`);
@@ -240,7 +254,7 @@ export function Demo({ html, css, js, height, knobs: knobsProp = [], caption, sh
   const cssView = showCss ?? knobs.length > 0;
 
   return (
-    <figure className={s.demo}>
+    <figure className={s.demo} data-demo-stage={stage || undefined}>
       {knobs.length > 0 && (
         <div className={s.knobs}>
           {knobs.map((k, ki) => {
@@ -287,7 +301,7 @@ export function Demo({ html, css, js, height, knobs: knobsProp = [], caption, sh
         title={caption ?? 'Live demo'}
         sandbox={js ? 'allow-scripts' : ''}
         srcDoc={laidOut ? srcdoc : undefined}
-        style={{ height: `${height}px` }}
+        style={stage ? { minHeight: `${height}px` } : { height: `${height}px` }}
       />
 
       {js && (
