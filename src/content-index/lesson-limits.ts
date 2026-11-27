@@ -60,7 +60,8 @@ export function demoElements(body: string): { start: number; end: number; source
 /** Problems with the lesson's code blocks and demos; `name` is the path under content/. */
 export function lessonLimitProblems(name: string, text: string): string[] {
   const track = name.split(/[\\/]/)[0];
-  const limit = track === 'frontend' ? FENCE_LIMITS.frontend : FENCE_LIMITS.other;
+  // Frontend and Backend lessons are code-heavy; the other tracks keep one short block.
+  const limit = track === 'frontend' || track === 'backend' ? FENCE_LIMITS.frontend : FENCE_LIMITS.other;
   const body = lessonBody(text);
   const demos = demoElements(body);
   const problems: string[] = [];

@@ -111,9 +111,15 @@ describe('lessonLimitProblems', () => {
 
   it('allows only 1 fence in other tracks', () => {
     expect(lessonLimitProblems('generic-cs/trees/tries.mdx', lesson(fence(30, 'ts')))).toEqual([]);
-    expect(lessonLimitProblems('backend/http/x.mdx', lesson([fence(2, 'ts'), fence(2, 'ts')].join('\n\n'))).join('\n')).toMatch(
+    expect(lessonLimitProblems('system-design/data/x.mdx', lesson([fence(2, 'ts'), fence(2, 'ts')].join('\n\n'))).join('\n')).toMatch(
       /2 code blocks/,
     );
+  });
+
+  it('gives Backend the Frontend limits: 3 fences of up to 15 lines', () => {
+    expect(lessonLimitProblems('backend/http/x.mdx', lesson([fence(15, 'sql'), fence(3, 'http'), fence(1, 'ts')].join('\n\n')))).toEqual([]);
+    expect(lessonLimitProblems('backend/http/x.mdx', lesson([fence(1), fence(1), fence(1), fence(1)].join('\n\n'))).join('\n')).toMatch(/4 code blocks/);
+    expect(lessonLimitProblems('backend/http/x.mdx', lesson(fence(16))).join('\n')).toMatch(/16 lines/);
   });
 
   it('ignores fences inside {/* */} comments and export blocks', () => {
@@ -127,7 +133,7 @@ describe('lessonLimitProblems', () => {
       /16 lines/,
     );
     const two = ['```js', 'export function f() {', '```', '', fence(1), '', '```js', '}', '```'].join('\n');
-    expect(lessonLimitProblems('backend/x/y.mdx', lesson(two)).join('\n')).toMatch(/3 code blocks/);
+    expect(lessonLimitProblems('system-design/x/y.mdx', lesson(two)).join('\n')).toMatch(/3 code blocks/);
   });
 
   it('does not count triple backticks inside Demo props as fences', () => {

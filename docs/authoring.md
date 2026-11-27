@@ -430,8 +430,8 @@ b { padding: 8px 12px; border: 1.5px solid var(--edge); border-radius: 8px; }`}
 ## Code blocks
 
 Fenced code blocks are highlighted at build time (light and dark themes, a small language tag, sideways
-scroll inside the block). Highlighted languages: `html`, `css`, `js`, `ts`, `jsx`, `tsx`, `json`, `bash`
-(and their usual aliases such as `javascript`, `typescript`, `sh`). Any other language, or none,
+scroll inside the block). Highlighted languages: `html`, `css`, `js`, `ts`, `jsx`, `tsx`, `json`, `bash`,
+`sql`, `http`, `yaml` (and their usual aliases such as `javascript`, `typescript`, `sh`). Any other language, or none,
 renders as plain text.
 
 ````mdx
@@ -440,7 +440,7 @@ renders as plain text.
 ```
 ````
 
-Limits (a test checks them): **Frontend lessons: at most 3 code blocks, each at most 15 lines.**
+Limits (a test checks them): **Frontend and Backend lessons: at most 3 code blocks, each at most 15 lines.**
 Every other track: at most 1 code block per lesson. Code inside `<Demo>` props does not count.
 
 ## MDX gotchas

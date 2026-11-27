@@ -30,3 +30,13 @@ test('the Demo example from docs/authoring.md renders from MDX', () => {
   expect(frame?.getAttribute('srcdoc')).toContain('.row { justify-content: flex-start; }');
   expect(container.querySelectorAll('[role="radio"]')).toHaveLength(3);
 });
+
+test('sql, http and yaml fences are highlighted for the Backend track', async () => {
+  const { default: Langs } = await import('./__fixtures__/backend-langs.mdx');
+  const { container } = render(<Langs components={mdxComponents} />);
+  for (const lang of ['sql', 'http', 'yaml']) {
+    const pre = container.querySelector(`pre.shiki[data-lang="${lang}"]`);
+    expect(pre, lang).not.toBeNull();
+    expect(pre!.querySelectorAll('span[style]').length, lang).toBeGreaterThan(2);
+  }
+});
