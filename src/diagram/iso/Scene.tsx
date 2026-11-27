@@ -292,7 +292,7 @@ export function Scene({ label, w, d, children }: SceneProps) {
               {stats.map((e) => e.el)}
             </dl>
           )}
-          <div ref={stageRef} className={s.stage}>
+          <div ref={stageRef} data-scene-stage className={s.stage}>
             {/* Before the svg: pinned over its corner on wide screens, above it on narrow ones. */}
             <div className={s.controls}>
               <button type="button" className={s.control} onClick={replay} disabled={reduced}>
