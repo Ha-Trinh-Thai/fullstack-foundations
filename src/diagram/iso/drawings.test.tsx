@@ -37,10 +37,7 @@ function expectInside(root: Element, f: Footprint) {
   }
 }
 
-const NAMES: DrawingName[] = [
-  'client', 'phone', 'browser', 'person', 'server', 'db', 'cache', 'queue',
-  'cdn', 'worker', 'bucket', 'lock', 'dns', 'gateway',
-];
+const NAMES: DrawingName[] = ['client', 'phone', 'browser', 'person'];
 
 describe('DRAWINGS', () => {
   it('has every drawing', () => {

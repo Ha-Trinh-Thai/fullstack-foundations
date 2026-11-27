@@ -9,17 +9,7 @@ export type DrawingName =
   | 'client'
   | 'phone'
   | 'browser'
-  | 'person'
-  | 'server'
-  | 'db'
-  | 'cache'
-  | 'queue'
-  | 'cdn'
-  | 'worker'
-  | 'bucket'
-  | 'lock'
-  | 'dns'
-  | 'gateway';
+  | 'person';
 
 /** Block variants drawn as a device standing on a platform slab (instead of a top-face icon). */
 export const DEVICE_VARIANTS = ['client', 'phone', 'browser', 'person'] as const;
@@ -34,7 +24,6 @@ const pt = ([x, y, z]: V) => {
   return `${r1(p.sx)} ${r1(p.sy)}`;
 };
 const poly = (vs: V[]) => `M${vs.map(pt).join(' L')} Z`;
-const line = (vs: V[]) => `M${vs.map(pt).join(' L')}`;
 
 /** A flat rectangle on the plane y = const (it faces +y: the left-hand side on screen). */
 const quadY = (y: number, x0: number, x1: number, z0: number, z1: number) =>
@@ -59,8 +48,6 @@ function arc(e: Ring, t0: number, t1: number): string[] {
   });
 }
 const ellipse = (e: Ring) => `M${arc(e, 0, 2 * Math.PI).slice(0, -1).join(' L')} Z`;
-/** The front half of a ring as an open line (a band round a cylinder). */
-const band = (e: Ring) => `M${arc(e, Math.PI, 0).join(' L')}`;
 /** Side silhouette of a (possibly tapered) vertical cylinder from ring `lo` up to ring `hi`. */
 const sleeve = (lo: Ring, hi: Ring) => `M${arc(lo, Math.PI, 0).join(' L')} L${arc(hi, 0, -Math.PI).join(' L')} Z`;
 
@@ -83,10 +70,6 @@ const fill = (tone: Tone) => ({ '--dw-fill': FILL[tone] }) as CSSProperties;
 /** A flat shape in one tone: outlined, thinly outlined (`fine`: screens, keys) or bare (`bare`: content bars). */
 function Flat({ d, tone, line = 'full' }: { d: string; tone: Tone; line?: 'full' | 'fine' | 'bare' }) {
   return <path className={`${s.dwFlat} ${line === 'fine' ? s.dwFine : line === 'bare' ? s.dwBare : ''}`} style={fill(tone)} d={d} />;
-}
-/** An outline only (bands, shackles, gear hubs). */
-function Stroke({ d, thick }: { d: string; thick?: boolean }) {
-  return <path className={thick ? s.dwThick : s.dwLine} d={d} />;
 }
 
 /** A soft box: rounded top corners, vertical sides shaded like the kit's cubes. */
@@ -253,234 +236,9 @@ function person(f: Footprint) {
   );
 }
 
-// ---- infrastructure (available to pages; Block keeps Lucide icons on these variants) ----
-
-/** Server: a rack with three drive bays and status lights on its front. */
-function server(f: Footprint) {
-  const m = minSide(f) * 0.14;
-  const w = f.w - 2 * m;
-  const d = f.d - 2 * m;
-  const { x, y } = centred(f, w, d);
-  const face = y + d;
-  const bay = (f.h * 0.8) / 3;
-  return (
-    <Drawing name="server" f={f}>
-      <Box f={{ x, y, z: f.z, w, d, h: f.h }} tone="shell" r={0.12} />
-      {[0, 1, 2].map((i) => {
-        const z1 = f.z + f.h - f.h * 0.1 - i * bay;
-        const z0 = z1 - bay * 0.62;
-        const led = project(x + w - w * 0.12, face, (z0 + z1) / 2);
-        return (
-          <g key={i}>
-            <Flat d={quadY(face, x + w * 0.1, x + w * 0.72, z0, z1)} tone="screen" line="fine" />
-            <circle className={s.dwFlat} style={fill('led')} cx={r1(led.sx)} cy={r1(led.sy)} r={r1(Math.min(2.2, bay * C * 0.22))} />
-          </g>
-        );
-      })}
-    </Drawing>
-  );
-}
-
-/** Database: a cylinder with two bands. */
-function db(f: Footprint) {
-  const r = minSide(f) * 0.4;
-  const cx = f.x + f.w / 2;
-  const cy = f.y + f.d / 2;
-  return (
-    <Drawing name="db" f={f}>
-      <Can cx={cx} cy={cy} z={f.z} h={f.h} r={r} tone="b" />
-      <Stroke d={band(ring(cx, cy, f.z + f.h / 3, r))} />
-      <Stroke d={band(ring(cx, cy, f.z + (2 * f.h) / 3, r))} />
-    </Drawing>
-  );
-}
-
-/** Lightning bolt lying on the plane z, inside the given square. */
-function bolt(x: number, y: number, side: number, z: number): string {
-  const p = (u: number, v: number): V => [x + u * side, y + v * side, z];
-  return poly([p(0.6, 0.05), p(0.2, 0.55), p(0.48, 0.55), p(0.38, 0.95), p(0.8, 0.42), p(0.52, 0.42)]);
-}
-
-/** Cache: a squat box with a lightning bolt on top. */
-function cache(f: Footprint) {
-  const m = minSide(f) * 0.12;
-  const w = f.w - 2 * m;
-  const d = f.d - 2 * m;
-  const { x, y } = centred(f, w, d);
-  const h = f.h * 0.6;
-  const side = Math.min(w, d) * 0.8;
-  const at = centred(f, side, side);
-  return (
-    <Drawing name="cache" f={f}>
-      <Box f={{ x, y, z: f.z, w, d, h }} tone="a" r={0.14} />
-      <Flat d={bolt(at.x, at.y, side, f.z + h)} tone="led" />
-    </Drawing>
-  );
-}
-
-/** Queue: three message boxes in a row along x. */
-function queue(f: Footprint) {
-  const m = minSide(f) * 0.1;
-  const gap = (f.w - 2 * m) * 0.08;
-  const bw = (f.w - 2 * m - 2 * gap) / 3;
-  const d = Math.min(f.d - 2 * m, bw * 1.6);
-  const y = f.y + (f.d - d) / 2;
-  const h = f.h * 0.55;
-  return (
-    <Drawing name="queue" f={f}>
-      {(['a', 'b', 'c'] as const).map((tone, i) => (
-        <Box key={tone} f={{ x: f.x + m + i * (bw + gap), y, z: f.z, w: bw, d, h }} tone={tone} r={0.08} />
-      ))}
-    </Drawing>
-  );
-}
-
-/** CDN: a globe (equator and meridian) on a small round stand. */
-function cdn(f: Footprint) {
-  const cx = f.x + f.w / 2;
-  const cy = f.y + f.d / 2;
-  const R = Math.min(minSide(f) * 0.36, f.h * 0.42);
-  const zc = f.z + f.h - R;
-  const c = project(cx, cy, zc);
-  const rr = R * C;
-  const eq = (t0: number, t1: number) => `M${Array.from({ length: STEPS + 1 }, (_, i) => {
-    const t = t0 + ((t1 - t0) * i) / STEPS;
-    return `${r1(c.sx + rr * Math.cos(t))} ${r1(c.sy + rr * 0.42 * Math.sin(t))}`;
-  }).join(' L')}`;
-  const mer = `M${Array.from({ length: STEPS + 1 }, (_, i) => {
-    const t = -Math.PI / 2 + (Math.PI * i) / STEPS;
-    return `${r1(c.sx + rr * 0.42 * Math.cos(t))} ${r1(c.sy + rr * Math.sin(t))}`;
-  }).join(' L')}`;
-  return (
-    <Drawing name="cdn" f={f}>
-      <Can cx={cx} cy={cy} z={f.z} h={Math.max(0.02, zc - R * 1.1 - f.z)} r={R * 0.5} tone="body" />
-      <circle className={s.dwFlat} style={fill('c')} cx={r1(c.sx)} cy={r1(c.sy)} r={r1(rr)} />
-      <Stroke d={eq(Math.PI, 0)} />
-      <Stroke d={mer} />
-    </Drawing>
-  );
-}
-
-/** Gear lying on the plane z: `teeth` teeth round the centre, radius r. */
-function gear(cx: number, cy: number, z: number, r: number, teeth = 8): string {
-  const pts: V[] = [];
-  for (let i = 0; i < teeth * 4; i++) {
-    const t = (i / (teeth * 4)) * 2 * Math.PI;
-    const out = i % 4 === 1 || i % 4 === 2;
-    const k = out ? r : r * 0.74;
-    pts.push([cx + k * Math.cos(t), cy + k * Math.sin(t), z]);
-  }
-  return poly(pts);
-}
-
-/** Worker: a box with a gear on top. */
-function worker(f: Footprint) {
-  const m = minSide(f) * 0.12;
-  const w = f.w - 2 * m;
-  const d = f.d - 2 * m;
-  const { x, y } = centred(f, w, d);
-  const h = f.h * 0.65;
-  const cx = f.x + f.w / 2;
-  const cy = f.y + f.d / 2;
-  const r = Math.min(w, d) * 0.36;
-  return (
-    <Drawing name="worker" f={f}>
-      <Box f={{ x, y, z: f.z, w, d, h }} tone="body" r={0.14} />
-      <Flat d={gear(cx, cy, f.z + h, r)} tone="a" />
-      <Flat d={ellipse(ring(cx, cy, f.z + h, r * 0.32))} tone="body" />
-    </Drawing>
-  );
-}
-
-/** Bucket: a tapered tub, wider at the top, with a rim band. */
-function bucket(f: Footprint) {
-  const cx = f.x + f.w / 2;
-  const cy = f.y + f.d / 2;
-  const rTop = minSide(f) * 0.42;
-  const h = f.h * 0.85;
-  return (
-    <Drawing name="bucket" f={f}>
-      <Can cx={cx} cy={cy} z={f.z} h={h} r={rTop * 0.72} rTop={rTop} tone="b" />
-      <Stroke d={band(ring(cx, cy, f.z + h * 0.78, rTop * 0.72 + rTop * 0.28 * 0.78))} />
-    </Drawing>
-  );
-}
-
-/** Lock: a padlock body with a keyhole, its shackle rising from the middle of the top. */
-function lock(f: Footprint) {
-  const m = minSide(f) * 0.18;
-  const w = f.w - 2 * m;
-  const d = Math.min(f.d - 2 * m, w * 0.45);
-  const { x, y } = centred(f, w, d);
-  const bodyH = f.h * 0.55;
-  const cy = y + d / 2;
-  const base = f.z + bodyH;
-  const rise = f.h - bodyH;
-  const sr = Math.min(w * 0.3, rise * 0.8);
-  const shackle: V[] = Array.from({ length: STEPS + 1 }, (_, i) => {
-    const t = Math.PI - (Math.PI * i) / STEPS;
-    return [x + w / 2 + sr * Math.cos(t), cy, base + rise - sr + sr * Math.sin(t)] as V;
-  });
-  const hole = project(x + w / 2, y + d, f.z + bodyH * 0.55);
-  return (
-    <Drawing name="lock" f={f}>
-      <Box f={{ x, y, z: f.z, w, d, h: bodyH }} tone="a" r={0.08} />
-      <Stroke thick d={line([[x + w / 2 - sr, cy, base], ...shackle, [x + w / 2 + sr, cy, base]])} />
-      <circle className={s.dwFlat} style={fill('screen')} cx={r1(hole.sx)} cy={r1(hole.sy)} r={r1(Math.min(3, bodyH * C * 0.14))} />
-    </Drawing>
-  );
-}
-
-/** DNS: an address book: a slab with three record rows on top. */
-function dns(f: Footprint) {
-  const m = minSide(f) * 0.12;
-  const w = f.w - 2 * m;
-  const d = f.d - 2 * m;
-  const { x, y } = centred(f, w, d);
-  const h = f.h * 0.45;
-  const z = f.z + h;
-  return (
-    <Drawing name="dns" f={f}>
-      <Box f={{ x, y, z: f.z, w, d, h }} tone="body" r={0.14} />
-      {bars((i, len) => {
-        const y0 = y + d * (0.18 + i * 0.25);
-        return quadZ(z, x + w * 0.14, x + w * 0.14 + w * 0.72 * len, y0, y0 + d * 0.13);
-      })}
-    </Drawing>
-  );
-}
-
-/** Gateway: an arch — two pillars and a lintel. */
-function gateway(f: Footprint) {
-  const m = minSide(f) * 0.12;
-  const w = f.w - 2 * m;
-  const d = Math.min(f.d - 2 * m, w * 0.5);
-  const { x, y } = centred(f, w, d);
-  const pw = w * 0.24;
-  const lh = f.h * 0.24;
-  const ph = f.h - lh;
-  return (
-    <Drawing name="gateway" f={f}>
-      <Box f={{ x, y, z: f.z, w: pw, d, h: ph }} tone="body" r={0.06} />
-      <Box f={{ x: x + w - pw, y, z: f.z, w: pw, d, h: ph }} tone="body" r={0.06} />
-      <Box f={{ x, y, z: f.z + ph, w, d, h: lh }} tone="a" r={0.06} />
-    </Drawing>
-  );
-}
-
 export const DRAWINGS: Record<DrawingName, (f: Footprint) => ReactNode> = {
   client: laptop,
   phone,
   browser,
   person,
-  server,
-  db,
-  cache,
-  queue,
-  cdn,
-  worker,
-  bucket,
-  lock,
-  dns,
-  gateway,
 };
