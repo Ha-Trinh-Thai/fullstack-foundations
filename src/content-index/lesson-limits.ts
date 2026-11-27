@@ -10,16 +10,25 @@ export const MAX_DEMOS = 2;
 export const MAX_DEMO_SOURCE_LINES = 20;
 export const MAX_DEMO_KNOBS = 3;
 
-/** The MDX body with frontmatter, `{/* *\/}` comments and `export` blocks removed. */
+const FENCE = /^[ \t]*```[^\n]*\n[\s\S]*?^[ \t]*```[ \t]*$/gm;
+
+/**
+ * The MDX body with frontmatter, `{/* *\/}` comments and `export`/`import` blocks removed.
+ * Fenced code blocks are kept as they are: they are masked while exports and imports are stripped,
+ * so an `export` line inside a code sample is neither removed nor allowed to swallow later fences.
+ */
 export function lessonBody(text: string): string {
+  const fences: string[] = [];
   return text
     .split(/^---$/m)
     .slice(2)
     .join('---')
     .replace(/\{\/\*[\s\S]*?\*\/\}/g, '')
+    .replace(FENCE, (f) => `\uE000${fences.push(f) - 1}\uE000`)
     .replace(/^export [^\n]*[;\]})]\s*$/gm, '')
     .replace(/^export [\s\S]*?^[)\]}]+;?\s*$/gm, '')
-    .replace(/^(import|export) [\s\S]*?(?=\n\s*\n|$)/gm, '');
+    .replace(/^(import|export) [\s\S]*?(?=\n\s*\n|$)/gm, '')
+    .replace(/\uE000(\d+)\uE000/g, (_, i: string) => fences[Number(i)]);
 }
 
 /**

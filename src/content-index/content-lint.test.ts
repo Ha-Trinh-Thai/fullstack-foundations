@@ -102,6 +102,15 @@ describe('lessonLimitProblems', () => {
     expect(lessonLimitProblems('system-design/data/x.mdx', lesson(body))).toEqual([]);
   });
 
+  it('counts export and import lines inside a fence as code lines', () => {
+    const code = ['```ts', ...Array.from({ length: 14 }, (_, i) => `export const a${i} = {`), 'import x from "y";', '}', '```'].join('\n');
+    expect(lessonLimitProblems('frontend/tooling/x.mdx', lesson([code, fence(1), fence(1)].join('\n\n'))).join('\n')).toMatch(
+      /16 lines/,
+    );
+    const two = ['```js', 'export function f() {', '```', '', fence(1), '', '```js', '}', '```'].join('\n');
+    expect(lessonLimitProblems('backend/x/y.mdx', lesson(two)).join('\n')).toMatch(/3 code blocks/);
+  });
+
   it('does not count triple backticks inside Demo props as fences', () => {
     const d = '<Demo height={80} html={`<pre>```</pre><br/>`} css={`p {}`} js={`console.log("```")`} />';
     expect(lessonLimitProblems('generic-cs/x/y.mdx', lesson([d, fence(1, 'ts')].join('\n\n')))).toEqual([]);
