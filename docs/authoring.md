@@ -172,7 +172,7 @@ widen the view, so a small scene on a big floor still fills the frame and stays 
 | `Tiles` | `id`, `x`, `y`, `values` (array), `keys` (optional, one unique key per value: a tile follows its key, so a key at a new index slides there), `highlight` (indexes, they rise), `pointers` (`{ name: index }`, pins that glide; pins on the same slot stack upwards in the order listed) |
 | `Zone` | `id`, `x`, `y`, `w`, `d`, `title` (a dashed floor area) |
 | `Link` | `from`, `to` (ids), `id`, `label`, `packets` (`true`, or dots per second), `kind`: `request` (default) \| `response` \| `handshake` \| `event` \| `data` (dot colour), `status`: `normal` \| `failed` (failed dots are red whatever the kind), `arrow`=`true` (`false` draws the line with no arrowhead, for undirected edges; dots still flow `from` → `to`), `route`: `straight` \| `elbow` (default from the lesson's track, see below), `dashed` (dashed line, e.g. a cached or optional path) |
-| `Tag` | `for` (an id), `tone`: `plain` \| `hot` \| `down` \| `good`, children (a pill above the piece; its width counts text children only, so keep them plain text) |
+| `Tag` | `for` (an id), `tone`: `plain` \| `hot` \| `down` \| `good`, `icon` (an `Icon` name, drawn before the text), `meter` (0..1, clamped: a small bar after the text), children (an outlined pill above the piece; its width counts text, icon and meter, so keep children plain text) |
 | `Stat` | `id`, `label`, `value` (a number card above the scene) |
 | `Note` | `title`, children (a card in the footer strip under the scene, never over the drawing; `corner` is still accepted but ignored) |
 

@@ -2,7 +2,7 @@ import { readFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { render } from '@testing-library/react';
 import { describe, expect, it } from 'vitest';
-import { Block, Scene } from '.';
+import { Block, Scene, Tag } from '.';
 import { LABEL_FONT, labelAnchor, ROLE_FILL, type BlockVariant } from './Block';
 import { C } from './geometry';
 import { boxCorners, project, roundedTop, type Footprint } from './geometry';
@@ -186,5 +186,50 @@ describe('role fills keep labels readable (AA)', () => {
       expect(bg).toMatch(/^#[0-9a-f]{6}$/);
       expect(ratio(resolve(t, 'var(--ink)'), bg)).toBeGreaterThanOrEqual(4.5);
     }
+  });
+});
+
+describe('Tag icon and meter', () => {
+  const tagIn = (props: Record<string, unknown>, text = 'x') => {
+    const { container } = render(
+      <Scene label="s">
+        <Block id="a" x={0} y={0} />
+        <Tag for="a" {...props}>
+          {text}
+        </Tag>
+      </Scene>,
+    );
+    return container.querySelector<SVGGElement>('[data-tag="a"]')!;
+  };
+  const pillW = (t: Element) => Number(t.querySelector('rect')!.getAttribute('width'));
+
+  it('draws an icon and widens the pill', () => {
+    const plain = tagIn({});
+    const withIcon = tagIn({ icon: 'globe' });
+    expect(plain.querySelector('[data-tag-icon]')).toBeNull();
+    expect(withIcon.querySelector('[data-tag-icon] svg')).not.toBeNull();
+    expect(pillW(withIcon)).toBeGreaterThan(pillW(plain));
+  });
+
+  it('draws a meter with a percent label and widens the pill', () => {
+    const plain = tagIn({});
+    const t = tagIn({ meter: 0.3 });
+    const m = t.querySelector('[data-tag-meter]')!;
+    expect(m.getAttribute('aria-label')).toBe('30%');
+    const fill = m.querySelector('[data-tag-meter-fill]')!;
+    const track = m.querySelector('[data-tag-meter-track]')!;
+    expect(Number(fill.getAttribute('width')) / Number(track.getAttribute('width'))).toBeCloseTo(0.3);
+    expect(pillW(t)).toBeGreaterThan(pillW(plain));
+  });
+
+  it('clamps the meter to 0..1', () => {
+    expect(tagIn({ meter: 2 }).querySelector('[data-tag-meter]')!.getAttribute('aria-label')).toBe('100%');
+    expect(tagIn({ meter: -1 }).querySelector('[data-tag-meter]')!.getAttribute('aria-label')).toBe('0%');
+  });
+
+  it('keeps plain tags structurally plain', () => {
+    const t = tagIn({});
+    expect(t.querySelector('svg')).toBeNull();
+    expect(t.querySelectorAll('rect')).toHaveLength(1);
   });
 });
