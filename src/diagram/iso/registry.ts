@@ -44,9 +44,11 @@ export interface SceneState {
 /** Same id, new place/size: a calm spring with little overshoot. */
 export const MOVE: Transition = { type: 'spring', visualDuration: 0.6, bounce: 0.15 };
 /** New piece dropping in: bouncier, slightly after the moves. */
-export const ENTER: Transition = { type: 'spring', visualDuration: 0.5, bounce: 0.4, delay: 0.15 };
+export const ENTER: Transition = { type: 'spring', visualDuration: 0.5, bounce: 0.4, delay: 0.3 };
+/** Tag pill: pops in after the other arrivals, a little springier. */
+export const TAG_ENTER: Transition = { type: 'spring', visualDuration: 0.45, bounce: 0.5, delay: 0.45 };
 /** Leaving piece: fade and lift. */
-export const EXIT: Transition = { duration: 0.3, ease: 'easeIn' };
+export const EXIT: Transition = { duration: 0.25, ease: 'easeIn' };
 
 export const SceneContext = createContext<SceneState | null>(null);
 

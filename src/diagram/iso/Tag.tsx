@@ -2,7 +2,7 @@ import { Children, useRef, type ReactNode } from 'react';
 import { motion, useIsPresent } from 'motion/react';
 import { warnOnce } from '../geometry';
 import { project, type Footprint } from './geometry';
-import { ENTER, EXIT, useLive, useSceneValues, type SceneValues } from './registry';
+import { EXIT, TAG_ENTER, useLive, useSceneValues, type SceneValues } from './registry';
 import { Icon, type IconName } from '../../ui/Icon';
 import s from './iso.module.css';
 
@@ -91,7 +91,7 @@ function Pill({
     <motion.g data-tag={target} data-tone={tone} className={s.tag} style={{ x, y }}>
       <motion.g
         initial={{ scale: 0, opacity: 0 }}
-        animate={{ scale: 1, opacity: 1, transition: ENTER }}
+        animate={{ scale: 1, opacity: 1, transition: TAG_ENTER }}
         exit={{ scale: 0.6, opacity: 0, transition: EXIT }}
       >
         <rect className={s.tagPill} x={-w / 2} y={-PILL_H / 2} width={w} height={PILL_H} rx={PILL_H / 2} />
