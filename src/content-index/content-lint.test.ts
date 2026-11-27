@@ -114,6 +114,13 @@ describe('lessonLimitProblems', () => {
     );
   });
 
+  it('allows 3 knobs per Demo and flags a 4th', () => {
+    const k = (n: number) =>
+      `<Demo height={80} html={\`<p>x</p>\`} css={\`p {}\`} knobs={[${Array.from({ length: n }, (_, i) => `{ selector: 'p', property: 'p${i}', values: ['a', 'b'] }`).join(', ')}]} />`;
+    expect(lessonLimitProblems('frontend/css/grid.mdx', lesson(k(3)))).toEqual([]);
+    expect(lessonLimitProblems('frontend/css/grid.mdx', lesson(k(4))).join('\n')).toMatch(/4 knobs/);
+  });
+
   it('flags a Demo html/css/js string longer than 20 lines', () => {
     expect(lessonLimitProblems('frontend/css/grid.mdx', lesson(demo(20)))).toEqual([]);
     expect(lessonLimitProblems('frontend/css/grid.mdx', lesson(demo(21))).join('\n')).toMatch(/html is 21 lines/);

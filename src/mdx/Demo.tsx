@@ -79,6 +79,7 @@ export function buildSrcdoc({
   js,
   tokens,
   knobs,
+  colorScheme = 'light',
   run = 0,
 }: {
   html: string;
@@ -86,13 +87,15 @@ export function buildSrcdoc({
   js?: string;
   tokens: Record<string, string>;
   knobs: ChosenKnob[];
+  /** Matches the site theme so scrollbars and form controls in the frame match too. */
+  colorScheme?: 'light' | 'dark';
   run?: number;
 }): string {
   const vars = Object.entries(tokens)
     .filter(([, v]) => v)
     .map(([k, v]) => `${k}: ${v};`)
     .join(' ');
-  const style = [`:root { ${vars} }`, BASE_CSS, css, ...knobs.map(knobRule)].join('\n');
+  const style = [`:root { color-scheme: ${colorScheme}; ${vars} }`, BASE_CSS, css, ...knobs.map(knobRule)].join('\n');
   const scripts = js ? `<script>${prelude(run)}</script>\n<script>${escapeJs(js)}</script>\n` : '';
   return `<!doctype html>
 <html><head><meta charset="utf-8">
@@ -106,8 +109,13 @@ function readTokens(): Record<string, string> {
   const cs = getComputedStyle(document.documentElement);
   const tokens: Record<string, string> = {};
   for (const name of DEMO_TOKENS) tokens[name] = cs.getPropertyValue(name).trim();
-  tokens['color-scheme'] = document.documentElement.dataset.theme === 'dark' ? 'dark' : 'light';
   return tokens;
+}
+
+function readScheme(): 'light' | 'dark' {
+  const t = document.documentElement.dataset.theme;
+  if (t === 'dark' || t === 'light') return t;
+  return typeof window.matchMedia === 'function' && window.matchMedia('(prefers-color-scheme: dark)').matches ? 'dark' : 'light';
 }
 
 type LogLine = { id: number; level: string; text: string };
@@ -123,6 +131,7 @@ export function Demo({ html, css, js, height, knobs: knobsProp = [], caption, sh
   const knobs = knobsProp.slice(0, MAX_KNOBS);
   const [picked, setPicked] = useState<number[]>(() => knobs.map(() => 0));
   const [tokens, setTokens] = useState(readTokens);
+  const [scheme, setScheme] = useState(readScheme);
   const [run, setRun] = useState(1);
   const [logs, setLogs] = useState<LogLine[]>([]);
   const frameRef = useRef<HTMLIFrameElement>(null);
@@ -140,6 +149,7 @@ export function Demo({ html, css, js, height, knobs: knobsProp = [], caption, sh
   useEffect(() => {
     const refresh = () => {
       setTokens(readTokens());
+      setScheme(readScheme());
       setRun((r) => r + 1);
       setLogs([]);
     };
@@ -176,7 +186,7 @@ export function Demo({ html, css, js, height, knobs: knobsProp = [], caption, sh
   }));
   // JS demos carry the run id so Run again reloads an otherwise identical document and stale
   // messages from the previous run can be told apart; CSS-only demos have no script to carry it.
-  const srcdoc = buildSrcdoc({ html, css, js, tokens, knobs: chosen, run: js ? run : 0 });
+  const srcdoc = buildSrcdoc({ html, css, js, tokens, knobs: chosen, colorScheme: scheme, run: js ? run : 0 });
 
   const choose = (knob: number, value: number) => {
     if (picked[knob] === value) return;

@@ -400,6 +400,8 @@ b { padding: 8px 12px; border: 1.5px solid var(--edge); border-radius: 8px; }`}
 ```
 
 - `html`, `css` (strings, use template literals), `height` (px, required so the panel does not jump).
+- `html` is inserted into the frame's `<body>` as raw markup: don't put `</body>`, an unclosed `<!--`
+  or a `<script>` in it (scripts go in the `js` prop).
 - `knobs` (optional, at most 3): each is a row of buttons; picking a value re-renders the frame with
   `selector { property: value; }` added after your CSS. The first value is selected at the start.
 - `showCss` (optional): a read-only CSS view under the frame with the knob line highlighted. On by

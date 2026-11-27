@@ -8,6 +8,7 @@ export const FENCE_LIMITS = {
 } as const;
 export const MAX_DEMOS = 2;
 export const MAX_DEMO_SOURCE_LINES = 20;
+export const MAX_DEMO_KNOBS = 3;
 
 /** The MDX body with frontmatter, `{/* *\/}` comments and `export` blocks removed. */
 export function lessonBody(text: string): string {
@@ -57,6 +58,8 @@ export function lessonLimitProblems(name: string, text: string): string[] {
 
   if (demos.length > MAX_DEMOS) problems.push(`${name}: ${demos.length} <Demo> elements (max ${MAX_DEMOS})`);
   for (const d of demos) {
+    const knobs = (/\bknobs=\{\s*\[([\s\S]*)\]\s*\}/.exec(d.source)?.[1].match(/\bselector\s*:/g) ?? []).length;
+    if (knobs > MAX_DEMO_KNOBS) problems.push(`${name}: a <Demo> has ${knobs} knobs (max ${MAX_DEMO_KNOBS})`);
     for (const p of d.source.matchAll(/\b(html|css|js)=\{\s*`((?:\\.|[^`\\])*)`\s*\}/g)) {
       const lines = p[2].replace(/^\n|\n\s*$/g, '').split('\n').length;
       if (lines > MAX_DEMO_SOURCE_LINES) problems.push(`${name}: <Demo> ${p[1]} is ${lines} lines (max ${MAX_DEMO_SOURCE_LINES})`);

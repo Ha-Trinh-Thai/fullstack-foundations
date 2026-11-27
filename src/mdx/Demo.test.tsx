@@ -68,6 +68,25 @@ describe('buildSrcdoc', () => {
     expect(scripts.some((s) => s.includes('console.log("<\\/script><i>x</i>")'))).toBe(true);
   });
 
+  test('the :root block carries color-scheme so frame scrollbars and controls match the theme', () => {
+    expect(buildSrcdoc({ html: '', css: '', tokens: TOKENS, knobs: [] })).toMatch(/:root\s*\{[^}]*color-scheme:\s*light/);
+    expect(buildSrcdoc({ html: '', css: '', tokens: TOKENS, knobs: [], colorScheme: 'dark' })).toMatch(
+      /:root\s*\{[^}]*color-scheme:\s*dark/,
+    );
+  });
+
+  test('normal html leaves the css and js slots intact', () => {
+    const html = '<main><h1>Title</h1><!-- note --><button>Go</button><br/><input value="a > b"></main>';
+    const doc = buildSrcdoc({ html, css: '.x { color: red; }', js: 'console.log("ok")', tokens: TOKENS, knobs: [] });
+    const parsed = new DOMParser().parseFromString(doc, 'text/html');
+    expect(parsed.querySelectorAll('style')).toHaveLength(1);
+    expect(parsed.querySelector('style')?.textContent).toContain('.x { color: red; }');
+    const scripts = [...parsed.querySelectorAll('script')];
+    expect(scripts).toHaveLength(2);
+    expect(scripts[1].textContent).toBe('console.log("ok")');
+    expect(parsed.body.querySelector('main button')?.textContent).toBe('Go');
+  });
+
   test('without js there is no script at all', () => {
     const doc = buildSrcdoc({ html: '<p>x</p>', css: '', tokens: TOKENS, knobs: [] });
     expect(doc).not.toMatch(/<script/i);
@@ -154,6 +173,16 @@ describe('Demo', () => {
     });
     expect(frame(container).getAttribute('srcdoc')).toMatch(/--card:\s*#26231e/);
     expect(frame(container).getAttribute('srcdoc')).toMatch(/--ink:\s*#efe6d6/);
+  });
+
+  test('the frame follows the theme in color-scheme', async () => {
+    const { container } = render(<Demo html="" css="" height={100} />);
+    expect(frame(container).getAttribute('srcdoc')).toMatch(/color-scheme:\s*light/);
+    await act(async () => {
+      document.documentElement.dataset.theme = 'dark';
+      await new Promise((r) => setTimeout(r, 0));
+    });
+    expect(frame(container).getAttribute('srcdoc')).toMatch(/color-scheme:\s*dark/);
   });
 
   test('a log message from the frame appends a line; other sources and shapes are ignored', () => {
