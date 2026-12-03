@@ -40,3 +40,11 @@ test('sql, http and yaml fences are highlighted for the Backend track', async ()
     expect(pre!.querySelectorAll('span[style]').length, lang).toBeGreaterThan(2);
   }
 });
+
+test('vue fences (single-file components) are highlighted for the Vue module', async () => {
+  const { default: Vue } = await import('./__fixtures__/vue-lang.mdx');
+  const { container } = render(<Vue components={mdxComponents} />);
+  const pre = container.querySelector('pre.shiki[data-lang="vue"]');
+  expect(pre).not.toBeNull();
+  expect(pre!.querySelectorAll('span[style]').length).toBeGreaterThan(5);
+});

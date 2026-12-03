@@ -8,7 +8,7 @@ import type { Root } from 'hast';
  * Both themes are emitted as CSS variables (`--shiki-light`, `--shiki-dark`) and src/mdx/code.css
  * picks one by `data-theme`, so nothing highlights at runtime.
  */
-export const CODE_LANGS = ['html', 'css', 'javascript', 'typescript', 'jsx', 'tsx', 'json', 'bash', 'sql', 'http', 'yaml'] as const;
+export const CODE_LANGS = ['html', 'css', 'javascript', 'typescript', 'jsx', 'tsx', 'json', 'bash', 'sql', 'http', 'yaml', 'vue'] as const;
 export const CODE_THEMES = { light: 'github-light', dark: 'github-dark' } as const;
 
 /** Fences that render plain: unknown languages fall back to this and get no language tag. */

@@ -431,7 +431,7 @@ b { padding: 8px 12px; border: 1.5px solid var(--edge); border-radius: 8px; }`}
 
 Fenced code blocks are highlighted at build time (light and dark themes, a small language tag, sideways
 scroll inside the block). Highlighted languages: `html`, `css`, `js`, `ts`, `jsx`, `tsx`, `json`, `bash`,
-`sql`, `http`, `yaml` (and their usual aliases such as `javascript`, `typescript`, `sh`). Any other language, or none,
+`sql`, `http`, `yaml`, `vue` (and their usual aliases such as `javascript`, `typescript`, `sh`). Any other language, or none,
 renders as plain text.
 
 ````mdx
