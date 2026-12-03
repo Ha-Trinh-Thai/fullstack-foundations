@@ -11,7 +11,7 @@ export function HomePage() {
   const lastLesson = last ? findLesson(index, last.track, last.slug) : undefined;
 
   return (
-    <div className={s.page}>
+    <div className={s.homePage}>
       <h1 className={s.hero}>Foundations</h1>
       <p className={s.muted}>Full-stack fundamentals, one step at a time.</p>
 

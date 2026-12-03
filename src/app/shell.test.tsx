@@ -178,3 +178,17 @@ describe('sidebar frame', () => {
     }
   });
 });
+
+test('home uses the wide container; track pages keep the narrow one', () => {
+  renderAt('/');
+  const home = screen.getByRole('heading', { level: 1, name: 'Foundations' }).parentElement!;
+  expect(home).toHaveClass('homePage');
+  expect(home).not.toHaveClass('page');
+});
+
+test('a track page keeps the narrow container', () => {
+  renderAt('/generic-cs');
+  const track = screen.getByRole('main').querySelector('.page');
+  expect(track).not.toBeNull();
+  expect(screen.getByRole('main').querySelector('.homePage')).toBeNull();
+});
