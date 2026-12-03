@@ -20,6 +20,7 @@ import { LessonHeader } from './LessonHeader';
 import { LearnCard } from './LearnCard';
 import { StepCard } from './StepCard';
 import { Stepper } from './Stepper';
+import { StepNav } from './StepNav';
 import { StubPage } from './StubPage';
 import { useProgress } from './progress';
 import { SideResizer, useSideWidth } from './SideResizer';
@@ -142,7 +143,8 @@ function Reader({ lesson, current }: { lesson: LessonMeta; current: number }) {
           }}
         >
           {/* DOM order is the reading and Tab order at every width: header, stage, resize
-            handle, step card, learn card, stepper. Wide screens place them with grid areas. */}
+            handle, step card, learn card, then the footer (stepper + Back/Next). Wide screens place
+            them with grid areas; narrower ones move only the learn card below the footer. */}
           <LessonHeader lesson={lesson} track={track} />
           <div className={s.stage} data-testid="stage" hidden={!diagram}>
             {diagram}
@@ -153,9 +155,6 @@ function Reader({ lesson, current }: { lesson: LessonMeta; current: number }) {
               current={current}
               total={total}
               info={info}
-              back={current > 0 ? stepUrl(current - 1) : undefined}
-              next={nextLink}
-              sceneKeys={!!sceneControls}
               onMarkIncomplete={done ? () => setDone(key, false) : undefined}
             >
               {error ? (
@@ -168,14 +167,21 @@ function Reader({ lesson, current }: { lesson: LessonMeta; current: number }) {
             </StepCard>
             <LearnCard items={lesson.learn} isReached={isReached} />
           </div>
-          {total > 0 && (
-            <Stepper
-              steps={lesson.stepInfo}
-              current={current}
-              isDone={(n) => n !== current && isReached(n)}
-              stepUrl={stepUrl}
+          <div className={s.footer}>
+            {total > 0 && (
+              <Stepper
+                steps={lesson.stepInfo}
+                current={current}
+                isDone={(n) => n !== current && isReached(n)}
+                stepUrl={stepUrl}
+              />
+            )}
+            <StepNav
+              back={current > 0 ? stepUrl(current - 1) : undefined}
+              next={nextLink}
+              sceneKeys={!!sceneControls}
             />
-          )}
+          </div>
         </article>
       </DiagramDefaultsContext.Provider>
     </ReaderContext.Provider>

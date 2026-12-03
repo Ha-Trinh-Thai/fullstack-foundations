@@ -91,6 +91,7 @@ function renderAt(url: string) {
 
 const stepper = () => screen.getByRole('navigation', { name: 'In this lesson' });
 const card = () => screen.getByTestId('step-card');
+const stepNav = () => screen.getByRole('navigation', { name: 'Step navigation' });
 
 const setProgress = (p: object) => localStorage.setItem('foundations:progress', JSON.stringify(p));
 
@@ -174,8 +175,8 @@ describe('step card', () => {
     expect(card().querySelector('[data-kind]')).toHaveAttribute('data-kind', 'idea');
     expect(c.getByRole('heading', { level: 2, name: 'Two' })).toBeInTheDocument();
     expect(c.getByText('Body of step two.')).toBeInTheDocument();
-    expect(c.getByRole('link', { name: /Back/ })).toHaveAttribute('href', '/system-design/meta/1');
-    expect(c.getByRole('link', { name: /Next: Third/ })).toHaveAttribute(
+    expect(within(stepNav()).getByRole('link', { name: /Back/ })).toHaveAttribute('href', '/system-design/meta/1');
+    expect(within(stepNav()).getByRole('link', { name: /Next: Third/ })).toHaveAttribute(
       'href',
       '/system-design/meta/3',
     );
@@ -185,7 +186,7 @@ describe('step card', () => {
     renderAt('/system-design/plain/2');
     await screen.findByText('Napkin two.');
     expect(card().querySelector('[data-kind]')).toBeNull();
-    expect(within(card()).getByRole('link', { name: /Next: Three/ })).toBeInTheDocument();
+    expect(within(stepNav()).getByRole('link', { name: /Next: Three/ })).toBeInTheDocument();
   });
 
   test('intro shows the intro text and Start', async () => {
@@ -193,8 +194,8 @@ describe('step card', () => {
     await screen.findByText('Big O intro text.');
     const c = within(card());
     expect(c.getByText('Big O intro text.')).toBeInTheDocument();
-    expect(c.queryByRole('link', { name: /Back/ })).not.toBeInTheDocument();
-    expect(c.getByRole('link', { name: /Start/ })).toHaveAttribute('href', '/system-design/meta/1');
+    expect(within(stepNav()).queryByRole('link', { name: /Back/ })).not.toBeInTheDocument();
+    expect(within(stepNav()).getByRole('link', { name: /Start/ })).toHaveAttribute('href', '/system-design/meta/1');
     expect(stepper()).toBeInTheDocument();
     expect(screen.getByRole('region', { name: 'You’ll learn' })).toBeInTheDocument();
   });
@@ -202,7 +203,7 @@ describe('step card', () => {
   test('last step links to the next lesson', async () => {
     renderAt('/system-design/meta/3');
     await screen.findByText('Body of step three.');
-    expect(within(card()).getByRole('link', { name: /Next lesson: Plain/ })).toHaveAttribute(
+    expect(within(stepNav()).getByRole('link', { name: /Next lesson: Plain/ })).toHaveAttribute(
       'href',
       '/system-design/plain',
     );
@@ -211,7 +212,7 @@ describe('step card', () => {
   test('last step of the last readable lesson links back to the track', async () => {
     renderAt('/system-design/scene/2');
     await screen.findByTestId('fake-scene');
-    expect(within(card()).getByRole('link', { name: /Back to System Design/ })).toHaveAttribute(
+    expect(within(stepNav()).getByRole('link', { name: /Back to System Design/ })).toHaveAttribute(
       'href',
       '/system-design',
     );
@@ -296,7 +297,7 @@ describe('scene keys', () => {
     const space = fireEvent.keyDown(window, { key: ' ' });
     expect(controls.togglePause).toHaveBeenCalledTimes(1);
     expect(space).toBe(false); // default prevented: the page does not scroll
-    expect(within(card()).getByText(/Space/)).toBeInTheDocument();
+    expect(within(stepNav()).getByText(/Space/)).toBeInTheDocument();
   });
 
   test('keys do nothing without a registered scene', async () => {
@@ -306,7 +307,7 @@ describe('scene keys', () => {
     await userEvent.keyboard('r');
     expect(controls.replay).not.toHaveBeenCalled();
     expect(controls.togglePause).not.toHaveBeenCalled();
-    expect(within(card()).queryByText(/Space/)).not.toBeInTheDocument();
+    expect(within(stepNav()).queryByText(/Space/)).not.toBeInTheDocument();
   });
 
   test('keys are ignored while typing in an input', async () => {
@@ -324,7 +325,7 @@ describe('scene keys', () => {
   test('Space is left to a focused button or link', async () => {
     renderAt('/system-design/scene/1');
     await screen.findByTestId('fake-scene');
-    within(card()).getByRole('link', { name: /Next/ }).focus();
+    within(stepNav()).getByRole('link', { name: /Next/ }).focus();
     expect(fireEvent.keyDown(document.activeElement!, { key: ' ' })).toBe(true);
     const button = document.createElement('button');
     document.body.appendChild(button);
@@ -357,9 +358,9 @@ describe('step card frame', () => {
   test('keyboard hints are kbd elements and Next has an arrow icon', async () => {
     renderAt('/system-design/meta/1');
     await screen.findByText('Body of step one.');
-    const keys = [...card().querySelectorAll('kbd')].map((k) => k.textContent);
+    const keys = [...stepNav().querySelectorAll('kbd')].map((k) => k.textContent);
     expect(keys).toEqual(expect.arrayContaining(['←', '→']));
-    expect(within(card()).getByRole('link', { name: /Next: Third|Next:/ }).querySelector('svg')).not.toBeNull();
+    expect(within(stepNav()).getByRole('link', { name: /Next: Third|Next:/ }).querySelector('svg')).not.toBeNull();
   });
 });
 
@@ -381,5 +382,16 @@ describe('side panel resizer', () => {
     const sep = await screen.findByRole('separator', { name: 'Resize the side panel' });
     fireEvent.keyDown(sep, { key: 'ArrowRight' });
     expect(router.state.location.pathname).toBe('/system-design/meta/1');
+  });
+});
+
+describe('step navigation beside the stepper', () => {
+  test('Back/Next and the key hints sit next to the stepper, not in the step card', async () => {
+    renderAt('/system-design/meta/2');
+    await screen.findByText('Body of step two.');
+    expect(within(card()).queryByRole('link', { name: /Next|Back/ })).not.toBeInTheDocument();
+    expect(card().querySelector('kbd')).toBeNull();
+    expect(stepNav().parentElement).toBe(stepper().parentElement);
+    expect(stepper().compareDocumentPosition(stepNav()) & Node.DOCUMENT_POSITION_FOLLOWING).toBeTruthy();
   });
 });
