@@ -2,5 +2,469 @@
 title: "OAuth Basics"
 order: 3
 summary: "Logging in with someone else's account."
-status: stub
+minutes: 18
+level: intermediate
+status: ready
+learn:
+  - text: The four OAuth roles, and why a client gets a limited token instead of the user's password
+    step: 2
+  - text: Why OAuth alone is not login, and why OpenID Connect identifies a user by iss plus sub, not email
+    step: 3
+  - text: What each parameter of the authorization request does, and how PKCE ties the code to the client that asked
+    step: 4
+  - text: How state, exact redirect URIs and the back-channel code exchange keep a stolen code useless
+    step: 5
+  - text: Which checks an ID token must pass before the shop trusts it
+    step: 7
+  - text: How to link a provider identity to a row in users and start the shop's own session
+    step: 8
 ---
+
+Ana is tired of passwords. She would rather press **Continue with** an account she already has,
+the way she does on half the sites she visits. This lesson adds that button to the shop: the web
+app at `https://shop.example`, the Node/TypeScript API at `https://api.shop.example`, and a
+made-up account provider at `https://accounts.example` that stands in for Google, GitHub, Apple or
+a company login.
+
+The standards underneath are **OAuth 2.0** (RFC 6749) and **OpenID Connect** (OIDC) on top of it.
+The System Design lesson **Authentication at Scale** shows why a whole company runs one identity
+provider for many apps (single sign-on). Here we stay inside the shop's API and write the part a
+backend developer actually owns: the redirect, the callback, the token exchange, the checks, and
+the moment a provider identity becomes a row in `users`. The previous lesson, Sessions vs Tokens,
+covered sessions, JWTs and refresh tokens; we reuse them without re-explaining.
+
+import { screen } from '/src/diagram/iso';
+
+export const n = (id, label, col, row, variant, status) => {
+  const p = screen(col, row);
+  return <Block id={id} x={p.x + 7} y={p.y + 7} w={2} d={2} label={label} variant={variant} status={status} />;
+};
+
+## Handing over the password
+<StepMeta short="The problem" kind="problem" />
+
+<Scene label="A person block labelled Ana links to a shop API server block with a link labelled her password. The shop API, orange and tagged full access, links to an accounts.example lock block with a link labelled logs in as Ana.">
+  {n('ana', 'Ana', -6, 4, 'person')}
+  {n('shop', 'shop API', 0, 0, 'server', 'hot')}
+  {n('accounts', 'accounts.example', 6, 4, 'lock')}
+  <Link from="ana" to="shop" label="her password" kind="request" packets />
+  <Link from="shop" to="accounts" label="logs in as Ana" kind="request" packets />
+  <Tag for="shop" tone="hot">full access</Tag>
+  <Note title="The old way">The shop holds Ana's real password. It can do anything she can, for as long as the password works.</Note>
+</Scene>
+
+Before OAuth, a site that wanted something from your other account simply asked for that
+account's password and logged in as you. Picture the shop doing that: "type your accounts.example
+password here and we'll fill in your name and email."
+
+Everything about it is wrong:
+
+- The shop can do **anything** Ana can on that account, not just read her email address.
+- Access lasts until Ana changes her password, and changing it cuts off every app at once.
+- The shop now stores a password it never needed. A breach of the shop leaks Ana's other account.
+- Ana learns to type her password into sites that are not its owner, which is exactly what
+  phishing relies on.
+
+What we want instead: Ana proves who she is **to the provider only**, and the shop receives
+something narrow, short-lived and revocable that says "Ana allowed this app to do this much".
+
+## Four roles
+<StepMeta short="Roles" kind="idea" />
+
+<Scene label="Four blocks. Ana, a person tagged resource owner, links to the accounts.example lock block, tagged authorization server, with a link labelled approves. accounts.example links to the shop API server, tagged client, with a link labelled token. The shop API links to a userinfo API server block, tagged resource server, with a link labelled Bearer token.">
+  {n('ana', 'Ana', -6, 4, 'person')}
+  {n('shop', 'shop API', 0, 0, 'server')}
+  {n('accounts', 'accounts.example', 6, 4, 'lock')}
+  {n('userinfo', 'userinfo API', 0, 8, 'server')}
+  <Link from="ana" to="accounts" label="approves" kind="handshake" packets />
+  <Link from="accounts" to="shop" label="token" kind="response" packets />
+  <Link from="shop" to="userinfo" label="Bearer token" kind="request" packets />
+  <Tag for="ana">resource owner</Tag>
+  <Tag for="shop">client</Tag>
+  <Tag for="accounts" tone="good">authorization server</Tag>
+  <Tag for="userinfo">resource server</Tag>
+  <Note title="Delegation">Ana tells the authorization server what the client may do. The resource server only sees the token.</Note>
+</Scene>
+
+OAuth 2.0 names four parties, and the names are worth learning because every provider's docs use
+them:
+
+- **Resource owner**: the person whose data it is. Ana.
+- **Client**: the application that wants access. Here, the shop. "Client" means the app, not the
+  browser; the shop's backend is the client even though it is a server.
+- **Authorization server**: the service that signs Ana in, asks her consent and issues tokens.
+  accounts.example.
+- **Resource server**: the API that holds the data and accepts tokens, here the provider's
+  userinfo API. Often run by the same company as the authorization server, but a separate role.
+
+The client never sees Ana's password. It receives an **access token**: an opaque string (or a
+JWT) that the resource server accepts in an `Authorization: Bearer ...` header. The token carries
+a **scope**, the list of things Ana agreed to, and it expires. Ana can revoke the grant at the
+provider without touching her password. That is **delegated authorization**, and it is all
+OAuth itself promises.
+
+## Access is not identity
+<StepMeta short="OpenID Connect" kind="idea" />
+
+<Scene label="The accounts.example lock block, tagged OpenID provider, sends green dots to the shop API server block along a link labelled ID token. Beside the shop lies a row of five tiles reading iss, sub, aud, nonce, exp, with iss and sub raised.">
+  {n('shop', 'shop API', 0, 0, 'server')}
+  {n('accounts', 'accounts.example', 6, 4, 'lock')}
+  <Tiles id="claims" x={1} y={11} values={['iss', 'sub', 'aud', 'nonce', 'exp']} highlight={[0, 1]} />
+  <Link from="accounts" to="shop" label="ID token" kind="response" packets />
+  <Tag for="accounts" tone="good">OpenID provider</Tag>
+  <Note title="Who, not what">An ID token is a signed statement about the login, addressed to the client. iss plus sub names the user.</Note>
+</Scene>
+
+An access token answers "may this app read the data?", not "who is at the keyboard?". It is
+meant for the resource server, its format is the provider's business, and a token issued to some
+other app may work at the same API. Using a bare access token as proof of login has let attackers
+sign in as other people.
+
+**OpenID Connect** (OIDC Core 1.0) adds the missing piece. The client asks for the scope
+`openid`, and the provider returns an **ID token** next to the access token: a signed JWT
+addressed to the client, whose claims describe the login:
+
+- `iss`: the issuer, the provider's exact URL, `https://accounts.example`.
+- `sub`: the subject, the provider's ID for Ana. Unique within that issuer and never reused.
+- `aud`: the audience, the client ID it was issued to, here `shop-web`.
+- `exp` and `iat`: when it expires and when it was issued.
+- `nonce`: a value the shop chose at the start of this login (step 4).
+
+The stable identity of a user is the pair **`iss` + `sub`**. Not the email: people change
+addresses, providers may let a user claim an email they have not verified, and two providers can
+both say `ana@mail.example`. The email is a contact detail you may store; `iss` + `sub` is the key.
+
+The rule of thumb: the **ID token** is for the client to learn who logged in, and is never sent
+to APIs. The **access token** is for APIs, and the client should not inspect it to learn who the
+user is.
+
+## Sending Ana to the provider
+<StepMeta short="Authorize" kind="technique" />
+
+<Scene label="The shop API server links to Ana's browser with a green link labelled 302 to authorize. The browser links to the accounts.example lock block with an orange link labelled GET /authorize. The shop is tagged keeps verifier and the browser is tagged front channel.">
+  {n('shop', 'shop API', 0, 0, 'server')}
+  {n('browser', 'Ana browser', -6, 4, 'browser')}
+  {n('accounts', 'accounts.example', 6, 4, 'lock')}
+  <Link from="shop" to="browser" label="302 to authorize" kind="response" packets />
+  <Link from="browser" to="accounts" label="GET /authorize" kind="request" packets />
+  <Tag for="shop">keeps verifier</Tag>
+  <Tag for="browser">front channel</Tag>
+  <Note title="The front channel">Everything in this URL passes through the browser, its history and any extension. Nothing secret goes in it.</Note>
+</Scene>
+
+Ana clicks **Continue with accounts.example**, which hits `GET /auth/login` on the shop API. The
+handler makes three random values, saves them in a short-lived server-side record (keyed by a
+`login` cookie that is `HttpOnly`, `Secure`, `SameSite=Lax` and lasts ten minutes), and redirects
+the browser to the provider's **authorization endpoint**. Its address, like the token endpoint
+and the key URL, comes from the provider's discovery document at
+`https://accounts.example/.well-known/openid-configuration`. Broken across lines for reading:
+
+```http
+GET /authorize?response_type=code
+    &client_id=shop-web
+    &redirect_uri=https%3A%2F%2Fapi.shop.example%2Fauth%2Fcallback
+    &scope=openid%20email
+    &state=Zq81xT4mWc
+    &nonce=p0Lk2RvAeH
+    &code_challenge=E9Melhoa2OwvFrEMTJguCHaoeK1t8URWbuGJSstw-cM
+    &code_challenge_method=S256 HTTP/1.1
+Host: accounts.example
+```
+
+- `response_type=code`: "send back a one-time **authorization code**", not tokens.
+- `client_id` and `redirect_uri`: who is asking, and where to send Ana afterwards. Both were
+  registered with the provider in advance.
+- `scope`: what the shop asks for. `openid` turns on OIDC; `email` asks for her address.
+- `state`: a random value the shop will expect back, tying the answer to this browser (step 5).
+- `nonce`: a random value the provider copies into the ID token, tying the token to this login.
+- `code_challenge` and `code_challenge_method=S256`: **PKCE** (RFC 7636, "pixie"). The shop picks
+  a random **code verifier**, keeps it, and sends only its SHA-256 hash, base64url-encoded. Later
+  it must show the verifier itself. Someone who intercepts the code cannot redeem it without the
+  verifier, which never travelled through the browser.
+
+The demo computes a challenge the way the shop does, with Web Crypto in this frame (a simulation:
+nothing is sent anywhere). The starting verifier is the example from RFC 7636, so you can compare
+the result with the spec.
+
+<Demo
+  height={210}
+  caption="simulated: S256 code_challenge = base64url(SHA-256(code_verifier))"
+  html={`<input id="v" value="dBjftJeZ4CVP-mB92K27uhbUJU1p1r_wW1gFWFOEjXk" style="width:100%"> <button id="go">Compute challenge</button> <button id="new">New verifier</button>`}
+  css={`input, button { padding: 6px; border: 1.5px solid var(--line); border-radius: 8px; background: var(--card); color: var(--ink); font: inherit; }
+button { cursor: pointer; margin-top: 6px; }`}
+  js={`const input = document.querySelector('#v');
+const b64url = (bytes) => btoa(String.fromCharCode(...bytes)).split('+').join('-').split('/').join('_').replace(/=+$/, '');
+const run = async () => {
+  const v = input.value.trim();
+  if (v.length < 43 || v.length > 128 || !/^[A-Za-z0-9._~-]+$/.test(v)) {
+    console.log('invalid verifier: use 43 to 128 characters from A-Z a-z 0-9 - . _ ~');
+    return;
+  }
+  const hash = new Uint8Array(await crypto.subtle.digest('SHA-256', new TextEncoder().encode(v)));
+  console.log('verifier (kept by the shop): ' + v);
+  console.log('challenge (sent in the URL): ' + b64url(hash));
+};
+document.querySelector('#go').addEventListener('click', run);
+document.querySelector('#new').addEventListener('click', () => {
+  input.value = b64url(crypto.getRandomValues(new Uint8Array(32)));
+  run();
+});
+run();`}
+/>
+
+<Callout kind="watch-out" title="Two grants to avoid">
+  Older tutorials show the **implicit** grant (tokens returned straight in the redirect URL) and
+  the **password** grant (the client collects the user's password). The OAuth security best
+  practice, RFC 9700 (January 2025), says the implicit grant should not be used and the password
+  grant must not. The OAuth 2.1 draft, still an Internet-Draft as of late 2026, drops both. Use
+  the code flow with PKCE for every kind of client.
+</Callout>
+
+## Consent and the callback
+<StepMeta short="Callback" kind="technique" />
+
+<Scene label="The accounts.example lock block, tagged consent, sends green dots to Ana's browser along a link labelled 302 with code and state. The browser sends orange dots to the shop API server, now blue, along a link labelled GET /auth/callback. The shop is tagged checks state.">
+  {n('shop', 'shop API', 0, 0, 'server', 'active')}
+  {n('browser', 'Ana browser', -6, 4, 'browser')}
+  {n('accounts', 'accounts.example', 6, 4, 'lock')}
+  <Link from="accounts" to="browser" label="302 with code and state" kind="response" packets />
+  <Link from="browser" to="shop" label="GET /auth/callback" kind="request" packets />
+  <Tag for="accounts" tone="good">consent</Tag>
+  <Tag for="shop">checks state</Tag>
+  <Note title="Back at the shop">The code is single-use and short-lived. On its own it is worth nothing without the verifier.</Note>
+</Scene>
+
+At accounts.example, Ana signs in (with her password, a passkey, whatever that provider uses;
+the shop never sees it) and sees a **consent screen**: "shop.example wants to know your email
+address." Ask for the smallest scope that does the job; a long list scares people off, and the
+provider may grant less than you asked for. If she agrees, the provider redirects her browser to:
+
+`https://api.shop.example/auth/callback?code=SplxlOBeZQQYbYS6WxSbIA&state=Zq81xT4mWc`
+
+If she declines, the same URL arrives with `error=access_denied` instead of a code, and the shop
+should show a friendly page, not a 500. Before anything else the callback handler checks:
+
+- **`state` matches** the value saved for this browser's `login` cookie, and the record is then
+  deleted so it cannot be used twice. Without this, an attacker could start a login with *their*
+  account and trick Ana's browser into finishing it, so she ends up signed in as the attacker
+  (login CSRF). PKCE also blocks that attack when the provider enforces it, but `state` is cheap,
+  so send both. This is also why the `login` cookie is `SameSite=Lax`: the callback arrives as a
+  cross-site navigation, and a `Strict` cookie would not be sent.
+- The **redirect URI is exact**. The provider compares it character by character with the
+  registered one; RFC 9700 requires exact string matching. A loose rule such as "anything under
+  shop.example" lets an attacker point the code at a page they control, or at an open redirect.
+
+The authorization code lives for seconds to minutes (RFC 6749 suggests at most ten) and can be
+redeemed once.
+
+## Swapping the code for tokens
+<StepMeta short="Token exchange" kind="technique" />
+
+<Scene label="Ana's browser stands at the left with no links. The shop API server sends orange dots to the accounts.example lock block along a link labelled POST /token, and accounts.example sends green dots back along a link labelled tokens. The shop is blue and tagged confidential client, and accounts.example is tagged checks verifier.">
+  {n('shop', 'shop API', 0, 0, 'server', 'active')}
+  {n('browser', 'Ana browser', -6, 4, 'browser')}
+  {n('accounts', 'accounts.example', 6, 4, 'lock')}
+  <Link from="shop" to="accounts" label="POST /token" kind="request" packets />
+  <Link from="accounts" to="shop" label="tokens" kind="response" packets />
+  <Tag for="shop">confidential client</Tag>
+  <Tag for="accounts" tone="good">checks verifier</Tag>
+  <Note title="The back channel">Server to server over TLS. The tokens never pass through the browser.</Note>
+</Scene>
+
+Now the shop API calls the provider's **token endpoint** directly, server to server. It sends the
+code, the same `redirect_uri`, the PKCE verifier, and proves it is the real `shop-web` client with
+its **client secret**:
+
+```http
+POST /token HTTP/1.1
+Host: accounts.example
+Content-Type: application/x-www-form-urlencoded
+Authorization: Basic c2hvcC13ZWI6...
+
+grant_type=authorization_code&code=SplxlOBeZQQYbYS6WxSbIA
+&redirect_uri=https%3A%2F%2Fapi.shop.example%2Fauth%2Fcallback
+&code_verifier=dBjftJeZ4CVP-mB92K27uhbUJU1p1r_wW1gFWFOEjXk
+
+HTTP/1.1 200 OK
+Content-Type: application/json
+Cache-Control: no-store
+
+{"access_token":"...","token_type":"Bearer","expires_in":3600,"id_token":"eyJ..."}
+```
+
+The provider hashes the verifier, compares it with the challenge from step 4, checks the code is
+fresh, unused and was issued to this client for this redirect URI, and only then answers. The
+`Basic` header is `client_id:client_secret` in base64; some providers prefer a signed JWT
+(`private_key_jwt`) instead. The response may also contain a `refresh_token`, and a `scope`
+field if Ana granted less than was asked.
+
+The shop's backend can keep a secret, so it is a **confidential client**. A single-page app or a
+mobile app cannot (anyone can read its code), so it is a **public client**: it has no secret and
+relies on PKCE alone, and the provider must allow its cross-origin `POST /token`, the CORS rules
+from the Frontend lesson Fetch & CORS. Many teams avoid that by keeping the exchange on a backend,
+as the shop does here.
+
+## Checking the ID token
+<StepMeta short="Validate" kind="technique" />
+
+<Scene label="The shop API server, blue and tagged verify, links to a JWKS keys lock block below accounts.example with a link labelled fetch keys. accounts.example sends green dots to the shop along a link labelled ID token. A row of five tiles reads iss, sub, aud, nonce, exp, with iss, aud, nonce and exp raised.">
+  {n('shop', 'shop API', 0, 0, 'server', 'active')}
+  {n('accounts', 'accounts.example', 6, 4, 'lock')}
+  {n('jwks', 'JWKS keys', 6, 8, 'lock')}
+  <Tiles id="claims" x={1} y={11} values={['iss', 'sub', 'aud', 'nonce', 'exp']} highlight={[0, 2, 3, 4]} />
+  <Link from="accounts" to="shop" label="ID token" kind="response" packets />
+  <Link from="shop" to="jwks" label="fetch keys" kind="data" packets />
+  <Tag for="shop">verify</Tag>
+  <Note title="Trust after checks">Signature, issuer, audience, expiry, nonce. Any failure ends the login.</Note>
+</Scene>
+
+The ID token is a JWT, so the shop must verify it before reading a single claim (OIDC Core,
+section 3.1.3.7):
+
+1. **Signature**: made by the provider's private key. The public keys are published as a JSON Web
+   Key Set at the `jwks_uri` from discovery; the token header's `kid` says which key. Cache the
+   set and refetch when an unknown `kid` appears, because providers rotate keys. Reject `alg: none` and
+   accept only the algorithm you expect (often `RS256` or `ES256`).
+2. **`iss`** equals `https://accounts.example` exactly.
+3. **`aud`** contains `shop-web`. A token minted for another app, even a genuine one, is not for
+   you.
+4. **`exp`** is in the future (allow a minute or two of clock skew, no more).
+5. **`nonce`** equals the one saved for this login, which stops an old ID token being replayed.
+
+Use a maintained library for this, such as `openid-client` or `jose` for Node, configured with
+your issuer and client ID; it does all five and handles key rotation. The demo below only
+simulates the claim checks on a decoded payload (no signature is checked here).
+
+<Demo
+  height={230}
+  caption="simulated: claim checks on a decoded ID token (signature step not shown)"
+  html={`<div id="cases"></div>`}
+  css={`button { padding: 6px 10px; margin: 0 6px 6px 0; border: 1.5px solid var(--line); border-radius: 8px; background: var(--card); color: var(--ink); cursor: pointer; }`}
+  js={`const now = 1796000000;
+const want = { iss: 'https://accounts.example', aud: 'shop-web', nonce: 'p0Lk2RvAeH' };
+const good = { iss: want.iss, sub: '24400320', aud: 'shop-web', exp: now + 300, iat: now - 5, nonce: want.nonce };
+const cases = { valid: {}, 'other app': { aud: 'quiz-app' }, expired: { exp: now - 600 }, 'old nonce': { nonce: 'Xy7Q0oPzr1' }, 'fake issuer': { iss: 'https://accounts.example.evil.test' } };
+const check = (name) => {
+  const t = Object.assign({}, good, cases[name]);
+  const fails = [];
+  if (t.iss !== want.iss) fails.push('iss is not our provider');
+  if (![].concat(t.aud).includes(want.aud)) fails.push('aud is not shop-web');
+  if (t.exp + 60 < now) fails.push('expired');
+  if (t.nonce !== want.nonce) fails.push('nonce is not from this login');
+  console.log(name + ': ' + (fails.length ? 'REJECT (' + fails.join(', ') + ')' : 'accept, user = ' + t.iss + ' + sub ' + t.sub));
+};
+for (const name of Object.keys(cases)) {
+  const b = document.createElement('button');
+  b.textContent = name;
+  b.addEventListener('click', () => check(name));
+  document.querySelector('#cases').append(b);
+}`}
+/>
+
+## One shop account, one session
+<StepMeta short="Link and log in" kind="solution" />
+
+<Scene label="The shop API server, green, links down to a Postgres database block labelled users with a link labelled iss plus sub. Beside the database a row of three tiles reads accounts, 24400320, user 1, with user 1 raised. The shop sends green dots to Ana's browser along a link labelled Set-Cookie: sid. The browser is tagged logged in.">
+  {n('shop', 'shop API', 0, 0, 'server', 'done')}
+  {n('browser', 'Ana browser', -6, 4, 'browser')}
+  {n('db', 'users', 4, 6, 'db')}
+  <Tiles id="identity" x={18} y={10} values={['accounts', '24400320', 'user 1']} highlight={[2]} />
+  <Link from="shop" to="db" label="iss plus sub" kind="data" packets />
+  <Link from="shop" to="browser" label="Set-Cookie: sid" kind="response" packets />
+  <Tag for="browser" tone="good">logged in</Tag>
+  <Note title="Provider proves, shop decides">The provider says who she is. The shop's own session says she is logged in here.</Note>
+</Scene>
+
+The provider has told the shop who Ana is. The shop still keeps its own users, with their
+orders and addresses in Postgres, so it maps the provider identity to a row. A small table does it:
+`user_identities (issuer text, subject text, user_id integer REFERENCES users (id))` with
+`UNIQUE (issuer, subject)`. One user can have several identities, say accounts.example and a
+password login, and each identity belongs to exactly one user.
+
+```ts
+app.get('/auth/callback', async (req, res) => {
+  const pending = await takeLoginAttempt(req.cookies.login); // reads and deletes: state, nonce, verifier
+  if (req.query.error || !pending || req.query.state !== pending.state) {
+    return res.redirect('https://shop.example/login?failed=1');
+  }
+  const tokens = await exchangeCode(String(req.query.code), pending.verifier); // POST /token
+  const claims = await verifyIdToken(tokens.id_token, { nonce: pending.nonce }); // step 7 checks
+  const found = await db.query(
+    'SELECT user_id FROM user_identities WHERE issuer = $1 AND subject = $2', [claims.iss, claims.sub]);
+  const userId = found.rows[0]?.user_id ?? (await createUserWithIdentity(claims)); // one transaction
+  const sid = await createSession(userId);
+  res.cookie('sid', sid, { httpOnly: true, secure: true, sameSite: 'lax', maxAge: 3600 * 1000 });
+  res.redirect('https://shop.example/account');
+});
+```
+
+`takeLoginAttempt`, `exchangeCode`, `verifyIdToken`, `createUserWithIdentity` and `createSession`
+are assumed helpers; a library supplies the middle two. `createUserWithIdentity` inserts the
+`users` row and the identity in one transaction, and the unique constraint makes a
+first login racing another (two tabs, say) fail cleanly instead of creating two Anas.
+
+The tempting shortcut is "a user with this email already exists, so attach the identity to
+them". Don't do it silently: if the provider let someone claim Ana's address without verifying it,
+they now own her shop account and its orders. Link by email only when the claim `email_verified`
+is true *and* you trust that provider's verification, or better, ask Ana to sign in the old way
+once and confirm the link.
+
+From here on the provider is out of the picture. The shop issues **its own session**, exactly as
+in Sessions vs Tokens, and does not ask accounts.example on every request. Logging out of the
+shop ends the shop session; it does not log Ana out of her provider. If the shop only needed
+login, it can throw the provider's access token away; keep it (encrypted) only if the shop will
+call the provider's API on Ana's behalf.
+
+## Machines without a user
+<StepMeta short="Client credentials" kind="technique" />
+
+<Scene label="A worker block labelled nightly job sends orange dots to a ship.example lock block along a link labelled client_credentials, and the lock sends green dots back along a link labelled access token. The worker then sends orange dots to a shipping API server block along a link labelled Bearer token. No person is in the scene. The worker is tagged no user.">
+  {n('job', 'nightly job', 0, 0, 'worker')}
+  {n('shipauth', 'ship.example', 6, 4, 'lock')}
+  {n('shipapi', 'shipping API', -6, 4, 'server')}
+  <Link from="job" to="shipauth" label="client_credentials" kind="request" packets />
+  <Link from="shipauth" to="job" label="access token" kind="response" packets />
+  <Link from="job" to="shipapi" label="Bearer token" kind="request" packets />
+  <Tag for="job">no user</Tag>
+  <Note title="Service to service">The client acts as itself. No browser, no consent, no ID token.</Note>
+</Scene>
+
+Not every token is about a person. Each night the shop's job books parcels with a shipping
+company whose API uses OAuth. Nobody is there to click anything, and nobody's data is being
+delegated: the shop acts **as itself**. That is the **client credentials** grant:
+`POST /token` at the shipping provider with `grant_type=client_credentials`, an optional `scope`
+such as `shipments:write`, and the shop's client authentication. Back comes an access token,
+with no ID token and normally no refresh token; when it expires, the job simply asks again.
+
+Treat the client secret like a database password: load it from the secret store or environment,
+never commit it, rotate it, and give each service its own client with the narrowest scope.
+
+## OAuth in the shop, in short
+<StepMeta short="Recap" kind="recap" />
+
+<Scene label="Ana's browser, the shop API and accounts.example, all three green. The browser links to accounts.example with a link labelled code with PKCE, accounts.example links to the shop API with a link labelled ID token, and the shop API links to the browser with a link labelled own session.">
+  {n('shop', 'shop API', 0, 0, 'server', 'done')}
+  {n('browser', 'Ana browser', -6, 4, 'browser', 'done')}
+  {n('accounts', 'accounts.example', 6, 4, 'lock', 'done')}
+  <Link from="browser" to="accounts" label="code with PKCE" kind="handshake" />
+  <Link from="accounts" to="shop" label="ID token" kind="response" />
+  <Link from="shop" to="browser" label="own session" kind="response" />
+  <Note title="Remember">Code plus PKCE, check state and the ID token, key users by iss plus sub, then start your own session.</Note>
+</Scene>
+
+- OAuth 2.0 lets a **client** act with a limited, revocable **access token** instead of the
+  user's password. The four roles are resource owner, client, authorization server and resource
+  server.
+- OAuth grants access; **OpenID Connect** adds login through the **ID token**. Identify users by
+  `iss` + `sub`, never by email alone.
+- Use the **authorization code flow with PKCE** for every client. Implicit and password grants are
+  out (RFC 9700; the OAuth 2.1 draft drops them).
+- Send `state` and `nonce`, register an **exact** redirect URI, and swap the code on the back
+  channel with the verifier (and the secret, for a confidential client).
+- Verify the ID token's signature via JWKS, plus `iss`, `aud`, `exp` and `nonce`, with a
+  maintained library.
+- Map the identity to a `users` row, then issue the shop's **own session**. For service-to-service
+  calls with no user, use the **client credentials** grant.
+
+That closes the Auth module. Next, the Server Runtime module looks at what is actually running
+all these handlers, starting with Processes & Threads.
