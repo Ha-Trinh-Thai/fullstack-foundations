@@ -3,5 +3,466 @@ title: "Optimistic UI & Offline-first"
 order: 18
 group: "Performance & UX"
 summary: "Showing success before the server answers, and working without it."
-status: stub
+minutes: 17
+level: advanced
+status: ready
+learn:
+  - text: How an optimistic update shows the result at once and rolls back when the server says no
+    step: 2
+  - text: Why overlapping requests break naive rollbacks, and how rebasing on server state fixes it
+    step: 3
+  - text: How offline-first apps read from a local copy and queue writes in an outbox
+    step: 4
+  - text: Which service worker caching strategy fits assets, pages and API data
+    step: 5
+  - text: How to detect and resolve conflicting edits made on two devices
+    step: 6
+  - text: When optimism is a lie the user will not forgive
+    step: 7
 ---
+
+The last lesson made a long list **feel** fast by rendering less. This one makes **actions** feel
+fast. A shopper taps "Add to cart" on a train: the request takes 600 ms on a good day, several
+seconds in a tunnel, and fails outright when the signal drops. Two patterns deal with that:
+
+- **Optimistic UI** shows the result of an action straight away, assuming the server will agree, and
+  quietly undoes it if it does not.
+- **Offline-first** goes further: the app keeps its own copy of the data, works against that copy,
+  and syncs with the server whenever it can.
+
+React's Forms & Actions lesson introduced `useOptimistic`, and the Data Fetching lesson covered
+caches and invalidation. Here we look at the patterns underneath, which work the same in any
+framework, and at their real cost: both involve showing the user something the server has not
+confirmed. The demos are plain JavaScript with a fake, slow server.
+
+## The wait after every tap
+<StepMeta short="The wait" kind="problem" />
+
+<Demo
+  stage
+  height={250}
+  caption="Plain JavaScript with a fake 1.2 s server: the same Add button, waiting for the server or not"
+  html={`<p><button data-m="wait">Wait for the server</button> <button data-m="opt">Optimistic</button></p>
+<p><b>Mug</b> $8 <button id="add">Add to cart</button> <span id="badge"></span></p>
+<p id="out"></p>`}
+  css={`button { margin: 0 4px 4px 0; padding: 5px 10px; border: 1.5px solid var(--line); border-radius: 8px; background: var(--card); color: var(--ink); cursor: pointer; }
+button.on { border-color: var(--edge); box-shadow: inset 0 -3px 0 var(--green-3); }
+#add { border-color: var(--edge); } #add:disabled { color: var(--muted); cursor: progress; }
+#badge { padding: 2px 8px; border: 2px solid var(--green-3); border-radius: 999px; }
+#out { color: var(--muted); }`}
+  js={`let mode = 'wait', count = 0, shown = 0; const $ = (id) => document.getElementById(id);
+const server = () => new Promise((resolve) => setTimeout(resolve, 1200));
+const badge = (pending) => { $('badge').textContent = 'Cart ' + shown + (pending ? ' (saving…)' : ''); };
+$('add').onclick = async () => {
+  const t0 = performance.now();
+  if (mode === 'opt') { shown++; badge(true); $('out').textContent = 'Badge updated after ' + Math.round(performance.now() - t0) + ' ms.'; }
+  else { $('add').disabled = true; $('add').textContent = 'Adding…'; }
+  await server(); count++;
+  if (mode === 'wait') { shown = count; $('add').disabled = false; $('add').textContent = 'Add to cart'; $('out').textContent = 'Badge updated after ' + Math.round(performance.now() - t0) + ' ms.'; }
+  badge(shown !== count);
+};
+document.querySelectorAll('[data-m]').forEach((b) => { b.onclick = () => { mode = b.dataset.m; document.querySelectorAll('[data-m]').forEach((x) => x.classList.toggle('on', x === b)); }; });
+document.querySelector('[data-m="wait"]').click(); badge(false);`}
+/>
+
+Click "Add to cart" in both modes. Waiting for the server is the **pessimistic** way: the button
+disables, a spinner turns, and after 1.2 seconds the badge changes. It is honest and simple, and for
+the shopper it is 1.2 seconds of "did that work?" on every tap.
+
+In optimistic mode the badge changes **immediately** (0 ms), with a small "saving…" note, and the
+server catches up in the background. The Core Web Vitals lesson measured responsiveness as INP, the
+time from an interaction to the next frame: optimism turns a network wait into a local update.
+
+The catch is in the word "assume". The interface has just said something the server has not
+confirmed. The rest of the lesson is about keeping that promise, or taking it back gracefully.
+
+## Optimistic update with rollback
+<StepMeta short="Rollback" kind="technique" />
+
+<Demo
+  stage
+  height={270}
+  caption="Plain JavaScript: show the item at once, keep a snapshot, restore it and explain when the fake server fails"
+  html={`<p><button data-p="Mug">Add Mug</button> <button data-p="Cap">Add Cap</button> <label><input type="checkbox" id="fail"> Next request fails</label></p>
+<ul id="cart"></ul>
+<p id="toast" role="status"></p>`}
+  css={`button { margin: 0 4px 4px 0; padding: 5px 10px; border: 1.5px solid var(--edge); border-radius: 8px; background: var(--card); color: var(--ink); cursor: pointer; }
+ul { min-height: 2em; padding-left: 22px; }
+li.pending { color: var(--muted); font-style: italic; }
+#toast { min-height: 1.5em; color: var(--rust); }`}
+  js={`let items = []; const $ = (id) => document.getElementById(id);
+const render = () => { $('cart').innerHTML = items.map((i) => '<li class="' + (i.pending ? 'pending' : '') + '">' + i.name + (i.pending ? ' (saving…)' : '') + '</li>').join('') || '<li>empty cart</li>'; };
+const api = (fails) => new Promise((ok, no) => setTimeout(() => (fails ? no(new Error('500')) : ok()), 1000));
+async function addToCart(name) {
+  const snapshot = items, mine = { name: name, pending: true }, fails = $('fail').checked;
+  $('fail').checked = false; $('toast').textContent = '';
+  items = [...items, mine]; render();
+  try { await api(fails); items = items.map((i) => (i === mine ? { name: name } : i)); }
+  catch (e) { items = snapshot; $('toast').textContent = 'Could not add ' + name + '. Your cart is as it was. Try again?'; }
+  render();
+}
+document.querySelectorAll('[data-p]').forEach((b) => { b.onclick = () => addToCart(b.dataset.p); });
+render();`}
+/>
+
+Every optimistic update has the same four moves:
+
+```ts
+async function addToCart(product: Product) {
+  const snapshot = cart.items;
+  cart.items = [...snapshot, { ...product, pending: true }];
+  try {
+    const saved = await api.addItem(product.id);
+    cart.items = cart.items.map((i) => (i.pending && i.id === product.id ? saved : i));
+  } catch {
+    cart.items = snapshot;
+    toast(`Could not add ${product.name}. Your cart is as it was.`);
+  }
+}
+```
+
+1. **Snapshot** the state you are about to change.
+2. **Apply** the expected result at once, marked as pending so it can look slightly different.
+3. **Send** the request, and on success replace the guess with the server's real answer (it may have
+   an id, a corrected price or a merged quantity).
+4. On failure, **restore** the snapshot and **say so**. A silent rollback looks like a bug: the item
+   simply vanishes.
+
+Tick "Next request fails" in the demo and add a Cap: it appears, then goes away with a message. React's
+`useOptimistic` does steps 2 to 4 for you inside an action, and query libraries offer the same through
+an `onMutate` step that returns the snapshot and an `onError` step that restores it. The code above has
+a flaw, though, and the next step shows it.
+
+## Overlapping requests
+<StepMeta short="Races" kind="technique" />
+
+<Demo
+  stage
+  height={290}
+  caption="Plain JavaScript: two quick +1 taps; the first request is slow and fails, the second is fast and succeeds"
+  html={`<p><button data-m="naive">Restore snapshot</button> <button data-m="rebase">Rebase on server state</button></p>
+<p><button id="run">Run the scenario</button></p>
+<p id="qty"></p>
+<ol id="log"></ol>`}
+  css={`button { margin: 0 4px 4px 0; padding: 5px 10px; border: 1.5px solid var(--line); border-radius: 8px; background: var(--card); color: var(--ink); cursor: pointer; }
+button.on { border-color: var(--edge); box-shadow: inset 0 -3px 0 var(--green-3); }
+#run { border-color: var(--edge); }
+#qty { padding: 6px 10px; border: 1.5px solid var(--green-3); border-radius: 8px; font-weight: bold; }
+#log { color: var(--muted); padding-left: 22px; }`}
+  js={`let mode = 'naive', server, shown, pending; const $ = (id) => document.getElementById(id);
+const log = (t) => { const li = document.createElement('li'); li.textContent = t; $('log').append(li); $('qty').textContent = 'Mugs shown: ' + shown + '   (server has ' + server + ')'; };
+const rebase = () => { shown = server + pending.length; };
+function tap(name, ms, fails) {
+  const snapshot = shown, op = name; pending.push(op); shown = shown + 1; log(name + ': show ' + shown + ', send +1');
+  setTimeout(() => {
+    pending = pending.filter((p) => p !== op);
+    if (fails) { if (mode === 'naive') shown = snapshot; else rebase(); log(name + ' failed: ' + (mode === 'naive' ? 'restore snapshot ' + snapshot : 'drop it, show server + pending = ' + shown)); }
+    else { server++; if (mode === 'rebase') rebase(); log(name + ' ok: server now ' + server); }
+    if (!pending.length) log(shown === server ? 'Settled. Screen matches the server.' : 'Settled. Screen shows ' + shown + ', server has ' + server + '. Wrong!');
+  }, ms);
+}
+$('run').onclick = () => { server = 1; shown = 1; pending = []; $('log').innerHTML = ''; tap('A', 900, true); setTimeout(() => tap('B', 300, false), 100); };
+document.querySelectorAll('[data-m]').forEach((b) => { b.onclick = () => { mode = b.dataset.m; document.querySelectorAll('[data-m]').forEach((x) => x.classList.toggle('on', x === b)); }; });
+document.querySelector('[data-m="naive"]').click();`}
+/>
+
+Optimistic UI invites fast tapping, and fast tapping means **several requests in flight**. They can
+finish in any order. Run the scenario with "Restore snapshot": the shopper taps +1 twice. A takes its
+snapshot (1) and is slow; B takes its snapshot (2) and is fast. B succeeds, so the server has 2. Then
+A fails and restores **its** snapshot: the screen says 1 and the server says 2. B's success was erased
+by a rollback that happened later.
+
+The fix is to stop thinking in snapshots and **rebase**:
+
+- Keep the **confirmed** state from the server separately from the list of **pending** operations.
+- What the screen shows is always the confirmed state **plus** the pending operations replayed on
+  top, the same replay idea as Redux's time travel.
+- When a request succeeds, update the confirmed state and drop the operation; when it fails, just drop
+  the operation. Run the scenario again with "Rebase": it settles on 2.
+
+Two more rules from the System Design lesson Timeouts & Retries apply here: send an **idempotency
+key** with each operation, so a retry after a timeout cannot add a second Mug, and refetch the real
+state after a burst (the invalidation from Data Fetching) to wash out any drift.
+
+## Offline-first: a local copy and an outbox
+<StepMeta short="Offline-first" kind="idea" />
+
+<Demo
+  stage
+  height={300}
+  caption="Plain JavaScript: the page reads and writes a local copy; writes wait in an outbox until the network is back"
+  html={`<p><label><input type="checkbox" id="online" checked> Online</label> <button data-p="Mug">Add Mug</button> <button data-p="Pen">Add Pen</button></p>
+<p id="local"></p>
+<p id="outbox"></p>
+<ol id="log"></ol>`}
+  css={`button { margin: 0 4px 4px 0; padding: 5px 10px; border: 1.5px solid var(--edge); border-radius: 8px; background: var(--card); color: var(--ink); cursor: pointer; }
+#local { padding: 6px 10px; border: 1.5px solid var(--green-3); border-radius: 8px; }
+#outbox { padding: 6px 10px; border: 1.5px dashed var(--rust); border-radius: 8px; }
+#log { color: var(--muted); padding-left: 22px; }`}
+  js={`const local = [], outbox = [], server = []; let id = 0; const $ = (x) => document.getElementById(x);
+const log = (t) => { const li = document.createElement('li'); li.textContent = t; $('log').append(li); };
+function render() {
+  $('local').textContent = 'Local copy (what the page shows): ' + (local.join(', ') || 'empty');
+  $('outbox').textContent = 'Outbox: ' + (outbox.map((o) => o.op + ' #' + o.key).join(', ') || 'empty') + '   |   server: ' + (server.join(', ') || 'empty');
+}
+async function flush() {
+  while (outbox.length && $('online').checked) {
+    const job = outbox[0];
+    await new Promise((r) => setTimeout(r, 400));
+    if (!$('online').checked) break;
+    server.push(job.op.replace('add ', '')); outbox.shift(); log('synced ' + job.op + ' #' + job.key); render();
+  }
+}
+document.querySelectorAll('[data-p]').forEach((b) => { b.onclick = () => {
+  local.push(b.dataset.p); outbox.push({ op: 'add ' + b.dataset.p, key: ++id }); render(); flush();
+}; });
+$('online').onchange = () => { log($('online').checked ? 'back online: flush the outbox' : 'offline: keep working locally'); flush(); };
+render();`}
+/>
+
+Optimistic UI still treats the server as the place where the data lives. **Offline-first** flips
+that: the app's **local copy** is what the page reads and writes, and the server is something the copy
+syncs with. Untick "Online" in the demo and keep adding: the page never waits and never fails. The
+writes collect in an **outbox**. Tick "Online" again and they drain to the server in order.
+
+The pieces, using the browser features from the Web Storage lesson:
+
+- **The local copy** lives in IndexedDB, so it survives a reload and can hold thousands of products.
+- **The outbox** is the command queue from Command & Mediator, made durable: operations (not
+  finished states), each with an idempotency key, stored in IndexedDB so a closed tab does not lose
+  them.
+- **Syncing** happens when the page notices it is online again (the `online` event, a timer or the
+  next app start). Chromium browsers also offer the **Background Sync API**: a service worker
+  registers a sync, and the browser wakes it to flush the outbox even after the tab is closed. Firefox
+  and Safari do not support it, so treat it as a bonus, never as the only path.
+- **Pulling** changes from the server, so other devices' edits arrive, is the other half of sync.
+
+`navigator.onLine` only tells you there is **a** network, not that your server is reachable. Treat a
+failed request as offline too.
+
+## Service worker caching strategies
+<StepMeta short="Strategies" kind="technique" />
+
+<Demo
+  stage
+  height={300}
+  caption="Plain JavaScript imitating a service worker: the same two requests under three strategies, online or offline"
+  html={`<p><button data-s="cache">Cache first</button> <button data-s="network">Network first</button> <button data-s="swr">Stale-while-revalidate</button></p>
+<p><label><input type="checkbox" id="online" checked> Online</label> <button data-u="/assets/app.3f9c.js">GET app.3f9c.js</button> <button data-u="/api/cart">GET /api/cart</button></p>
+<ol id="log"></ol>`}
+  css={`button { margin: 0 4px 4px 0; padding: 4px 9px; border: 1.5px solid var(--line); border-radius: 8px; background: var(--card); color: var(--ink); cursor: pointer; }
+button.on { border-color: var(--edge); box-shadow: inset 0 -3px 0 var(--green-3); }
+#log { padding-left: 22px; }
+.bad { color: var(--rust); } .stale { color: var(--muted); }`}
+  js={`let strategy = 'cache', version = 1; const cache = { '/assets/app.3f9c.js': 'app v1', '/api/cart': 'cart: 1 Mug (cached yesterday)' };
+const online = () => document.getElementById('online').checked;
+const network = (url) => (online() ? (url === '/api/cart' ? 'cart: ' + (++version) + ' Mugs (live)' : 'app v1') : null);
+function log(t, cls) { const li = document.createElement('li'); li.textContent = t; li.className = cls || ''; document.getElementById('log').prepend(li); }
+function handle(url) {
+  if (strategy === 'cache') {
+    if (cache[url]) return log(url + ' -> cache, ~5 ms: ' + cache[url], url.includes('api') ? 'stale' : '');
+    const r = network(url); return r ? log(url + ' -> network: ' + r) : log(url + ' -> failed', 'bad');
+  }
+  const r = network(url);
+  if (strategy === 'network') {
+    if (r) { cache[url] = r; return log(url + ' -> network, ~300 ms: ' + r); }
+    return cache[url] ? log(url + ' -> offline, cache fallback: ' + cache[url], 'stale') : log(url + ' -> failed', 'bad');
+  }
+  log(url + ' -> cache now, ~5 ms: ' + cache[url], 'stale');
+  if (r) { cache[url] = r; log('   ...background refresh stored: ' + r + ' (shown next time)'); }
+}
+document.querySelectorAll('[data-s]').forEach((b) => { b.onclick = () => { strategy = b.dataset.s; document.querySelectorAll('[data-s]').forEach((x) => x.classList.toggle('on', x === b)); }; });
+document.querySelectorAll('[data-u]').forEach((b) => { b.onclick = () => handle(b.dataset.u); });
+document.querySelector('[data-s="cache"]').click();`}
+/>
+
+A **service worker** is a script the browser runs beside your pages, which can intercept every
+request the page makes and answer it from a cache, from the network, or both. That is what makes an
+app open with no connection at all. How it answers is a **strategy**, chosen per kind of request.
+Try each one in the demo, online and offline:
+
+- **Cache first** for files whose name contains a content hash, like `app.3f9c.js` from the Builds &
+  Deploys lesson. The name changes when the content does, so a cached copy is never wrong. Fast and
+  offline-proof. Used for API data, it serves yesterday's cart forever.
+- **Network first** for HTML and API data you want fresh: try the network, store the answer, fall back
+  to the cache when offline. Online it is as slow as the network.
+- **Stale-while-revalidate**: answer from the cache at once, and fetch a fresh copy in the background
+  for **next** time. The same trade as in Data Fetching: fast, but one visit behind.
+
+```js
+const CACHE = 'shop-v42';
+
+self.addEventListener('fetch', (event) => {
+  const { pathname } = new URL(event.request.url);
+  if (pathname.startsWith('/assets/')) {
+    event.respondWith(caches.match(event.request).then((hit) => hit ?? fetch(event.request)));
+  } else if (pathname.startsWith('/api/') && event.request.method === 'GET') {
+    event.respondWith(
+      fetch(event.request)
+        .then(async (res) => { (await caches.open(CACHE)).put(event.request, res.clone()); return res; })
+        .catch(() => caches.match(event.request)),
+    );
+  }
+});
+```
+
+Real projects rarely write this by hand: Google's **Workbox** library packages these strategies,
+precaching and cache expiry. The Content Delivery lesson's cache rules still apply in front of all this; the
+service worker is one more cache, and the one closest to the user.
+
+## Conflicts
+<StepMeta short="Conflicts" kind="technique" />
+
+<Demo
+  stage
+  height={300}
+  caption="Plain JavaScript: a phone and a laptop both edit the same cart while offline, then sync; pick how the server resolves it"
+  html={`<p><button data-r="lww">Last write wins</button> <button data-r="field">Merge per item</button> <button data-r="ask">Ask the user</button></p>
+<pre id="edits"></pre>
+<p id="out"></p>`}
+  css={`button { margin: 0 4px 4px 0; padding: 5px 10px; border: 1.5px solid var(--line); border-radius: 8px; background: var(--card); color: var(--ink); cursor: pointer; }
+button.on { border-color: var(--edge); box-shadow: inset 0 -3px 0 var(--green-3); }
+pre { padding: 8px; border: 1.5px solid var(--line); border-radius: 8px; white-space: pre-wrap; }
+#out { padding: 6px 10px; border-left: 4px solid var(--green-3); }
+#out.lost { border-color: var(--rust); }`}
+  js={`const base = { Mug: 1, Pen: 2 };
+const phone = { Mug: 3, Pen: 2 }, laptop = { Mug: 1, Pen: 2, Cap: 1 };
+const fmt = (c) => Object.keys(c).map((k) => k + ' x' + c[k]).join(', ');
+document.getElementById('edits').textContent = 'Both started from: ' + fmt(base) + '\\nPhone (10:01): Mug to 3          -> ' + fmt(phone) + '\\nLaptop (10:02): added a Cap      -> ' + fmt(laptop);
+const results = {
+  lww: [fmt(laptop), 'The laptop synced last, so its whole cart wins. The phone\\'s Mug x3 is silently lost.', true],
+  field: [fmt({ Mug: 3, Pen: 2, Cap: 1 }), 'Each item merges on its own: phone changed Mug, laptop added Cap, no item changed on both. Nothing lost.', false],
+  ask: ['(waiting for the user)', 'Show both versions and let the shopper choose. Honest, but it interrupts them; keep it for real clashes, such as both devices changing the Mug.', false],
+};
+document.querySelectorAll('[data-r]').forEach((b) => { b.onclick = () => {
+  const r = results[b.dataset.r], out = document.getElementById('out');
+  out.textContent = 'Server cart: ' + r[0] + '. ' + r[1]; out.className = r[2] ? 'lost' : '';
+  document.querySelectorAll('[data-r]').forEach((x) => x.classList.toggle('on', x === b));
+}; });
+document.querySelector('[data-r="lww"]').click();`}
+/>
+
+Once two devices can change the same data while offline, they **will** disagree. The shopper bumps
+the Mugs to 3 on the phone in a tunnel, adds a Cap on the laptop at home, and both sync later. The
+server must first **detect** the conflict and then **resolve** it.
+
+**Detecting**: give every record a version number (or use the HTTP `ETag` header). A write says "this
+is based on version 7" (`If-Match`). If the server is already at version 8, it answers
+`412 Precondition Failed` instead of overwriting, and the client knows it has to merge.
+
+**Resolving**, from crude to careful (switch between them in the demo):
+
+- **Last write wins**: keep whichever arrived last. Simple, and it silently throws away the other
+  device's work, here the phone's three Mugs.
+- **Merge per field or item**: compare both edits with the common starting version, and combine
+  changes that touch different items. Only a change to the **same** item on both sides is a real
+  conflict.
+- **Ask the user**: show both versions. Honest, but an interruption; keep it for real clashes on data
+  the user cares about, like a document.
+- **CRDTs** (conflict-free replicated data types, in libraries such as Yjs and Automerge) are data
+  structures designed so that any two copies merge automatically to the same result. They power
+  collaborative editors, at the price of extra metadata and a different way of modelling data.
+
+## When optimism is a lie
+<StepMeta short="Trade-offs" kind="case" />
+
+<Demo
+  stage
+  height={300}
+  caption="Plain JavaScript: pick an action to see whether to be optimistic, whether it can work offline, and why"
+  html={`<div id="acts"></div>
+<p id="out"></p>`}
+  css={`#acts button { margin: 0 4px 4px 0; padding: 5px 10px; border: 1.5px solid var(--line); border-radius: 8px; background: var(--card); color: var(--ink); cursor: pointer; }
+#acts button.on { border-color: var(--edge); box-shadow: inset 0 -3px 0 var(--green-3); }
+#out { padding: 8px 10px; border-left: 4px solid var(--green-3); line-height: 1.5; }
+#out.no { border-color: var(--rust); }`}
+  js={`const acts = [
+  ['Like a review', true, true, 'Almost never fails, easy to undo, nobody is hurt if it does.'],
+  ['Add to cart', true, true, 'Usually succeeds; a rollback with a clear message is acceptable.'],
+  ['Rename a wishlist', true, true, 'Only the user sees it, and a conflict is easy to merge.'],
+  ['Apply coupon SAVE10', false, false, 'Only the server knows if the code is valid. Showing a discount and taking it back feels like a trick.'],
+  ['Buy the last Cap in stock', false, false, 'Another shopper may get it first. Saying "yours!" and then "sorry" is worse than a short wait.'],
+  ['Place order and pay', false, false, 'Money and real-world effects: show honest progress, never a guessed success.'],
+  ['Send a chat message', true, true, 'Show it at once with a "sending" mark and a retry button; queue it while offline.'],
+];
+document.getElementById('acts').innerHTML = acts.map((a, i) => '<button data-i="' + i + '">' + a[0] + '</button>').join('');
+document.querySelectorAll('[data-i]').forEach((b) => { b.onclick = () => {
+  const a = acts[b.dataset.i], out = document.getElementById('out');
+  out.className = a[1] ? '' : 'no';
+  out.textContent = a[0] + ': optimistic? ' + (a[1] ? 'yes' : 'no') + '. Offline queue? ' + (a[2] ? 'yes' : 'no') + '. ' + a[3];
+  document.querySelectorAll('[data-i]').forEach((x) => x.classList.toggle('on', x === b));
+}; });
+document.querySelector('[data-i="0"]').click();`}
+/>
+
+Both patterns trade **honesty** for **speed**, so use them where the trade is safe. Click through the
+actions in the demo.
+
+- **Optimistic UI is a small lie**: the screen says "done" before it is. It is worth it when the
+  action almost always succeeds, is easy to undo, and a failure hurts nobody: likes, cart edits,
+  renames, chat messages with a "sending" mark.
+- **Rollbacks are jarring**: an item that appears and vanishes, or a counter that jumps back, can
+  feel worse than a short spinner. Every optimistic action needs a visible pending state, a clear
+  failure message and a way to retry.
+- **Never be optimistic about**: payments, orders, limited stock, anything the server must validate
+  (a coupon, a username), and anything other people see and act on at once.
+- **Offline-first is a big project**: a local database, an outbox, sync in both directions,
+  conflict rules, a service worker with an update flow (users can be stuck on an old cached version
+  of the app), and testing for all of it.
+- **Local data has risks**: the browser may evict it under storage pressure, Safari can clear it
+  after a week without a visit, and a shared computer keeps a customer's cart and orders on disk.
+
+**When not to use them**: an admin tool that is always online, actions with money or scarce stock,
+and data whose correctness matters more than speed. A fast server and an honest spinner are the
+simpler alternative, and the Loading Patterns lesson next covers making those waits feel shorter.
+
+## Optimistic and offline, in short
+<StepMeta short="Recap" kind="recap" />
+
+<Demo
+  stage
+  height={336}
+  caption="Optimistic UI and offline-first on one card: click a point, or Next, to step through the recap"
+  html={`<div id="pts" role="list"></div>
+<p id="note" aria-live="polite"></p>
+<button id="next">Next point</button>`}
+  css={`#pts { display: grid; gap: 5px; }
+#pts button { text-align: left; padding: 6px 10px; border: 1.5px solid var(--line); border-radius: 8px; background: var(--card); color: var(--muted); font: inherit; cursor: pointer; }
+#pts button.on { border-color: var(--green); color: var(--ink); box-shadow: inset 4px 0 0 var(--green); }
+#pts button.seen::after { content: " ✓"; color: var(--green-3); }
+#note { min-height: 3em; margin: 10px 0 8px; padding: 6px 10px; border-left: 3px solid var(--green); line-height: 1.45; }
+#next { padding: 4px 12px; border: 1.5px solid var(--line); border-radius: 8px; background: var(--card); color: var(--ink); font: inherit; cursor: pointer; }`}
+  js={`const pts = [
+  ["Optimistic update", "Snapshot, apply at once as pending, send, then confirm with the server's answer or restore and say why."],
+  ["Races", "Requests finish out of order; keep confirmed state plus pending operations and rebase instead of restoring snapshots."],
+  ["Offline-first", "Read and write a local copy in IndexedDB; queue operations with idempotency keys in an outbox and sync when online."],
+  ["Service workers", "Cache first for hashed assets, network first for fresh data, stale-while-revalidate for fast but one visit behind."],
+  ["Conflicts", "Detect with versions or ETags; resolve by last write wins (loses data), merging per item, asking, or CRDTs."],
+  ["Trade-offs", "Speed bought with a small lie: fine for likes and carts, never for payments, stock or server-validated input."],
+];
+const box = document.querySelector('#pts'), note = document.querySelector('#note'); let at = 0;
+function show(i) {
+  at = i; note.textContent = pts[i][1];
+  box.querySelectorAll('button').forEach((b, j) => { b.classList.toggle('on', j === i); b.setAttribute('aria-pressed', String(j === i)); });
+  box.children[i].classList.add('seen');
+}
+pts.forEach((p, i) => { const b = document.createElement('button'); b.textContent = (i + 1) + '. ' + p[0]; b.onclick = () => show(i); box.append(b); });
+document.querySelector('#next').onclick = () => show((at + 1) % pts.length);
+show(0);`}
+/>
+
+- **Optimistic update**: snapshot, apply at once as pending, send, then confirm or restore **and
+  explain**.
+- Requests overlap and finish out of order: keep **confirmed state plus pending operations** and
+  rebase, with idempotency keys for retries.
+- **Offline-first**: the page works on a local copy in IndexedDB; writes queue in an **outbox** and
+  sync when the network returns (Background Sync is a Chromium-only bonus).
+- **Service worker strategies**: cache first for hashed assets, network first for fresh data,
+  stale-while-revalidate for speed with a visit's delay.
+- **Conflicts**: detect with versions or ETags; resolve by merging per item, asking the user, or
+  CRDTs. Last write wins silently loses work.
+- Optimism is a small lie: fine for likes and carts, never for payments, stock or server-validated
+  input.
+
+Sometimes the honest answer is a wait. The last lesson of the track, Loading Patterns, is about
+deciding what to load when, so that waits are rare and short.
