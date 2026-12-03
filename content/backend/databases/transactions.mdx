@@ -2,5 +2,429 @@
 title: "Transactions"
 order: 4
 summary: "All-or-nothing changes in one database."
-status: stub
+minutes: 16
+level: intermediate
+status: ready
+learn:
+  - text: What BEGIN, COMMIT and ROLLBACK do, and what Postgres does after an error inside a transaction
+    step: 2
+  - text: Why a node-postgres transaction must run on one client checked out from the pool
+    step: 4
+  - text: How a conditional UPDATE or SELECT ... FOR UPDATE stops two checkouts selling the same Mug
+    step: 6
+  - text: Which isolation levels Postgres really offers, and what each changes for the shop
+    step: 7
+  - text: Why errors 40001 and 40P01 mean retry, and how a fixed lock order prevents deadlocks
+    step: 8
+  - text: Why a transaction should be short, with no network calls inside it
+    step: 9
 ---
+
+The shop from the last lessons is about to take a real order. Cy, who has never ordered, buys two
+Mugs and five Pens. That is not one SQL statement but several: a row in `orders`, two rows in
+`order_items`, and a stock change for each product. This lesson makes those statements behave as
+**one** change, first by hand in SQL, then from the Node app with `node-postgres`.
+
+Everything here stays inside one Postgres database and one service. The System Design lesson
+**Distributed Transactions & Isolation** covers the general theory and what changes when data spans
+several databases; here the job is to get one checkout right in the code you actually write.
+
+## An order that half-happens
+<StepMeta short="Half an order" kind="problem" />
+
+<Scene label="A server block labelled shop API, tagged crashed, with a failed link to a Postgres database block. Beside the database, a row of tiles reads order 104, Cy, no lines, with no lines raised. A number card above reads Mug stock 12.">
+  <Stat id="stat-mug" label="Mug stock" value="12" />
+  <Block id="api" x={0} y={0} variant="server" label="shop API" status="down" />
+  <Block id="db" x={6} y={0} variant="db" label="Postgres" />
+  <Tiles id="order" x={10} y={0.5} values={['104', 'Cy', 'no lines']} highlight={[2]} />
+  <Link from="api" to="db" packets status="failed" />
+  <Tag for="api" tone="down">crashed</Tag>
+  <Note title="Four statements, one ran">1. INSERT order 104 (saved)<br />2. INSERT lines (never ran)<br />3. UPDATE Mug stock (never ran)<br />4. UPDATE Pen stock (never ran)</Note>
+</Scene>
+
+`POST /orders` for Cy runs four statements in a row. Unless you say otherwise, Postgres treats
+**each statement as its own transaction** and saves it the moment it finishes (this is called
+*autocommit*). So if the API process crashes, the deploy restarts it, or the third statement hits an
+error, whatever already ran stays.
+
+Here the order row 104 was saved and nothing else. The shop now has an order with no lines, and the
+Mug stock still says 12. Had the crash come one statement later, there would be lines but no stock
+change. Every split point leaves a different wrong state, and retrying the request just adds a
+second order.
+
+What we want is simple to say: either all four statements take effect, or none of them do.
+
+## BEGIN, COMMIT, ROLLBACK
+<StepMeta short="BEGIN / COMMIT" kind="technique" />
+
+<Scene label="The shop API, now healthy, sends a stream of dots to Postgres. A row of tiles reads BEGIN, order, lines, stock, COMMIT, with COMMIT raised. Postgres is tagged committed and the Mug stock card reads 10.">
+  <Stat id="stat-mug" label="Mug stock" value="10" />
+  <Block id="api" x={0} y={0} variant="server" label="shop API" />
+  <Block id="db" x={6} y={0} variant="db" label="Postgres" />
+  <Tiles id="txn" x={10} y={0.5} values={['BEGIN', 'order', 'lines', 'stock', 'COMMIT']} highlight={[4]} />
+  <Link from="api" to="db" packets />
+  <Tag for="db" tone="good">committed</Tag>
+  <Note title="One unit">Everything between BEGIN and COMMIT becomes visible and permanent together, or not at all.</Note>
+</Scene>
+
+Wrap the statements in a **transaction**: `BEGIN` opens it, `COMMIT` makes the whole group
+permanent, and `ROLLBACK` throws the whole group away.
+
+```sql
+BEGIN;
+INSERT INTO orders (user_id) VALUES (3) RETURNING id;      -- Cy; returns 104
+INSERT INTO order_items (order_id, product_id, qty, price_cents)
+VALUES (104, 1, 2, 800), (104, 3, 5, 200);                 -- 2 Mugs, 5 Pens
+UPDATE products SET stock = stock - 2 WHERE id = 1;        -- Mug 12 -> 10
+UPDATE products SET stock = stock - 5 WHERE id = 3;        -- Pen 40 -> 35
+COMMIT;
+```
+
+Now suppose Cy had also asked for a Cap, whose stock is 0. Its `UPDATE` would push stock to -1, the
+`CHECK (stock >= 0)` constraint from SQL Basics rejects it, and the statement fails. Postgres then
+marks the **whole transaction as failed**. Every later statement in it is refused with *current
+transaction is aborted, commands ignored until end of transaction block* (SQLSTATE `25P02`), and
+the only way out is to end it. `ROLLBACK` does that; even a `COMMIT` sent at that point performs a
+rollback and reports `ROLLBACK`. Order 104, its lines and the Mug and Pen changes all disappear.
+
+That strictness is the point: after one failure, Postgres will not let you half-finish. (If you
+truly want to recover from one failed statement and carry on, `SAVEPOINT` lets you roll back to a
+mark inside the transaction. Most request handlers don't need it.)
+
+## What COMMIT promises
+<StepMeta short="Commit promises" kind="idea" />
+
+<Scene label="The shop API writes into Postgres. A second session, a laptop block, reads from Postgres and is tagged sees nothing. A hatched block labelled WAL on disk sits beside Postgres, linked to it.">
+  <Stat id="stat-mug" label="Mug stock" value="10" />
+  <Block id="api" x={0} y={0} variant="server" label="shop API" />
+  <Block id="db" x={6} y={0} variant="db" label="Postgres" />
+  <Block id="other" x={0} y={5} variant="client" label="other session" />
+  <Block id="wal" x={11} y={0} variant="hatched" label="WAL on disk" />
+  <Link from="api" to="db" packets />
+  <Link from="db" to="other" packets kind="response" />
+  <Link from="db" to="wal" packets kind="data" />
+  <Tag for="other">sees nothing</Tag>
+  <Note title="Before and after COMMIT">Before: other sessions see none of order 104. After COMMIT returns: all of it, and it survives a crash.</Note>
+</Scene>
+
+Two of the classic ACID letters show up directly in the shop.
+
+**Atomicity, as other sessions see it.** While Cy's transaction is open, a dashboard query in
+another session sees no order 104 and Mug stock still 12. Postgres keeps old and new row versions
+side by side (MVCC), and rows written by an unfinished transaction are invisible to everyone else.
+At `COMMIT` they all become visible at once. A rollback doesn't need to undo anything row by row:
+the transaction is marked aborted, its row versions stay invisible forever, and a background
+process (`VACUUM`) cleans them up later.
+
+**Durability.** When `COMMIT` returns, Postgres has written the change to its **write-ahead log
+(WAL)** and flushed that to disk. If the server loses power a second later, the order is still
+there after restart. That flush is part of why each commit costs a little time. The setting
+`synchronous_commit = off` trades it away for speed (a crash can lose the last fraction of a second
+of commits), so leave it on for orders and money.
+
+Two smaller facts surprise people:
+
+- **Ids are not rolled back.** The identity counter that handed out 104 does not take it back on
+  `ROLLBACK`, so the next order is 105 and the table has a gap. Never use ids as a count.
+- **`now()` is the transaction's start time**, the same for every statement inside it, so every
+  row of one order gets the same timestamp. `clock_timestamp()` gives the real current time.
+
+## One client per transaction
+<StepMeta short="One client" kind="technique" />
+
+<Scene label="The shop API on the left, three small connection blocks c1, c2 and c3 in a column in the middle, and Postgres on the right. Only c1 is active and tagged checked out; dots flow from the API through c1 into Postgres.">
+  <Block id="api" x={0} y={2} variant="server" label="shop API" />
+  <Block id="c1" x={5} y={0} w={1} d={1} label="c1" status="active" />
+  <Block id="c2" x={5} y={2.5} w={1} d={1} label="c2" />
+  <Block id="c3" x={5} y={5} w={1} d={1} label="c3" />
+  <Block id="db" x={9} y={2} variant="db" label="Postgres" />
+  <Link from="api" to="c1" packets />
+  <Link from="c1" to="db" packets />
+  <Tag for="c1" tone="good">checked out</Tag>
+  <Note title="A transaction lives on a connection">BEGIN, every statement and COMMIT must travel on the same connection, here c1.</Note>
+</Scene>
+
+Postgres tracks a transaction **per connection**. The app, though, usually talks to a `Pool`, a
+small set of open connections (10 by default in `node-postgres`), and `pool.query(...)` borrows
+*any* free connection for that single query and hands it straight back.
+
+That makes a classic bug easy to write: `pool.query('BEGIN')`, then `pool.query('INSERT ...')`,
+then `pool.query('COMMIT')`. Each may land on a different connection. The `BEGIN` opens a
+transaction on c1 and c1 goes back to the pool still inside it; the inserts run in autocommit on c2;
+the `COMMIT` hits c3, which has nothing open, so Postgres only warns. Nothing is atomic, and the next
+request that borrows c1 unknowingly runs inside a stale transaction.
+
+The fix is to **check out one client** for the whole transaction and always return it:
+
+```ts
+export async function placeOrder(userId: number, lines: Line[]) {
+  // assumed: pool (new Pool()), type Line = { productId, qty }, addLine(client, orderId, line)
+  const client = await pool.connect(); // one connection for the whole transaction
+  try {
+    await client.query('BEGIN');
+    const res = await client.query('INSERT INTO orders (user_id) VALUES ($1) RETURNING id', [userId]);
+    for (const line of lines) await addLine(client, res.rows[0].id, line); // INSERT line, UPDATE stock
+    await client.query('COMMIT');
+    return res.rows[0].id;
+  } catch (err) {
+    await client.query('ROLLBACK'); throw err; // undo it all, then let the route see the error
+  } finally {
+    client.release(); // always give it back, success or failure
+  }
+}
+```
+
+`pool` is the same `new Pool()` as in the earlier lessons, and each `Line` is a product id plus a
+quantity. Three details carry the weight. Every query goes through `client`, never `pool`. The
+`catch` rolls back and **re-throws**, so the route handler can still answer with an error status.
+And `finally` releases the client on every path: forget it and each failed order leaks a
+connection until the pool is empty and every request hangs. (If the connection itself broke,
+`client.release(err)` destroys it instead of returning a damaged one to the pool.)
+
+## Two checkouts, one Mug
+<StepMeta short="Lost update" kind="problem" />
+
+<Scene label="Two people, Ana and Ben, each send requests to the shop API, which talks to Postgres. Postgres is orange and tagged oversold. The Mug stock card reads 0, 2 sold of 1.">
+  <Stat id="stat-mug" label="Mug stock" value="0 (2 sold of 1)" />
+  <Block id="ana" x={0} y={0} w={1} d={1} variant="person" label="Ana" />
+  <Block id="ben" x={0} y={4} w={1} d={1} variant="person" label="Ben" />
+  <Block id="api" x={4} y={2} variant="server" label="shop API" />
+  <Block id="db" x={9} y={2} variant="db" label="Postgres" status="hot" />
+  <Link from="ana" to="api" packets />
+  <Link from="ben" to="api" packets />
+  <Link from="api" to="db" packets />
+  <Tag for="db" tone="hot">oversold</Tag>
+  <Note title="Read, decide, write">Ana reads 1. Ben reads 1. Ana writes 0, commits. Ben writes 0, commits.</Note>
+</Scene>
+
+Weeks later only **one Mug** is left, and Ana and Ben press Buy at the same moment. Suppose
+`addLine` is written the natural way: read the stock, check it in JavaScript, then write the new
+number.
+
+1. Ana's transaction: `SELECT stock FROM products WHERE id = 1` returns 1. Enough, carry on.
+2. Ben's transaction does the same and also reads 1.
+3. Ana writes `SET stock = 0` and commits.
+4. Ben writes `SET stock = 0` and commits.
+
+Two orders, one Mug, and no error anywhere. Both run inside proper transactions, and that didn't
+help: at Postgres's default level each statement sees the latest committed data, and nothing stops
+two transactions reading the same value before either writes. Even the `CHECK (stock >= 0)`
+constraint can't catch it, because the app wrote the literal value 0, which is valid. This is the
+**lost update** (the System Design lesson draws its timeline); here it costs the shop a Mug it does
+not have.
+
+The simulation replays the race and the two fixes in the next step. It is plain JavaScript stepping
+through one fixed interleaving; no database runs in the page.
+
+<Demo
+  height={200}
+  caption="a simulation: two checkouts for the last Mug"
+  html={`<button data-m="naive">read, then write</button>
+<button data-m="atomic">conditional UPDATE</button>
+<button data-m="lock">SELECT ... FOR UPDATE</button>`}
+  css={`button { margin: 0 6px 6px 0; padding: 4px 10px; border: 1.5px solid var(--line); border-radius: 8px; background: var(--card); color: var(--ink); cursor: pointer; }`}
+  js={`let stock = 1;
+let sold = 0;
+const say = (who, msg) => console.log(who + ': ' + msg);
+const read = (who, lock) => { say(who, 'SELECT stock' + (lock ? ' ... FOR UPDATE' : '') + ' -> ' + stock); return stock; };
+const buy = (who, seen) => { if (seen < 1) return say(who, 'out of stock, ROLLBACK'); stock = seen - 1; sold += 1; say(who, 'SET stock = ' + stock + ', COMMIT'); };
+const runs = {
+  naive: () => { const a = read('Ana'); const b = read('Ben'); buy('Ana', a); buy('Ben', b); },
+  atomic: () => ['Ana', 'Ben'].forEach((who) => {
+    const ok = stock >= 1;
+    if (ok) { stock -= 1; sold += 1; }
+    say(who, 'UPDATE ... WHERE stock >= 1 -> ' + (ok ? '1 row, COMMIT' : '0 rows, ROLLBACK'));
+  }),
+  lock: () => { const a = read('Ana', true); say('Ben', 'SELECT ... FOR UPDATE waits for Ana'); buy('Ana', a); say('Ben', 'lock granted'); buy('Ben', read('Ben', true)); },
+};
+document.querySelectorAll('button').forEach((b) => {
+  b.onclick = () => { stock = 1; sold = 0; console.log('--- ' + b.textContent); runs[b.dataset.m]();
+    console.log('Mugs sold: ' + sold + ' of 1' + (sold > 1 ? '  (oversold!)' : '')); };
+});
+console.log('one Mug left: pick a strategy');`}
+/>
+
+## Let the database decide
+<StepMeta short="Safe decrement" kind="solution" />
+
+<Scene label="Ana and Ben send requests to the shop API and on to Postgres, which is healthy. Ana is tagged order placed in green, Ben is tagged out of stock in orange. The Mug stock card reads 0, 1 sold of 1.">
+  <Stat id="stat-mug" label="Mug stock" value="0 (1 sold of 1)" />
+  <Block id="ana" x={0} y={0} w={1} d={1} variant="person" label="Ana" />
+  <Block id="ben" x={0} y={4} w={1} d={1} variant="person" label="Ben" />
+  <Block id="api" x={4} y={2} variant="server" label="shop API" />
+  <Block id="db" x={9} y={2} variant="db" label="Postgres" />
+  <Link from="ana" to="api" packets />
+  <Link from="ben" to="api" packets />
+  <Link from="api" to="db" packets />
+  <Tag for="ana" tone="good">order placed</Tag>
+  <Tag for="ben" tone="hot">out of stock</Tag>
+  <Note title="Check and change in one step">The second writer waits for the first, then re-checks the row before changing it.</Note>
+</Scene>
+
+The race lives in the gap between the read and the write, so close the gap.
+
+**Fix 1: a conditional `UPDATE`.** Do the check and the change in one statement:
+
+`UPDATE products SET stock = stock - $1 WHERE id = $2 AND stock >= $1`
+
+An `UPDATE` locks each row it changes until the transaction ends. When Ben's statement reaches the
+Mug row, it waits for Ana's transaction. Once Ana commits, Postgres (at Read Committed) re-reads the
+newest version of the row and **evaluates the `WHERE` again**: stock is now 0, so Ben's update
+matches no row. In `node-postgres`, `result.rowCount` is then 0. Treat that as "out of stock": throw,
+let the `catch` roll back the order and its earlier lines, and answer `409 Conflict`. One statement,
+no extra round trip, and this is what `addLine` should do.
+
+**Fix 2: lock the row while you decide.** When the decision needs more than a `WHERE` can express
+(say, a per-customer limit computed in code), read with `SELECT stock FROM products WHERE id = $1
+FOR UPDATE`. That takes the same row lock up front. Ben's `SELECT ... FOR UPDATE` waits until Ana
+commits and then returns the fresh value, 0, so his code makes the right call.
+
+The `CHECK` constraint is still worth keeping as a backstop: it turns any bug that would push stock
+below zero into an error instead of bad data. A third fix, the optimistic version check with no
+locks held, is covered in the System Design lesson.
+
+## Isolation levels in Postgres
+<StepMeta short="Isolation" kind="idea" />
+
+<Scene label="A row of three tiles: READ COMMITTED, REPEATABLE READ, SERIALIZABLE. The first is raised with a pin labelled default. Postgres sits beside it.">
+  <Block id="db" x={0} y={0} variant="db" label="Postgres" />
+  <Tiles id="levels" x={4} y={0.5} values={['READ COMMITTED', 'REPEATABLE READ', 'SERIALIZABLE']} highlight={[0]} pointers={{ default: 0 }} />
+  <Note title="Stronger means more aborts">Higher levels never show you a wrong answer. Instead they cancel a transaction with error 40001, and you run it again.</Note>
+</Scene>
+
+The fixes above rely on Postgres's default **isolation level**. The SQL standard names four levels;
+Postgres accepts all four names but implements three. Pick one with `BEGIN ISOLATION LEVEL
+REPEATABLE READ` (or `SET TRANSACTION ...` as the first statement), per transaction.
+
+- **Read Committed** (the default). Each *statement* sees data committed before it started, so
+  two `SELECT`s in one transaction can disagree. Writers wait for each other's row locks, and the
+  re-check from the last step happens here.
+- **Repeatable Read.** The transaction takes one snapshot at its first query and sees only that,
+  however long it runs: good for a consistent report. If it tries to change a row that another
+  transaction changed and committed since that snapshot, it fails with *could not serialize access
+  due to concurrent update*. Run the naive read-then-write checkout at this level and Ben gets that
+  error instead of overselling.
+- **Serializable.** The result is guaranteed to equal *some* one-at-a-time order of the
+  transactions. Postgres achieves it by watching for dangerous read/write patterns and aborting one
+  transaction, which also catches cases where two transactions write different rows (write skew).
+  It can abort transactions that would have been fine, so expect some retries.
+- **Read Uncommitted** behaves exactly like Read Committed in Postgres. Dirty reads never happen.
+
+Both failures at the stricter levels carry SQLSTATE **`40001`** (`serialization_failure`). The
+error is not a bug in your SQL: it means "try the whole transaction again". For the shop, Read
+Committed plus a conditional `UPDATE` is enough; reach for Serializable when an invariant spans
+several rows and you'd rather retry than reason about every lock.
+
+## Retries and deadlocks
+<StepMeta short="Retry, deadlock" kind="technique" />
+
+<Scene label="Ana and Ben, with two lock blocks between them labelled Mug row and Pen row. Solid links show Ana holding the Mug row and Ben holding the Pen row; dashed links show each waiting for the other's row. Postgres is tagged 40P01.">
+  <Block id="ana" x={0} y={0} w={1} d={1} variant="person" label="Ana" />
+  <Block id="ben" x={0} y={6} w={1} d={1} variant="person" label="Ben" />
+  <Block id="mug" x={5} y={0} variant="lock" label="Mug row" />
+  <Block id="pen" x={5} y={5} variant="lock" label="Pen row" />
+  <Block id="db" x={10} y={2.5} variant="db" label="Postgres" status="hot" />
+  <Link from="ana" to="mug" label="holds" />
+  <Link from="ben" to="pen" label="holds" />
+  <Link from="ana" to="pen" dashed label="waits" />
+  <Link from="ben" to="mug" dashed label="waits" />
+  <Tag for="db" tone="hot">40P01</Tag>
+  <Note title="A cycle of waits">Neither can move. After about a second, Postgres aborts one of them.</Note>
+</Scene>
+
+Row locks bring a second kind of failure. Ana's basket is Mug then Pen; Ben's is Pen then Mug.
+Ana's first `UPDATE` locks the Mug row, Ben's locks the Pen row, and then each waits for the row the
+other holds. Neither can ever proceed: a **deadlock**. Postgres checks for this after a lock wait of
+`deadlock_timeout` (1 second by default), finds the cycle and aborts one transaction with *deadlock
+detected*, SQLSTATE **`40P01`**. The other then continues normally.
+
+Two habits handle both this and the `40001` from the last step:
+
+```ts
+// assumed: Line and placeOrder from step 4; userId and lines come from the request
+const RETRYABLE = new Set(['40001', '40P01']); // serialization failure, deadlock detected
+export async function withRetry<T>(work: () => Promise<T>, tries = 3): Promise<T> {
+  for (let attempt = 1; ; attempt++) {
+    try {
+      return await work(); // the WHOLE transaction: BEGIN ... COMMIT, from the top
+    } catch (err: any) {
+      if (!RETRYABLE.has(err.code) || attempt >= tries) throw err;
+      await new Promise((r) => setTimeout(r, 20 * attempt + Math.random() * 20));
+    }
+  }
+}
+const byProduct = (a: Line, b: Line) => a.productId - b.productId; // one global lock order
+await withRetry(() => placeOrder(userId, [...lines].sort(byProduct)));
+```
+
+**Retry the whole transaction**, not the failed statement: after the error the transaction is
+already aborted, and the values it read may be stale. Keep the attempts few, wait a little longer
+each time with some randomness so the two rivals don't collide again in step, and only retry those
+two codes. A `23514` check violation, for example, will fail the same way every time.
+
+**Lock in one fixed order.** Sorting the lines by `product_id` means every checkout locks the Mug
+(id 1) before the Pen (id 3), so a cycle can't form and this deadlock disappears instead of being
+retried. Note that `placeOrder` already rolls back and releases its client before the error reaches
+`withRetry`, so each attempt starts on a clean connection.
+
+## Keep transactions short
+<StepMeta short="Keep it short" kind="technique" />
+
+<Scene label="The shop API holds an open transaction on Postgres, tagged locks held, while it waits on a slow, failing link with red dots to a gateway block labelled payment API. The API is orange and tagged idle in txn. A number card reads locks held 3 s.">
+  <Stat id="stat-held" label="Locks held" value="3 s" />
+  <Block id="api" x={4} y={0} variant="server" label="shop API" status="hot" />
+  <Block id="db" x={0} y={4} variant="db" label="Postgres" />
+  <Block id="pay" x={9} y={4} variant="gateway" label="payment API" />
+  <Link from="api" to="db" />
+  <Link from="api" to="pay" packets status="failed" />
+  <Tag for="db" tone="hot">locks held</Tag>
+  <Tag for="api" tone="hot">idle in txn</Tag>
+  <Note title="Every second inside counts">While the API waits on the network, the Mug row stays locked and the connection stays checked out.</Note>
+</Scene>
+
+A transaction holds its row locks and its pool connection until it ends. Everything that happens in
+between, including time spent *outside* the database, is time other checkouts wait for the Mug row
+and time the pool is one connection short.
+
+So the tempting design, `BEGIN`, decrement stock, call the payment provider, `COMMIT`, is a trap. A
+3-second payment call holds the lock for 3 seconds; a provider outage holds it until the HTTP
+timeout, and a few such requests drain the pool. Worse, the charge can succeed and the `COMMIT`
+still fail, and no rollback un-charges a card.
+
+Keep each transaction to a few fast statements:
+
+- Do slow or external work **before** (validate, price the basket) or **after** (send email,
+  charge the card) the transaction. A common shape: commit the order as `new` (unpaid) with stock
+  reserved, call the payment API outside any transaction, then a second short transaction marks it
+  `paid`, or releases the stock if the charge failed.
+- Don't wait on user input or a queue with a transaction open.
+- Let Postgres enforce limits: `lock_timeout` caps how long a statement waits for a lock,
+  `statement_timeout` caps a statement's run time, and `idle_in_transaction_session_timeout` ends a
+  session that sits inside an open transaction doing nothing.
+
+Once the steps span the shop's database *and* another service, one `COMMIT` can no longer cover
+them. That is where the System Design lessons Distributed Transactions & Isolation and Sagas take over, and
+where retried payment calls need the idempotency lesson later in this track.
+
+## Transactions, in short
+<StepMeta short="Recap" kind="recap" />
+
+<Scene label="Postgres, tagged committed, beside a row of four raised tiles reading one client, conditional UPDATE, retry 40001, short.">
+  <Block id="db" x={0} y={0} variant="db" label="Postgres" />
+  <Tiles id="recap" x={4} y={0.5} values={['one client', 'conditional UPDATE', 'retry 40001', 'short']} highlight={[0, 1, 2, 3]} />
+  <Tag for="db" tone="good">committed</Tag>
+  <Note title="Remember">One connection, one unit of work, checked and changed in the database, retried when Postgres says so.</Note>
+</Scene>
+
+- Without `BEGIN`, every statement commits on its own. Wrap a multi-statement change in
+  `BEGIN ... COMMIT`; after any error Postgres refuses further statements until `ROLLBACK`.
+- At `COMMIT`, all the changes appear to others at once and are flushed to the WAL; rolled-back ids
+  leave gaps.
+- In `node-postgres`, `pool.connect()` one client, run every statement on it, `ROLLBACK` in
+  `catch`, `release()` in `finally`. Never `pool.query('BEGIN')`.
+- Read-then-write in app code loses updates even inside a transaction. Use
+  `UPDATE ... WHERE stock >= $1` and check `rowCount`, or `SELECT ... FOR UPDATE`.
+- Postgres has Read Committed (default), Repeatable Read and Serializable; the stricter two answer
+  conflicts with `40001`.
+- Retry the whole transaction on `40001` and `40P01`, lock rows in a fixed order, and keep network
+  calls out of transactions.
