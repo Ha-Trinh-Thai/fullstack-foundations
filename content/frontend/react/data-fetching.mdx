@@ -3,5 +3,506 @@ title: "Data Fetching"
 order: 11
 group: "Data & Forms"
 summary: "Loading server data without waterfalls or races."
-status: stub
+minutes: 15
+level: intermediate
+status: ready
+learn:
+  - text: What fetching in an effect leaves you to build by hand
+    step: 1
+  - text: How a query library keys, shares and caches server data
+    step: 3
+  - text: What stale-while-revalidate means, and the defaults that control it
+    step: 4
+  - text: How to refresh cached data after a mutation by invalidating its key
+    step: 5
+  - text: How to start requests together and earlier, at the route, instead of in a chain
+    step: 6
+  - text: How React 19's use reads a promise during render
+    step: 8
 ---
+
+The Effects lesson fetched a product inside `useEffect` and fixed the race with an `ignore` flag.
+State Management then said server data is a **cache with rules**, not state to copy. This lesson
+opens that cache: what goes wrong when every component fetches for itself, how a query library
+fixes it, and how to start loading **earlier** so the page waits less.
+
+We stay with the shop's `ProductPage` for the Mug ($8) and the Cap ($12). It shows the product,
+its reviews and a row of related products, and a sidebar shows the price again. The code blocks are
+**React**; the demos are plain JavaScript imitating the idea, since React cannot load inside them.
+
+## What the effect leaves to you
+<StepMeta short="Effect fetching" kind="problem" />
+
+<Demo
+  stage
+  height={190}
+  caption="Plain JavaScript imitating two components that each fetch in an effect"
+  html={`<button data-id="1">Mug</button> <button data-id="2">Cap</button>
+<p>Page: <b id="page"></b></p>
+<p>Sidebar: <b id="side"></b></p>
+<p>Requests sent: <i id="n">0</i></p>`}
+  css={`p { margin: 8px 0; }
+b { color: var(--rust); }
+i { color: var(--muted); font-style: normal; }
+button { padding: 4px 12px; border: 1.5px solid var(--line); border-radius: 8px; background: var(--card); color: var(--ink); cursor: pointer; }`}
+  js={`const db = { 1: 'Mug $8', 2: 'Cap $12' };
+let sent = 0;
+const out = (sel, text) => (document.querySelector(sel).textContent = text);
+const api = (id) => {
+  out('#n', ++sent);
+  return new Promise((r) => setTimeout(() => r(db[id]), 500 + Math.random() * 400));
+};
+function widget(sel, id) {
+  let ignore = false;
+  out(sel, 'Loading…');
+  api(id).then((p) => { if (!ignore) out(sel, p); });
+  return () => { ignore = true; };
+}
+let cleanups = [];
+function show(id) {
+  cleanups.forEach((c) => c());
+  cleanups = [widget('#page', id), widget('#side', id)];
+}
+document.querySelectorAll('button').forEach((b) => (b.onclick = () => show(b.dataset.id)));
+show(1);`}
+/>
+
+The Effects lesson's version is correct: it ignores a late answer for the wrong product. Each
+widget in the demo does exactly that, with an `ignore` flag set by its cleanup. Now click between
+Mug and Cap a few times and watch the counter.
+
+- **No sharing.** The page and the sidebar ask for the same product, and each sends its own request.
+- **No cache.** Going back to the Mug, which you saw a second ago, shows "Loading…" and asks again.
+- **Everything by hand.** Loading and error flags, the race fix, retries, and deciding when the copy
+  is too old: every component that fetches repeats them.
+
+There is one more problem, and it costs the most time.
+
+## Waterfalls
+<StepMeta short="Waterfalls" kind="problem" />
+
+<Demo
+  stage
+  height={200}
+  caption="Plain JavaScript imitating a chain of fetches, each started by the component the previous one revealed"
+  html={`<button id="go">Open Mug</button>
+<div class="row"><span>product</span><i id="b0"></i></div>
+<div class="row"><span>reviews</span><i id="b1"></i></div>
+<div class="row"><span>related</span><i id="b2"></i></div>`}
+  css={`.row { display: flex; align-items: center; margin: 10px 0; }
+.row span { width: 76px; color: var(--muted); }
+.row i { height: 14px; width: 0; background: var(--rust); border-radius: 4px; }
+button { padding: 4px 12px; border: 1.5px solid var(--line); border-radius: 8px; background: var(--card); color: var(--ink); cursor: pointer; }`}
+  js={`const jobs = [['product', 400], ['reviews', 300], ['related', 300]];
+const px = (ms) => ms / 5 + 'px';
+const wait = (ms) => new Promise((r) => setTimeout(r, ms));
+function bar(i, start, ms) {
+  const el = document.getElementById('b' + i);
+  el.style.marginLeft = px(start);
+  el.style.width = px(ms);
+}
+document.querySelector('#go').onclick = async () => {
+  jobs.forEach((_, i) => bar(i, 0, 0));
+  const t0 = performance.now();
+  for (let i = 0; i < jobs.length; i++) {
+    const start = performance.now() - t0;
+    await wait(jobs[i][1]);
+    bar(i, start, jobs[i][1]);
+    console.log(jobs[i][0] + ' done at ' + Math.round(performance.now() - t0) + ' ms');
+  }
+};`}
+/>
+
+Fetch-in-effect means **fetch on render**: a component asks for its data only after it has
+rendered. `ProductPage` renders a spinner until the product arrives. Only then does it render
+`<Reviews>`, whose effect starts the reviews request. When the reviews arrive, `<Related>` appears and
+starts its own.
+
+The three requests do not depend on each other; they only wait because each component waits to
+exist. The result is a **waterfall**: about 1 second instead of 0.4. Press the button and watch each
+bar start where the last one ended. Each extra level of nesting adds a full round trip, and on a slow
+phone network a round trip can cost far more than these numbers.
+
+## A query library: keys and a cache
+<StepMeta short="Query cache" kind="technique" />
+
+<Demo
+  stage
+  height={200}
+  caption="Plain JavaScript imitating a query cache: one request per key, shared by every reader"
+  html={`<button data-id="1">Mug</button> <button data-id="2">Cap</button>
+<p>Page: <b id="page"></b></p>
+<p>Sidebar: <b id="side"></b></p>
+<p>Requests sent: <i id="n">0</i></p>`}
+  css={`p { margin: 8px 0; }
+b { color: var(--green); }
+i { color: var(--muted); font-style: normal; }
+button { padding: 4px 12px; border: 1.5px solid var(--line); border-radius: 8px; background: var(--card); color: var(--ink); cursor: pointer; }`}
+  js={`const db = { 1: 'Mug $8', 2: 'Cap $12' };
+const cache = new Map();
+let sent = 0, current = '1';
+const out = (sel, text) => (document.querySelector(sel).textContent = text);
+const api = (id) => new Promise((r) => setTimeout(() => r(db[id]), 600));
+function query(key, fn) {
+  if (!cache.has(key)) { sent++; cache.set(key, fn()); }
+  out('#n', sent + '   (cache keys: ' + [...cache.keys()].join(', ') + ')');
+  return cache.get(key);
+}
+function show(id) {
+  current = id;
+  ['#page', '#side'].forEach((sel) => {
+    out(sel, 'Loading…');
+    query('product/' + id, () => api(id)).then((p) => { if (current === id) out(sel, p); });
+  });
+}
+document.querySelectorAll('button').forEach((b) => (b.onclick = () => show(b.dataset.id)));
+show('1');`}
+/>
+
+A **query library** such as **TanStack Query** (or SWR) keeps one shared cache for the whole app.
+You do not fetch; you ask for data **by key**, and give a function that can fetch it:
+
+```jsx
+import { useQuery } from '@tanstack/react-query';
+
+function ProductPage({ productId }) {
+  const { data, isPending, error } = useQuery({
+    queryKey: ['product', productId],
+    queryFn: () =>
+      fetch(`/api/products/${productId}`).then((res) => res.json()),
+  });
+  if (isPending) return <p>Loading…</p>;
+  if (error) return <p>Could not load the product.</p>;
+  return <h1>{data.name}</h1>;
+}
+```
+
+The **query key** names the data. Any component asking for `['product', 1]` gets the same cache
+entry, so the page and the sidebar share **one request** (the demo's counter now goes up once per
+product, not twice). Coming back to the Mug reads the cache instead of starting from nothing. The
+key also contains every input of the fetch: when `productId` changes, the key changes, and the
+library ignores the old answer for you, so the race from the Effects lesson is gone too.
+
+Two practical notes. The app is wrapped once in a `QueryClientProvider` that holds the cache. And as
+Fetch & CORS showed, `fetch` does not reject on a 404, so a real `queryFn` checks `res.ok` and
+throws, which is what turns into `error`.
+
+## Stale-while-revalidate
+<StepMeta short="Stale data" kind="technique" />
+
+<Demo
+  stage
+  height={200}
+  caption="Plain JavaScript imitating stale-while-revalidate with a staleTime switch"
+  html={`<button data-id="1">Mug</button> <button data-id="2">Cap</button>
+<button id="staff">Staff: Mug +$1</button> <button id="st">staleTime: 0</button>
+<p><b id="page"></b></p>`}
+  css={`p { margin: 14px 0; font-size: 15px; }
+b.stale { color: var(--muted); }
+button { margin: 0 4px 6px 0; padding: 4px 10px; border: 1.5px solid var(--line); border-radius: 8px; background: var(--card); color: var(--ink); cursor: pointer; }`}
+  js={`const db = { 1: 8, 2: 12 }, names = { 1: 'Mug', 2: 'Cap' }, cache = new Map();
+let staleTime = 0, current = '1';
+const el = document.querySelector('#page');
+const api = (id) => new Promise((r) => setTimeout(() => r(db[id]), 700));
+function draw(id, note) {
+  const c = cache.get(id);
+  el.textContent = c ? names[id] + ' $' + c.price + note : 'Loading…';
+  el.className = note ? 'stale' : '';
+}
+function show(id) {
+  current = id;
+  const c = cache.get(id);
+  if (c && Date.now() - c.at < staleTime) return draw(id, '  (fresh, no request)');
+  draw(id, c ? '  (cached, refreshing…)' : '');
+  api(id).then((price) => { cache.set(id, { price, at: Date.now() }); if (current === id) draw(id, ''); });
+}
+document.querySelectorAll('[data-id]').forEach((b) => (b.onclick = () => show(b.dataset.id)));
+document.querySelector('#staff').onclick = () => { db[1]++; console.log('server: Mug is now $' + db[1]); };
+document.querySelector('#st').onclick = (e) => { staleTime = staleTime ? 0 : 10000; e.target.textContent = 'staleTime: ' + staleTime / 1000 + ' s'; };
+show('1');`}
+/>
+
+A cache raises one question: when is the copy too old? Query libraries answer with
+**stale-while-revalidate**. When cached data exists, show it **immediately**, and if it is **stale**,
+refetch in the background and swap in the new answer when it arrives. The screen never goes blank
+for data you have already seen.
+
+Try it: open the Mug, open the Cap, let "staff" raise the Mug's price, then go back to the Mug. The
+old $8 shows at once (greyed), then becomes $9. The defaults in TanStack Query:
+
+- **`staleTime` is 0**: data counts as stale the moment it arrives, so every new reader triggers a
+  background refetch. Raise it for data that changes slowly; within that time the cache answers with
+  no request at all (switch the demo to 10 s).
+- **Stale data also refetches** when the window regains focus and when the network reconnects.
+- **`gcTime` is 5 minutes**: an entry nobody is reading is kept that long, then dropped.
+- **Failed queries retry 3 times** with a growing delay before `error` is set.
+
+## After a mutation: invalidate
+<StepMeta short="Invalidation" kind="technique" />
+
+<Demo
+  stage
+  height={190}
+  caption="Plain JavaScript imitating a mutation followed (or not) by invalidating the product's key"
+  html={`<p><b id="stock">Loading…</b></p>
+<button id="add">Add to cart</button>
+<label><input type="checkbox" id="inv" checked /> invalidate after success</label>`}
+  css={`p { margin: 8px 0 12px; font-size: 15px; }
+b { color: var(--green); }
+label { margin-left: 8px; color: var(--muted); }
+button { padding: 4px 12px; border: 1.5px solid var(--line); border-radius: 8px; background: var(--card); color: var(--ink); cursor: pointer; }`}
+  js={`const server = { stock: 5 };
+let cached = null;
+const wait = (ms) => new Promise((r) => setTimeout(r, ms));
+const out = (t) => (document.querySelector('#stock').textContent = t);
+async function fetchProduct() {
+  await wait(400);
+  cached = { stock: server.stock };
+  out('Mug: ' + cached.stock + ' left');
+}
+document.querySelector('#add').onclick = async () => {
+  if (!cached) return;
+  out('Mug: ' + cached.stock + ' left (saving…)');
+  await wait(400); server.stock = Math.max(0, server.stock - 1);
+  console.log('POST /api/cart done; server stock is ' + server.stock);
+  if (!document.querySelector('#inv').checked) return out('Mug: ' + cached.stock + ' left');
+  console.log('invalidate [product, 1], refetch');
+  await fetchProduct();
+};
+fetchProduct();`}
+/>
+
+Reading is half the job. When the shopper presses **Add to cart**, the server reserves one Mug and
+its stock drops. The cached product still says 5 left. The cache cannot know that your POST changed
+it, so you tell it: after a **mutation** succeeds, **invalidate** the keys it affected. Invalidated
+entries are marked stale, and the ones on screen refetch at once.
+
+```jsx
+import { useMutation, useQueryClient } from '@tanstack/react-query';
+
+function AddToCart({ productId }) {
+  const queryClient = useQueryClient();
+  const add = useMutation({
+    mutationFn: () => postToCart(productId),
+    onSuccess: () => queryClient.invalidateQueries({ queryKey: ['product', productId] }),
+  });
+  return (
+    <button onClick={() => add.mutate()} disabled={add.isPending}>
+      Add to cart
+    </button>
+  );
+}
+```
+
+`postToCart` stands for your POST request. Keys match by **prefix**, so invalidating `['product']`
+would mark every product stale, which is why keys are arrays that go from general to specific.
+Untick the box in the demo and the page keeps showing the old stock after a successful add.
+Invalidating costs one extra request but keeps the server as the source of truth; a library can also
+write the response straight into the cache, or show the change before the server answers (the
+optimistic updates of Forms & Actions).
+
+## Start requests together
+<StepMeta short="Parallel" kind="solution" />
+
+<Demo
+  stage
+  height={210}
+  caption="Plain JavaScript: the same three requests, chained or started together"
+  html={`<button id="chain">Chained</button> <button id="all">Together</button>
+<div class="row"><span>product</span><i id="b0"></i></div>
+<div class="row"><span>reviews</span><i id="b1"></i></div>
+<div class="row"><span>related</span><i id="b2"></i></div>`}
+  css={`.row { display: flex; align-items: center; margin: 10px 0; }
+.row span { width: 76px; color: var(--muted); }
+.row i { height: 14px; width: 0; background: var(--green); border-radius: 4px; }
+button { padding: 4px 12px; border: 1.5px solid var(--line); border-radius: 8px; background: var(--card); color: var(--ink); cursor: pointer; }`}
+  js={`const jobs = [['product', 400], ['reviews', 300], ['related', 300]];
+const px = (ms) => ms / 5 + 'px';
+const wait = (ms) => new Promise((r) => setTimeout(r, ms));
+let t0 = 0;
+function bar(i, start, ms) {
+  const el = document.getElementById('b' + i);
+  el.style.marginLeft = px(start);
+  el.style.width = px(ms);
+}
+async function job(i) { const s = performance.now() - t0; await wait(jobs[i][1]); bar(i, s, jobs[i][1]); }
+const reset = () => { jobs.forEach((_, i) => bar(i, 0, 0)); t0 = performance.now(); };
+const done = (how) => console.log(how + ': all done at ' + Math.round(performance.now() - t0) + ' ms');
+document.querySelector('#chain').onclick = async () => {
+  reset();
+  for (let i = 0; i < jobs.length; i++) await job(i);
+  done('chained');
+};
+document.querySelector('#all').onclick = async () => { reset(); await Promise.all(jobs.map((_, i) => job(i))); done('together'); };`}
+/>
+
+A cache does not fix a waterfall by itself: if `<Reviews>` calls `useQuery` only after the product
+has arrived, the chain is the same. The fix is to **start independent requests at the same time**,
+as Promises & async/await did with `Promise.all`. In React that means **hoisting** them:
+
+- Call all three `useQuery` hooks in `ProductPage` itself (or one `useQueries`), so all three start
+  on its first render and the children only receive data.
+- Or **prefetch**: `queryClient.prefetchQuery` starts a request early, for example when the
+  page renders, and the child's later `useQuery` for the same key finds it already in flight.
+
+The total becomes the **slowest** request, 0.4 s, instead of the sum. Only requests that truly need
+an earlier answer (reviews for a product id you do not know yet, say) should wait.
+
+## Load with the route
+<StepMeta short="Route loaders" kind="technique" />
+
+<Demo
+  stage
+  height={180}
+  caption="Plain JavaScript imitating a router that starts loading on hover"
+  html={`<p><a href="#">Mug</a> (loads on click) · <a href="#" data-pre="1">Cap</a> (loads on hover)</p>
+<p><b id="page">Hover the Cap for a moment, then click it. Then click the Mug.</b></p>`}
+  css={`p { margin: 10px 0; color: var(--muted); }
+a { color: var(--ink); font-weight: 600; }
+b { color: var(--green); font-weight: 400; }`}
+  js={`const wait = (ms) => new Promise((r) => setTimeout(r, ms));
+const pending = {};
+const load = (name) => (pending[name] ||= wait(800).then(() => name + ': details, reviews, related'));
+const out = (t) => (document.querySelector('#page').textContent = t);
+document.querySelectorAll('a').forEach((a) => {
+  a.addEventListener('pointerenter', () => {
+    if (a.dataset.pre && !pending[a.textContent]) { load(a.textContent); console.log('hover: started loading ' + a.textContent); }
+  });
+  a.onclick = async (e) => {
+    e.preventDefault();
+    const t0 = performance.now();
+    out('Loading…');
+    out(await load(a.textContent));
+    console.log(a.textContent + ' shown ' + Math.round(performance.now() - t0) + ' ms after the click');
+  };
+});`}
+/>
+
+Hoisting into `ProductPage` still waits for `ProductPage` itself: for its code chunk to download
+(Lazy Loading & Code Splitting split it by route) and for it to render. The earliest moment you know
+what a page needs is the **navigation**, so frameworks start loading there.
+
+- A **route loader** (React Router's `loader`, for example) is a function attached to the route. The
+  router calls it as soon as the URL changes, without waiting for the page to render (often while the page's code is still downloading), and the
+  component reads the result instead of fetching.
+- Many routers also start the loader when a link is **hovered** or scrolled into view, so by the
+  click the data may already be there. In the demo, the hovered Cap appears almost at once while the
+  Mug waits the full 0.8 s (press Run again to reset).
+- **Server Components** move the fetching onto the server altogether; that is the Server Components
+  & Server Actions lesson.
+
+This is **render-as-you-fetch**: start the data first, render while it arrives. A loader and a query
+library combine well: the loader prefetches into the cache, and components read it by key.
+
+## Reading a promise with use
+<StepMeta short="use(promise)" kind="idea" />
+
+<Demo
+  stage
+  height={200}
+  caption="Plain JavaScript imitating use(promise): a cached promise resolves once; a new promise in every render keeps suspending"
+  html={`<button data-mode="cache">Promise from a cache</button> <button data-mode="render">use(fetch(...)) in render</button>
+<section id="out">Pick one above</section>
+<p id="stats"></p>`}
+  css={`button { padding: 4px 10px; border: 1.5px solid var(--line); border-radius: 8px; background: var(--card); color: var(--ink); font: inherit; cursor: pointer; }
+section { margin-top: 10px; padding: 14px; border: 1.5px solid var(--line); border-radius: 8px; }
+section.fallback { border-style: dashed; color: var(--muted); }
+section.done { border-color: var(--green); }
+p { margin: 8px 0 0; color: var(--muted); }`}
+  js={`const $ = (s) => document.querySelector(s); let fetches = 0, renders = 0, cached = null, run = 0;
+function fakeFetch() {
+  fetches++; const p = new Promise((r) => setTimeout(() => r('Mug · $8 · stoneware, 350 ml'), 400));
+  p.then((v) => { p.status = 'done'; p.value = v; }); return p;
+}
+function use(p) { if (p.status === 'done') return p.value; throw p; }
+function ProductDetails(mode) { return use(mode === 'cache' ? (cached = cached || fakeFetch()) : fakeFetch()); }
+function render(mode, my) {
+  if (my !== run) return; renders++;
+  try { $('#out').textContent = ProductDetails(mode); $('#out').className = 'done'; }
+  catch (p) { $('#out').textContent = 'Suspense fallback: Loading…'; $('#out').className = 'fallback';
+    if (renders < 6) p.then(() => render(mode, my)); else console.log('stopped after 6 renders: each render made a new promise, so it never settled in time'); }
+  $('#stats').textContent = 'renders: ' + renders + ' · requests started: ' + fetches;
+}
+document.querySelectorAll('[data-mode]').forEach((b) => (b.onclick = () => { fetches = 0; renders = 0; cached = null; render(b.dataset.mode, ++run); }));`}
+/>
+
+React 19 adds a built-in way to read async data during render: **`use`**. You pass it a promise. If
+the promise has resolved, `use` returns its value; if not, the component **suspends** and React shows
+the nearest `<Suspense>` fallback until it resolves.
+
+```jsx
+import { use, Suspense } from 'react';
+
+function ProductDetails({ productPromise }) {
+  const product = use(productPromise);
+  return <h1>{product.name}</h1>;
+}
+
+function ProductPage({ productPromise }) {
+  return (
+    <Suspense fallback={<p>Loading…</p>}>
+      <ProductDetails productPromise={productPromise} />
+    </Suspense>
+  );
+}
+```
+
+The important rule: the promise must be **created outside render** and stay the same object between
+renders, for example by a route loader, an event handler, a Server Component, or a cache. A
+component that writes `use(fetch(...))` makes a new promise on every render, so it keeps showing the fallback
+and the content never appears. Unlike hooks, `use` may sit inside an `if`. If the promise rejects, the
+nearest **error boundary** shows instead.
+
+`use` is a reading tool, not a cache: it does not dedupe, refetch or invalidate. Libraries build on
+the same Suspense mechanism (TanStack Query has `useSuspenseQuery`). Where to put those boundaries,
+and how errors are caught, is the next lesson, Suspense & Error Boundaries.
+
+## Data fetching, in short
+<StepMeta short="Recap" kind="recap" />
+
+<Demo
+  stage
+  height={336}
+  caption="Data fetching on one card: click a point, or Next, to step through the recap"
+  html={`<div id="pts" role="list"></div>
+<p id="note" aria-live="polite"></p>
+<button id="next">Next point</button>`}
+  css={`#pts { display: grid; gap: 5px; }
+#pts button { text-align: left; padding: 6px 10px; border: 1.5px solid var(--line); border-radius: 8px; background: var(--card); color: var(--muted); font: inherit; cursor: pointer; }
+#pts button.on { border-color: var(--green); color: var(--ink); box-shadow: inset 4px 0 0 var(--green); }
+#pts button.seen::after { content: " ✓"; color: var(--green); }
+#note { min-height: 3em; margin: 10px 0 8px; padding: 6px 10px; border-left: 3px solid var(--green); line-height: 1.45; }
+#next { padding: 4px 12px; border: 1.5px solid var(--line); border-radius: 8px; background: var(--card); color: var(--ink); font: inherit; cursor: pointer; }`}
+  js={`const pts = [
+  ["What effects leave to you", "Sharing, caching, retries and freshness are yours to build, and fetching on render chains nested components into waterfalls."],
+  ["Cache by key", "A query library shares one request per key, the key holds every input, and late answers for old keys are dropped."],
+  ["Stale-while-revalidate", "Show the cached copy at once and refresh it in the background; staleTime (default 0) and gcTime (default 5 minutes) tune it."],
+  ["Invalidate after a mutation", "Invalidate the keys a mutation changed so the screen refetches the truth."],
+  ["Together and early", "Start independent requests together and as early as possible: hoist them, prefetch them, or let the route loader start them."],
+  ["use(promise)", "React 19 reads a promise created outside render and suspends until it is ready."],
+];
+const box = document.querySelector('#pts'), note = document.querySelector('#note'); let at = 0;
+function show(i) {
+  at = i; note.textContent = pts[i][1];
+  box.querySelectorAll('button').forEach((b, j) => { b.classList.toggle('on', j === i); b.setAttribute('aria-pressed', String(j === i)); });
+  box.children[i].classList.add('seen');
+}
+pts.forEach((p, i) => { const b = document.createElement('button'); b.textContent = (i + 1) + '. ' + p[0]; b.onclick = () => show(i); box.append(b); });
+document.querySelector('#next').onclick = () => show((at + 1) % pts.length);
+show(0);`}
+/>
+
+- Fetching in an effect works, but leaves you sharing, caching, retries and freshness to build in
+  every component, and it fetches **on render**, which chains nested components into **waterfalls**.
+- A **query library** caches server data **by key**: readers of one key share one request, the key
+  holds every input, and late answers for old keys are dropped.
+- **Stale-while-revalidate** shows the cached copy at once and refreshes it in the background;
+  `staleTime` (default 0) and `gcTime` (default 5 minutes) tune it.
+- After a **mutation**, **invalidate** the keys it changed so the screen refetches the truth.
+- Start independent requests **together**, and as **early** as possible: hoist them, prefetch them,
+  or let the **route loader** start them at navigation.
+- React 19's **`use(promise)`** reads a promise created outside render and suspends until it is
+  ready.
+
+For the shop: product, reviews and related products are queries keyed by product id, started by the
+route; Add to cart is a mutation that invalidates the product.
