@@ -2,5 +2,462 @@
 title: "Caching in an App"
 order: 1
 summary: "In-memory caches, TTLs and invalidation."
-status: stub
+minutes: 16
+level: intermediate
+status: ready
+learn:
+  - text: Why you measure before adding a cache, and how cache-aside looks in TypeScript with a Map and a TTL
+    step: 1
+  - text: Why a cache key must hold every input, including the user for per-user data
+    step: 3
+  - text: Why the key is deleted after the UPDATE commits, not before, and when versioned keys help
+    step: 5
+  - text: How an unbounded Map leaks memory and how an LRU bound fixes it
+    step: 6
+  - text: Why four cluster workers need a shared cache such as Redis or Valkey, and what each lookup then costs
+    step: 7
+  - text: How one shared in-flight promise, jittered TTLs and stale-while-revalidate tame a stampede in code
+    step: 8
 ---
+
+The Node.js Event Loop ended with a shop API that keeps its one thread free. It still does a lot
+of work it has already done: every `GET /products` sends the same query to Postgres and gets the
+same Mug, Cap and Pen back. This lesson makes the shop **remember answers**, first in a plain `Map`
+inside the process, then in a shared cache that every worker can see.
+
+The System Design lesson **Caching** already covers the big picture: hit-rate arithmetic, the
+layers from browser to shared cache, LRU in general, and how stampedes and cold caches hurt a
+fleet. **Headers & Cookies** covered HTTP caching (`Cache-Control`, `ETag`, `304`), and **Content
+Delivery** covers CDNs. Here we stay inside one service and write the code, including the bugs
+that code tends to have.
+
+## Measure first
+<StepMeta short="Measure" kind="problem" />
+
+<Scene label="A crowd of nine small people sends orange dots to a blue shop API server block, which sends violet dots to a Postgres database block tagged 25 ms in orange. Two number cards read GET /products p50 28 ms and list queries per second 400.">
+  <Stat id="stat-p50" label="GET /products p50" value="28 ms" />
+  <Stat id="stat-db" label="List queries/s" value="400" />
+  <Crowd id="users" x={0} y={3} count={9} cols={3} />
+  <Block id="api" x={5} y={4} variant="server" label="shop API" status="active" />
+  <Block id="db" x={11} y={4} variant="db" label="Postgres" />
+  <Link from="users" to="api" packets />
+  <Link from="api" to="db" kind="data" packets />
+  <Tag for="db" tone="hot">25 ms</Tag>
+  <Note title="Same answer">The product list changes a few times a day and is read 400 times a second.</Note>
+</Scene>
+
+A cache adds code, memory and a new way to be wrong (old data). So before writing one, check that
+it would pay off. The shop's metrics (Metrics & Tracing, later in this track, shows how to collect them) say:
+
+- `GET /products` is the busiest route, about **400 requests per second** at peak.
+- Its median time is **28 ms**, and **25 ms** of that is the `pool.query` call. The catalogue has
+  grown, and the list query now joins stock and ratings.
+- The result changes only when someone edits a product, a few times a day.
+
+That is the shape a cache likes: **read often, changes rarely, expensive to build, the same for
+everyone who asks**. Compare `GET /orders`, which is different for every user and changes on every
+checkout: a poor candidate. If a slow query is the real problem, first try the fix from Indexes; a
+cache hides a slow query, it does not repair it.
+
+Decide up front what you will watch afterwards: the **hit ratio** (hits divided by lookups), the
+route's latency, and Postgres queries per second. Two counters in the cache code are enough.
+
+## Cache-aside with a Map
+<StepMeta short="Cache-aside" kind="technique" />
+
+<Scene label="A dashed zone titled node process holds the blue shop API server block and a cache block labelled Map tagged 95% hit in green. The crowd sends orange dots to the API; the API sends dots to the Map and green dots come back; a thin violet stream still goes to Postgres. Number cards read GET /products p50 1 ms and list queries per second 20.">
+  <Stat id="stat-p50" label="GET /products p50" value="1 ms" />
+  <Stat id="stat-db" label="List queries/s" value="20" />
+  <Zone id="proc" x={4} y={0} w={4} d={7} title="node process" />
+  <Crowd id="users" x={0} y={3} count={9} cols={3} />
+  <Block id="api" x={5} y={4} variant="server" label="shop API" status="active" />
+  <Block id="map" x={5} y={1} variant="cache" label="Map" />
+  <Block id="db" x={11} y={4} variant="db" label="Postgres" />
+  <Link from="users" to="api" packets />
+  <Link from="api" to="map" packets />
+  <Link from="map" to="api" kind="response" packets />
+  <Link from="api" to="db" kind="data" packets={1} />
+  <Tag for="map" tone="good">95% hit</Tag>
+  <Note title="No network hop">A Map lookup takes well under a microsecond. Only misses reach Postgres.</Note>
+</Scene>
+
+The pattern is **cache-aside**: the handler looks in the cache, and on a miss it does the real
+work and stores the result. The simplest cache is a `Map` in the process, with an expiry time
+stored next to each value:
+
+```ts
+const cache = new Map<string, { value: unknown; expiresAt: number }>();
+
+async function cached<T>(key: string, ttlMs: number, load: () => Promise<T>): Promise<T> {
+  const hit = cache.get(key);
+  if (hit && hit.expiresAt > Date.now()) return hit.value as T; // fresh hit
+  const value = await load(); // miss or expired: do the real work
+  cache.set(key, { value, expiresAt: Date.now() + ttlMs });
+  return value;
+}
+
+app.get('/products', async (req, res) => {
+  const limit = Math.min(Number(req.query.limit ?? 20), 100);
+  const sql = 'SELECT id, name, price_cents FROM products ORDER BY id LIMIT $1';
+  res.json(await cached(`products:limit=${limit}`, 30_000, async () => (await pool.query(sql, [limit])).rows));
+});
+```
+
+The `Map` lives in the Node process's heap, so a hit costs no I/O at all and never touches the
+event loop's waiting machinery: the handler returns almost at once. With a **30 second** TTL and a
+handful of distinct keys, Postgres sees a few list queries per second instead of 400.
+
+Two details already matter. If `load()` throws, nothing is stored, so a failure is not remembered
+(more in step 9). And the value in the cache is the **same object** every hit returns: if any code
+mutates it (say, adds a `discount` field for one request), every later request sees the change.
+Treat cached values as read-only, or copy them.
+
+## What goes in the key
+<StepMeta short="Cache keys" kind="problem" />
+
+<Scene label="Two person blocks, Ana and Ben, send orange dots to the blue shop API block. A cache block labelled Map sits beside a row of three tiles: orders, products:limit=2 and products:limit=20. Ben is tagged sees Ana's in red.">
+  <Block id="ana" x={0} y={1} w={2} d={2} variant="person" label="Ana" />
+  <Block id="ben" x={0} y={6} w={2} d={2} variant="person" label="Ben" />
+  <Block id="api" x={5} y={4} variant="server" label="shop API" status="active" />
+  <Block id="map" x={10} y={1} variant="cache" label="Map" />
+  <Tiles id="keys" x={10} y={5} values={['orders', 'products:limit=2', 'products:limit=20']} />
+  <Link from="ana" to="api" packets />
+  <Link from="ben" to="api" packets />
+  <Link from="api" to="map" />
+  <Tag for="ben" tone="down">sees Ana's</Tag>
+  <Note title="Missing input">The key orders has no user in it, so whoever asks first fills it for everyone.</Note>
+</Scene>
+
+A cached answer is correct only for the exact question that produced it. So the key must contain
+**every input that changes the output**:
+
+- **Query parameters.** `limit`, the page cursor from Pagination, sort order, filters, search
+  text. Leave `limit` out and someone asking for 2 products gets 20, or the other way round.
+- **Headers that change the body.** Language (`Accept-Language`), currency, API version.
+- **The user**, whenever the response depends on who asks. Cache `GET /orders` under the key
+  `orders` and Ana loads it first; Ben's next request is a hit and he sees Ana's orders. The key
+  has to be `orders:user=1`, or the route should not be cached at all.
+
+That last bug is a data leak, not a glitch, and it is easy to introduce later: someone adds a
+"your price" field to the product list, and the shared key quietly starts serving one user's prices
+to everyone. Build keys in one function per route, from the same validated inputs the query uses,
+and normalise them (clamp `limit`, sort filter lists) so equal questions share one key.
+
+<Callout kind="watch-out" title="Not every read should be cached">
+Never use a cached value for a decision that writes. Checkout reads the price and stock from
+Postgres inside its transaction, as in Transactions, even if the list page showed a cached price.
+</Callout>
+
+## TTL and staleness
+<StepMeta short="TTL" kind="idea" />
+
+<Scene label="The Map cache block, tagged TTL 30 s, beside a row of four time tiles: 0 s miss, 15 s update, 20 s stale hit and 31 s miss. The 20 s stale hit tile is raised. Postgres sits below the Map, joined by a dashed line.">
+  <Block id="map" x={0} y={0} variant="cache" label="Map" />
+  <Block id="db" x={0} y={5} variant="db" label="Postgres" />
+  <Tiles id="time" x={4} y={2} values={['0 s miss', '15 s update', '20 s stale hit', '31 s miss']} highlight={[2]} />
+  <Link from="map" to="db" dashed arrow={false} />
+  <Tag for="map">TTL 30 s</Tag>
+  <Note title="Stale window">The Mug's price changed at 15 s; the list showed the old price until the entry expired at 30 s.</Note>
+</Scene>
+
+The TTL (time to live) is a promise about staleness: **no answer is older than this**. Choosing it
+is a product question, not a technical one. Ask "how long may a reader see the old value?":
+
+- A product list where a new price shows up within 30 seconds: TTL 30 s is fine.
+- A feature flag that support switches off in an emergency: seconds at most.
+- A country list that changes once a year: hours.
+
+A longer TTL means more hits and older answers. Even when you also delete keys on writes (next
+step), always set a TTL: it bounds the damage of every invalidation you forgot or that failed.
+
+Try it in this **simulation**: a fake clock and a `Map` stand in for time and the cache, and a
+variable stands in for the Mug's row in Postgres. Load the list, change the price, load again,
+then move the clock past the TTL. Tick the box to preview the fix from the next step.
+
+<Demo
+  height={260}
+  caption="simulated: a TTL cache with a fake clock; no server or database runs here"
+  html={`<button id="get">GET /products</button> <button id="wait">clock +10 s</button> <button id="price">UPDATE Mug +100</button>
+<label><input type="checkbox" id="inv"> delete key on write</label>`}
+  css={`button { margin: 0 4px 6px 0; padding: 5px 10px; border: 1.5px solid var(--line); border-radius: 8px; background: var(--card); color: var(--ink); cursor: pointer; }`}
+  js={`const TTL = 30;
+const KEY = 'products:limit=20';
+const cache = new Map();
+const inv = document.querySelector('#inv');
+let now = 0;
+let mug = 800;
+let hits = 0;
+let misses = 0;
+const log = (msg) => console.log('t=' + now + 's ' + msg + ' (hits ' + hits + ', misses ' + misses + ')');
+document.querySelector('#get').onclick = () => {
+  const e = cache.get(KEY);
+  if (e && now < e.expires) { hits += 1; log('HIT Mug ' + e.mug + (e.mug !== mug ? ' STALE, Postgres has ' + mug : '')); return; }
+  misses += 1;
+  cache.set(KEY, { mug: mug, expires: now + TTL });
+  log('MISS: query Postgres, Mug ' + mug + ', cached until t=' + (now + TTL) + 's');
+};
+document.querySelector('#wait').onclick = () => { now += 10; console.log('clock now t=' + now + 's'); };
+document.querySelector('#price').onclick = () => { mug += 100; if (inv.checked) cache.delete(KEY); console.log('UPDATE committed: Mug ' + mug + (inv.checked ? ', key deleted' : ', cache untouched')); };
+console.log('simulated: press GET /products to start');`}
+/>
+
+## Invalidate after the commit
+<StepMeta short="Invalidation" kind="solution" />
+
+<Scene label="The blue shop API block sends violet dots to Postgres along a link labelled 1. UPDATE, and grey dots to the Map cache along a link labelled 2. delete key. Postgres is tagged committed in green.">
+  <Block id="api" x={0} y={3} variant="server" label="shop API" status="active" />
+  <Block id="map" x={6} y={0} variant="cache" label="Map" />
+  <Block id="db" x={6} y={6} variant="db" label="Postgres" />
+  <Link from="api" to="db" label="1. UPDATE" kind="data" packets />
+  <Link from="api" to="map" label="2. delete key" kind="event" packets />
+  <Tag for="db" tone="good">committed</Tag>
+  <Note title="Order matters">Delete before the commit and a reader can put the old row straight back for a whole TTL.</Note>
+</Scene>
+
+To show a change sooner than the TTL, the code that writes also **invalidates**: it deletes the
+affected keys so the next read misses and loads the new row. The order matters. Suppose the admin
+handler deletes the key first, then runs the UPDATE:
+
+1. The handler deletes `products:limit=20`.
+2. Ana's `GET /products` misses and queries Postgres. The UPDATE has not committed yet, so she
+   reads the **old** Mug price, 800.
+3. The UPDATE commits: the Mug is 900.
+4. Ana's request stores 800 in the cache, fresh for 30 seconds.
+
+So delete **after the commit**. With `pool.query` and a single statement, that is after the `await`
+returns (autocommit); inside a transaction, after `COMMIT`. A rarer race remains (a reader that
+queried just before the commit stores its old row just after your delete), and the TTL bounds it.
+
+One write can touch many keys: the Mug appears under every `limit` and every page. Rather than
+track them all, put a **version** in the key and bump it on each write:
+
+```ts
+let productsVersion = 1;
+const listKey = (limit: number) => `products:v${productsVersion}:limit=${limit}`;
+
+app.patch('/products/:id', async (req, res) => {
+  await pool.query('UPDATE products SET price_cents = $1 WHERE id = $2', [req.body.priceCents, req.params.id]);
+  productsVersion += 1; // after the await: the UPDATE has committed
+  res.status(204).end();
+});
+```
+
+Old keys are never read again and simply age out (and, as Caching explained, deleting or
+abandoning a key beats writing the new value into it, which two racing writers can get wrong).
+
+## Bounded size and LRU
+<StepMeta short="LRU bound" kind="technique" />
+
+<Scene label="The Map cache block is orange and tagged growing, beside a row of five key tiles: limit=1, limit=2, limit=3, a cursor key and an ellipsis, all raised. A number card reads heap used 1.8 GB.">
+  <Stat id="stat-heap" label="Heap used" value="1.8 GB" />
+  <Block id="api" x={0} y={3} variant="server" label="shop API" status="active" />
+  <Block id="map" x={5} y={0} variant="cache" label="Map" status="hot" />
+  <Tiles id="many" x={4} y={4} values={['limit=1', 'limit=2', 'limit=3', 'cursor=a91f', '…']} highlight={[0, 1, 2, 3, 4]} />
+  <Link from="api" to="map" packets />
+  <Tag for="map" tone="hot">growing</Tag>
+  <Note title="Nothing leaves">Our Map checks expiry only on read. Keys that are never read again stay in the heap forever.</Note>
+</Scene>
+
+The `Map` from step 2 has a slow leak. It removes nothing: an expired entry sits in the heap until
+the same key is read again, and most keys never are. Every distinct cursor, search term or `limit`
+value adds one. A crawler walking every page, or someone looping `?q=a`, `?q=b`, can grow the
+heap until the process runs out of memory and restarts, losing the whole cache with it.
+
+Two fixes, both needed:
+
+- **Shrink the key space.** Validate and clamp inputs, as Validation & Errors and Pagination
+  showed (`limit` between 1 and 100), and do not cache free-text searches at all.
+- **Bound the cache.** An **LRU** cache holds at most N entries and evicts the least recently
+  used one when full. The `lru-cache` package is the usual choice in Node:
+  `new LRUCache({ max: 1000, ttl: 30_000 })` from `import { LRUCache } from 'lru-cache'`, with the
+  same `get` and `set` as a `Map`. Its `maxSize` with a `sizeCalculation` bounds bytes instead of
+  entries, useful when values vary in size.
+
+`lru-cache` also checks TTLs lazily by default (its `ttlAutopurge` option turns on timers), but
+`max` caps memory either way. Keep the hit-ratio counters from step 1: if the ratio drops after a
+traffic change, the cache may be too small for the set of keys people actually read.
+
+## One cache per process
+<StepMeta short="Shared cache" kind="technique" />
+
+<Scene label="Four blue worker server blocks, worker 1 to worker 4, each with a small Map cache block beside it. Worker 2's Map is green and tagged deleted; the other three Maps are orange. All four workers link to one shared cache block labelled Valkey, which links to Postgres.">
+  <Block id="w1" x={0} y={0} w={2} d={2} variant="server" label="worker 1" status="active" />
+  <Block id="w2" x={0} y={3} w={2} d={2} variant="server" label="worker 2" status="active" />
+  <Block id="w3" x={0} y={6} w={2} d={2} variant="server" label="worker 3" status="active" />
+  <Block id="w4" x={0} y={9} w={2} d={2} variant="server" label="worker 4" status="active" />
+  <Block id="m1" x={3} y={0.5} w={1} d={1} variant="cache" label="Map" status="hot" />
+  <Block id="m2" x={3} y={3.5} w={1} d={1} variant="cache" label="Map" status="done" />
+  <Block id="m3" x={3} y={6.5} w={1} d={1} variant="cache" label="Map" status="hot" />
+  <Block id="m4" x={3} y={9.5} w={1} d={1} variant="cache" label="Map" status="hot" />
+  <Block id="shared" x={9} y={4} variant="cache" label="Valkey" />
+  <Block id="db" x={14} y={4} variant="db" label="Postgres" />
+  <Link from="w1" to="shared" />
+  <Link from="w2" to="shared" />
+  <Link from="w3" to="shared" />
+  <Link from="w4" to="shared" />
+  <Link from="shared" to="db" dashed arrow={false} />
+  <Tag for="m2" tone="good">deleted</Tag>
+  <Note title="Four copies">The PATCH landed on worker 2. Workers 1, 3 and 4 still serve the old price until their TTL ends.</Note>
+</Scene>
+
+Processes & Threads ran the shop as **four cluster workers**, and separate processes share no
+memory. So there are now four `Map`s, each filled separately (four misses per key), each holding
+its own copy, and each with its own `productsVersion`. The PATCH lands on one worker, which bumps
+its version; the other three keep serving the old price for up to a TTL. Restart a worker and its
+cache starts cold.
+
+A **shared cache** fixes this: a separate in-memory server that every worker talks to. Redis is
+the classic one. In 2024 Redis moved to source-available licences, and its former contributors
+forked it as **Valkey** (BSD licence, hosted by the Linux Foundation), which AWS and Google Cloud
+among others offer as a managed service; Redis 8 (2025) added the open-source AGPLv3 as an option. They speak the same protocol, so the code is the same:
+
+```ts
+import Redis from 'ioredis';
+const redis = new Redis(process.env.CACHE_URL!); // Redis or Valkey
+
+async function cachedShared<T>(key: string, ttlSec: number, load: () => Promise<T>): Promise<T> {
+  const hit = await redis.get(key); // one network round trip
+  if (hit !== null) return JSON.parse(hit) as T; // values travel as strings
+  const value = await load();
+  await redis.set(key, JSON.stringify(value), 'EX', ttlSec); // SET with expiry in seconds
+  return value;
+}
+
+// the version lives in Valkey too, so a bump on any worker reaches all four:
+// read with redis.get('products:version'), bump with redis.incr('products:version')
+```
+
+The price: a hit is now a **network round trip** (a few hundred microseconds in the same data
+centre) plus `JSON.parse`, not a pointer lookup; a large value costs real CPU to serialise. Dates
+come back as strings. And the cache is now a server that can be down: wrap the calls so a failed
+`get` falls through to Postgres instead of failing the request. Many services keep both levels, a
+small in-process LRU with a short TTL (a few seconds) in front of the shared cache.
+
+## Stampede on expiry
+<StepMeta short="Stampede" kind="problem" />
+
+<Scene label="A crowd of twelve people sends orange dots to the blue shop API block. The API links to a queue block labelled in-flight promise, tagged 1 query in green, and a single violet stream goes on to Postgres.">
+  <Crowd id="burst" x={0} y={2} count={12} cols={4} />
+  <Block id="api" x={6} y={3} variant="server" label="shop API" status="active" />
+  <Block id="flight" x={6} y={0} w={1.5} d={1.5} variant="queue" label="in-flight promise" />
+  <Block id="db" x={12} y={3} variant="db" label="Postgres" />
+  <Link from="burst" to="api" packets />
+  <Link from="api" to="flight" />
+  <Link from="api" to="db" kind="data" packets={1} />
+  <Tag for="flight" tone="good">1 query</Tag>
+  <Note title="Share the work">The first miss starts the query; every other miss awaits the same promise.</Note>
+</Scene>
+
+At the moment a hot key expires, every request in flight misses at once, and each one runs the
+same expensive query: the **stampede** (thundering herd) from Caching. Our `cached()` function has
+exactly this flaw, because two requests that miss together each call `load()`.
+
+The in-process fix is short, because a promise can be awaited by any number of callers. Keep a
+second `Map` of **in-flight loads**: the first miss stores its promise there, later misses await
+that same promise, and the entry is removed when it settles (resolved or rejected). Compare the two
+in this **simulation**, where a 300 ms timer stands in for the Postgres query:
+
+<Demo
+  height={200}
+  caption="simulated: 50 requests miss the same key at once"
+  html={`<button id="plain">no coalescing</button> <button id="share">share one promise</button>`}
+  css={`button { margin: 0 4px 6px 0; padding: 5px 10px; border: 1.5px solid var(--line); border-radius: 8px; background: var(--card); color: var(--ink); cursor: pointer; }`}
+  js={`const inflight = new Map();
+let queries = 0;
+const query = () => { queries += 1; return new Promise((done) => setTimeout(() => done(['Mug', 'Cap', 'Pen']), 300)); };
+function coalesced(key, load) {
+  if (inflight.has(key)) return inflight.get(key);
+  const p = load().finally(() => inflight.delete(key));
+  inflight.set(key, p);
+  return p;
+}
+async function burst(share) {
+  queries = 0;
+  const t0 = performance.now();
+  const calls = Array.from({ length: 50 }, () => (share ? coalesced('products', query) : query()));
+  await Promise.all(calls);
+  console.log((share ? 'shared promise: ' : 'no coalescing: ') + '50 requests, ' + queries + ' queries, ' + Math.round(performance.now() - t0) + ' ms');
+}
+document.querySelector('#plain').onclick = () => burst(false);
+document.querySelector('#share').onclick = () => burst(true);
+console.log('simulated: pick a button');`}
+/>
+
+This coalesces within one process; with four workers the database sees at most four queries per
+expiry, which is usually fine. (Across many machines a short lock in the shared cache, `SET` with
+`NX` and `EX`, lets one loader win; the rest wait or serve the old value.) Two more tools:
+
+- **Jitter the TTL**: store `30 s ± 3 s` instead of exactly 30 s, so keys filled together do not
+  expire together.
+- **Stale-while-revalidate**: keep the expired value for a grace period; serve it at once and
+  refresh it in the background (coalesced). Readers never wait on the query, at the cost of one
+  more slightly stale answer. `lru-cache` supports this through its `fetchMethod` and `allowStale`
+  options.
+
+## Errors, misses and negatives
+<StepMeta short="Errors" kind="case" />
+
+<Scene label="The blue shop API block sends red failed dots to a Postgres block that is red and tagged timeout. A dashed line labelled not stored joins the API to the Map cache block, beside a row of two key tiles: product:1 Mug and product:9999 none.">
+  <Block id="api" x={0} y={3} variant="server" label="shop API" status="active" />
+  <Block id="map" x={6} y={0} variant="cache" label="Map" />
+  <Block id="db" x={6} y={6} variant="db" label="Postgres" status="down" />
+  <Tiles id="neg" x={10} y={1} values={['product:1 Mug', 'product:9999 none']} />
+  <Link from="api" to="db" status="failed" packets />
+  <Link from="api" to="map" label="not stored" dashed />
+  <Tag for="db" tone="down">timeout</Tag>
+  <Note title="Errors are not answers">A failed load is retried on the next request; a real not found may be cached briefly.</Note>
+</Scene>
+
+A cache stores whatever you give it, including mistakes:
+
+- **Do not cache failures by accident.** A common pattern catches the error and returns an empty
+  list "so the page still renders", and `cached()` stores that empty list for 30 seconds. The shop
+  now shows no products long after Postgres recovered. Let errors throw past the cache, as our
+  `cached()` and the coalescing `finally` do, and decide on fallbacks outside it.
+- **Do cache real negatives, briefly.** `GET /products/9999` for a product that does not exist
+  costs a query every time; a bot can repeat it all day. Storing "not found" for a few seconds
+  (**negative caching**) protects Postgres, as long as creating that product deletes the key.
+- **Distinguish a miss from a stored empty value.** `undefined` from `cache.get` means "not
+  cached"; a cached `null` or `[]` is an answer. Wrap values (as the `{ value, expiresAt }` entry
+  does) so the two never blur.
+- **Know your fallback when the shared cache is down.** Going straight to Postgres is right if
+  Postgres can take the load; if it cannot, the cache has become part of the system, and Caching's
+  cold-cache step applies.
+
+Finally, an in-process cache does not survive a deploy, and every worker starts empty. That is
+usually fine for a cache that refills in seconds; it is a reason to keep TTLs and keys simple
+enough that a cold start is boring.
+
+## Caching in an app, in short
+<StepMeta short="Recap" kind="recap" />
+
+<Scene label="Six small green blocks in a row labelled MEASURE, KEYS, TTL, INVALIDATE, LRU and SHARED, joined by lines.">
+  <Block id="r1" x={0} y={0} w={1} d={1} label="MEASURE" status="done" />
+  <Block id="r2" x={3} y={0} w={1} d={1} label="KEYS" status="done" />
+  <Block id="r3" x={6} y={0} w={1} d={1} label="TTL" status="done" />
+  <Block id="r4" x={9} y={0} w={1} d={1} label="INVALIDATE" status="done" />
+  <Block id="r5" x={12} y={0} w={1} d={1} label="LRU" status="done" />
+  <Block id="r6" x={15} y={0} w={1} d={1} label="SHARED" status="done" />
+  <Link from="r1" to="r2" arrow={false} />
+  <Link from="r2" to="r3" arrow={false} />
+  <Link from="r3" to="r4" arrow={false} />
+  <Link from="r4" to="r5" arrow={false} />
+  <Link from="r5" to="r6" arrow={false} />
+  <Note title="Remember">A cache is a copy. Know who may see it, how old it may be, and how it gets thrown away.</Note>
+</Scene>
+
+- **Measure first**: cache what is read often, changes rarely, costs a lot and is the same for
+  everyone. Track the hit ratio.
+- **Cache-aside** in a few lines: look up, on a miss load and store with an expiry. Treat cached
+  objects as read-only.
+- The **key** holds every input: query parameters, relevant headers, and the user for per-user data.
+- A **TTL** is the staleness promise; always set one. **Delete after the commit**, and use a
+  version in the key when one write touches many keys.
+- **Bound the size** with an LRU (`lru-cache`) and clamp inputs, or the cache leaks memory.
+- With several workers, use a **shared cache** (Redis or Valkey): one copy, one invalidation, at
+  the cost of a round trip and serialisation.
+- Tame **stampedes** with one shared in-flight promise, jittered TTLs and stale-while-revalidate;
+  never cache errors by accident, and cache real negatives briefly.
+
+Some work is too slow to do inside a request at all, cached or not. Background Jobs, next, moves it
+out of the request into a queue and a worker process.
