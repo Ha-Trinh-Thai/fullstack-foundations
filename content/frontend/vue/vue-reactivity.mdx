@@ -3,5 +3,481 @@ title: "Reactivity: ref, reactive, computed"
 order: 2
 group: "Core"
 summary: "How Vue tracks what you read and updates only what depends on it."
-status: stub
+minutes: 17
+level: intermediate
+status: ready
+learn:
+  - text: How Vue tracks reads with a Proxy and re-runs only the code that read a changed value
+    step: 2
+  - text: Why a ref has .value, and where templates unwrap it for you
+    step: 3
+  - text: Why destructuring a reactive object breaks the link, and how toRefs keeps it
+    step: 4
+  - text: How computed caches a derived value, and how it differs from useMemo
+    step: 6
+  - text: Why DOM updates are batched, and when to await nextTick
+    step: 8
 ---
+
+In React, a change goes through a setter, and the component function runs again to produce the new
+screen; Rendering & Re-rendering followed that cycle. Vue takes another route. You **change the data
+directly**, `cart.items.push(mug)`, and Vue already knows which parts of the page read
+`cart.items`, so it updates exactly those.
+
+This lesson opens that machine: how Vue notices reads and writes, the two ways to make data
+reactive (`ref` and `reactive`), derived values with `computed`, and when the DOM actually changes.
+The demos rebuild Vue's core in a few lines of plain JavaScript with a `Proxy`, which is close to how
+Vue really does it.
+
+## Mutate, and the page follows
+<StepMeta short="Mutate" kind="idea" />
+
+<Demo
+  stage
+  height={240}
+  caption="Plain JavaScript imitating Vue: two pieces of the page read different keys, and a change re-runs only the piece that read it"
+  html={`<p id="price"></p>
+<p id="stock"></p>
+<button id="p">state.price++</button> <button id="s">state.stock--</button>
+<p id="note"></p>`}
+  css={`p { color: var(--ink); }
+#price, #stock { padding: 6px 10px; border: 1.5px solid var(--line); border-radius: 8px; }
+#note { color: var(--muted); }
+button { padding: 6px 10px; border: 1.5px solid var(--line); border-radius: 8px; background: var(--card); color: var(--ink); cursor: pointer; }`}
+  js={`let active = null; const deps = new Map();
+const reactive = (obj) => new Proxy(obj, {
+  get(t, k) { if (active) { if (!deps.has(k)) deps.set(k, new Set()); deps.get(k).add(active); } return t[k]; },
+  set(t, k, v) { t[k] = v; (deps.get(k) || []).forEach((run) => run()); return true; },
+});
+const effect = (fn) => { const run = () => { active = run; fn(); active = null; }; run(); };
+const $ = (id) => document.getElementById(id), runs = { price: 0, stock: 0 }; let changes = 0;
+const state = reactive({ price: 8, stock: 3 });
+effect(() => { runs.price++; $('price').textContent = 'Mug: ' + state.price + ' dollars (this piece ran ' + runs.price + 'x)'; });
+effect(() => { runs.stock++; $('stock').textContent = state.stock + ' in stock (this piece ran ' + runs.stock + 'x)'; });
+const note = () => { $('note').textContent = changes + ' changes. A React component would have run its whole function ' + changes + ' more times.'; };
+$('p').onclick = () => { changes++; state.price++; note(); };
+$('s').onclick = () => { changes++; state.stock--; note(); };
+note();`}
+/>
+
+The React module's starting idea still holds: the screen is a function of the data. What differs is
+**who notices a change**.
+
+- In React you call a setter. React re-runs the component function, and its children, and compares
+  the result with the last one.
+- In Vue, the `<script setup>` code runs **once**, when the component is created. The template's
+  render function becomes an **effect**: Vue runs it, records every reactive value it read, and runs
+  it again only when one of those values changes. You never call a setter; you assign.
+
+The demo has two such effects, one reading `price` and one reading `stock`. Click either button and
+only the piece that read the changed key runs again. In a real component the whole template is one
+effect per component, and the compiler hints from Templates & Directives keep that re-run cheap. The
+gain is that Vue, not you, decides what to update: no dependency arrays, no `memo`.
+
+## Tracking reads with a Proxy
+<StepMeta short="Proxy tracking" kind="idea" />
+
+<Demo
+  stage
+  height={270}
+  caption="Plain JavaScript imitating Vue's tracker: get records the running effect for a key, set re-runs the effects stored for that key"
+  html={`<div id="card"></div>
+<button id="price">price = 9</button> <button id="color">color = 'blue' (nobody read it)</button>
+<ol id="log"></ol>`}
+  css={`#card { padding: 6px 10px; border: 1.5px solid var(--green); border-radius: 8px; color: var(--ink); }
+button { margin: 8px 6px 0 0; padding: 6px 10px; border: 1.5px solid var(--line); border-radius: 8px; background: var(--card); color: var(--ink); cursor: pointer; }
+#log { color: var(--muted); }`}
+  js={`const out = document.getElementById('log'), log = (t) => { const li = document.createElement('li'); li.textContent = t; out.append(li); };
+let active = null; const deps = new Map();
+const state = new Proxy({ name: 'Mug', price: 8, color: 'white' }, {
+  get(t, k) {
+    if (active) { if (!deps.has(k)) deps.set(k, new Set()); deps.get(k).add(active); log('track ' + k + ' → ' + active.label); }
+    return t[k];
+  },
+  set(t, k, v) {
+    t[k] = v; const runs = deps.get(k) || new Set();
+    log('trigger ' + k + ' → ' + (runs.size ? [...runs].map((r) => r.label).join(', ') : 'nobody to re-run'));
+    runs.forEach((run) => run()); return true;
+  },
+});
+const run = () => { active = run; document.getElementById('card').textContent = state.name + ', ' + state.price + ' dollars'; active = null; };
+run.label = 'render';
+run();
+document.getElementById('price').onclick = () => { state.price = 9; };
+document.getElementById('color').onclick = () => { state.color = 'blue'; };`}
+/>
+
+How can Vue know what a render read? JavaScript's **`Proxy`** wraps an object and lets you intercept
+every property read (`get`) and write (`set`). Vue's reactive objects are proxies, and two rules do
+the work:
+
+1. **Track.** While an effect runs, every `get` on a reactive object stores "this effect read this
+   key" in a map: object → key → set of effects.
+2. **Trigger.** A `set` looks up the effects stored for that object and key and schedules them to
+   run again.
+
+The demo's log shows both. The first render tracks `name` and `price`, so setting `price` re-runs it,
+while setting `color` finds nobody, because nothing read it. Dependencies are collected afresh on
+each run, so a template behind a `v-if` that stopped reading something stops depending on it.
+
+Two consequences matter every day. Reactivity only works on values that go **through** the proxy:
+read a property once into a plain variable, and that variable knows nothing. And the effect must
+**read** a value while it runs to depend on it; a value read later, in a timeout or after an
+`await`, is not tracked.
+
+## ref and .value
+<StepMeta short="ref" kind="technique" />
+
+<Demo
+  stage
+  height={250}
+  caption="Plain JavaScript imitating ref: a plain number cannot report its changes, but a getter and setter on .value can"
+  html={`<p id="out"></p>
+<button id="plain">plain++</button> <button id="ref">count.value++</button>
+<p id="hint"></p>`}
+  css={`#out { padding: 6px 10px; border: 1.5px solid var(--green); border-radius: 8px; color: var(--ink); }
+#hint { color: var(--muted); }
+button { padding: 6px 10px; border: 1.5px solid var(--line); border-radius: 8px; background: var(--card); color: var(--ink); cursor: pointer; }`}
+  js={`let active = null; const subs = new WeakMap();
+function ref(v) {
+  const r = {
+    get value() { if (active) { if (!subs.has(r)) subs.set(r, new Set()); subs.get(r).add(active); } return v; },
+    set value(n) { v = n; (subs.get(r) || []).forEach((run) => run()); },
+  };
+  return r;
+}
+const effect = (fn) => { const run = () => { active = run; fn(); active = null; }; run(); };
+let plain = 0;
+const count = ref(0);
+effect(() => { document.getElementById('out').textContent = 'plain = ' + plain + ', count.value = ' + count.value; });
+document.getElementById('plain').onclick = () => { plain++; document.getElementById('hint').textContent = 'plain is ' + plain + ' in memory, but nothing re-rendered.'; };
+document.getElementById('ref').onclick = () => { count.value++; document.getElementById('hint').textContent = 'The ref re-ran the render, which also picked up plain.'; };`}
+/>
+
+A `Proxy` can only wrap an **object**. A number, a string or a boolean has no properties to
+intercept, and a plain `let count = 0` gives no signal when it changes. **`ref`** solves this by
+putting the value in a small object whose `.value` property has a getter (track) and a setter
+(trigger):
+
+```vue
+<script setup lang="ts">
+import { ref } from 'vue';
+const qty = ref(1);
+function more() {
+  qty.value++;
+}
+</script>
+<template>
+  <button @click="more">+1</button>
+  <button @click="qty--">-1</button>
+  <p>{{ qty }} Mugs, {{ qty * 8 }} dollars</p>
+</template>
+```
+
+In script you write `qty.value`. In the template you write `qty`: top-level refs are **unwrapped
+automatically**. A ref stored inside a `reactive` object is unwrapped too, so `cart.qty` works if
+`cart.qty` holds a ref. Arrays and `Map`s do not unwrap their elements.
+
+A ref can hold anything. Given an object or array, it makes that value deeply reactive, so
+`items.value.push('Pen')` triggers as well. That is why the Vue docs recommend `ref` as the default
+for all state. In the demo, `plain++` changes memory but nothing redraws, until a ref change re-runs
+the render and the new `plain` happens to show up with it. Never rely on that.
+
+## reactive and its traps
+<StepMeta short="reactive" kind="technique" />
+
+<Demo
+  stage
+  height={260}
+  caption="Plain JavaScript imitating reactive: a destructured copy and a replaced object both lose the connection to the page"
+  html={`<p id="out"></p>
+<button id="inc">state.qty++</button> <button id="copy">qty++ (the destructured copy)</button>
+<button id="swap">state = reactive({ qty: 5 })</button>
+<p id="hint"></p>`}
+  css={`#out { padding: 6px 10px; border: 1.5px solid var(--green); border-radius: 8px; color: var(--ink); }
+#hint { color: var(--muted); }
+button { margin: 0 6px 6px 0; padding: 6px 10px; border: 1.5px solid var(--line); border-radius: 8px; background: var(--card); color: var(--ink); cursor: pointer; }`}
+  js={`let active = null; const bucket = new WeakMap();
+const reactive = (obj) => new Proxy(obj, {
+  get(t, k) { if (active) { if (!bucket.has(t)) bucket.set(t, new Map()); const m = bucket.get(t); if (!m.has(k)) m.set(k, new Set()); m.get(k).add(active); } return t[k]; },
+  set(t, k, v) { t[k] = v; const m = bucket.get(t); ((m && m.get(k)) || []).forEach((run) => run()); return true; },
+});
+const effect = (fn) => { const run = () => { active = run; fn(); active = null; }; run(); };
+let state = reactive({ qty: 1 });
+let qty = state.qty;
+const hint = (t) => { document.getElementById('hint').textContent = t; };
+effect(() => { document.getElementById('out').textContent = 'page shows state.qty = ' + state.qty; });
+document.getElementById('inc').onclick = () => { state.qty++; hint('Through the proxy: tracked and triggered. The copy is still ' + qty + '.'); };
+document.getElementById('copy').onclick = () => { qty++; hint('The copy is ' + qty + ', a plain number. The page never hears of it.'); };
+document.getElementById('swap').onclick = () => { state = reactive({ qty: 5 }); hint('The page still watches the old object. Click state.qty++ now: nothing redraws.'); };`}
+/>
+
+**`reactive(obj)`** returns a proxy of the object itself, with no `.value`: `cart.items.push(mug)`,
+`cart.coupon = 'SAVE10'`. It is deep, so nested objects and arrays are proxied when you reach them.
+It reads nicely, and it has three traps, all because only the **proxy** is reactive:
+
+- **Destructuring** copies values out. `let { qty } = state` gives a plain number, cut off from
+  `state` for good. The same happens when you pass `state.qty` to a function.
+- **Replacing** the whole object breaks every connection made so far. The render tracked the old
+  proxy; a fresh `reactive({ … })` in the same variable is a stranger to it. Mutate the object, or
+  keep it in a `ref` and replace `.value`.
+- **Only objects.** `reactive(0)` does nothing useful. Also, the proxy is not the original:
+  `reactive(raw) !== raw`, so compare and store the proxy.
+
+Try all three in the demo. These traps are the reason the Vue team now suggests `ref` first. Use
+`reactive` for a group of fields that always travel together, like a form, and keep it intact.
+
+## toRefs: destructure safely
+<StepMeta short="toRefs" kind="technique" />
+
+<Demo
+  stage
+  height={240}
+  caption="Plain JavaScript imitating toRef: a ref whose .value reads and writes the reactive object's property, so the link survives destructuring"
+  html={`<p id="out"></p>
+<button id="a">product.price++</button> <button id="b">price.value++ (from toRefs)</button>`}
+  css={`#out { padding: 6px 10px; border: 1.5px solid var(--green); border-radius: 8px; color: var(--ink); }
+button { margin-right: 6px; padding: 6px 10px; border: 1.5px solid var(--line); border-radius: 8px; background: var(--card); color: var(--ink); cursor: pointer; }`}
+  js={`let active = null; const deps = new Map();
+const reactive = (obj) => new Proxy(obj, {
+  get(t, k) { if (active) { if (!deps.has(k)) deps.set(k, new Set()); deps.get(k).add(active); } return t[k]; },
+  set(t, k, v) { t[k] = v; (deps.get(k) || []).forEach((run) => run()); return true; },
+});
+const effect = (fn) => { const run = () => { active = run; fn(); active = null; }; run(); };
+const toRef = (obj, key) => ({ get value() { return obj[key]; }, set value(v) { obj[key] = v; } });
+const toRefs = (obj) => Object.fromEntries(Object.keys(obj).map((k) => [k, toRef(obj, k)]));
+const product = reactive({ name: 'Mug', price: 8 });
+const price = toRefs(product).price;
+effect(() => { document.getElementById('out').textContent = 'product.price = ' + product.price + ', price.value = ' + price.value; });
+document.getElementById('a').onclick = () => { product.price++; };
+document.getElementById('b').onclick = () => { price.value++; };`}
+/>
+
+Sometimes you do want separate names, for example when a function returns several pieces of state.
+**`toRefs(obj)`** turns each property of a reactive object into a ref that is **linked** to it: its
+`.value` reads and writes the property through the proxy, so tracking still happens.
+`toRef(obj, 'price')` does the same for one property.
+
+```ts
+import { reactive, toRefs } from 'vue';
+
+const product = reactive({ name: 'Mug', price: 8 });
+
+let { price } = product;
+price++;
+
+const { name } = toRefs(product);
+name.value = 'Travel mug';
+```
+
+After this code `product.price` is still 8, because `price` was a copy, and `product.name` is
+"Travel mug", because `name` is a linked ref. In the demo, both buttons move both numbers: the link
+goes both ways. You will meet `toRefs` again in the Composables lesson, where a function returns
+state for its caller to destructure.
+
+## computed: cached derived values
+<StepMeta short="computed" kind="technique" />
+
+<Demo
+  stage
+  height={270}
+  caption="Plain JavaScript imitating computed: the getter runs once per change, however often the total is read, and an unrelated change does not mark it dirty"
+  html={`<p id="out"></p>
+<button id="add">Add Mug</button> <button id="read">Read total 3 times</button> <button id="other">Change the coupon</button>
+<ol id="log"></ol>`}
+  css={`#out { padding: 6px 10px; border: 1.5px solid var(--green); border-radius: 8px; color: var(--ink); }
+button { margin: 0 6px 6px 0; padding: 6px 10px; border: 1.5px solid var(--line); border-radius: 8px; background: var(--card); color: var(--ink); cursor: pointer; }
+#log { color: var(--muted); }`}
+  js={`let active = null; const subs = new WeakMap();
+const track = (o) => { if (active) { if (!subs.has(o)) subs.set(o, new Set()); subs.get(o).add(active); } };
+const trigger = (o) => [...(subs.get(o) || [])].forEach((run) => run());
+function ref(v) { const r = { get value() { track(r); return v; }, set value(n) { v = n; trigger(r); } }; return r; }
+function computed(getter) {
+  let cache, dirty = true; const c = {};
+  const markDirty = () => { dirty = true; trigger(c); };
+  Object.defineProperty(c, 'value', { get() {
+    if (dirty) { const prev = active; active = markDirty; cache = getter(); active = prev; dirty = false; }
+    track(c); return cache;
+  } }); return c;
+}
+const log = (t) => { const li = document.createElement('li'); li.textContent = t; document.getElementById('log').append(li); };
+const cart = ref([8, 2]), coupon = ref('');
+const total = computed(() => { const t = cart.value.reduce((a, b) => a + b, 0); log('getter ran: total = ' + t); return t; });
+const show = () => { document.getElementById('out').textContent = 'total.value = ' + total.value + ' dollars'; };
+document.getElementById('add').onclick = () => { cart.value = [...cart.value, 8]; log('cart changed: total marked dirty'); show(); };
+document.getElementById('read').onclick = () => { total.value; total.value; show(); };
+document.getElementById('other').onclick = () => { coupon.value = 'SAVE10'; log('coupon changed: total untouched'); show(); };
+show();`}
+/>
+
+The cart total depends on the cart. Do not store it in its own ref and keep it in sync by hand;
+declare it as **derived**:
+
+`const total = computed(() => cart.value.reduce((sum, p) => sum + p.price, 0))`
+
+`computed` returns a read-only ref. Its getter is itself an effect: Vue tracks what it reads, and when
+one of those values changes it marks the result **dirty** without recomputing yet. The next read
+recomputes once; every read after that gets the **cached** value. The demo's log shows it: three reads
+cost nothing, adding a Mug costs one run, and changing the coupon costs none, because the getter never
+read the coupon. Since Vue 3.4, a computed whose new result equals the old one does not wake up its
+readers either.
+
+Compare `useMemo` from the Memoization lesson. There you listed the dependencies yourself, and a wrong
+array gave stale values; here they are tracked, so they cannot be wrong. React treats `useMemo` as a
+hint it may discard; a Vue `computed` is a real cache. And `computed` is not an optimisation you add
+later: it is the normal way to derive anything.
+
+Keep the getter **pure**: no requests, no DOM changes, no writes to other state. Side effects belong
+in watchers, the subject of Watchers & Lifecycle.
+
+## shallowRef for big data
+<StepMeta short="shallowRef" kind="technique" />
+
+<Demo
+  stage
+  height={260}
+  caption="Plain JavaScript imitating ref and shallowRef: the deep one sees a change inside the object, the shallow one only a new .value"
+  html={`<p id="deep"></p><p id="shallow"></p>
+<button id="mutate">Mutate both: products.value[0].price++</button>
+<button id="replace">Replace both: products.value = [...]</button>`}
+  css={`p { padding: 6px 10px; border: 1.5px solid var(--line); border-radius: 8px; color: var(--ink); }
+button { margin: 0 6px 6px 0; padding: 6px 10px; border: 1.5px solid var(--line); border-radius: 8px; background: var(--card); color: var(--ink); cursor: pointer; }`}
+  js={`let active = null; const subs = new WeakMap();
+const track = (o, k) => { if (!active) return; if (!subs.has(o)) subs.set(o, new Map()); const m = subs.get(o); if (!m.has(k)) m.set(k, new Set()); m.get(k).add(active); };
+const trigger = (o, k) => { const m = subs.get(o); [...((m && m.get(k)) || [])].forEach((run) => run()); };
+const reactive = (o) => (typeof o !== 'object' || o === null ? o : new Proxy(o, {
+  get(t, k) { track(t, k); return reactive(t[k]); }, set(t, k, v) { t[k] = v; trigger(t, k); return true; } }));
+function makeRef(v, deep) { const r = { get value() { track(r, 'v'); return deep ? reactive(v) : v; }, set value(n) { v = n; trigger(r, 'v'); } }; return r; }
+const effect = (fn) => { const run = () => { const prev = active; active = run; fn(); active = prev; }; run(); };
+const deep = makeRef([{ name: 'Mug', price: 8 }], true), shallow = makeRef([{ name: 'Mug', price: 8 }], false);
+effect(() => { document.getElementById('deep').textContent = 'ref: Mug ' + deep.value[0].price + ' dollars'; });
+effect(() => { document.getElementById('shallow').textContent = 'shallowRef: Mug ' + shallow.value[0].price + ' dollars'; });
+document.getElementById('mutate').onclick = () => { deep.value[0].price++; shallow.value[0].price++; };
+document.getElementById('replace').onclick = () => {
+  deep.value = deep.value.map((p) => ({ name: p.name, price: p.price }));
+  shallow.value = shallow.value.map((p) => ({ name: p.name, price: p.price }));
+};`}
+/>
+
+Deep reactivity has a cost: every nested object becomes a proxy when you reach it, and every read is
+tracked. For a catalogue of 5,000 products that arrives from the server and is only ever replaced as a
+whole, that is wasted work. **`shallowRef`** tracks only `.value` itself; what is inside stays a plain
+object.
+
+In the demo, mutating inside the array updates the deep `ref` but not the `shallowRef` (its number did
+change in memory, it just never told anyone). Replacing `.value` updates both, and the shallow line
+then shows the price it had been silently counting. So with a `shallowRef`, treat the data as
+**immutable** and replace it, as React state taught you to:
+`products.value = [...products.value, pen]`. If you did mutate it in place, `triggerRef(products)` forces an update. `shallowReactive` is
+the same idea for an object's top level, and `markRaw(obj)` keeps an object, such as a map widget
+instance, out of reactivity entirely.
+
+## Batched updates and nextTick
+<StepMeta short="nextTick" kind="technique" />
+
+<Demo
+  stage
+  height={260}
+  caption="Plain JavaScript imitating Vue's scheduler: three changes queue one render in a microtask, so the DOM is old until nextTick resolves"
+  html={`<ul id="list"></ul>
+<button id="go">Add Mug, Cap and Pen</button>
+<ol id="log"></ol>`}
+  css={`ul { min-height: 1.4em; padding: 6px 10px 6px 28px; border: 1.5px solid var(--green); border-radius: 8px; color: var(--ink); }
+button { padding: 6px 10px; border: 1.5px solid var(--line); border-radius: 8px; background: var(--card); color: var(--ink); cursor: pointer; }
+#log { color: var(--muted); }`}
+  js={`const ul = document.getElementById('list');
+const log = (t) => { const li = document.createElement('li'); li.textContent = t; document.getElementById('log').append(li); };
+const queue = new Set(); let pending = null;
+const nextTick = () => pending || Promise.resolve();
+function schedule(job) {
+  queue.add(job);
+  pending = pending || Promise.resolve().then(() => { queue.forEach((j) => j()); queue.clear(); pending = null; });
+}
+let items = [], renders = 0;
+const render = () => { renders++; ul.innerHTML = items.map((i) => '<li>' + i + '</li>').join(''); log('render #' + renders + ' ran'); };
+const add = (name) => { items = [...items, name]; schedule(render); };
+document.getElementById('go').onclick = async () => {
+  add('Mug'); add('Cap'); add('Pen');
+  log('right after the changes the DOM has ' + ul.children.length + ' items');
+  await nextTick();
+  log('after await nextTick() it has ' + ul.children.length + ' items');
+};
+render();`}
+/>
+
+When a reactive value changes, Vue does not re-render on the spot. It puts the component's update in
+a **queue** and flushes the queue once, in a microtask (The Event Loop lesson covers microtasks). Ten
+changes in one click give one render, the same batching State & Props described for React's setters.
+
+The catch: right after you change state, the **DOM is still old**. If you need the updated DOM, for
+example to scroll to the newly added cart row or to measure it, wait for **`nextTick()`**, a promise
+that resolves after the pending flush:
+
+```ts
+import { ref, nextTick, useTemplateRef } from 'vue';
+
+const items = ref<string[]>([]);
+const list = useTemplateRef<HTMLUListElement>('list');
+
+async function addAll() {
+  items.value.push('Mug', 'Cap', 'Pen');
+  console.log(list.value?.children.length);
+  await nextTick();
+  console.log(list.value?.children.length);
+}
+```
+
+The first log prints the old count, the second the new one, as in the demo, where three additions
+produce a single render. (`useTemplateRef`, new in Vue 3.5, reaches the `<ul ref="list">` element; the
+Template Refs & the DOM lesson covers it.)
+
+## Reactivity, in short
+<StepMeta short="Recap" kind="recap" />
+
+<Demo
+  stage
+  height={336}
+  caption="Reactivity on one card: click a point, or Next, to step through the recap"
+  html={`<div id="pts" role="list"></div>
+<p id="note" aria-live="polite"></p>
+<button id="next">Next point</button>`}
+  css={`#pts { display: grid; gap: 5px; }
+#pts button { text-align: left; padding: 6px 10px; border: 1.5px solid var(--line); border-radius: 8px; background: var(--card); color: var(--muted); font: inherit; cursor: pointer; }
+#pts button.on { border-color: var(--green); color: var(--ink); box-shadow: inset 4px 0 0 var(--green); }
+#pts button.seen::after { content: " ✓"; color: var(--green); }
+#note { min-height: 3em; margin: 10px 0 8px; padding: 6px 10px; border-left: 3px solid var(--green); line-height: 1.45; }
+#next { padding: 4px 12px; border: 1.5px solid var(--line); border-radius: 8px; background: var(--card); color: var(--ink); font: inherit; cursor: pointer; }`}
+  js={`const pts = [
+  ['Track and trigger', 'Reads through a Proxy record the running effect; writes re-run only the effects that read that key.'],
+  ['Setup runs once', 'script setup runs when the component is created; the template is the effect that re-runs.'],
+  ['ref', 'Wraps any value in .value so it can be tracked; templates unwrap top-level refs. The default choice.'],
+  ['reactive', 'A deep proxy of an object. Destructuring or replacing it cuts the link; toRefs keeps it.'],
+  ['computed', 'A cached, read-only derived value with tracked dependencies. Keep the getter pure.'],
+  ['shallowRef', 'Tracks only .value; for big data you replace as a whole.'],
+  ['nextTick', 'Changes are batched into one render per tick; await nextTick() to read the updated DOM.'],
+];
+const box = document.querySelector('#pts'), note = document.querySelector('#note'); let at = 0;
+function show(i) {
+  at = i; note.textContent = pts[i][1];
+  box.querySelectorAll('button').forEach((b, j) => { b.classList.toggle('on', j === i); b.setAttribute('aria-pressed', String(j === i)); });
+  box.children[i].classList.add('seen');
+}
+pts.forEach((p, i) => { const b = document.createElement('button'); b.textContent = (i + 1) + '. ' + p[0]; b.onclick = () => show(i); box.append(b); });
+document.querySelector('#next').onclick = () => show((at + 1) % pts.length);
+show(0);`}
+/>
+
+- Vue wraps state in a **Proxy**: reads made while an effect runs are **tracked**, writes **trigger**
+  only the effects that read that key. You assign; you never call a setter.
+- `<script setup>` runs **once**; the template's render is the effect that re-runs.
+- **`ref`** puts any value behind `.value` so it can be tracked; templates unwrap top-level refs. Use
+  it by default.
+- **`reactive`** is a deep proxy of an object. Destructuring it or replacing it cuts the link;
+  `toRefs` gives linked refs instead.
+- **`computed`** is a cached, read-only derived value with tracked dependencies; unlike `useMemo` it
+  needs no dependency array and is a real cache. Keep its getter pure.
+- **`shallowRef`** tracks only `.value`, for large data that you replace as a whole.
+- Updates are **batched** into one render per tick; `await nextTick()` before reading the new DOM.
+
+The next lesson, Components, Props & Emits, splits the shop into components and passes this reactive
+state between them.
