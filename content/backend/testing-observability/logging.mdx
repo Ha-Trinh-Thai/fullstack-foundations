@@ -2,5 +2,505 @@
 title: "Logging"
 order: 2
 summary: "Useful logs without the noise."
-status: stub
+minutes: 16
+level: intermediate
+status: ready
+learn:
+  - text: Why one JSON line per event beats a console.log string when you have to search
+    step: 2
+  - text: How to choose between fatal, error, warn, info, debug and trace
+    step: 3
+  - text: What the one log line per request should hold, and how to skip health checks
+    step: 4
+  - text: How a request id reaches every line of one request, and the caller too
+    step: 5
+  - text: How to log an error once, with its stack, at the boundary
+    step: 6
+  - text: What must never reach a log, and how redaction and data minimisation help
+    step: 7
 ---
+
+Unit & Integration Tests checked the shop API before it ships: the pricing rule in unit tests, the
+SQL against a real Postgres, status codes through HTTP, even the race for the last Mug. But tests
+only catch what someone thought of in advance. Once the API runs for real customers, the only record of what actually
+happened is what the code chose to write down. This lesson is about that choice: what the shop
+API logs, in which shape, at which level, and what it must never write.
+
+We stay inside one service. The System Design lesson **Observability** covers the three signals
+across a fleet, collecting logs centrally and sampling them to control cost. Metrics & Tracing,
+the next lesson, adds counters and latency histograms for many requests at once, and traces that
+show where one request spent its time. Here the question is narrower and
+very practical: when you open the logs, will the line you need be there, and can you find it?
+
+## Searching at 3 a.m.
+<StepMeta short="3 a.m." kind="problem" />
+
+<Scene label="Ana, a person, sends orange dots to the shop API server block, which is orange and tagged 4 workers. The API sends violet dots to a plain block labelled stdout. Below the API a row of four tiles reads Order failed, saving..., error!! and Order failed. A number card reads Ana's lines found: ?.">
+  <Stat id="stat-found" label="Ana's lines found" value="?" />
+  <Block id="ana" x={0} y={0} w={1} d={1} variant="person" label="Ana" />
+  <Block id="api" x={4} y={0} variant="server" label="shop API" status="hot" />
+  <Block id="out" x={10} y={0} variant="plain" label="stdout" />
+  <Tiles id="plain" x={4} y={4} values={['Order failed', 'saving...', 'error!!', 'Order failed']} />
+  <Link from="ana" to="api" packets />
+  <Link from="api" to="out" kind="data" packets />
+  <Tag for="api" tone="hot">4 workers</Tag>
+  <Note title="02:14">Ana writes: my order failed around 2 a.m. That hour has 1,200 plain-text lines from 4 workers.</Note>
+</Scene>
+
+Ana emails support: "my order failed, around 2 in the morning". You are on call. The shop runs
+four cluster workers (Processes & Threads), and its code is sprinkled with `console.log`:
+
+- `console.log('saving order...')` in the handler,
+- `console.log('Order failed', e.message)` in a `catch`,
+- `console.log('error!!')` that someone added while debugging last month.
+
+The output for that hour is 1,200 lines from four processes mixed together. Which `Order failed`
+was Ana's? None of the lines say which request, which user, which order or even which worker
+wrote them. You can `grep` for words, but you cannot ask "show me everything that happened in
+Ana's request".
+
+Every logging decision in this lesson comes from that reader: a tired person searching under
+pressure, usually long after the code was written. Logs are for **searching**, so write them in a
+shape that can be searched.
+
+## One event, one JSON line
+<StepMeta short="JSON lines" kind="idea" />
+
+<Scene label="Ana sends orange dots to the shop API, which sends violet dots to the stdout block, tagged JSON lines in green. Below the API a row of five tiles reads level 50, reqId 7c1e, route /orders, orderId 110 and msg.">
+  <Block id="ana" x={0} y={0} w={1} d={1} variant="person" label="Ana" />
+  <Block id="api" x={4} y={0} variant="server" label="shop API" />
+  <Block id="out" x={10} y={0} variant="plain" label="stdout" />
+  <Tiles id="fields" x={4} y={4} values={['level 50', 'reqId 7c1e', 'route /orders', 'orderId 110', 'msg']} />
+  <Link from="ana" to="api" packets />
+  <Link from="api" to="out" kind="data" packets />
+  <Tag for="out" tone="good">JSON lines</Tag>
+  <Note title="Fields, not prose">Each tile is a field of one line. A search can ask level at least 50 and orderId 110.</Note>
+</Scene>
+
+A **structured log** writes each event as one JSON object on one line (often called JSON lines or
+NDJSON). The message is short and fixed; the details go into named fields. A log tool can then
+filter on `orderId = 110` or `level >= 50` instead of guessing at words.
+
+The shop uses **pino**, a widely used Node.js logger (version 10 at the time of writing) that
+writes JSON by default and is built to keep the cost per line low. The first argument holds the
+fields, the second the message:
+
+```ts
+// logger.ts
+import pino from 'pino';
+
+export const log = pino({ level: process.env.LOG_LEVEL ?? 'info' });
+
+// anywhere in the shop
+log.info({ orderId: 110, userId: 1, items: 2 }, 'order created');
+// prints one line (wrapped here):
+// {"level":30,"time":1796264047512,"pid":4243,"hostname":"api-1",
+//  "orderId":110,"userId":1,"items":2,"msg":"order created"}
+
+const orderLog = log.child({ orderId: 110 }); // every line from orderLog has orderId
+orderLog.warn({ ms: 2950 }, 'slow stock query');
+```
+
+Each line gets `time` (milliseconds since 1970), `pid` (which worker) and `hostname` for free.
+A **child logger** copies the parent and adds fixed fields, so code that works on order 110 does
+not have to repeat `orderId` in every call. Keep the message a constant like `'order created'`
+and put values in fields: constant messages are easy to count and search, and `'order ' + id +
+' created'` is not.
+
+JSON also blocks a quiet trick. If a plain-text log writes a username containing a line break, an
+attacker can forge a whole fake line. In JSON the line break is escaped as `\n` inside the string,
+so one event always stays one line.
+
+## Pick the right level
+<StepMeta short="Levels" kind="technique" />
+
+<Scene label="Ana, the shop API and the stdout block as before. Below the API a row of six tiles reads trace, debug, info, warn, error and fatal. The last four are raised, and a pin labelled min points at info.">
+  <Block id="ana" x={0} y={0} w={1} d={1} variant="person" label="Ana" />
+  <Block id="api" x={4} y={0} variant="server" label="shop API" />
+  <Block id="out" x={10} y={0} variant="plain" label="stdout" />
+  <Tiles id="levels" x={4} y={4} values={['trace', 'debug', 'info', 'warn', 'error', 'fatal']} highlight={[2, 3, 4, 5]} pointers={{ min: 2 }} />
+  <Link from="ana" to="api" packets />
+  <Link from="api" to="out" kind="data" packets />
+  <Note title="LOG_LEVEL=info">Raised tiles are written. trace and debug calls return at once and print nothing.</Note>
+</Scene>
+
+pino has six levels, stored as numbers so a search can say "40 and up": trace 10, debug 20, info
+30, warn 40, error 50, fatal 60. The logger has a minimum level (pino's default is `info`);
+calls below it return straight away without building a line. A rule of thumb for each:
+
+- **fatal**: the process cannot go on and is about to exit, such as no database at startup.
+- **error**: something failed that *we* must look at: a `500`, a job that gave up.
+- **warn**: unusual but handled: a retry that succeeded, a query over 2 seconds, a client still on
+  a deprecated API version.
+- **info**: normal events worth a record: a request finished, an order was created, the server
+  started.
+- **debug**: details for a developer chasing a bug: a cache miss, a query's parameters. Off in
+  production.
+- **trace**: step-by-step detail, rarely used outside a local investigation.
+
+The most common mistake is logging the caller's mistakes as errors. A `422` for `qty: 0`, a `404`
+for a missing product, a wrong password at `POST /login`: that is the API **working correctly**. Log
+them at info (or warn if a spike matters to you), and keep `error` for things a developer must
+fix, so that "show me the errors" stays a short list.
+
+Set the minimum from the environment (`LOG_LEVEL=debug` on one worker while investigating). Keep
+in mind that the *arguments* of a skipped call are still evaluated, so do not compute something
+expensive just to pass it to `log.debug`.
+
+## One line per request
+<StepMeta short="Request line" kind="technique" />
+
+<Scene label="Ana sends orange dots to the shop API and gets green dots back. A small plain block labelled probe sends orange dots along a dashed link to the API and is tagged not logged. The API sends violet dots to stdout. Below the API a row of five tiles reads POST, /orders, 201, 38 ms and user 1.">
+  <Block id="ana" x={0} y={0} w={1} d={1} variant="person" label="Ana" />
+  <Block id="probe" x={0} y={3} w={1} d={1} variant="plain" label="probe" />
+  <Block id="api" x={4} y={0} variant="server" label="shop API" />
+  <Block id="out" x={10} y={0} variant="plain" label="stdout" />
+  <Tiles id="fields" x={4} y={4} values={['POST', '/orders', '201', '38 ms', 'user 1']} />
+  <Link from="ana" to="api" packets />
+  <Link from="api" to="ana" kind="response" packets />
+  <Link from="probe" to="api" packets dashed />
+  <Link from="api" to="out" kind="data" packets />
+  <Tag for="probe">not logged</Tag>
+  <Note title="The access line">Method, route template, status, duration and user: one line when the response is sent.</Note>
+</Scene>
+
+The most useful single line is the one written when a request **finishes**. It answers "what did
+the API do, for whom, and how long did it take":
+
+- **method** and **route template**: `/orders/:id`, not `/orders/110?coupon=X`. The template
+  groups all requests to one route, and a raw URL can carry secrets in its query string.
+- **status** and **duration** in milliseconds.
+- **user id** when someone is logged in (the id, not the email).
+- the **request id**, which the next step is about.
+
+Write it in one place, a middleware, never by hand in every handler. `pino-http` does this for any
+Node HTTP server, including Express-style apps like the shop. It logs one line when the response
+finishes and gives each request its own child logger as `req.log`:
+
+```ts
+import { pinoHttp } from 'pino-http';
+import { randomUUID } from 'node:crypto';
+import { log } from './logger';
+app.use(pinoHttp({
+  logger: log, quietReqLogger: true, // req.log lines get a top-level reqId
+  genReqId: (req, res) => {
+    const given = req.headers['x-request-id'];
+    const id = typeof given === 'string' && /^[\w-]{8,64}$/.test(given) ? given : randomUUID();
+    res.setHeader('X-Request-Id', id);
+    return id;
+  },
+  customProps: (req) => ({ route: req.route?.path, userId: req.user?.id }),
+  customLogLevel: (req, res, err) => (err || res.statusCode >= 500 ? 'error' : 'info'),
+  autoLogging: { ignore: (req) => req.url === '/healthz' },
+}));
+```
+
+`quietReqLogger` makes `req.log` add just the id, as a `reqId` field, instead of the whole request
+on every line. `customProps` adds the route template and the user id. `customLogLevel` matters more than it looks:
+without it, pino-http writes a failed request at its default level, info, so a `500` would never
+show up when you filter for errors. And `autoLogging.ignore` skips the platform's health check. A
+probe that calls `/healthz` every 5 seconds writes 17,280 identical lines a day per instance, and
+nobody will ever read them.
+
+## A request id on every line
+<StepMeta short="Request id" kind="solution" />
+
+<Scene label="Ana sends orange dots to the shop API and gets green dots back; Ana is tagged X-Request-Id. The API sends violet dots to stdout. Below the API a row of five tiles reads 7c1e info, a91c info, 7c1e warn, b204 info and 7c1e error; the three 7c1e tiles are raised. A number card reads Ana's lines found: 4.">
+  <Stat id="stat-found" label="Ana's lines found" value="4" />
+  <Block id="ana" x={0} y={0} w={1} d={1} variant="person" label="Ana" />
+  <Block id="api" x={4} y={0} variant="server" label="shop API" />
+  <Block id="out" x={10} y={0} variant="plain" label="stdout" />
+  <Tiles id="ids" x={4} y={4} values={['7c1e info', 'a91c info', '7c1e warn', 'b204 info', '7c1e error']} highlight={[0, 2, 4]} />
+  <Link from="ana" to="api" packets />
+  <Link from="api" to="ana" kind="response" packets />
+  <Link from="api" to="out" kind="data" packets />
+  <Tag for="ana">X-Request-Id</Tag>
+  <Note title="Header in, header out">Accept a sane incoming id or make one, put it on every line, and send it back.</Note>
+</Scene>
+
+A **request id** is one value attached to every line that one request causes. With it, "what
+happened to Ana" becomes a single filter. The `genReqId` above does three things:
+
+1. **Accept** an `X-Request-Id` from the caller (a proxy or the web app may already have one),
+   but only if it looks sane. Headers are untrusted input (Validation & Errors), so a 5 KB value
+   or one with odd characters is replaced.
+2. **Generate** a fresh UUID otherwise.
+3. **Return** it in the `X-Request-Id` response header. The `requestId` in the Problem Details error
+   body from Validation & Errors should be this same value, so a support person can paste it from
+   Ana's error screen straight into the log search.
+
+Inside a handler, use `req.log` instead of `log`, and its lines carry the id. Code far from the
+request, such as the orders repository, has no `req` to hand. Node's **`AsyncLocalStorage`** (from
+`node:async_hooks`, stable for years) keeps a value for everything that runs inside one async call
+chain: create `export const requestContext = new AsyncLocalStorage()`, add a middleware after
+pino-http that runs `requestContext.run({ reqId: req.id }, next)`, and give the logger a pino
+`mixin` that returns `requestContext.getStore()` (the last step's code shows it). Now even plain
+`log.warn(...)` in the repository prints the request's id.
+
+This filter is a simulation over made-up lines, no network involved. Try finding Ana's request:
+
+<Demo
+  height={250}
+  caption="a simulated log stream from four workers: filter by level or by request id (ids shortened)"
+  html={`<div id="f"></div><pre id="out"></pre>`}
+  css={`button { margin: 0 6px 6px 0; padding: 3px 8px; border: 1.5px solid var(--line); border-radius: 8px; background: var(--card); color: var(--ink); cursor: pointer; font: inherit; }
+pre { font-size: 11px; white-space: pre-wrap; word-break: break-all; margin: 4px 0 0; }`}
+  js={`const lines = [
+  '{"level":30,"pid":4241,"reqId":"a91c","route":"/products","status":200,"ms":12,"msg":"request completed"}',
+  '{"level":30,"pid":4243,"reqId":"7c1e","items":2,"msg":"basket validated"}',
+  '{"level":30,"pid":4243,"reqId":"7c1e","userId":1,"orderId":110,"msg":"stock reserved"}',
+  '{"level":30,"pid":4242,"reqId":"b204","route":"/products/:id","status":200,"ms":9,"msg":"request completed"}',
+  '{"level":40,"pid":4243,"reqId":"7c1e","ms":2950,"msg":"slow query"}',
+  '{"level":30,"pid":4244,"reqId":"c3d8","route":"/login","status":401,"ms":61,"msg":"request completed"}',
+  '{"level":50,"pid":4243,"reqId":"7c1e","route":"/orders","userId":1,"status":500,"err":{"type":"Error","message":"timeout exceeded when trying to connect"},"msg":"request errored"}',
+  '{"level":40,"pid":4241,"reqId":"d5e1","msg":"payment retry succeeded"}',
+];
+const filters = [['all', () => true], ['level 40 and up', (l) => l.level >= 40], ['reqId 7c1e', (l) => l.reqId === '7c1e'], ['userId 1', (l) => l.userId === 1]];
+const out = document.getElementById('out');
+const show = (f) => { const hits = lines.filter((s) => f[1](JSON.parse(s))); out.textContent = f[0] + ': ' + hits.length + ' of ' + lines.length + ' lines' + String.fromCharCode(10) + hits.join(String.fromCharCode(10)); };
+const bar = document.getElementById('f'); bar.textContent = '';
+filters.forEach((f) => { const b = document.createElement('button'); b.textContent = f[0]; b.onclick = () => show(f); bar.appendChild(b); });
+show(filters[0]);`}
+/>
+
+Note that `userId 1` finds only two of Ana's four lines: the user id is on the lines that happened
+to include it, while the request id is on all of them. That is why the id goes into the logger's context, not into individual calls.
+When the shop later adds tracing, a **trace id** on each line does the same job across services and
+links a log line to its trace; Metrics & Tracing covers that.
+
+## Log errors once, with the stack
+<StepMeta short="Errors" kind="technique" />
+
+<Scene label="Ana, the shop API in orange tagged 500, Postgres in red below it tagged timeout, and stdout. A red failed link runs from the API to Postgres and a red failed response link from the API to Ana. Violet dots go from the API to stdout, which is tagged 1 error line in green. A number card reads lines for this error: 1.">
+  <Stat id="stat-errlines" label="Lines for this error" value="1" />
+  <Block id="ana" x={0} y={0} w={1} d={1} variant="person" label="Ana" />
+  <Block id="api" x={4} y={0} variant="server" label="shop API" status="hot" />
+  <Block id="out" x={10} y={0} variant="plain" label="stdout" />
+  <Block id="db" x={4} y={5} variant="db" label="Postgres" status="down" />
+  <Link from="api" to="db" packets status="failed" />
+  <Link from="api" to="ana" kind="response" packets status="failed" />
+  <Link from="api" to="out" kind="data" packets />
+  <Tag for="api" tone="hot">500</Tag>
+  <Tag for="db" tone="down">timeout</Tag>
+  <Tag for="out" tone="good">1 error line</Tag>
+  <Note title="At the boundary">The repository and the handler throw. Only the error handler logs, once, with the stack.</Note>
+</Scene>
+
+Ana's request failed because node-postgres could not get a connection from the pool in time. A
+common anti-pattern is **log and rethrow** at every layer: the repository logs and rethrows, the
+service logs and rethrows, the handler logs and replies. One failure becomes four error lines, three
+of them without the context of the others, and anyone counting errors counts four.
+
+The rule: code that cannot *handle* an error lets it travel up, maybe wrapped with context
+(`new Error('reserve stock failed', { cause: err })`). It is logged **once**, at the **boundary**
+where it is finally handled: the error middleware that turns it into a `500`. With pino-http that
+handler only needs to set `res.err = err` before replying; the request's line is then written at
+error level with the error in it.
+
+Always log the **Error object**, not `err.message`. pino's default `err` serializer keeps the
+`type`, the `message` and the `stack`, and appends the message and stack of any `cause`, so `log.error({ err }, 'reserve stock failed')`
+shows *where* it broke. A message alone says only that something did.
+
+Two exceptions to "error level means a request failed". A failure the code recovers from (a retry
+that worked, a cache that was down so the database answered) is a **warn**. And an exception
+nobody caught, the kind that leaves the process in an unknown state, is a **fatal**: log it, then
+let the process exit with a non-zero code so the supervisor restarts it, as Processes & Threads
+described.
+
+## Never log secrets
+<StepMeta short="Secrets" kind="problem" />
+
+<Scene label="Ana sends orange dots to the shop API, tagged redact in green, which sends violet dots to stdout. Below the API a row of four tiles reads password ✕, cookie ✕, card ✕ and userId 1; only the last is raised.">
+  <Block id="ana" x={0} y={0} w={1} d={1} variant="person" label="Ana" />
+  <Block id="api" x={4} y={0} variant="server" label="shop API" />
+  <Block id="out" x={10} y={0} variant="plain" label="stdout" />
+  <Tiles id="safe" x={4} y={4} values={['password ✕', 'cookie ✕', 'card ✕', 'userId 1']} highlight={[3]} />
+  <Link from="ana" to="api" packets />
+  <Link from="api" to="out" kind="data" packets />
+  <Tag for="api" tone="good">redact</Tag>
+  <Note title="Never in a log">Passwords, tokens, session ids, Authorization and Cookie headers, full card numbers.</Note>
+</Scene>
+
+Logs are copied widely: to the platform, to a log store, to the laptop of whoever investigates,
+into a support ticket. Many more people can read them than can read the `users` table. So some
+things must **never** be written:
+
+- **Passwords**, even wrong ones. A wrong password is often a real password with a typo. Never log
+  the body of `POST /login` (Password Hashing worked hard to store only Argon2id hashes).
+- **Session ids and tokens**: the `sid` cookie, bearer tokens, API keys, password-reset links.
+  Anyone who reads one can act as Ana until it expires.
+- **The `Authorization` and `Cookie` request headers** and the `Set-Cookie` response header. pino-http's
+  default serializers log request and response headers, so these leak unless you redact them.
+- **Full card numbers and security codes**. Card rules (PCI DSS) forbid storing them in the clear,
+  and a log line is storage. At most, log the last four digits.
+
+Personal data needs care too. Under the GDPR, an email, a name, an address and often an IP address
+are personal data, and **data minimisation** says to keep only what you need. Log `userId: 1`,
+not Ana's email, and keep logs only as long as you need them. Redaction is the safety net for
+mistakes:
+
+```ts
+import pino from 'pino';
+import { requestContext } from './context';
+
+export const log = pino({
+  level: process.env.LOG_LEVEL ?? 'info',
+  mixin: () => requestContext.getStore() ?? {}, // adds reqId inside a request
+  redact: {
+    paths: [
+      'req.headers.authorization', 'req.headers.cookie', 'res.headers["set-cookie"]',
+      '*.password', '*.token', '*.cardNumber',
+    ],
+    censor: '[Redacted]',
+  },
+});
+```
+
+A path is a field name in dot notation; `*.password` means a `password` field one level down,
+such as `body.password`. Redaction only finds fields by **name**. Try it in this simulation, which
+applies the request paths above to four objects someone might log:
+
+<Demo
+  height={230}
+  caption="a simulated redaction pass: pick an object to log and see what reaches the log"
+  html={`<div id="b"></div><pre id="out"></pre>`}
+  css={`button { margin: 0 6px 6px 0; padding: 3px 8px; border: 1.5px solid var(--line); border-radius: 8px; background: var(--card); color: var(--ink); cursor: pointer; font: inherit; }
+pre { font-size: 11px; white-space: pre-wrap; word-break: break-all; margin: 4px 0 0; }`}
+  js={`const PATHS = ['req.headers.authorization', 'req.headers.cookie', '*.password', '*.token', '*.cardNumber'];
+const SAMPLES = {
+  'login body': { body: { email: 'ana@shop.test', password: 'tulip88' } },
+  'headers': { req: { method: 'GET', headers: { authorization: 'Bearer eyJhbGciOi', cookie: 'sid=s9f2c', 'user-agent': 'curl/8.5' } } },
+  'payment': { payment: { cardNumber: '4242424242424242', last4: '4242' } },
+  'reset link': { req: { url: '/password-reset?token=8d1f0c2b' } },
+};
+const redact = (obj) => {
+  const copy = JSON.parse(JSON.stringify(obj));
+  PATHS.forEach((p) => {
+    const keys = p.split('.'); const last = keys.pop();
+    const parents = keys.reduce((acc, k) => acc.flatMap((o) => (k === '*' ? Object.values(o) : [o[k]])).filter((o) => o && typeof o === 'object'), [copy]);
+    parents.forEach((o) => { if (last in o) o[last] = '[Redacted]'; });
+  });
+  return copy;
+};
+const out = document.getElementById('out'); const bar = document.getElementById('b'); bar.textContent = '';
+const show = (name) => { const text = JSON.stringify(redact(SAMPLES[name])); out.textContent = 'logged: ' + text + (text.includes('token=') ? ' <- still leaks: the token sits inside a string' : ''); };
+Object.keys(SAMPLES).forEach((name) => { const b = document.createElement('button'); b.textContent = name; b.onclick = () => show(name); bar.appendChild(b); });
+show('login body');`}
+/>
+
+The reset link gets through: the token sits inside the `url` string, and no path can reach half a
+string. The email in the login body is not redacted either; it is just not in the list. That is why
+redaction is the net, not the plan. The plan is to **choose the fields you log**: log `userId`, the
+route template and an order id, never whole request bodies or whole objects from the database.
+
+## Write to stdout, skip the noise
+<StepMeta short="Stdout" kind="technique" />
+
+<Scene label="The shop API sends violet dots to stdout, tagged no files. From stdout violet dots go to a worker block labelled platform agent and on to a bucket labelled log store. The probe sends orange dots along a dashed link to the API and is tagged not logged.">
+  <Block id="probe" x={0} y={3} w={1} d={1} variant="plain" label="probe" />
+  <Block id="api" x={4} y={0} variant="server" label="shop API" />
+  <Block id="out" x={10} y={0} variant="plain" label="stdout" />
+  <Block id="agent" x={10} y={4} variant="worker" label="platform agent" />
+  <Block id="store" x={14} y={4} variant="bucket" label="log store" />
+  <Link from="probe" to="api" packets dashed />
+  <Link from="api" to="out" kind="data" packets />
+  <Link from="out" to="agent" kind="data" packets />
+  <Link from="agent" to="store" kind="data" packets />
+  <Tag for="out" tone="good">no files</Tag>
+  <Tag for="probe">not logged</Tag>
+  <Note title="Twelve-factor">The app writes lines to stdout. The platform collects, ships, rotates and keeps them.</Note>
+</Scene>
+
+Where do the lines go? To **standard output**, and nowhere else. The twelve-factor app rule treats
+logs as an event stream: the app writes, the environment routes. Docker, systemd's journal and
+Kubernetes all capture a process's stdout; an agent then ships the lines to wherever your team
+searches them (the fleet side is in Observability). The app does not open log files, does not
+rotate them and does not decide where they are kept. No log file fills up the container's disk,
+and nothing in the code changes when the shop moves to another platform.
+
+For local development, pipe the output through a pretty printer such as `pino-pretty` (`node
+dist/server.js | npx pino-pretty`) and keep plain JSON in production, where a tool reads it.
+
+Then cut the **noise**. Every line costs CPU on the event loop (`JSON.stringify` of a large object
+is synchronous, as The Node.js Event Loop showed), disk, network and money at the log store, and it makes the
+useful lines harder to find. In the code:
+
+- Skip health checks and other requests nobody investigates.
+- Do not log inside loops. One line saying "imported 2,000 products, 3 skipped" beats 2,000 lines.
+- Keep debug off in production; turn it on for one worker, briefly, when needed.
+- Do not log whole bodies, query results or arrays "just in case".
+
+Before adding a line, ask which question it would answer, and who will ask it.
+
+## Logs from background jobs
+<StepMeta short="Job logs" kind="case" />
+
+<Scene label="The shop API sends violet dots to a queue block labelled jobs, which sends violet dots to a worker block in orange tagged attempt 2. The worker sends red failed dots to an email provider gateway in red tagged timeout, and violet dots to stdout.">
+  <Block id="api" x={4} y={0} variant="server" label="shop API" />
+  <Block id="out" x={10} y={0} variant="plain" label="stdout" />
+  <Block id="jobs" x={4} y={5} variant="queue" label="jobs" />
+  <Block id="worker" x={10} y={5} variant="worker" label="worker" status="hot" />
+  <Block id="mail" x={15} y={5} variant="gateway" label="email provider" status="down" />
+  <Link from="api" to="jobs" kind="data" packets />
+  <Link from="jobs" to="worker" kind="data" packets />
+  <Link from="worker" to="mail" packets status="failed" />
+  <Link from="worker" to="out" kind="data" packets />
+  <Tag for="worker" tone="hot">attempt 2</Tag>
+  <Tag for="mail" tone="down">timeout</Tag>
+  <Note title="Same id, new process">jobId 412, kind order-email, attempt 2, orderId 110, reqId 7c1e.</Note>
+</Scene>
+
+Background Jobs moved Ana's confirmation email to a worker process. There is no HTTP request
+there, so no pino-http, but the same ideas apply. When the worker claims a job, it makes a child
+logger with the job's identity:
+
+- `jobId`, `kind` (`order-email`) and **`attempt`**, so you can tell the first try from the
+  fourth;
+- the business ids in the payload, such as `orderId: 110`;
+- the `reqId` of the request that enqueued it. Store it in the job's payload when `POST /orders`
+  writes the job row, and Ana's email failure links straight back to her order request.
+
+Then pick levels by what each outcome means. "Job started" and "job done in 1.2 s" are info. A
+failed attempt that will be retried is a **warn**: the system is handling it. The attempt that
+gives up and marks the job `failed` is an **error**, because now a human has to act. With that
+split, the error filter shows only the jobs that are truly stuck, not every hiccup of the email
+provider.
+
+## Recap
+<StepMeta short="Recap" kind="recap" />
+
+<Scene label="Ana sends orange dots to the shop API and gets green dots back. The API, tagged reqId, sends violet dots to stdout, tagged JSON lines in green, and to the jobs queue, which feeds a worker that also writes to stdout. From stdout violet dots go to the platform agent and the log store. A number card reads Ana's lines found: 4.">
+  <Stat id="stat-found" label="Ana's lines found" value="4" />
+  <Block id="ana" x={0} y={0} w={1} d={1} variant="person" label="Ana" />
+  <Block id="api" x={4} y={0} variant="server" label="shop API" />
+  <Block id="out" x={10} y={0} variant="plain" label="stdout" />
+  <Block id="jobs" x={4} y={5} variant="queue" label="jobs" />
+  <Block id="worker" x={10} y={5} variant="worker" label="worker" />
+  <Block id="agent" x={14} y={0} variant="worker" label="platform agent" />
+  <Block id="store" x={14} y={4} variant="bucket" label="log store" />
+  <Link from="ana" to="api" packets />
+  <Link from="api" to="ana" kind="response" packets />
+  <Link from="api" to="out" kind="data" packets />
+  <Link from="api" to="jobs" kind="data" packets />
+  <Link from="jobs" to="worker" kind="data" packets />
+  <Link from="worker" to="out" kind="data" packets />
+  <Link from="out" to="agent" kind="data" packets />
+  <Link from="agent" to="store" kind="data" packets />
+  <Tag for="api">reqId</Tag>
+  <Tag for="out" tone="good">JSON lines</Tag>
+  <Note title="One filter">Every line of Ana's request, and of the job it started, shares one id.</Note>
+</Scene>
+
+- Logs are read by someone searching under pressure. Write one JSON line per event, with a
+  constant message and the details in fields.
+- Use levels on purpose: error for what a developer must fix, warn for what was handled, info for
+  normal events, debug off in production. A caller's mistake is not an error.
+- One line per request from a middleware: method, route template, status, duration, user id.
+  Skip health checks.
+- A request id, accepted or generated, on every line through a child logger or
+  `AsyncLocalStorage`, and returned to the caller in a header and in error bodies.
+- Log an error once, at the boundary, as the Error object with its stack.
+- Never log passwords, tokens, session cookies, auth headers or card numbers. Choose your fields,
+  and keep redaction as the safety net. Log ids, not personal data.
+- Write to stdout and let the platform ship the lines. In background jobs, add the job id, attempt
+  and the original request id.
