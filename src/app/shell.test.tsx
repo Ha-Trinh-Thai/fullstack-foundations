@@ -1,4 +1,4 @@
-import { render, screen, within } from '@testing-library/react';
+import { act, render, screen, within } from '@testing-library/react';
 import userEvent from '@testing-library/user-event';
 import { createMemoryRouter, RouterProvider } from 'react-router-dom';
 import { fixtureIndex } from '../test/fixtureIndex';
@@ -191,4 +191,33 @@ test('a track page keeps the narrow container', () => {
   const track = screen.getByRole('main').querySelector('.page');
   expect(track).not.toBeNull();
   expect(screen.getByRole('main').querySelector('.homePage')).toBeNull();
+});
+
+describe('sidebar modules', () => {
+  const moduleBtn = () =>
+    within(screen.getByRole('navigation', { name: 'Course' })).getByRole('button', { name: /Foundations/ });
+  const bigO = () => within(screen.getByRole('navigation', { name: 'Course' })).queryByRole('link', { name: /Big o/ });
+
+  test('sidebar modules start expanded', () => {
+    renderAt('/generic-cs');
+    expect(moduleBtn()).toHaveAttribute('aria-expanded', 'true');
+    expect(bigO()).toBeInTheDocument();
+  });
+
+  test('sidebar module folds and unfolds', async () => {
+    renderAt('/generic-cs');
+    await userEvent.click(moduleBtn());
+    expect(moduleBtn()).toHaveAttribute('aria-expanded', 'false');
+    expect(bigO()).not.toBeInTheDocument();
+    await userEvent.click(moduleBtn());
+    expect(bigO()).toBeInTheDocument();
+  });
+
+  test('navigating to a lesson unfolds its module', async () => {
+    const router = renderAt('/generic-cs');
+    await userEvent.click(moduleBtn());
+    expect(moduleBtn()).toHaveAttribute('aria-expanded', 'false');
+    await act(() => router.navigate('/generic-cs/big-o'));
+    expect(moduleBtn()).toHaveAttribute('aria-expanded', 'true');
+  });
 });

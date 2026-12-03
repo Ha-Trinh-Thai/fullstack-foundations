@@ -11,11 +11,22 @@ export function Sidebar({ onNavigate }: { onNavigate?: () => void }) {
   const { track: currentTrack, lesson: currentLesson } = useParams();
   const { progress } = useProgress();
   const [open, setOpen] = useState<Record<string, boolean>>({});
+  // Modules start expanded; this holds the ones folded by a click, keyed `track/module`.
+  const [folded, setFolded] = useState<Record<string, boolean>>({});
 
   // Navigating to a track always expands it.
   useEffect(() => {
     if (currentTrack) setOpen((o) => ({ ...o, [currentTrack]: true }));
   }, [currentTrack]);
+
+  // Navigating to a lesson unfolds its module, so the current lesson stays visible.
+  useEffect(() => {
+    const lesson = index.tracks
+      .find((t) => t.id === currentTrack)
+      ?.modules.flatMap((m) => m.lessons)
+      .find((l) => l.slug === currentLesson);
+    if (lesson) setFolded((f) => ({ ...f, [`${lesson.track}/${lesson.module}`]: false }));
+  }, [currentTrack, currentLesson]);
 
   const isOpen = (id: string) => open[id] ?? id === currentTrack;
 
@@ -37,46 +48,59 @@ export function Sidebar({ onNavigate }: { onNavigate?: () => void }) {
               {t.title}
             </button>
             {isOpen(t.id) &&
-              t.modules.map((m, i) => (
-                <div key={m.id} className={s.navModule}>
-                  <div className={s.navModuleTitle}>
-                    <span className={s.folder} data-folder-color={folderColor(i)}>
-                      <Icon name="folder" size={15} />
-                    </span>
-                    <span className={s.moduleName}>
-                      <span className={s.num}>{moduleNum(i)}.</span> {m.title}
-                    </span>
-                    <span className={s.moduleCount}>
-                      {m.lessons.filter((l) => progress[progressKey(l)]?.done).length}/{m.lessons.length}
-                    </span>
+              t.modules.map((m, i) => {
+                const key = `${t.id}/${m.id}`;
+                const moduleOpen = !folded[key];
+                return (
+                  <div key={m.id} className={s.navModule}>
+                    <button
+                      type="button"
+                      className={s.navModuleTitle}
+                      aria-expanded={moduleOpen}
+                      onClick={() => setFolded((f) => ({ ...f, [key]: moduleOpen }))}
+                    >
+                      <span className={s.chev} aria-hidden>
+                        <Icon name={moduleOpen ? 'chevron-down' : 'chevron-right'} size={12} />
+                      </span>
+                      <span className={s.folder} data-folder-color={folderColor(i)}>
+                        <Icon name="folder" size={15} />
+                      </span>
+                      <span className={s.moduleName}>
+                        <span className={s.num}>{moduleNum(i)}.</span> {m.title}
+                      </span>
+                      <span className={s.moduleCount}>
+                        {m.lessons.filter((l) => progress[progressKey(l)]?.done).length}/
+                        {m.lessons.length}
+                      </span>
+                    </button>
+                    {!moduleOpen ? null : m.lessons.length === 0 ? (
+                      <div className={s.navEmpty}>coming soon</div>
+                    ) : (
+                      m.lessons.map((l) => {
+                        const done = !!progress[progressKey(l)]?.done;
+                        const current = t.id === currentTrack && l.slug === currentLesson;
+                        return (
+                          <NavLink
+                            key={l.slug}
+                            to={`/${t.id}/${l.slug}`}
+                            className={s.navLesson}
+                            data-status={l.status}
+                            data-done={String(done)}
+                            aria-current={current ? 'page' : undefined}
+                            onClick={onNavigate}
+                          >
+                            <span className={s.mark} aria-hidden>
+                              <Icon name={done ? 'circle-check' : 'circle'} size={14} />
+                            </span>
+                            <span className={s.navLessonTitle}>{l.title}</span>
+                            {l.status === 'draft' && <span className={s.badge}>draft</span>}
+                          </NavLink>
+                        );
+                      })
+                    )}
                   </div>
-                  {m.lessons.length === 0 ? (
-                    <div className={s.navEmpty}>coming soon</div>
-                  ) : (
-                    m.lessons.map((l) => {
-                      const done = !!progress[progressKey(l)]?.done;
-                      const current = t.id === currentTrack && l.slug === currentLesson;
-                      return (
-                        <NavLink
-                          key={l.slug}
-                          to={`/${t.id}/${l.slug}`}
-                          className={s.navLesson}
-                          data-status={l.status}
-                          data-done={String(done)}
-                          aria-current={current ? 'page' : undefined}
-                          onClick={onNavigate}
-                        >
-                          <span className={s.mark} aria-hidden>
-                            <Icon name={done ? 'circle-check' : 'circle'} size={14} />
-                          </span>
-                          <span className={s.navLessonTitle}>{l.title}</span>
-                          {l.status === 'draft' && <span className={s.badge}>draft</span>}
-                        </NavLink>
-                      );
-                    })
-                  )}
-                </div>
-              ))}
+                );
+              })}
           </div>
         ))}
       </nav>
