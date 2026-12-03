@@ -2,5 +2,465 @@
 title: "Concurrency Models"
 order: 2
 summary: "Threads, event loops and workers."
-status: stub
+minutes: 16
+level: intermediate
+status: ready
+learn:
+  - text: Why a server that mostly waits needs concurrency, and how concurrency differs from parallelism
+    step: 2
+  - text: How thread-per-request works, what each thread costs, and why a pool caps it
+    step: 3
+  - text: How an event loop waits cheaply on one thread, and why one CPU-heavy request stalls everyone
+    step: 4
+  - text: How goroutines, Java virtual threads and Erlang processes give blocking code event-loop costs
+    step: 6
+  - text: Why an await between a read and a write loses updates even on a single thread
+    step: 8
+  - text: When to reach for a lock, an atomic or message passing
+    step: 9
 ---
+
+Processes & Threads showed what the operating system gives a program: processes, threads, and a
+scheduler that shares the CPU cores between them. This lesson is about what a **server** builds on
+top of that. The shop API has hundreds of customers, each with a request in progress, and only a
+few cores. How does one process keep all those requests moving?
+
+There are three common answers: a thread for each request, one event loop for all of them, and
+lightweight threads managed by the language runtime. We look at what each costs, where Node.js
+fits, and the bug all three share: two requests changing the same data, here the last Mug again.
+The next lesson, The Node.js Event Loop, then opens up Node's loop itself.
+
+## Most of a request is waiting
+<StepMeta short="Mostly waiting" kind="problem" />
+
+<Scene label="A crowd of customers sends dots to the shop API server block, tagged waiting, which sends dots to a Postgres database block. Number cards read CPU busy 5 percent and requests per second 48.">
+  <Stat id="stat-cpu" label="CPU busy" value="5%" />
+  <Stat id="stat-rps" label="Requests/s" value="48" />
+  <Crowd id="users" x={0} y={1} count={8} cols={2} />
+  <Block id="api" x={5} y={1} variant="server" label="shop API" />
+  <Block id="db" x={10} y={1} variant="db" label="Postgres" />
+  <Link from="users" to="api" packets />
+  <Link from="api" to="db" packets />
+  <Tag for="api">waiting</Tag>
+  <Note title="One request at a time">1 ms of work, then 20 ms waiting for Postgres. 1,000 ms ÷ 21 ms ≈ 48 per second.</Note>
+</Scene>
+
+Follow one `GET /orders` for Ana. The API parses the request, checks her session and builds a
+query: well under a millisecond of CPU. Then it sends the query to Postgres and **waits**, say
+20 ms, for rows to come back over the network. Turning those rows into JSON is another fraction of
+a millisecond. Call it 1 ms of work and 20 ms of waiting.
+
+If the server handled one request at a time, it would finish about 48 per second, and the CPU
+would sit idle 95% of the time. Ben's request would wait behind Ana's query even though the CPU had
+nothing to do. Almost every web request looks like this: a little computing between long waits on
+a database, a cache, another API or the disk.
+
+So a server must keep **many requests in progress at once**, and start on Ben's while Ana's is
+waiting. How it does that is its **concurrency model**.
+
+## Concurrency is not parallelism
+<StepMeta short="Not parallelism" kind="idea" />
+
+<Scene label="Two dashed zones. In the first, titled one core, a single blue core block sits under a row of three tiles, Ana, Ben and Cy, with only Ana raised; the core is tagged taking turns. In the second, titled two cores, two blue core blocks sit under a row of two tiles, Ana and Ben, both raised; one core is tagged same instant.">
+  <Zone id="z-one" x={0} y={0} w={6} d={6} title="one core" />
+  <Tiles id="turns" x={1} y={1} values={['Ana', 'Ben', 'Cy']} highlight={[0]} />
+  <Block id="core1" x={2} y={3} variant="worker" label="core" status="active" />
+  <Zone id="z-two" x={8} y={0} w={6} d={6} title="two cores" />
+  <Tiles id="both" x={9} y={1} values={['Ana', 'Ben']} highlight={[0, 1]} />
+  <Block id="core2" x={9} y={3} w={1.5} d={1.5} variant="worker" label="core" status="active" />
+  <Block id="core3" x={11.5} y={3} w={1.5} d={1.5} variant="worker" label="core" status="active" />
+  <Tag for="core1">taking turns</Tag>
+  <Tag for="core3" tone="good">same instant</Tag>
+  <Note title="Two words">Concurrent: many tasks in progress. Parallel: several running at the same instant.</Note>
+</Scene>
+
+Two words get mixed up here.
+
+- **Concurrency** means several tasks are *in progress* during the same period. One core can do
+  it by switching: run Ana's request until it waits, then Ben's, then Cy's.
+- **Parallelism** means several tasks are *executing at the same instant*, which needs several
+  cores.
+
+A server needs concurrency first. When requests spend 95% of their time waiting, one core that
+switches well can keep hundreds of them going. Parallelism helps only with the other 5%, the
+moments when there is real computing to do.
+
+That gives the most useful label for any piece of work:
+
+- **I/O-bound**: limited by waiting (a query, an HTTP call, a file read). More concurrency helps;
+  more cores barely do.
+- **CPU-bound**: limited by computing (hashing a password, resizing an image, building a big
+  report). Only more cores, or less work, help.
+
+`GET /orders` is I/O-bound. Each model below handles that case and the CPU-bound case differently.
+
+## Model 1: a thread per request
+<StepMeta short="Thread per request" kind="technique" />
+
+<Scene label="A crowd sends dots into an orange queue block labelled waiting requests, tagged pool full. It feeds a dashed zone titled thread pool holding four blue thread blocks, t1 to t4, which link to Postgres. A number card reads OS threads 200.">
+  <Stat id="stat-threads" label="OS threads" value="200" />
+  <Crowd id="users" x={0} y={1} count={8} cols={2} />
+  <Block id="queue" x={4} y={1} variant="queue" label="waiting requests" status="hot" />
+  <Zone id="pool" x={8} y={0} w={4} d={6} title="thread pool" />
+  <Block id="t1" x={8.5} y={0.5} w={1} d={1} label="t1" status="active" />
+  <Block id="t2" x={10.5} y={0.5} w={1} d={1} label="t2" status="active" />
+  <Block id="t3" x={8.5} y={3.5} w={1} d={1} label="t3" status="active" />
+  <Block id="t4" x={10.5} y={3.5} w={1} d={1} label="t4" status="active" />
+  <Block id="db" x={14} y={2} variant="db" label="Postgres" />
+  <Link from="users" to="queue" packets />
+  <Link from="queue" to="pool" packets />
+  <Link from="pool" to="db" packets />
+  <Tag for="queue" tone="hot">pool full</Tag>
+  <Note title="Four blocks stand for 200 threads">Each thread runs one request from start to end and sleeps while its query runs.</Note>
+</Scene>
+
+The oldest answer: give each request its **own thread** (or process) and let the operating system
+switch between them. The code is plain blocking code. `rows = db.query(...)` simply doesn't return
+until the rows arrive, and while it waits, the OS scheduler runs some other thread.
+
+This is how a classic Java servlet container works (Tomcat's default pool is 200 threads), how
+Apache's *prefork* mode works (one process per connection), and how Python WSGI apps usually run
+under Gunicorn's default *sync* workers (one request per worker process at a time).
+
+It is easy to write and debug: a stack trace shows one request's whole story. The cost is the
+thread itself:
+
+- **Memory.** Each thread has its own stack. Java reserves 1 MB per thread stack by default on
+  x64 Linux; the OS only backs the pages actually touched, but tens of thousands of threads
+  still add up.
+- **Switching.** Every switch between threads goes through the kernel and costs a few
+  microseconds, plus cold CPU caches. With thousands of threads, a real share of the CPU goes on
+  switching instead of work.
+
+So servers use a **pool** of fixed size, and extra requests wait in a queue. The pool size then
+caps your throughput through Little's law (from Latency & Throughput): requests in progress =
+throughput × latency. With 200 threads and requests taking 100 ms, the server can finish at most
+200 ÷ 0.1 s = 2,000 requests per second, however idle the CPU is.
+
+## Model 2: one event loop
+<StepMeta short="Event loop" kind="technique" />
+
+<Scene label="The crowd sends dots straight to the shop API server block, now blue and tagged event loop, which sends dots to Postgres. A pile of twelve cubes beside the API is tagged in flight. The OS threads card reads 1.">
+  <Stat id="stat-threads" label="OS threads" value="1" />
+  <Crowd id="users" x={0} y={1} count={8} cols={2} />
+  <Block id="api" x={5} y={1} variant="server" label="shop API" status="active" />
+  <Cubes id="flight" x={5} y={4} count={12} cols={4} />
+  <Block id="db" x={11} y={1} variant="db" label="Postgres" />
+  <Link from="users" to="api" packets />
+  <Link from="api" to="db" packets />
+  <Tag for="api">event loop</Tag>
+  <Tag for="flight">in flight</Tag>
+  <Note title="Waiting is a small object">Each paused request is a promise and a few closures, not a thread with a stack.</Note>
+</Scene>
+
+The second answer turns the problem around: **one thread** runs every request, and it never sleeps
+on I/O. It starts the query, registers "call me when the rows arrive", and immediately moves on to
+the next ready piece of work. The operating system watches all the sockets at once (`epoll` on
+Linux, `kqueue` on macOS) and reports which ones are ready. The loop picks up ready events one
+after another, forever.
+
+That is the model of Node.js, of nginx (a few worker processes, each running its own event loop),
+and of Python's `asyncio`. In Node, `await` is where a request steps aside:
+
+```ts
+// Express-style app; pool is the node-postgres Pool, req.userId set by the session middleware
+app.get('/orders', async (req, res) => {
+  const { rows } = await pool.query(           // send the query, then step aside:
+    'SELECT id, status, created_at FROM orders WHERE user_id = $1 ORDER BY id DESC',
+    [req.userId],                              // the thread serves other requests meanwhile
+  );
+  res.json(rows);                              // resumes here when Postgres answers
+});
+```
+
+A waiting request costs a promise, a few closures and its socket, not a thread with its own stack,
+so ten thousand idle connections are cheap. There are no thread switches, because there is one thread. The price is
+that your code must never block: every wait has to be an `await` (or a callback), and a library
+that waits synchronously holds up the whole server. If the promise mechanics are hazy, Promises &
+async/await covers them; The Event Loop in the Frontend track shows the same loop in the browser.
+
+## When the loop stalls
+<StepMeta short="Loop stalls" kind="problem" />
+
+<Scene label="The shop API server block is orange and tagged CSV export. The crowd sends dots to it, and twelve cubes beside it are tagged queued in orange. The link to Postgres carries no dots. The OS threads card reads 1, and a card reads Ben's GET waits 300 ms.">
+  <Stat id="stat-threads" label="OS threads" value="1" />
+  <Stat id="stat-ben" label="Ben's GET waits" value="300 ms" />
+  <Crowd id="users" x={0} y={1} count={8} cols={2} />
+  <Block id="api" x={5} y={1} variant="server" label="shop API" status="hot" />
+  <Cubes id="flight" x={5} y={4} count={12} cols={4} />
+  <Block id="db" x={11} y={1} variant="db" label="Postgres" />
+  <Link from="users" to="api" packets />
+  <Link from="api" to="db" />
+  <Tag for="api" tone="hot">CSV export</Tag>
+  <Tag for="flight" tone="hot">queued</Tag>
+  <Note title="One thread, one queue">While the export runs, no other callback can: no response is sent, no new request is read.</Note>
+</Scene>
+
+The event loop's strength is also its weak spot. Only one piece of JavaScript runs at a time, and
+it runs **until it returns or awaits**. Suppose an admin downloads every order as CSV, and the
+handler loops over 200,000 rows to build the string: 300 ms of pure computing with no `await`
+inside.
+
+For those 300 ms the loop does nothing else. Ben's 2 ms `GET /products` sits in the queue, Ana's
+rows have arrived from Postgres but her callback can't run, and even health checks stop answering.
+One slow request has become everyone's latency.
+
+In a thread-per-request server the same export would occupy one thread out of 200, and the OS would
+keep switching the others onto the CPU. In the event loop, CPU-bound work is shared pain.
+
+The rule for event-loop servers follows: **keep each turn of the loop short**. Long computations
+must be split into pieces, or moved off the loop (step 7). The Node.js Event Loop covers how to
+spot a blocked loop and which Node APIs quietly block it.
+
+## Model 3: lightweight threads
+<StepMeta short="Light threads" kind="idea" />
+
+<Scene label="A pile of twenty hatched cubes tagged parked stands for virtual threads waiting on I/O. It links to a blue worker block labelled 4 carriers, which links to Postgres. The OS threads card reads 4.">
+  <Stat id="stat-threads" label="OS threads" value="4" />
+  <Cubes id="vthreads" x={0} y={0} count={20} cols={5} tone="hatched" />
+  <Block id="carriers" x={8} y={1} variant="worker" label="4 carriers" status="active" />
+  <Block id="db" x={13} y={1} variant="db" label="Postgres" />
+  <Link from="vthreads" to="carriers" packets />
+  <Link from="carriers" to="db" packets />
+  <Tag for="vthreads">parked</Tag>
+  <Note title="M on N">Many cheap threads, run by the language runtime on a few OS threads, one per core.</Note>
+</Scene>
+
+The third answer keeps the blocking code of model 1 and the cheap waiting of model 2. The language
+runtime provides its **own threads**, far lighter than OS threads, and runs them on a small set of
+OS threads, usually one per core. When a lightweight thread blocks on I/O, the runtime parks it,
+hands the socket to the same `epoll`-style machinery an event loop uses, and runs another one on
+that core. Code still reads `rows = db.query(...)`; the waiting underneath is non-blocking.
+
+- **Go goroutines** start with a stack of a few kilobytes that grows as needed; Go's HTTP server
+  starts one per connection, and a service with a hundred thousand of them is ordinary.
+- **Java virtual threads** (final since Java 21) give each request its own thread again, without
+  the 200-thread ceiling. Java 24 removed the main early limitation, where blocking inside a
+  `synchronized` block pinned the virtual thread to its OS thread.
+- **Erlang and Elixir processes** are tiny isolated processes inside the BEAM virtual machine,
+  each a couple of kilobytes, preempted by the runtime so no single one can hog a core.
+
+Because the runtime uses every core, CPU-bound work in one request slows that request, not all of
+them. The costs: the runtime is more complex, and shared memory between these threads is just as
+dangerous as between OS threads (step 8).
+
+The simulation compares the three models with Little's law. It is arithmetic in plain JavaScript,
+not a benchmark: 1,000 clients, 4 cores, and each limit worked out from the numbers shown.
+
+<Demo
+  height={190}
+  caption="a simulation: requests per second under each model"
+  html={`<button data-m="io">I/O-heavy: 0.2 ms CPU, 100 ms wait</button>
+<button data-m="cpu">CPU-heavy: 20 ms CPU, 5 ms wait</button>`}
+  css={`button { margin: 0 6px 6px 0; padding: 4px 10px; border: 1.5px solid var(--line); border-radius: 8px; background: var(--card); color: var(--ink); cursor: pointer; }`}
+  js={`const clients = 1000, cores = 4, pool = 200;
+const loads = { io: [0.2, 100], cpu: [20, 5] };
+const models = [
+  ['thread pool (200)', (c, w) => [[pool / (c + w), 'threads'], [cores / c, '4 cores']]],
+  ['event loop (1 thread)', (c, w) => [[clients / (c + w), 'clients'], [1 / c, '1 core']]],
+  ['virtual threads', (c, w) => [[clients / (c + w), 'clients'], [cores / c, '4 cores']]],
+];
+function run(key) {
+  const [c, w] = loads[key];
+  console.log('--- ' + c + ' ms CPU + ' + w + ' ms waiting per request');
+  for (const [name, limits] of models) {
+    const [rate, by] = limits(c, w).sort((a, b) => a[0] - b[0])[0];
+    console.log(name + ': ' + Math.round(rate * 1000) + ' req/s, limited by ' + by);
+  }
+}
+document.querySelectorAll('button').forEach((b) => { b.onclick = () => run(b.dataset.m); });
+console.log('1000 clients, 4 cores: pick a workload');`}
+/>
+
+With I/O-heavy work the thread pool hits its 200-thread ceiling while the CPU idles. The single
+event loop does better but is capped by one core, and lightweight threads are limited only by how
+many clients there are. With
+CPU-heavy work, cores are the limit for everyone, and a single loop gets a quarter of the machine.
+
+## Workers for CPU work
+<StepMeta short="CPU workers" kind="technique" />
+
+<Scene label="The crowd sends dots to the shop API server block, back to normal and tagged responsive in green. The API sends violet data dots to a dashed zone titled worker pool holding three blue worker blocks, w1 to w3. The OS threads card reads 4.">
+  <Stat id="stat-threads" label="OS threads" value="4" />
+  <Crowd id="users" x={0} y={1} count={8} cols={2} />
+  <Block id="api" x={5} y={1} variant="server" label="shop API" />
+  <Zone id="workers" x={10} y={0} w={3} d={8} title="worker pool" />
+  <Block id="w1" x={10.5} y={0.5} w={2} d={2} variant="worker" label="w1" status="active" />
+  <Block id="w2" x={10.5} y={3} w={2} d={2} variant="worker" label="w2" status="active" />
+  <Block id="w3" x={10.5} y={5.5} w={2} d={2} variant="worker" label="w3" status="active" />
+  <Link from="users" to="api" packets />
+  <Link from="api" to="workers" packets kind="data" />
+  <Tag for="api" tone="good">responsive</Tag>
+  <Note title="Loop for waiting, workers for computing">The loop hands the CSV job to a worker and awaits its result like any other I/O.</Note>
+</Scene>
+
+Every model ends up with the same recipe for CPU-bound work: **run it on other cores, in a
+bounded pool**, so it cannot starve the code that handles requests.
+
+In Node that means a small pool of `worker_threads`, about one per spare core (Processes &
+Threads showed the API, and why a worker is never started per request). The loop posts the
+200,000 rows to a worker and simply `await`s the result, so to the loop it looks like any other
+I/O. Since messages are copied, send the worker what it needs, not a huge object it barely reads.
+
+Other runtimes have their own versions:
+
+- **Python**: in the standard CPython build, the global interpreter lock (GIL) lets only one thread
+  run Python code at a time, so CPU work needs several processes (Gunicorn workers, or a
+  `ProcessPoolExecutor`). A free-threaded build without the GIL exists but is not the default.
+- **Go and Java**: goroutines and threads already spread over cores; you just cap how many heavy
+  jobs run at once.
+- **Any stack**: if the user doesn't need the answer in this request (an emailed report, resized
+  images), put it on a queue and let a separate process do it. That is the Background Jobs lesson
+  later in this track.
+
+To use more cores for *requests* in Node, run several processes (the cluster module, or several
+containers) behind one port or load balancer, as Processes & Threads showed. Growing beyond one machine is the subject of the
+System Design lesson Vertical vs Horizontal.
+
+## Races without threads
+<StepMeta short="Async race" kind="problem" />
+
+<Scene label="Ana and Ben each send dots to the shop API, which links to a cache block labelled stock map, orange and tagged oversold. The Mug stock card reads 0, 2 sold of 1.">
+  <Stat id="stat-mug" label="Mug stock" value="0 (2 sold of 1)" />
+  <Block id="ana" x={0} y={0} w={1} d={1} variant="person" label="Ana" />
+  <Block id="ben" x={0} y={4} w={1} d={1} variant="person" label="Ben" />
+  <Block id="api" x={4} y={2} variant="server" label="shop API" />
+  <Block id="map" x={9} y={2} variant="cache" label="stock map" status="hot" />
+  <Link from="ana" to="api" packets />
+  <Link from="ben" to="api" packets />
+  <Link from="api" to="map" packets kind="data" />
+  <Tag for="map" tone="hot">oversold</Tag>
+  <Note title="Read, await, write">Ana reads 1 and awaits. Ben reads 1 and awaits. Both write 0.</Note>
+</Scene>
+
+Concurrency lets two requests touch the **same data** in the middle of each other's work. In
+Transactions that data was a Postgres row. The same race happens in plain memory.
+
+With OS or lightweight threads it is immediate. `stock = stock - 1` is really read, subtract,
+write; two threads on two cores can both read 1 and both write 0. That is a **data race**, and the
+result can depend on timing that differs on every run.
+
+Node's single thread rules out that version: synchronous code runs to the end without anyone else
+touching memory. But every `await` is a gap where other requests run. Say a flash sale keeps Mug
+stock in a `Map` in memory to spare Postgres, and checks a per-customer limit first:
+
+```ts
+const stock = new Map<number, number>([[1, 1]]); // product id -> units left; one Mug
+export async function reserve(productId: number, userId: number) {
+  const left = stock.get(productId) ?? 0;        // Ana reads 1 ... then Ben reads 1
+  if (left < 1) throw new Error('out of stock');
+  await checkLimit(userId);                      // a query: the loop runs Ben's request here
+  stock.set(productId, left - 1);                // Ana writes 0, then Ben writes 0
+}
+```
+
+Ana's request reads 1 and awaits its query. The loop picks up Ben's request, which also reads 1 and
+awaits. Both resume and both write 0 from a value that went stale during the `await`: a lost
+update, without a single extra thread. The simulation runs this pattern for real with promises; a
+timer stands in for the query.
+
+<Demo
+  height={190}
+  caption="a simulation: two reservations for the last Mug, with real awaits"
+  html={`<button data-m="gap">read, await, write</button>
+<button data-m="first">write before await</button>
+<button data-m="lock">one at a time (lock)</button>`}
+  css={`button { margin: 0 6px 6px 0; padding: 4px 10px; border: 1.5px solid var(--line); border-radius: 8px; background: var(--card); color: var(--ink); cursor: pointer; }`}
+  js={`let stock = 1, sold = 0, tail = Promise.resolve();
+const query = () => new Promise((r) => setTimeout(r, 20)); // stands in for checkLimit
+const gap = async (who) => { const left = stock; console.log(who + ' reads ' + left); await query();
+  if (left < 1) return console.log(who + ': out of stock'); stock = left - 1; sold++; console.log(who + ' writes ' + stock); };
+const first = async (who) => { if (stock < 1) return console.log(who + ': out of stock');
+  stock -= 1; sold++; console.log(who + ' takes one, stock ' + stock); await query(); };
+const lock = (who) => { const run = tail.then(() => gap(who)); tail = run; return run; };
+const modes = { gap: gap, first: first, lock: lock };
+document.querySelectorAll('button').forEach((b) => {
+  b.onclick = async () => {
+    stock = 1; sold = 0; tail = Promise.resolve(); console.log('--- ' + b.textContent);
+    await Promise.all([modes[b.dataset.m]('Ana'), modes[b.dataset.m]('Ben')]);
+    console.log('Mugs sold: ' + sold + ' of 1' + (sold > 1 ? '  (oversold!)' : ''));
+  };
+});
+console.log('one Mug left: pick a strategy');`}
+/>
+
+## Locks, atomics and messages
+<StepMeta short="Fixes" kind="solution" />
+
+<Scene label="Ana and Ben send dots to the shop API, which links to a lock block labelled Mug lock and on to the stock map cache block, now normal. Ana is tagged order placed in green and Ben is tagged out of stock in orange. The Mug stock card reads 0, 1 sold of 1.">
+  <Stat id="stat-mug" label="Mug stock" value="0 (1 sold of 1)" />
+  <Block id="ana" x={0} y={0} w={1} d={1} variant="person" label="Ana" />
+  <Block id="ben" x={0} y={4} w={1} d={1} variant="person" label="Ben" />
+  <Block id="api" x={4} y={2} variant="server" label="shop API" />
+  <Block id="lock" x={8} y={2} variant="lock" label="Mug lock" />
+  <Block id="map" x={12} y={2} variant="cache" label="stock map" />
+  <Link from="ana" to="api" packets />
+  <Link from="ben" to="api" packets />
+  <Link from="api" to="lock" packets />
+  <Link from="lock" to="map" packets kind="data" />
+  <Tag for="ana" tone="good">order placed</Tag>
+  <Tag for="ben" tone="hot">out of stock</Tag>
+  <Note title="Close the gap">Check and change with nothing in between, or let only one request in at a time.</Note>
+</Scene>
+
+The fixes mirror the ones in Transactions: close the gap between check and change, or make the
+others wait.
+
+**Take it before you await.** In Node, the simplest fix is to check and change with no `await` in
+between, and give the Mug back if a later step fails:
+
+```ts
+export async function reserve(productId: number, userId: number) {
+  const left = stock.get(productId) ?? 0;
+  if (left < 1) throw new Error('out of stock');
+  stock.set(productId, left - 1);           // check and write in one synchronous run
+  try {
+    await checkLimit(userId);               // Ben runs now and sees 0
+  } catch (err) {
+    stock.set(productId, (stock.get(productId) ?? 0) + 1); // give the Mug back
+    throw err;
+  }
+}
+```
+
+**A lock (mutex).** When the critical section must contain an `await`, chain the requests so
+only one is inside at a time. In Node that is a small promise queue per key (or a library like
+`async-mutex`); in Go and Java it is `sync.Mutex` or `ReentrantLock`. A lock is correct but
+serial: hold it briefly, and take several locks in one fixed order, for the same deadlock reason
+as in Transactions.
+
+**Atomics.** For a single number shared between threads, the CPU can do read-modify-write as one
+indivisible step: `atomic.AddInt64` in Go, `AtomicInteger` in Java, and `Atomics.sub` on a
+`SharedArrayBuffer` shared by Node workers. No lock, but only for one value at a time.
+
+**Message passing.** Don't share the data at all: one owner holds the stock, and everyone else
+sends it messages. An Erlang process (an *actor*) handles its mailbox one message at a time; Go
+code sends requests down a *channel* to the goroutine that owns the map; a Node worker receives
+copies via `postMessage`. Go's advice sums it up: don't communicate by sharing memory, share memory
+by communicating.
+
+One limit applies to all four: they work **inside one process**. Run the shop as four cluster
+processes and each has its own `Map` and its own lock, and the Mug is sold four times. State shared
+across processes belongs in Postgres, guarded by the conditional `UPDATE` from Transactions.
+
+## Concurrency models, in short
+<StepMeta short="Recap" kind="recap" />
+
+<Scene label="A row of three raised tiles reads thread per request, event loop and light threads, beside a blue server block labelled shop API tagged event loop.">
+  <Block id="api" x={0} y={0} variant="server" label="shop API" status="active" />
+  <Tiles id="models" x={4} y={0.5} values={['thread per request', 'event loop', 'light threads']} highlight={[0, 1, 2]} />
+  <Tag for="api">event loop</Tag>
+  <Note title="Remember">Wait cheaply, compute on other cores, and never trust a value across an await.</Note>
+</Scene>
+
+- Most request time is **waiting** on I/O, so a server needs **concurrency** (many requests in
+  progress) far more than **parallelism** (many running at the same instant).
+- **Thread per request**: simple blocking code, but each thread costs a stack and switches, so a
+  pool caps it, and the pool size caps throughput (Little's law).
+- **Event loop** (Node, nginx, asyncio): one thread, waiting costs almost nothing, but any long
+  computation stalls every request.
+- **Lightweight threads** (goroutines, Java virtual threads, Erlang processes): blocking-style code
+  scheduled by the runtime over all cores.
+- **CPU-bound work** goes to a bounded worker pool or a background job.
+- Shared memory races in every model, including Node at each `await`. Check and change with nothing
+  in between, or use a lock, an atomic or a single owner; across processes, use the database.
