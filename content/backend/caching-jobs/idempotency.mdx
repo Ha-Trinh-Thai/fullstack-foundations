@@ -2,5 +2,416 @@
 title: "Idempotency"
 order: 3
 summary: "Making retries safe."
-status: stub
+minutes: 16
+level: intermediate
+status: ready
+learn:
+  - text: Why a timed-out POST leaves the client unable to tell whether the order exists
+    step: 1
+  - text: How an Idempotency-Key header lets the server spot a retry and replay the first answer
+    step: 3
+  - text: How to claim a key with a unique constraint and ON CONFLICT, in the same transaction as the order
+    step: 4
+  - text: What to answer when a key comes back with a different body, or while the first request is still running
+    step: 6
+  - text: How unique columns, conditional updates and set-style upserts make writes safe to repeat without keys
+    step: 7
+  - text: How idempotent consumers and provider keys turn at-least-once delivery into one effect
+    step: 8
 ---
+
+Networks drop replies, clients retry, and Background Jobs showed that jobs are delivered at least
+once: a job may run more than once, so its work must be safe to repeat. The same is true of every write a client might send twice.
+This lesson makes the shop API (Node.js, TypeScript, Postgres via `node-postgres`) survive retries
+without creating a second order or charging a card twice.
+
+Methods & Status Codes already sorted the methods: `GET`, `PUT` and `DELETE` are idempotent by
+definition, `POST` is not, and `PATCH` is not in general. We start from there. The System Design lessons **Timeouts &
+Retries**, **Message Queues** and **Sagas** cover when to retry, delivery guarantees and keys
+across many services; here the job is the code inside one service and one Postgres database.
+
+import { screen } from '/src/diagram/iso';
+
+export const blk = (id, label, col, row, variant, status) => {
+  const p = screen(col, row);
+  return <Block id={id} x={p.x + 6} y={p.y + 6} w={2} d={2} label={label} variant={variant} status={status} />;
+};
+
+export const row = (id, values, col, r, highlight) => {
+  const p = screen(col, r);
+  return <Tiles id={id} x={p.x + 6} y={p.y + 6} values={values} highlight={highlight} />;
+};
+
+## The reply that never came
+<StepMeta short="Lost reply" kind="problem" />
+
+<Scene label="Ana's browser sends orange dots to an orange shop API block along a link labelled POST /orders. The API sends red failed dots back to the browser along a link labelled timeout. The API sends violet dots to a red database block labelled orders, tagged duplicate in red. Beside the database, a row of two tiles reads 108 Mug and 109 Mug, with 109 Mug raised. Number cards above read Ana's orders 2 and Mug charges 2.">
+  <Stat id="stat-orders" label="Ana's orders" value="2" />
+  <Stat id="stat-charges" label="Mug charges" value="2" />
+  {blk('ana', 'Ana', -5, 0, 'browser')}
+  {blk('api', 'shop API', 5, 0, 'server', 'hot')}
+  {blk('db', 'orders', 5, 4, 'db', 'down')}
+  {row('rows', ['108 Mug', '109 Mug'], -1, 5, [1])}
+  <Link id="l-req" from="ana" to="api" label="POST /orders" kind="request" packets />
+  <Link id="l-res" from="api" to="ana" label="timeout" kind="response" status="failed" packets />
+  <Link id="l-db" from="api" to="db" kind="data" packets />
+  <Tag for="db" tone="down">duplicate</Tag>
+  <Note title="Did it happen?">The order was saved; only the reply was lost. The client cannot tell that from a failure.</Note>
+</Scene>
+
+Ana clicks **Place order** for one Mug (800 cents). Her browser sends `POST /orders`, the shop API
+saves order 108 and charges her card, and then the reply is lost: her train enters a tunnel, a proxy
+times out, or the API process restarts a moment after `COMMIT`. Her browser sees an error.
+
+From the client's side, three very different things look exactly the same:
+
+- The request never arrived. Nothing happened.
+- The server failed halfway and rolled back. Nothing happened.
+- The server finished, and only the response was lost. **Everything** happened.
+
+The client has no way to tell which. Giving up is wrong in the third case (Ana thinks she has no
+order). Retrying is wrong in the third case too: a plain `POST /orders` creates order 109 and a
+second charge. Both mistakes are common in real shops, and the second one costs real money.
+
+## Same effect, not same reply
+<StepMeta short="The goal" kind="idea" />
+
+<Scene label="The same browser, shop API and orders database. The API is green and tagged same effect. Beside the database, a single tile reads 108 Mug. Number cards read Ana's orders 1 and Mug charges 1.">
+  <Stat id="stat-orders" label="Ana's orders" value="1" />
+  <Stat id="stat-charges" label="Mug charges" value="1" />
+  {blk('ana', 'Ana', -5, 0, 'browser')}
+  {blk('api', 'shop API', 5, 0, 'server', 'done')}
+  {blk('db', 'orders', 5, 4, 'db')}
+  {row('rows', ['108 Mug'], -1, 5, [])}
+  <Link id="l-req" from="ana" to="api" label="POST /orders x3" kind="request" packets />
+  <Link id="l-res" from="api" to="ana" label="201 #108" kind="response" packets />
+  <Link id="l-db" from="api" to="db" kind="data" packets />
+  <Tag for="api" tone="good">same effect</Tag>
+  <Note title="The target">Three attempts, one order, one charge, and every reply names order 108.</Note>
+</Scene>
+
+An operation is **idempotent** when doing it twice leaves the system in the same state as doing it
+once. The definition is about the **effect on the server**, not the bytes sent back. In Methods &
+Status Codes the second `DELETE` answered differently from the first and was still idempotent.
+
+So the goal is not to stop clients from retrying. Retrying is the only sane reaction to a lost reply,
+and libraries, proxies and job runners will retry whether we like it or not. The goal is to make the
+retry **harmless**: whatever number of copies of Ana's request arrive, the shop ends up with one
+order 108 and one charge.
+
+For a `POST`, the server cannot do that on its own. Two identical-looking requests for one Mug might
+be a retry, or Ana genuinely buying a second Mug a minute later. The client has to say which one it
+means, and the next step gives it a way.
+
+## The Idempotency-Key header
+<StepMeta short="The key" kind="technique" />
+
+<Scene label="Ana's browser, tagged one key, sends orange dots to the shop API along a link labelled Idempotency-Key 7f3a. Beside the API, a row of three tiles reads try 1 7f3a, try 2 7f3a, try 3 7f3a, all raised. The API is blue. Number cards read Ana's orders 1 and Mug charges 1.">
+  <Stat id="stat-orders" label="Ana's orders" value="1" />
+  <Stat id="stat-charges" label="Mug charges" value="1" />
+  {blk('ana', 'Ana', -5, 0, 'browser')}
+  {blk('api', 'shop API', 5, 0, 'server', 'active')}
+  {row('tries', ['try 1 7f3a', 'try 2 7f3a', 'try 3 7f3a'], -1, 5, [0, 1, 2])}
+  <Link id="l-req" from="ana" to="api" label="Idempotency-Key 7f3a" kind="request" packets />
+  <Tag for="ana">one key</Tag>
+  <Note title="One key per intent">A new key when Ana clicks Place order. The same key on every retry of that click.</Note>
+</Scene>
+
+The client gives each **logical operation** a name. When Ana clicks Place order, the browser makes a
+random key with `crypto.randomUUID()`, keeps it with the pending checkout, and sends it as a header:
+`Idempotency-Key: "7f3a…"`. Every retry of that click reuses the key. A second click on a fresh
+checkout gets a new key, so a real second Mug is still possible.
+
+The server's promise is simple: **the first request with a key does the work; any later request
+with the same key gets the first one's response back**, without doing anything again. To keep that
+promise it stores three things per key:
+
+- The **key**, scoped to the user. Ana's `7f3a` and Ben's `7f3a` are unrelated, and Ben must never
+  be able to read Ana's stored reply by guessing her key.
+- A **fingerprint** of the request (a SHA-256 of method, path and body), to catch a key reused for a
+  different request.
+- The **response**: status code and body, so a retry gets the same answer.
+
+The header is a convention that payment APIs made popular. The IETF httpapi working group is
+standardising it as **"The Idempotency-Key HTTP Header Field"**, but as of late 2026 it is still an
+Internet-Draft (version 09, November 2026), not an RFC. Its draft rules are the ones this lesson
+uses, and most APIs that accept the header already behave this way.
+
+## A key table in Postgres
+<StepMeta short="Key table" kind="technique" />
+
+<Scene label="Ana's browser sends orange dots to the shop API along a link labelled Idempotency-Key 7f3a. The API sends violet dots along a link labelled INSERT ON CONFLICT to a blue database block labelled idempotency_keys, tagged unique. Beside the database, a row of four tiles reads user 1, 7f3a, fingerprint, 201 #108, with the first two raised. Number cards read Ana's orders 1 and Mug charges 1.">
+  <Stat id="stat-orders" label="Ana's orders" value="1" />
+  <Stat id="stat-charges" label="Mug charges" value="1" />
+  {blk('ana', 'Ana', -5, 0, 'browser')}
+  {blk('api', 'shop API', 5, 0, 'server')}
+  {blk('keys', 'idempotency_keys', 5, 4, 'db', 'active')}
+  {row('keyrow', ['user 1', '7f3a', 'fingerprint', '201 #108'], -1, 5, [0, 1])}
+  <Link id="l-req" from="ana" to="api" label="Idempotency-Key 7f3a" kind="request" packets />
+  <Link id="l-keys" from="api" to="keys" label="INSERT ON CONFLICT" kind="data" packets />
+  <Tag for="keys">unique</Tag>
+  <Note title="The raised pair">The primary key is user and key together. Postgres lets only one request own it.</Note>
+</Scene>
+
+Checking "have I seen this key?" with a `SELECT` and then inserting is the read-then-write race from
+Transactions: two copies arriving together both see nothing and both create an order. Let the
+database decide instead. A unique constraint on `(user_id, idem_key)` makes the **insert itself** the
+test, and only one request can win it.
+
+```sql
+CREATE TABLE idempotency_keys (
+  user_id     integer NOT NULL REFERENCES users (id),
+  idem_key    text NOT NULL,
+  fingerprint text NOT NULL,       -- sha256 of method, path and body
+  status_code integer,             -- NULL until the response is stored
+  response    jsonb,
+  created_at  timestamptz NOT NULL DEFAULT now(),
+  PRIMARY KEY (user_id, idem_key)
+);
+-- CLAIM_SQL: returns a row only for the first request with this key
+INSERT INTO idempotency_keys (user_id, idem_key, fingerprint)
+VALUES ($1, $2, $3)
+ON CONFLICT (user_id, idem_key) DO NOTHING
+RETURNING idem_key;
+```
+
+`ON CONFLICT DO NOTHING` turns a duplicate from an error into an empty result: `rowCount` is 1 for
+the request that claimed the key and 0 for every copy after it. Limit the key's length (Stripe caps
+it at 255 characters) and reject a missing key on routes that require one with a 400.
+
+## Claim, work and reply in one transaction
+<StepMeta short="The handler" kind="solution" />
+
+<Scene label="Ana's browser sends orange dots to the shop API along a link labelled Idempotency-Key 7f3a. The API sends violet dots along a link labelled one transaction to a green database block labelled Postgres, tagged committed. Beside the database, a row of four tiles reads claim, order, response, COMMIT, with COMMIT raised. Number cards read Ana's orders 1 and Mug charges 1.">
+  <Stat id="stat-orders" label="Ana's orders" value="1" />
+  <Stat id="stat-charges" label="Mug charges" value="1" />
+  {blk('ana', 'Ana', -5, 0, 'browser')}
+  {blk('api', 'shop API', 5, 0, 'server')}
+  {blk('pg', 'Postgres', 5, 4, 'db', 'done')}
+  {row('txn', ['claim', 'order', 'response', 'COMMIT'], -1, 5, [3])}
+  <Link id="l-req" from="ana" to="api" label="Idempotency-Key 7f3a" kind="request" packets />
+  <Link id="l-pg" from="api" to="pg" label="one transaction" kind="data" packets />
+  <Tag for="pg" tone="good">committed</Tag>
+  <Note title="All or nothing">Key, order and stored reply commit together, or none of them exist.</Note>
+</Scene>
+
+The trick is to claim the key, create the order and store the response in the **same transaction**,
+on one client from the pool as in Transactions:
+
+```ts
+export async function createOrder(userId: number, key: string, body: OrderBody) {
+  const fp = fingerprint('POST /orders', body); // sha256 of the canonical JSON
+  const client = await pool.connect();
+  try {
+    await client.query('BEGIN');
+    const claim = await client.query(CLAIM_SQL, [userId, key, fp]); // a twin waits here
+    if (claim.rowCount === 0) { await client.query('ROLLBACK'); return replay(userId, key, fp); }
+    const orderId = await insertOrder(client, userId, body.lines); // placeOrder's INSERT + addLine calls
+    const res = { status: 201, body: { id: orderId, status: 'new' } };
+    await client.query('UPDATE idempotency_keys SET status_code = $3, response = $4 WHERE user_id = $1 AND idem_key = $2',
+      [userId, key, res.status, res.body]);
+    await client.query('COMMIT');
+    return res;
+  } catch (err) { await client.query('ROLLBACK'); throw err; } finally { client.release(); }
+}
+```
+
+Doing it together buys three guarantees at once:
+
+- **Crash in the middle?** The rollback removes the key too, so the retry starts fresh instead of
+  finding a key with no order behind it.
+- **Two copies at the same instant?** The second `INSERT` waits on the unique index until the first
+  transaction ends. If that one commits, the insert does nothing and `replay` reads the stored reply;
+  if it rolls back, the second copy claims the key and does the work.
+- **Retry later?** `replay` loads the row and returns the stored 201 for order 108.
+
+The charge itself stays outside, exactly as Transactions recommended: the order is committed as
+`new`, and payment happens afterwards (step 8). Try the store in the simulation below: the first
+button loses its reply, then retry with and without the key.
+
+<Demo
+  height={230}
+  caption="a simulation of an idempotency-key store (plain JavaScript in this frame, no server or database)"
+  html={`<button data-k="7f3a" data-b="Mug x1">Place order, key 7f3a (reply lost)</button>
+<button data-k="7f3a" data-b="Mug x1">Retry with key 7f3a</button>
+<button data-k="" data-b="Mug x1">Retry with no key</button>
+<button data-k="7f3a" data-b="Mug x2">Key 7f3a, body Mug x2</button>
+<button data-k="reset">Reset</button>`}
+  css={`button { padding: 6px 10px; margin: 0 6px 6px 0; border: 1.5px solid var(--line); border-radius: 8px; background: var(--card); color: var(--ink); cursor: pointer; }`}
+  js={`let orders = [], keys = {}, next = 108;
+const post = (key, body) => {
+  const seen = key ? keys['ana:' + key] : null;
+  if (seen) return seen.body === body ? seen.reply + ' (replayed, no new work)' : '422 key reused with a different body';
+  const id = next++;
+  orders.push(id + ' ' + body);
+  const reply = '201 order ' + id;
+  if (key) keys['ana:' + key] = { body: body, reply: reply };
+  return reply;
+};
+document.querySelectorAll('button').forEach((b, i) => {
+  b.onclick = () => {
+    if (b.dataset.k === 'reset') { orders = []; keys = {}; next = 108; console.log('reset: no orders'); return; }
+    const reply = post(b.dataset.k, b.dataset.b);
+    console.log('POST /orders ' + (b.dataset.k || '(no key)') + ' ' + b.dataset.b + ' -> ' + (i === 0 ? 'lost in transit' : reply));
+    console.log('  orders now: ' + (orders.join(', ') || 'none'));
+  };
+});`}
+/>
+
+## Edge cases: other bodies, in-flight twins, expiry
+<StepMeta short="Edge cases" kind="technique" />
+
+<Scene label="Ana's browser sends orange dots to the shop API along a link labelled Idempotency-Key 7f3a. The API, blue, sends violet dots to the idempotency_keys database. Beside the database, a row of three tiles reads same body replay, other body 422, in flight 409, with the last two raised. Ana's browser is tagged retry. Number cards read Ana's orders 1, Mug charges 1 and key kept 24 h.">
+  <Stat id="stat-orders" label="Ana's orders" value="1" />
+  <Stat id="stat-charges" label="Mug charges" value="1" />
+  <Stat id="stat-ttl" label="Key kept" value="24 h" />
+  {blk('ana', 'Ana', -5, 0, 'browser')}
+  {blk('api', 'shop API', 5, 0, 'server', 'active')}
+  {blk('keys', 'idempotency_keys', 5, 4, 'db')}
+  {row('cases', ['same body: replay', 'other body: 422', 'in flight: 409'], -1, 5, [1, 2])}
+  <Link id="l-req" from="ana" to="api" label="Idempotency-Key 7f3a" kind="request" packets />
+  <Link id="l-keys" from="api" to="keys" kind="data" packets />
+  <Tag for="ana">retry</Tag>
+  <Note title="Three answers">Replay a match, refuse a mismatch, and ask an early twin to come back later.</Note>
+</Scene>
+
+`replay` has more to do than return a row. The Idempotency-Key draft suggests these answers:
+
+- **Same key, same fingerprint, response stored:** return the stored status and body. A retry of a
+  request that failed with a stored 500 gets the 500 again; that is what Stripe does too, so only
+  store responses you are happy to repeat.
+- **Same key, different fingerprint:** a client bug, such as a key reused for a new basket. Answer
+  **422** and do nothing. Never replay order 108 for a request that asked for something else.
+- **Same key, no response yet:** the first request is still running. Answer **409 Conflict**, and
+  the client retries after a short wait.
+
+With the handler above, the third case shows up as a *wait* instead, because the twin blocks on the
+unique index until the first transaction ends. That is fine while transactions are short. When the
+work behind a key cannot sit inside one transaction (a slow provider call, say), commit the claim
+first with `status_code` still `NULL`, do the work, then store the result; a twin that finds the
+empty row gets the 409.
+
+Decide what is not saved. A request rejected by validation (a 400 for a missing field) never reached
+the work, so many APIs do not store it, and the client can fix the body and try again with the same
+key. Finally, keys do not live forever. Stripe may prune keys once they are at least 24 hours old;
+pick a window longer than any client's retry schedule and delete old rows with a periodic job, as in
+Background Jobs.
+
+## Idempotent by design
+<StepMeta short="No key needed" kind="technique" />
+
+<Scene label="Ana's browser sends orange dots to the shop API, which sends violet dots to a green database block labelled orders, tagged second run 0 rows. Beside the database, a row of three tiles reads cart_id unique, WHERE status new, set qty 2, all raised. Number cards read Ana's orders 1 and Mug charges 1.">
+  <Stat id="stat-orders" label="Ana's orders" value="1" />
+  <Stat id="stat-charges" label="Mug charges" value="1" />
+  {blk('ana', 'Ana', -5, 0, 'browser')}
+  {blk('api', 'shop API', 5, 0, 'server')}
+  {blk('db', 'orders', 5, 4, 'db', 'done')}
+  {row('natural', ['cart_id unique', 'WHERE status new', 'set qty 2'], -1, 5, [0, 1, 2])}
+  <Link id="l-req" from="ana" to="api" kind="request" packets />
+  <Link id="l-db" from="api" to="db" kind="data" packets />
+  <Tag for="db" tone="good">second run 0 rows</Tag>
+  <Note title="Shape the write">If repeating a statement cannot change anything, retries need no bookkeeping.</Note>
+</Scene>
+
+A key table is a general tool. Often a better one is to shape each write so that repeating it
+changes nothing. Three patterns cover most of the shop:
+
+```sql
+-- one order per checkout cart: the second insert does nothing
+ALTER TABLE orders ADD COLUMN cart_id uuid UNIQUE;
+INSERT INTO orders (user_id, cart_id) VALUES ($1, $2)
+ON CONFLICT (cart_id) DO NOTHING RETURNING id;
+
+-- mark paid only from 'new': a second run updates 0 rows
+UPDATE orders SET status = 'paid' WHERE id = $1 AND status = 'new';
+
+-- set, don't add: running this twice still leaves qty = 2
+INSERT INTO order_items (order_id, product_id, qty, price_cents)
+VALUES ($1, $2, 2, 800)
+ON CONFLICT (order_id, product_id) DO UPDATE SET qty = EXCLUDED.qty;
+```
+
+- **A natural unique key.** If each checkout cart can become at most one order, a `UNIQUE` column
+  says so. When the insert returns no row, look the order up by `cart_id` and return it.
+- **A conditional update.** `WHERE status = 'new'` is the same move as `WHERE stock >= $1` in
+  Transactions. Check `rowCount`: 0 means someone already marked it paid (or shipped), so do nothing
+  more.
+- **Absolute values, not deltas.** "Set quantity to 2" is idempotent; "add one" is not. This is the
+  `PATCH` distinction from Methods & Status Codes, applied to SQL.
+
+Natural keys win when the data has one. Use the key table when it has none, as with a raw
+`POST /orders` from a client that does not send a cart id.
+
+## Jobs, webhooks and payment calls
+<StepMeta short="Consumers" kind="technique" />
+
+<Scene label="A queue block labelled jobs sends grey dots to an orange worker block, tagged runs twice in orange. The worker sends violet dots to a green database block labelled processed, tagged skip seen. The worker also sends orange dots to a gateway block labelled payments along a link labelled key charge-order-108. Number cards read Ana's orders 1 and Mug charges 1.">
+  <Stat id="stat-orders" label="Ana's orders" value="1" />
+  <Stat id="stat-charges" label="Mug charges" value="1" />
+  {blk('jobs', 'jobs', -5, 0, 'queue')}
+  {blk('worker', 'worker', 0, 2, 'worker', 'hot')}
+  {blk('done', 'processed', 5, 0, 'db', 'done')}
+  {blk('psp', 'payments', 5, 5, 'gateway')}
+  <Link id="l-jobs" from="jobs" to="worker" kind="event" packets />
+  <Link id="l-done" from="worker" to="done" kind="data" packets />
+  <Link id="l-psp" from="worker" to="psp" label="key charge-order-108" kind="request" packets />
+  <Tag for="worker" tone="hot">runs twice</Tag>
+  <Tag for="done" tone="good">skip seen</Tag>
+  <Note title="Both sides">A dedup row guards your database; the provider's key guards the charge.</Note>
+</Scene>
+
+Background Jobs said a job may run more than once, and so may a webhook a provider sends you: both
+are delivered **at least once**. The worker is now the one receiving duplicates, and the same two
+tools apply.
+
+- **A dedup table.** Give every message a stable id (a job id, or the provider's event id for a
+  webhook). In the same transaction as the job's effect, `INSERT INTO processed_messages (id) VALUES
+  ($1) ON CONFLICT DO NOTHING`; if `rowCount` is 0, this message was already handled, so commit
+  nothing new and acknowledge it.
+- **An idempotent effect.** Often simpler: the "mark order 108 paid" job is just the conditional
+  `UPDATE` from the last step, safe however often it runs.
+
+The charge is the hard part, because it happens in someone else's database. You cannot put it in
+your transaction, so **send your own idempotency key to the provider**, derived from the work, not
+made fresh per attempt: `charge-order-108`. A second run of the job then sends the same key, and the
+provider returns the first result instead of charging again. Stripe, for example, accepts an
+`Idempotency-Key` on every `POST`, compares the parameters with the first request and errors if they
+differ, and for its v1 API replays the saved status and body (500s included) of the first attempt.
+Then a conditional `UPDATE` marks the order `paid`.
+
+This is what "exactly once" means in practice: **at-least-once delivery plus idempotent
+processing**. Message Queues covers the delivery side; Sagas covers keys for steps that span
+services.
+
+## Idempotency, in short
+<StepMeta short="Recap" kind="recap" />
+
+<Scene label="Ana's browser, the shop API and the idempotency_keys database, all green, joined by links labelled Idempotency-Key and one transaction. Beside the database, a single tile reads 108 Mug. Number cards read Ana's orders 1 and Mug charges 1.">
+  <Stat id="stat-orders" label="Ana's orders" value="1" />
+  <Stat id="stat-charges" label="Mug charges" value="1" />
+  {blk('ana', 'Ana', -5, 0, 'browser', 'done')}
+  {blk('api', 'shop API', 5, 0, 'server', 'done')}
+  {blk('keys', 'idempotency_keys', 5, 4, 'db', 'done')}
+  {row('rows', ['108 Mug'], -1, 5, [])}
+  <Link id="l-req" from="ana" to="api" label="Idempotency-Key" kind="request" />
+  <Link id="l-keys" from="api" to="keys" label="one transaction" kind="data" />
+  <Note title="Remember">Retries will happen. Make the second copy of every write a no-op, and let the database enforce it.</Note>
+</Scene>
+
+- A lost reply is indistinguishable from a failure, so clients retry, and a plain `POST` turns a
+  retry into a second order and a second charge.
+- Idempotent means the **same effect** however many times it runs, not necessarily the same reply.
+- The client sends one `Idempotency-Key` per logical operation and reuses it on every retry. It is
+  an IETF Internet-Draft, not yet an RFC.
+- Store user, key, fingerprint and response under a unique constraint; claim with `INSERT ... ON
+  CONFLICT DO NOTHING` in the same transaction as the work, and replay the stored response.
+- Different body with the same key: 422. First request still running: 409 (or let the twin wait).
+  Expire keys after a window such as 24 hours.
+- Prefer writes that are idempotent by shape: unique natural keys, `UPDATE ... WHERE status =
+  'new'`, and upserts that set values instead of adding to them.
+- Consumers of jobs and webhooks dedup by message id or make the effect idempotent, and outbound
+  payment calls carry a key derived from the work.
+
+That closes Caching & Background Jobs. The next module, Testing & Observability, starts with Unit &
+Integration Tests, where a test that sends the same request twice is a cheap way to keep all of this
+true.
