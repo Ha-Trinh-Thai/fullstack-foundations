@@ -2,5 +2,440 @@
 title: "Unit & Integration Tests"
 order: 1
 summary: "What to test at which level."
-status: stub
+minutes: 17
+level: intermediate
+status: ready
+learn:
+  - text: How to pull pure logic out of a handler and cover it with fast unit tests in node:test
+    step: 2
+  - text: What stubs, fakes and mocks are, and why a mocked database hides broken SQL
+    step: 4
+  - text: How to run integration tests against a real Postgres, with migrations first and a clean state per test
+    step: 6
+  - text: How to test status codes, error bodies and idempotency through the real HTTP layer
+    step: 7
+  - text: How to write a concurrency test for the last Mug, and why it can pass by luck
+    step: 8
+  - text: What makes tests flaky, and the standard fix for each cause
+    step: 9
 ---
+
+The shop API now does a lot: it validates orders, takes stock with a conditional `UPDATE`, answers
+409 when the Mug runs out, and replays retries by `Idempotency-Key`. Every one of those behaviours
+was hard to get right, and every one can break in a five-line refactor. This lesson writes the tests
+that keep them working, for the same Node.js/TypeScript service and its Postgres database.
+
+The System Design lesson **Testing Distributed Systems** covers the pyramid across many services,
+contract tests between teams, load tests and chaos experiments. Here we stay inside one service and
+one database and write the tests themselves: what goes in a unit test, what needs the real
+database, and how to keep both fast and reliable.
+
+## What a test buys
+<StepMeta short="Why test" kind="problem" />
+
+<Scene label="A laptop block labelled your change sends orange dots to an orange worker block labelled tests, tagged 1 failing in orange. The tests block sends orange dots to a server block labelled shop API. Below, a row of three tiles reads total ok, Cap 409 ok, race FAIL, with race FAIL raised.">
+  <Block id="dev" x={0} y={0} variant="client" label="your change" />
+  <Block id="runner" x={5} y={0} variant="worker" label="tests" status="hot" />
+  <Block id="api" x={10} y={0} variant="server" label="shop API" />
+  <Tiles id="results" x={2} y={4} values={['total ok', 'Cap 409 ok', 'race FAIL']} highlight={[2]} />
+  <Link id="l-dev" from="dev" to="runner" kind="request" packets />
+  <Link id="l-api" from="runner" to="api" kind="request" packets />
+  <Tag for="runner" tone="hot">1 failing</Tag>
+  <Note title="Caught before merge">The tidy-up brought back the read-then-write race, and the race test went red before merge.</Note>
+</Scene>
+
+A teammate tidies `addLine`. The new version reads the stock, checks it in JavaScript and writes
+the new number: easier to read, and exactly the lost update from Transactions. Nothing looks wrong
+in review. Without tests the bug ships, and the first sign is two customers who paid for one Mug.
+
+A test suite answers one question quickly: **did this change break something that used to work?**
+That answer is what lets you refactor, upgrade a library or rename a column without fear. Tests do
+not prove the code correct; they pin down the behaviours you care about, so changing everything
+else becomes cheap.
+
+Backend tests come in roughly three sizes:
+
+- **Unit tests** call one function with plain values and check what comes back. No network, no
+  database, a few milliseconds each.
+- **Integration tests** run your code against the real things it talks to, here a real Postgres
+  with the real schema.
+- **End-to-end tests** drive the whole system the way a user would. They belong to the bigger
+  picture in Testing Distributed Systems.
+
+The rest of the lesson is about choosing the right size for each behaviour.
+
+## Unit tests for pure logic
+<StepMeta short="Unit tests" kind="technique" />
+
+<Scene label="A worker block labelled node --test sends orange dots to a green block labelled orderTotal, tagged no I/O in green. Below, a row of three raised tiles reads 2000 to 1800, 600 to 600, qty 0 throws.">
+  <Block id="runner" x={5} y={0} variant="worker" label="node --test" />
+  <Block id="fn" x={10} y={0} label="orderTotal" status="done" />
+  <Tiles id="results" x={2} y={4} values={['2000 → 1800', '600 → 600', 'qty 0 throws']} highlight={[0, 1, 2]} />
+  <Link id="l-api" from="runner" to="fn" kind="request" packets />
+  <Tag for="fn" tone="good">no I/O</Tag>
+  <Note title="Plain values in, plain values out">No server to start and no rows to reset, so hundreds of these run in well under a second.</Note>
+</Scene>
+
+The shop gives 10% off orders of 2000 cents or more. If that rule lives inside the `POST /orders`
+handler, between parsing the body and the first `INSERT`, the only way to test it is to start the
+server and a database. Move it out into a **pure function**: it takes the lines, returns the total
+in cents, and touches nothing else.
+
+```ts
+import { test } from 'node:test';
+import assert from 'node:assert/strict';
+import { orderTotal } from './pricing.ts';
+
+test('2 Mugs and 2 Pens reach 2000 cents and get 10% off', () => {
+  const lines = [{ price: 800, qty: 2 }, { price: 200, qty: 2 }]; // arrange
+  const total = orderTotal(lines);                                  // act
+  assert.equal(total, 1800);                                        // assert
+});
+
+test('a quantity of 0 is rejected', () => {
+  assert.throws(() => orderTotal([{ price: 800, qty: 0 }]), RangeError);
+});
+```
+
+Every test has the same three parts: **arrange** the input, **act** by calling the code once,
+**assert** on the result. Node ships a test runner: `node:test` has been stable since Node 20, and
+`node --test` finds and runs files such as `pricing.test.ts` (Node 22.18 and later run TypeScript
+directly by stripping the types). **Vitest** is the popular alternative, with watch mode and richer
+output; the same test there uses `import { test, expect } from 'vitest'` and
+`expect(total).toBe(1800)`. Pick one per project; the ideas are identical.
+
+The handler keeps the parts that need the outside world (read the body, call `placeOrder`, send the
+reply) and calls `orderTotal` for the arithmetic. Try the suite below against a correct version and a
+version with a one-character bug.
+
+<Demo
+  height={210}
+  caption="a simulation: a tiny test runner in plain JavaScript, running four tests against orderTotal (no Node, server or database)"
+  html={`<button data-v="correct">Run tests: correct orderTotal</button>
+<button data-v="buggy">Run tests: buggy (uses &gt; instead of &gt;=)</button>`}
+  css={`button { padding: 6px 10px; margin: 0 6px 6px 0; border: 1.5px solid var(--line); border-radius: 8px; background: var(--card); color: var(--ink); cursor: pointer; }`}
+  js={`const subtotal = (lines) => lines.reduce((s, l) => {
+  if (!(l.qty >= 1)) throw new RangeError('qty must be at least 1');
+  return s + l.price * l.qty;
+}, 0);
+const versions = {
+  correct: (lines) => { const s = subtotal(lines); return s >= 2000 ? s - s / 10 : s; },
+  buggy: (lines) => { const s = subtotal(lines); return s > 2000 ? s - s / 10 : s; },
+};
+const tests = [
+  ['2 Mugs + 2 Pens (2000) get 10% off', (f) => f([{ price: 800, qty: 2 }, { price: 200, qty: 2 }]) === 1800],
+  ['3 Pens (600) pay full price', (f) => f([{ price: 200, qty: 3 }]) === 600],
+  ['Mug + Cap + Pen (2200) get 10% off', (f) => f([{ price: 800, qty: 1 }, { price: 1200, qty: 1 }, { price: 200, qty: 1 }]) === 1980],
+  ['qty 0 throws RangeError', (f) => { try { f([{ price: 800, qty: 0 }]); return false; } catch (e) { return e instanceof RangeError; } }],
+];
+document.querySelectorAll('button').forEach((b) => {
+  b.onclick = () => { let passed = 0; console.log('--- ' + b.dataset.v + ' orderTotal');
+    tests.forEach((t) => { let ok = false; try { ok = t[1](versions[b.dataset.v]); } catch (e) { ok = false; }
+      if (ok) passed += 1; console.log((ok ? 'ok      ' : 'not ok  ') + t[0]); });
+    console.log(passed + ' of ' + tests.length + ' passed'); };
+});`}
+/>
+
+Only the test that sits **exactly on the boundary** catches the buggy version. 600 and 2200 are far
+from 2000 and pass either way.
+
+## Test behaviour, not implementation
+<StepMeta short="Good tests" kind="idea" />
+
+<Scene label="A plain block labelled test links to a green block labelled orderTotal. A dashed link from the test goes to a hatched block labelled internals, tagged don't reach in in orange.">
+  <Block id="test" x={5} y={0} label="test" />
+  <Block id="fn" x={10} y={0} label="orderTotal" status="done" />
+  <Block id="inner" x={10} y={5} variant="hatched" label="internals" />
+  <Link id="l-fn" from="test" to="fn" />
+  <Link id="l-inner" from="test" to="inner" dashed />
+  <Tag for="inner" tone="hot">don't reach in</Tag>
+  <Note title="Public door only">Call what callers call and check what callers see. Then a rewrite inside does not break the tests.</Note>
+</Scene>
+
+A test is useful when it fails for a real bug and stays green for a harmless change. A few habits
+get you there:
+
+- **Test behaviour, not implementation.** Assert on what `orderTotal` returns, not on which helper
+  it called or in what order. If someone rewrites the loop as a `reduce`, nothing a caller can see
+  has changed, so no test should fail.
+- **One reason to fail.** Each test checks one behaviour, and its name says which, as a sentence:
+  *a quantity of 0 is rejected*. When it goes red, the name alone tells you what broke.
+- **Pick inputs on purpose.** Boundaries (exactly 2000 cents, a quantity of 1 and of 0), empty input
+  and the error paths find more bugs than five random happy cases.
+- **Keep the test obvious.** Write the expected value as a literal, 1800, rather than computing it
+  with the same formula as the code; a copied formula copies its bug.
+
+These rules apply at every level. A test that checks the HTTP reply is a behaviour test; one that
+checks the exact SQL string the code sent is an implementation test, as the next two steps show.
+
+## Stubs, fakes and mocks
+<StepMeta short="Test doubles" kind="technique" />
+
+<Scene label="A worker block labelled charge job sends orange dots to a blue block labelled fake payments, tagged records calls. A dashed link from the charge job goes to a gateway block labelled real payments.">
+  <Block id="job" x={5} y={0} variant="worker" label="charge job" />
+  <Block id="fake" x={10} y={0} label="fake payments" status="active" />
+  <Block id="psp" x={10} y={5} variant="gateway" label="real payments" />
+  <Link id="l-fake" from="job" to="fake" kind="request" packets />
+  <Link id="l-psp" from="job" to="psp" dashed />
+  <Tag for="fake">records calls</Tag>
+  <Note title="Swap what is slow or not yours">Tests never charge a real card. The fake stands in through an interface the shop owns.</Note>
+</Scene>
+
+Some code talks to things a test cannot or should not use: a payment provider, an email service, the
+clock. A **test double** stands in for them. The names are used loosely, but the distinctions help:
+
+- A **stub** returns canned answers: the payment call always says `approved`.
+- A **fake** is a small working version: an in-memory payments object that remembers each charge
+  and refuses a repeated idempotency key.
+- A **mock** (or **spy**) records how it was called so the test can assert on the calls: the charge
+  job called `charge` once, with key `charge-order-108`. In `node:test` that is `mock.fn()` and
+  `fn.mock.callCount()`; in Vitest, `vi.fn()`.
+
+Two rules keep doubles honest. **Mock what you own**: wrap the provider's SDK in a small
+`Payments` interface of your own, pass it in, and double *that*, so tests do not depend on the
+details of someone else's library. And **pass dependencies in** (the payments client, the database
+pool, the clock) rather than importing a global, so a test can choose what to hand over.
+
+Assert on calls only when the call *is* the behaviour, as with a charge that must happen once.
+Otherwise prefer stubs and fakes and assert on results.
+
+## Don't mock the database
+<StepMeta short="Mocked DB" kind="problem" />
+
+<Scene label="A server block labelled placeOrder sends orange dots to a hatched block labelled mock client, tagged test green in green. A dashed link from placeOrder goes to a red database block labelled real Postgres, tagged syntax error in red.">
+  <Block id="api" x={5} y={0} variant="server" label="placeOrder" />
+  <Block id="mockdb" x={10} y={0} variant="hatched" label="mock client" />
+  <Block id="pg" x={10} y={5} variant="db" label="real Postgres" status="down" />
+  <Link id="l-mock" from="api" to="mockdb" kind="request" packets />
+  <Link id="l-pg" from="api" to="pg" dashed />
+  <Tag for="mockdb" tone="good">test green</Tag>
+  <Tag for="pg" tone="down">syntax error</Tag>
+  <Note title="The mock agrees with anything">It never parses the SQL, checks a constraint or takes a lock.</Note>
+</Scene>
+
+It is tempting to replace `client.query` with a mock that returns `rowCount: 1` and then assert that
+`placeOrder` sent `UPDATE products SET stock = stock - $1 ...`. The test is fast and green. Look at
+what it cannot see:
+
+- A typo in the SQL, a column renamed by the last migration, or `$1` and `$2` swapped. The mock
+  accepts any string.
+- The `CHECK (stock >= 0)` constraint, the unique index on idempotency keys, the foreign keys. None
+  of them exist in a mock.
+- Transactions and locks. The Mug race from Transactions *only* exists inside Postgres; a mock
+  answers instantly and in order.
+- And when someone correctly rewrites the query, the test fails anyway, because it pinned the
+  string instead of the effect.
+
+In a service like the shop, most of the interesting logic **is** SQL: the conditional `UPDATE`, the
+`ON CONFLICT` claim, the joins. A mocked database tests that your code calls a function, not that the
+shop works. So keep doubles for the edges you do not own, and test database code against a real
+database.
+
+## A real Postgres for tests
+<StepMeta short="Real Postgres" kind="technique" />
+
+<Scene label="A worker block labelled node --test sends violet dots to a blue database block labelled Postgres 17 inside a dashed zone titled container. Below, a row of four tiles reads migrate, truncate, seed, test, with test raised.">
+  <Block id="runner" x={0} y={1} variant="worker" label="node --test" />
+  <Zone id="box" x={4} y={0} w={5} d={4} title="container" />
+  <Block id="pg" x={5.5} y={1} variant="db" label="Postgres 17" status="active" />
+  <Tiles id="results" x={0} y={6} values={['migrate', 'truncate', 'seed', 'test']} highlight={[3]} />
+  <Link id="l-pg" from="runner" to="pg" kind="data" packets />
+  <Note title="Once per run, then per test">Start and migrate once. Before every test, wipe and reload the same small fixtures.</Note>
+</Scene>
+
+Integration tests need a Postgres that is real, disposable and the same major version as production.
+Two common ways to get one: a `postgres` service in a `docker-compose.yml` that CI and developers
+start before the tests, or **Testcontainers**, a library that starts a throwaway container from inside
+the test file and removes it afterwards. Either way, build the schema by running **the same
+migration files** that production runs (Schema & Migrations), never a hand-written copy.
+
+```ts
+let container: StartedPostgreSqlContainer, pool: Pool;
+before(async () => {
+  container = await new PostgreSqlContainer('postgres:17').start(); // throwaway database
+  pool = new Pool({ connectionString: container.getConnectionUri() });
+  await migrate(pool); // the real migration files
+});
+after(async () => { await pool.end(); await container.stop(); });
+beforeEach(() => resetAndSeed(pool)); // TRUNCATE ... RESTART IDENTITY CASCADE, then Mug, Cap, Pen, Ana, Ben, Cy
+
+test('a Cap order (stock 0) rejects and leaves no order behind', async () => {
+  await assert.rejects(placeOrder(pool, 3, [{ productId: 2, qty: 1 }]), OutOfStockError);
+  const res = await pool.query('SELECT count(*)::int AS n FROM orders');
+  assert.equal(res.rows[0].n, 0); // the rollback removed the order row too
+});
+```
+
+Two small changes to `placeOrder` from Transactions, made for testing. There it was
+`placeOrder(userId, lines)` and used a module-level `pool`; now it takes the pool first,
+`placeOrder(pool, userId, lines)`, the "pass it in" rule from step 4 (the app passes its own pool),
+so the test can hand it the container's database. And the error it threw when the conditional
+`UPDATE` matched no row gets its own class, `OutOfStockError`, so a test, or the route that answers
+409, can recognise it. The hard part is **isolation**: each test must start from the same state,
+whatever the previous one did.
+
+- **Truncate and seed** before each test, as above. Simple and always correct; with a dozen small
+  tables it takes milliseconds.
+- **Wrap each test in a transaction and roll it back.** Fast, but it fights code that runs its own
+  `BEGIN` and `COMMIT`, as `placeOrder` does, and it cannot test two connections racing. Fine for
+  read-only queries.
+- **A database per worker.** Both `node --test` and Vitest run test files in parallel by default, and
+  two files truncating one database will trip over each other. Give each worker its own database,
+  for example `CREATE DATABASE shop_w2 TEMPLATE shop_template` from a migrated template, or run the
+  files one at a time.
+
+## Testing through HTTP
+<StepMeta short="HTTP tests" kind="solution" />
+
+<Scene label="A worker block labelled supertest sends orange dots along a link labelled POST /orders to a server block labelled app on port 0. The app sends violet dots to a database block labelled Postgres 17. Below, a row of three raised tiles reads Cap 409, qty 0 422, same key 1 order. The app is green.">
+  <Block id="runner" x={0} y={0} variant="worker" label="supertest" />
+  <Block id="api" x={5} y={0} variant="server" label="app on port 0" status="done" />
+  <Block id="pg" x={10} y={0} variant="db" label="Postgres 17" />
+  <Tiles id="results" x={2} y={4} values={['Cap: 409', 'qty 0: 422', 'same key: 1 order']} highlight={[0, 1, 2]} />
+  <Link id="l-api" from="runner" to="api" label="POST /orders" kind="request" packets />
+  <Link id="l-pg" from="api" to="pg" kind="data" packets />
+  <Note title="What a client sees">Status, headers and body, produced by the real routing, validation and SQL.</Note>
+</Scene>
+
+A function-level test skips the router, the body parser, validation and the error mapping. A
+handful of **HTTP-level** tests cover that glue. Export the app without calling `listen` (for
+example a `createApp(pool)` function), and let **supertest** drive it:
+`await request(app).post('/orders').send(body).expect(409)`. Supertest listens on a free port for
+you. Without it, start the app with `listen(0)`, read the port from `server.address()`, and call it
+with plain `fetch`.
+
+What is worth checking at this level, for the shop:
+
+- **Status and body of each error.** A Cap order answers 409. A quantity of 0 answers 422 with
+  `application/problem+json` and an `errors` list naming the field, as in Validation & Errors.
+  Assert on the fields a client reads, not on the whole body byte for byte.
+- **What the request did to the data.** After the 409, `SELECT count(*) FROM orders` is still 0 and
+  Cap stock is still 0. A right status with a half-written order is still a bug.
+- **Idempotency.** Send the same `POST /orders` twice with `Idempotency-Key: test-1`. Both replies
+  are 201 with the **same** order id, and there is exactly one order row. Then send the key again
+  with a different body and expect 422. The unique index makes this pass; drop the index in a
+  migration and this test turns red.
+
+Versioning used tests like these to freeze the v1 response shape. Here they also prove that every
+layer between the socket and the database fits together.
+
+## The Mug race as a test
+<StepMeta short="Race test" kind="case" />
+
+<Scene label="Two people, Ana and Ben, send orange dots to a server block labelled shop API, which sends violet dots to a database block labelled Postgres 17. Ana is tagged 201 in green, Ben is tagged 409 in orange. A number card reads Mug stock 0, 1 sold of 1.">
+  <Stat id="stat-mug" label="Mug stock" value="0 (1 sold of 1)" />
+  <Block id="ana" x={0} y={0} w={1} d={1} variant="person" label="Ana" />
+  <Block id="ben" x={0} y={4} w={1} d={1} variant="person" label="Ben" />
+  <Block id="api" x={5} y={2} variant="server" label="shop API" />
+  <Block id="pg" x={10} y={2} variant="db" label="Postgres 17" />
+  <Link id="l-ana" from="ana" to="api" kind="request" packets />
+  <Link id="l-ben" from="ben" to="api" kind="request" packets />
+  <Link id="l-pg" from="api" to="pg" kind="data" packets />
+  <Tag for="ana" tone="good">201</Tag>
+  <Tag for="ben" tone="hot">409</Tag>
+  <Note title="Twenty rounds">Each round resets the Mug to 1 and fires both orders at once.</Note>
+</Scene>
+
+The bug from step 1 only shows when two transactions overlap, so the test has to make them overlap.
+Start both orders without awaiting either, on separate pool connections, and check the outcome:
+
+```ts
+test('two shoppers race for the last Mug: exactly one wins', async () => {
+  for (let round = 0; round < 20; round++) {
+    await pool.query('UPDATE products SET stock = 1 WHERE id = 1'); // one Mug left
+    const results = await Promise.allSettled([
+      placeOrder(pool, 1, [{ productId: 1, qty: 1 }]), // Ana
+      placeOrder(pool, 2, [{ productId: 1, qty: 1 }]), // Ben
+    ]);
+    const wins = results.filter((r) => r.status === 'fulfilled');
+    assert.equal(wins.length, 1, `round ${round}: ${wins.length} orders for one Mug`);
+    const lost = results.find((r) => r.status === 'rejected');
+    assert.ok(lost.reason instanceof OutOfStockError);
+    const res = await pool.query('SELECT stock FROM products WHERE id = 1');
+    assert.equal(res.rows[0].stock, 0);
+  }
+});
+```
+
+`Promise.allSettled` waits for both, whether they succeed or fail, so the test can count winners.
+With the conditional `UPDATE` the test passes every time: whatever the timing, Postgres makes Ben's
+statement wait and re-check.
+
+Be honest about what it proves. Against the buggy read-then-write version, the bad overlap is
+likely but **not guaranteed** in any one round; if Ana's transaction happens to finish before Ben's
+read, both versions behave the same. That is why the test loops. A concurrency test that passes is
+evidence, not proof, and it is still far better than none. (The pool needs at least two
+connections; the default is 10.)
+
+## Flaky tests
+<StepMeta short="Flaky tests" kind="technique" />
+
+<Scene label="An orange worker block labelled tests, tagged flaky in orange, sends orange dots to a server block labelled shop API. Below, a row of four raised tiles reads clock, test order, shared rows, network.">
+  <Block id="runner" x={5} y={0} variant="worker" label="tests" status="hot" />
+  <Block id="api" x={10} y={0} variant="server" label="shop API" />
+  <Tiles id="results" x={2} y={4} values={['clock', 'test order', 'shared rows', 'network']} highlight={[0, 1, 2, 3]} />
+  <Link id="l-api" from="runner" to="api" kind="request" packets />
+  <Tag for="runner" tone="hot">flaky</Tag>
+  <Note title="Same code, different result">A test that fails one run in fifty teaches the team to press rerun. Fix the cause.</Note>
+</Scene>
+
+A **flaky** test passes and fails on the same code. It is worse than no test: people learn to
+ignore red. The causes are few, and each has a standard fix.
+
+- **The clock.** A test of the job that deletes idempotency keys older than 24 hours inserts a key
+  created 24 hours ago and expects it gone. Run it a millisecond too fast or across midnight and
+  it fails. Pass the current time in (`pruneKeys(pool, now)`) and use a fixed `now` in the test.
+  For code you cannot change, `node:test` can fake `Date` and timers with `mock.timers`, and Vitest
+  with `vi.useFakeTimers()`.
+- **Test order.** A test that only passes after another one has created Ana's order fails when run
+  alone or in a different order. Each test arranges everything it needs on top of the seed.
+- **Shared state.** Two files truncating the same database in parallel, a module-level cache that
+  keeps last test's products, ids assumed to start at 1 after a rollback (ids are not rolled back).
+  Reset per test, use a database per worker, and assert on returned ids instead of guessing them.
+- **The real network.** A test that calls the real payment sandbox fails whenever that service is
+  slow. Use a fake through your own interface; keep the real call for a separate, clearly marked
+  check.
+- **Unseeded randomness.** If a test generates data, log or fix the seed so a failure can be
+  replayed.
+
+Never "fix" a flaky test with a longer sleep. Wait for the actual condition, or remove the cause.
+
+## How many of each
+<StepMeta short="Recap" kind="recap" />
+
+<Scene label="Three piles of cubes. A plain pile of 10 is tagged unit, a hatched pile of 12 is tagged integration, and a plain pile of 3 is tagged HTTP. The integration pile is the largest.">
+  <Cubes id="unit" x={0} y={0} count={10} cols={4} />
+  <Cubes id="integ" x={6} y={0} count={12} cols={4} tone="hatched" />
+  <Cubes id="http" x={12} y={0} count={3} cols={3} />
+  <Tag for="unit">unit</Tag>
+  <Tag for="integ">integration</Tag>
+  <Tag for="http">HTTP</Tag>
+  <Note title="Follow the bugs">In a service whose logic is mostly SQL, most tests should touch the database.</Note>
+</Scene>
+
+The classic pyramid says many unit tests, fewer integration tests. For a database-heavy CRUD service
+like the shop, many teams flip the middle: most of the risk lives in SQL, constraints and
+transactions, so **integration tests against the real Postgres** become the largest group (Spotify
+called this shape a *testing honeycomb*). Unit tests cover the pure logic that really is logic
+(pricing, validation rules, fingerprints), and a few HTTP tests cover the glue. Let the bugs you
+actually ship decide the mix.
+
+**Coverage is a hint, not a goal.** `node:test` can report it (behind the
+`--experimental-test-coverage` flag at the time of writing), and Vitest has `--coverage`. A line
+that no test runs is worth a look. But a line that runs is not a line that is checked: the mocked
+database test from step 5 "covers" every line of `placeOrder` and verifies nothing about it. Chasing
+100% tends to produce exactly those tests.
+
+- A test buys the freedom to change code: it pins the behaviours you care about.
+- Pull pure logic out of handlers and unit-test it with `node:test` or Vitest: arrange, act,
+  assert, one behaviour per test, with boundaries on purpose.
+- Double what is slow or not yours, through an interface you own. Don't mock the database.
+- Run integration tests against a real, migrated Postgres, reset before every test, with a database
+  per parallel worker.
+- Test HTTP status, body **and** the resulting rows; test idempotency by sending a request twice.
+- Make races happen on purpose with concurrent calls, and repeat them.
+- Kill flakiness at the cause: injected clocks, self-contained tests, no shared state, no real
+  network.
+
+Tests tell you the code was right when it was written. The next lesson, Logging, starts on the
+other half of this module: seeing what the code actually does once it is running in production.
