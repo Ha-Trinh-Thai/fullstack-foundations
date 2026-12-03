@@ -2,5 +2,442 @@
 title: "Sessions vs Tokens"
 order: 2
 summary: "Two ways to remember who is logged in."
-status: stub
+minutes: 18
+level: intermediate
+status: ready
+learn:
+  - text: How a server-side session works as a random ID, a row in Postgres and one lookup per request
+    step: 2
+  - text: Why sessions make logout instant, and why a login must always issue a fresh ID
+    step: 3
+  - text: What is inside a JWT, and why anyone holding one can read it
+    step: 4
+  - text: What a server must check before trusting a JWT, and why it fixes the algorithm itself
+    step: 6
+  - text: How a short access token plus a rotating refresh token gives back revocation
+    step: 7
+  - text: When to pick sessions and when to pick tokens
+    step: 9
 ---
+
+In Password Hashing the shop checked Ana's password against its stored hash, and it matched. That
+proves who she is for exactly one request. HTTP forgets, so her next call, `GET /orders`, arrives
+as a stranger. Nobody wants to send a password with every click, so after login the server hands
+out something smaller that stands in for it.
+
+There are two families of answer. A **session** keeps the record on the server and gives the
+browser only a random ID that points at it. A **token** writes the facts down, signs them, and
+gives the client the whole note. This lesson builds both for the shop API (Node.js, TypeScript,
+Postgres) and ends with how to choose. Headers & Cookies already showed the `sid` cookie and its
+attributes; here we decide what the server does with it. The System Design lesson **Authentication
+at Scale** covers the same choice across many services; here the job is one service you write
+yourself.
+
+import { screen } from '/src/diagram/iso';
+
+export const blk = (id, label, col, row, variant, status) => {
+  const p = screen(col, row);
+  return <Block id={id} x={p.x + 6} y={p.y + 6} w={2} d={2} label={label} variant={variant} status={status} />;
+};
+
+export const row = (id, values, col, r, highlight) => {
+  const p = screen(col, r);
+  return <Tiles id={id} x={p.x + 6} y={p.y + 6} values={values} highlight={highlight} />;
+};
+
+## Logged in, then forgotten
+<StepMeta short="The problem" kind="problem" />
+
+<Scene label="Ana's browser block on the left sends orange dots to the shop API server block on the right along a link labelled GET /orders. The server is orange and tagged who is this.">
+  {blk('ana', 'Ana', -5, 0, 'browser')}
+  {blk('api', 'shop API', 5, 0, 'server', 'hot')}
+  <Link from="ana" to="api" label="GET /orders" kind="request" packets />
+  <Tag for="api" tone="hot">who is this?</Tag>
+  <Note title="One proof, one request">The password check passed on POST /login. Nothing on this request says it came from Ana.</Note>
+</Scene>
+
+`POST /login` succeeded. A second later Ana's browser asks for `GET /orders`, and the request
+carries no password, no user ID, nothing the server trusts. Taking a `userId` from the query string
+or the body is not an answer: anyone can type `?userId=2` and read Ben's orders.
+
+Whatever the login hands back has to be something a client **cannot invent or edit**. There are two
+ways to get that property:
+
+- **Unguessable:** a long random value the server remembers. Only the server can say what it means.
+- **Unforgeable:** a readable statement ("this is user 1 until 08:15") plus a signature that only
+  the server's key can produce.
+
+The first is a session, the second a token. Each has a cost, and they fail in different ways.
+
+## A session row in Postgres
+<StepMeta short="Sessions" kind="technique" />
+
+<Scene label="Ana's browser block sends orange dots to the shop API block along a link labelled Cookie: sid. The API sends violet dots to a database block labelled sessions along a link labelled lookup. Beside the database, a row of tiles reads hash, user 1, expires, with user 1 raised. The API is blue. The browser is tagged random ID.">
+  {blk('ana', 'Ana', -5, 0, 'browser')}
+  {blk('api', 'shop API', 5, 0, 'server', 'active')}
+  {blk('db', 'sessions', 5, 4, 'db')}
+  {row('rowA', ['hash', 'user 1', 'expires'], -1, 5, [1])}
+  <Link from="ana" to="api" label="Cookie: sid" kind="request" packets />
+  <Link from="api" to="db" label="lookup" kind="data" packets />
+  <Tag for="ana">random ID</Tag>
+  <Note title="Stateful">The cookie means nothing alone. The row says who it belongs to and until when.</Note>
+</Scene>
+
+At login, the server makes 32 random bytes (256 bits, far beyond the 64-bit minimum OWASP asks for),
+stores a row that ties them to Ana, and sends them in the `sid` cookie with the attributes from
+Headers & Cookies. Every later request does one lookup by primary key (this is the `sessionStore.get`
+that lesson assumed):
+
+```sql
+CREATE TABLE sessions (
+  id_hash    text PRIMARY KEY,
+  user_id    integer NOT NULL REFERENCES users (id) ON DELETE CASCADE,
+  created_at timestamptz NOT NULL DEFAULT now(),
+  expires_at timestamptz NOT NULL
+);
+CREATE INDEX sessions_user_id_idx ON sessions (user_id);
+```
+
+```ts
+import { createHash, randomBytes } from 'node:crypto';
+const hash = (sid: string) => createHash('sha256').update(sid).digest('hex');
+
+export async function createSession(userId: number): Promise<string> {
+  const sid = randomBytes(32).toString('base64url');
+  await pool.query(
+    "INSERT INTO sessions (id_hash, user_id, expires_at) VALUES ($1, $2, now() + interval '1 hour')",
+    [hash(sid), userId]);
+  return sid; // goes into Set-Cookie; only its hash is stored
+}
+export async function userForSession(sid?: string): Promise<number | null> {
+  if (!sid) return null;
+  const { rows } = await pool.query('SELECT user_id FROM sessions WHERE id_hash = $1 AND expires_at > now()', [hash(sid)]);
+  return rows[0]?.user_id ?? null;
+}
+```
+
+Storing a SHA-256 of the ID instead of the ID itself is a cheap extra: someone who reads a database
+backup sees hashes, not live cookies. (A plain fast hash is fine here, unlike passwords, because the
+input is already 256 random bits.) Use `crypto.randomBytes`, never `Math.random`, which is not
+built to be unpredictable. The row's one-hour `expires_at` matches the cookie's `Max-Age`, and the
+row is the limit that counts: a copied cookie can be replayed whatever the browser was told. A
+Redis key with a TTL works the same way and expires rows for you; with Postgres, a background job
+deletes expired rows.
+
+## Logout, revocation and fresh IDs
+<StepMeta short="Revoke" kind="solution" />
+
+<Scene label="The same browser, shop API and sessions blocks. The API sends violet dots to the sessions database along a link labelled DELETE user 1. Beside the database, a row of tiles reads laptop, phone, Ben, with laptop and phone raised. The database is blue and tagged 2 rows gone in red, and the browser is red.">
+  {blk('ana', 'Ana', -5, 0, 'browser', 'down')}
+  {blk('api', 'shop API', 5, 0, 'server')}
+  {blk('db', 'sessions', 5, 4, 'db', 'active')}
+  {row('rowA', ['laptop', 'phone', 'Ben'], -1, 5, [0, 1])}
+  <Link from="api" to="db" label="DELETE user 1" kind="data" packets />
+  <Tag for="db" tone="down">2 rows gone</Tag>
+  <Note title="Instant">The next request with either of Ana's cookies finds no row and gets 401.</Note>
+</Scene>
+
+Because the truth lives in a row, ending a session is a `DELETE`, and it takes effect on the very
+next request:
+
+- **Log out:** delete this row, and clear the cookie with `Max-Age=0`.
+- **Log out everywhere**, or after a password change: `DELETE FROM sessions WHERE user_id = 1`.
+  Both of Ana's devices (the raised tiles) are out; Ben's row is untouched.
+- **Ban a user:** the same delete, plus a flag that blocks the next login.
+
+Two timeouts keep a forgotten session from living forever. An **idle** timeout pushes `expires_at`
+forward on activity (OWASP suggests a few minutes for high-value apps, 15 to 30 for low-risk ones). An **absolute** limit,
+counted from `created_at`, ends it regardless.
+
+One rule is easy to miss: **always issue a brand-new ID at login**, and delete the old one. If the
+server instead attached Ana's user ID to a session that already existed (an anonymous cart
+session, say), an attacker who planted that ID in her browser beforehand would now share her
+login. This is **session fixation**. Do the same whenever privileges change, such as entering an
+admin area.
+
+## Inside a JWT
+<StepMeta short="JWT anatomy" kind="idea" />
+
+<Scene label="A row of three tiles labelled header, payload and signature, with payload raised; the whole row is tagged readable in orange. A person block labelled anyone on the left sends violet dots to the tiles along a link labelled base64url decode.">
+  {blk('anyone', 'anyone', -5, 0, 'person')}
+  {row('jwt', ['header', 'payload', 'signature'], 2, 0, [1])}
+  <Link from="anyone" to="jwt" label="base64url decode" kind="data" packets />
+  <Tag for="jwt" tone="hot">readable</Tag>
+  <Note title="Signed, not encrypted">No key is needed to read the claims. The key is only needed to make or check the signature.</Note>
+</Scene>
+
+The token alternative puts the facts in the client's hands. The common format is the **JSON Web
+Token** (JWT, RFC 7519): three base64url pieces joined by dots, `header.payload.signature`.
+Base64url is base64 with `-` and `_` instead of `+` and `/`, and no `=` padding, so the token is
+safe in a URL or header.
+
+- The **header** names the signing algorithm, for example `"alg": "HS256"`.
+- The **payload** holds **claims**. The registered ones are short: `iss` (who issued it), `sub`
+  (whom it is about, here user `"1"`), `aud` (which service it is for), `exp` (expiry), `iat`
+  (issued at), plus `nbf` and `jti`. Times are seconds since 1970, not milliseconds.
+- The **signature** covers the first two parts exactly as written.
+
+Base64url is an encoding, not encryption. The demo below decodes a sample token for Ana in plain
+JavaScript, with no key. So never put anything secret in a payload, and keep it small, since it
+travels with every request. (Encrypted tokens, JWE, exist but are rarely what you need.)
+
+<Demo
+  height={220}
+  caption="decode a sample JWT with no key (runs only in this frame)"
+  html={`<input id="tok" value="eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9.eyJpc3MiOiJodHRwczovL3Nob3AuZXhhbXBsZSIsInN1YiI6IjEiLCJhdWQiOiJzaG9wLWFwaSIsIm5hbWUiOiJBbmEiLCJpYXQiOjE3OTYyODQ4MDAsImV4cCI6MTc5NjI4NTcwMH0.atyyBmKnRFdu16qgCixJi6G1XZpdN8mVmt6R3GWKKwE" style="width:100%"> <button id="go">Decode</button>`}
+  css={`input, button { padding: 6px; border: 1.5px solid var(--line); border-radius: 8px; background: var(--card); color: var(--ink); font: inherit; }`}
+  js={`const input = document.querySelector('#tok');
+const text = (s) => new TextDecoder().decode(Uint8Array.from(atob(s.replace(/-/g, '+').replace(/_/g, '/')), (c) => c.charCodeAt(0)));
+const decode = () => {
+  const parts = input.value.trim().split('.');
+  if (parts.length !== 3) { console.log('expected 3 parts, got ' + parts.length); return; }
+  try {
+    const header = JSON.parse(text(parts[0]));
+    const payload = JSON.parse(text(parts[1]));
+    console.log('header:  ' + JSON.stringify(header));
+    console.log('payload: ' + JSON.stringify(payload));
+    if (payload.exp) console.log('expires: ' + new Date(payload.exp * 1000).toISOString());
+    console.log('signature: ' + parts[2].length + ' chars, NOT checked (decoding needs no key)');
+  } catch (e) {
+    console.log('not base64url JSON: ' + e.message);
+  }
+};
+document.querySelector('#go').addEventListener('click', decode);
+decode();`}
+/>
+
+## The signature: one key or two
+<StepMeta short="Signing" kind="technique" />
+
+<Scene label="A lock block labelled login service, tagged private key, sends violet dots to the shop API block along a link labelled public key. Ana's browser sends orange dots to the API along a link labelled JWT. The API is green and tagged no lookup.">
+  {blk('ana', 'Ana', -5, 0, 'browser')}
+  {blk('api', 'shop API', 5, 0, 'server', 'done')}
+  {blk('signer', 'login service', 0, 5, 'lock')}
+  <Link from="ana" to="api" label="JWT" kind="request" packets />
+  <Link from="signer" to="api" label="public key" kind="data" packets={0.5} />
+  <Tag for="signer">private key</Tag>
+  <Tag for="api" tone="good">no lookup</Tag>
+  <Note title="Stateless check">The API checks the signature with a key it already holds. No database call per request.</Note>
+</Scene>
+
+The signature is what makes the note unforgeable. Two kinds are common:
+
+- **HS256** (HMAC with SHA-256): one **shared secret** both signs and verifies. Simple and fast,
+  but every service that can verify can also mint tokens. RFC 7518 requires a key at least as long
+  as the hash, so 32 or more random bytes, never a word like `secret`.
+- **RS256** (RSA) or **ES256** (ECDSA P-256): a **private key** signs and only the login service
+  has it; a **public key** verifies and can be shared freely, often published as a JWKS (a JSON
+  list of keys) at a URL. Use this when other services or other companies must check your tokens.
+
+Either way, verification is pure computation, which is the whole appeal: the API trusts `sub: "1"`
+without touching Postgres. Change one character of the payload and the signature no longer
+matches. Try it below with a real HMAC from the browser's Web Crypto API (the toy secret lives in
+the frame; on a server it comes from the environment):
+
+<Demo
+  height={220}
+  caption="simulated: sign, tamper and verify an HS256 token with Web Crypto"
+  html={`<button id="sign">Sign as Ana</button> <button id="tamper">Swap payload to Ben</button> <button id="verify">Verify</button>`}
+  css={`button { padding: 6px 10px; border: 1.5px solid var(--line); border-radius: 8px; background: var(--card); color: var(--ink); cursor: pointer; }`}
+  js={`const enc = new TextEncoder();
+const b64u = (buf) => btoa(String.fromCharCode(...new Uint8Array(buf))).replace(/[+]/g, '-').replace(/[/]/g, '_').split('=')[0];
+const bytes = (s) => Uint8Array.from(atob(s.replace(/-/g, '+').replace(/_/g, '/')), (c) => c.charCodeAt(0));
+const part = (obj) => b64u(enc.encode(JSON.stringify(obj)));
+const claims = (sub, name) => part({ sub, name, exp: Math.floor(Date.now() / 1000) + 900 });
+const key = crypto.subtle.importKey('raw', enc.encode('toy secret; use 32+ random bytes'), { name: 'HMAC', hash: 'SHA-256' }, false, ['sign', 'verify']);
+let token = '', head = part({ alg: 'HS256', typ: 'JWT' });
+document.querySelector('#sign').onclick = async () => {
+  const data = head + '.' + claims('1', 'Ana');
+  token = data + '.' + b64u(await crypto.subtle.sign('HMAC', await key, enc.encode(data)));
+  console.log('signed for Ana: ...' + token.slice(-24));
+};
+document.querySelector('#tamper').onclick = () => {
+  token = head + '.' + claims('2', 'Ben') + '.' + (token.split('.')[2] || '');
+  console.log('payload now says Ben; signature kept from before');
+};
+document.querySelector('#verify').onclick = async () => {
+  const [h, p, s] = token.split('.');
+  console.log(s && (await crypto.subtle.verify('HMAC', await key, bytes(s), enc.encode(h + '.' + p))) ? 'valid: trust sub ' + JSON.parse(new TextDecoder().decode(bytes(p))).sub : 'INVALID or missing signature: answer 401');
+};`}
+/>
+
+## Verify everything, pin the algorithm
+<StepMeta short="Verify" kind="technique" />
+
+<Scene label="A red person block labelled attacker sends red dots to the shop API along a failed link labelled alg none. Ana's browser sends orange dots to the API along a link labelled JWT. Beside the API, a row of four tiles reads sig, exp, iss, aud, all raised. The API is blue and tagged HS256 only.">
+  {blk('ana', 'Ana', -5, 0, 'browser')}
+  {blk('api', 'shop API', 5, 0, 'server', 'active')}
+  {blk('mal', 'attacker', -5, 5, 'person', 'down')}
+  {row('checks', ['sig', 'exp', 'iss', 'aud'], 3, 4, [0, 1, 2, 3])}
+  <Link from="ana" to="api" label="JWT" kind="request" packets />
+  <Link from="mal" to="api" label="alg none" status="failed" packets />
+  <Tag for="api" tone="good">HS256 only</Tag>
+  <Note title="Four checks">A valid signature, an exp in the future, the expected issuer, and an audience that names this API.</Note>
+</Scene>
+
+A token is attacker-controlled input until it passes every check. In Node, use a maintained library
+such as `jose` and give it the rules explicitly:
+
+```ts
+import { jwtVerify } from 'jose';
+const secret = new TextEncoder().encode(process.env.JWT_SECRET!);
+
+export async function userFromBearer(authorization?: string): Promise<number | null> {
+  if (!authorization?.startsWith('Bearer ')) return null;
+  try {
+    const { payload } = await jwtVerify(authorization.slice(7), secret, {
+      algorithms: ['HS256'], issuer: 'https://shop.example', audience: 'shop-api',
+      requiredClaims: ['exp', 'sub'], clockTolerance: 30,
+    });
+    return Number(payload.sub);
+  } catch {
+    return null; // bad signature, expired, wrong issuer or audience: all become 401
+  }
+}
+```
+
+The known traps, collected in RFC 8725 (JWT Best Current Practices):
+
+- **Letting the token pick the algorithm.** The header is written by whoever made the token. Early
+  libraries honoured `"alg": "none"`, an unsigned token, and accepted it. Another bug, **algorithm
+  confusion**: a server expecting RS256 is sent an HS256 token signed with its own *public* key used
+  as the HMAC secret, and a naive library verifies it. The `algorithms` list closes both.
+- **Decoding instead of verifying.** Most libraries have a `decode` that skips the signature. It is
+  for debugging, never for deciding who someone is.
+- **Skipping `aud` and `iss`.** A token your login service minted for another app must not open
+  this one. `clockTolerance` allows a few seconds of drift between machines' clocks.
+
+## The revocation problem
+<StepMeta short="Refresh tokens" kind="solution" />
+
+<Scene label="Ana's browser sends orange dots to the shop API along a link labelled POST /auth/refresh. The API sends violet dots along a link labelled rotate to a database block labelled refresh tokens. Beside the database, a row of tiles reads R1 used, R2 used, R3 live, with R3 raised. A number card above reads access token life 15 min. The database is blue and tagged rotates.">
+  <Stat id="stat-access" label="Access token life" value="15 min" />
+  {blk('ana', 'Ana', -5, 0, 'browser')}
+  {blk('api', 'shop API', 5, 0, 'server')}
+  {blk('rt', 'refresh tokens', 5, 4, 'db', 'active')}
+  {row('family', ['R1 used', 'R2 used', 'R3 live'], -1, 5, [2])}
+  <Link from="ana" to="api" label="POST /auth/refresh" kind="request" packets />
+  <Link from="api" to="rt" label="rotate" kind="data" packets />
+  <Tag for="rt">rotates</Tag>
+  <Note title="Reuse = theft">If R1 or R2 ever comes back, someone copied it. Delete the whole family and Ana logs in again.</Note>
+</Scene>
+
+Statelessness has a price. A signed token stays valid until `exp`, and the server has no row to
+delete. If Ana's laptop is stolen, or she changes her password, a token issued an hour ago still
+works. Keeping a server-side blocklist of revoked `jti` values works, but it is a lookup per request,
+which is the session cost again.
+
+The usual compromise splits the job in two:
+
+- A short **access token** (a JWT, here 15 minutes; 5 to 15 is common) that every API call carries
+  and the API checks without a lookup.
+- A long **refresh token** (days or weeks) that is just a random string, stored hashed in a
+  `refresh_tokens` table like the sessions above, and accepted only at `POST /auth/refresh`.
+
+**Rotate on every use.** Each refresh marks the old row used and issues a new refresh token in the
+same *family*, plus a new access token. If a used one ever comes back, either the attacker or Ana
+has a stale copy, and the server cannot tell which, so it deletes the whole family. This is the
+reuse detection that RFC 9700 (Best Current Practice for OAuth 2.0 Security) describes. Do the check
+and the swap in one transaction with `SELECT ... FOR UPDATE`, as in the Transactions lesson, so two
+parallel refreshes cannot both win. (Two tabs refreshing at the same moment can look like reuse;
+some servers allow a few seconds of grace.)
+
+Revocation now takes at most one access-token lifetime: delete Ana's refresh rows, and within
+15 minutes every copy of her access token has expired.
+
+## Where the client keeps it
+<StepMeta short="Storage" kind="technique" />
+
+<Scene label="Ana's browser sends orange dots to the shop API along a link labelled Cookie. A phone block labelled mobile app sends orange dots to the API along a link labelled Authorization: Bearer. The browser is tagged HttpOnly and the phone is tagged Bearer header.">
+  {blk('ana', 'Ana', -5, 0, 'browser')}
+  {blk('api', 'shop API', 5, 0, 'server')}
+  {blk('phone', 'mobile app', -5, 5, 'phone')}
+  <Link from="ana" to="api" label="Cookie" kind="request" packets />
+  <Link from="phone" to="api" label="Authorization: Bearer" kind="request" packets />
+  <Tag for="ana" tone="good">HttpOnly</Tag>
+  <Tag for="phone">Bearer header</Tag>
+  <Note title="Two channels">A cookie is attached by the browser. A header is attached by your code.</Note>
+</Scene>
+
+Sessions and tokens are both secrets the client must hold, and the browser gives you two places:
+
+- **An `HttpOnly` cookie.** Injected script cannot read it (Web Storage, in the Frontend track,
+  shows the attack). But the browser attaches it to requests that *other sites* trigger, so
+  state-changing routes need **CSRF** protection: `SameSite=Lax` blocks most cross-site `POST`s, and
+  OWASP still recommends a second layer, such as checking the `Origin` header or a CSRF token.
+  Fetch & CORS explains why CORS alone does not stop this.
+- **localStorage or a JS variable**, sent by your code as `Authorization: Bearer <token>` (RFC 6750).
+  No CSRF, because nothing is attached automatically, but any injected script can read and send
+  the token elsewhere.
+
+`HttpOnly` limits *theft*, not misuse: script injected into the page can still make requests as Ana
+while it runs. So it is a strong default, not a cure for XSS. A common browser setup for tokens is
+the access token in memory and the refresh token in an `HttpOnly` cookie restricted with
+`Path=/auth/refresh`.
+
+Outside a browser there is no cookie jar to lean on. A mobile app keeps its tokens in the OS
+keychain or keystore and sends the `Authorization: Bearer` header itself, and so does a script or
+another service calling your API.
+
+## Choosing
+<StepMeta short="Choosing" kind="case" />
+
+<Scene label="Ana's browser, inside a dashed zone titled web app, sends orange dots along a link labelled Cookie to the shop API, which sends violet dots to the sessions database. Inside a second zone titled other clients, a mobile app and a partner server send orange dots to the same API along links labelled JWT. The API is green and tagged accepts both.">
+  <Zone id="zweb" x={0} y={0} w={6} d={6} title="web app" />
+  <Zone id="zother" x={0} y={7} w={6} d={8} title="other clients" />
+  <Block id="ana" x={2} y={2} w={2} d={2} variant="browser" label="Ana" />
+  <Block id="api" x={10} y={6} w={2} d={2} variant="server" label="shop API" status="done" />
+  <Block id="db" x={15} y={6} w={2} d={2} variant="db" label="sessions" />
+  <Block id="phone" x={2} y={8} w={2} d={2} variant="phone" label="mobile app" />
+  <Block id="partner" x={2} y={12} w={2} d={2} variant="server" label="partner" />
+  <Link from="ana" to="api" label="Cookie" kind="request" packets />
+  <Link from="api" to="db" kind="data" packets />
+  <Link from="phone" to="api" label="JWT" kind="request" packets />
+  <Link from="partner" to="api" label="JWT" kind="request" packets />
+  <Tag for="api" tone="good">accepts both</Tag>
+  <Note title="Not either-or">Many apps use a session for their own website and tokens for everything else.</Note>
+</Scene>
+
+For the shop's own website, served from its own domain, start with **sessions**: an `HttpOnly`
+cookie and a `sessions` table. Logout and "log out everywhere" are instant, nothing sensitive leaves
+the server, and one indexed lookup per request is cheap next to the queries the request runs anyway.
+Postgres or Redis handles it comfortably for a long time.
+
+Reach for **tokens** when that picture stops fitting:
+
+- **Mobile apps and API clients**, which send a header rather than a cookie.
+- **Many services** that should check identity without all calling one session store.
+- **Other parties** that must trust your claims, or whose claims you must trust, which is exactly
+  what a login provider does. That is the next lesson.
+
+What to avoid is a long-lived JWT with no refresh step used as a session, kept in localStorage. It
+gives up instant logout and exposes the token to script, and buys nothing a single web app needs.
+
+## Sessions and tokens, in short
+<StepMeta short="Recap" kind="recap" />
+
+<Scene label="Ana's browser, the shop API and the sessions database, all green, joined by links labelled Cookie and lookup. A mobile app block, also green, links to the API with a link labelled Bearer.">
+  {blk('ana', 'Ana', -5, 0, 'browser', 'done')}
+  {blk('api', 'shop API', 5, 0, 'server', 'done')}
+  {blk('db', 'sessions', 5, 4, 'db', 'done')}
+  {blk('phone', 'mobile app', -5, 5, 'phone', 'done')}
+  <Link from="ana" to="api" label="Cookie" kind="request" />
+  <Link from="api" to="db" label="lookup" kind="data" />
+  <Link from="phone" to="api" label="Bearer" kind="request" />
+  <Note title="Remember">A session is a row the server can delete. A token is a signed note the server must wait out.</Note>
+</Scene>
+
+- A **session** is a long random ID in an `HttpOnly` cookie and a row (store its hash) that maps it
+  to a user. One lookup per request; logout is a `DELETE`.
+- Issue a **new session ID at every login** to stop session fixation; add idle and absolute timeouts.
+- A **JWT** is `header.payload.signature` in base64url. It is signed, not encrypted: anyone can read
+  the claims, so keep secrets out.
+- Verify with a library and fixed rules: allowed `algorithms`, signature, `exp`, `iss`, `aud`. Never
+  trust `alg` from the token, and never use a bare decode for auth.
+- Tokens cannot be recalled, so keep **access tokens short** and pair them with a **refresh token**
+  that is stored server-side, rotated on use, and whose reuse ends the whole family.
+- Cookies need CSRF defences; script-readable storage exposes tokens to XSS. Mobile and API clients
+  send `Authorization: Bearer`.
+
+The next lesson, OAuth Basics, uses these tokens for a new job: letting Ana log in to the shop with
+an account she already has somewhere else.
