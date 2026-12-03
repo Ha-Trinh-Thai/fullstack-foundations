@@ -2,5 +2,557 @@
 title: "Metrics & Tracing"
 order: 3
 summary: "Seeing how a service behaves in production."
-status: stub
+minutes: 17
+level: intermediate
+status: ready
+learn:
+  - text: How counters, gauges and histograms differ, and which question each one answers
+    step: 2
+  - text: How a p99 is estimated from histogram buckets, and why buckets add up across processes when percentiles do not
+    step: 3
+  - text: How to time every request with @prometheus-io/client, labelled by route template instead of raw path
+    step: 4
+  - text: How four cluster workers expose one set of numbers without counting a shared value four times
+    step: 6
+  - text: How OpenTelemetry auto-instrumentation turns POST /orders into a span tree that shows where the time went
+    step: 7
+  - text: How the traceparent header carries a trace into outgoing calls, job payloads and log lines
+    step: 8
 ---
+
+import { screen } from '/src/diagram/iso';
+
+{/*
+  Helpers place pieces by screen position (col right, row down), offset so floor coordinates stay
+  positive. blk: a 2 x 2 block. crowd: a small crowd. row: a Tiles row.
+*/}
+
+export const blk = (id, label, col, r, variant, status) => {
+  const p = screen(col, r);
+  return <Block id={id} x={p.x + 8} y={p.y + 8} w={2} d={2} label={label} variant={variant} status={status} />;
+};
+
+export const crowd = (id, count, col, r) => {
+  const p = screen(col, r);
+  return <Crowd id={id} x={p.x + 8} y={p.y + 8} count={count} cols={3} />;
+};
+
+export const row = (id, values, col, r, highlight, pointers) => {
+  const p = screen(col, r);
+  return <Tiles id={id} x={p.x + 8} y={p.y + 8} values={values} highlight={highlight} pointers={pointers} />;
+};
+
+export const buckets = ['≤25 ms: 610', '≤50: 880', '≤100: 960', '≤250: 990', '≤500: 1000', '+Inf: 1000'];
+
+export const spans = (update) => (
+  <>
+    {blk('root', 'POST /orders', 0, 0, 'server', 'active')}
+    {blk('s-begin', 'BEGIN', -10, 4.5)}
+    {blk('s-order', 'INSERT orders', -6, 4.5)}
+    {blk('s-items', 'INSERT items', -2, 4.5)}
+    {blk('s-stock', 'UPDATE products', 2, 4.5, 'plain', update)}
+    {blk('s-jobs', 'INSERT jobs', 6, 4.5)}
+    {blk('s-commit', 'COMMIT', 10, 4.5)}
+    <Link from="root" to="s-begin" arrow={false} />
+    <Link from="root" to="s-order" arrow={false} />
+    <Link from="root" to="s-items" arrow={false} />
+    <Link from="root" to="s-stock" arrow={false} />
+    <Link from="root" to="s-jobs" arrow={false} />
+    <Link from="root" to="s-commit" arrow={false} />
+  </>
+);
+
+Logging gave the shop API (Node.js and TypeScript, Postgres through `node-postgres`, run as four
+cluster workers) structured log lines with a request id on each one. Lines are perfect for "what
+happened to *this* request". They are a poor tool for "is checkout slower since Tuesday?", and they
+cannot show which part of a slow request took the time. This last lesson of the track adds the two
+other signals: **metrics**, cheap numbers that the process keeps adding up, and **traces**, the
+timeline of one request through the code, the database and the job worker.
+
+The System Design lesson **Observability** covers the three signals across many services, RED and
+USE, why cardinality costs money, SLOs and burn-rate alerts; **Latency & Throughput** shows why an
+average hides the slow tail. We don't repeat that here. This lesson writes the code: what to
+measure inside the shop API, how to expose it, and how a trace id travels from Ana's request into
+a background job.
+
+## Logs answer one request at a time
+<StepMeta short="Why metrics" kind="problem" />
+
+<Scene label="A crowd of six people sends orange dots to a blue shop API server block, which sends violet dots to a Postgres database block and muted dots to a bucket block labelled logs, tagged 8.6 M lines. A number card reads requests per day 8.6 M.">
+  <Stat id="stat-req" label="Requests / day" value="8.6 M" />
+  {crowd('users', 6, -9, 0)}
+  {blk('api', 'shop API', 0, 0, 'server', 'active')}
+  {blk('db', 'Postgres', 8, 0, 'db')}
+  {blk('logs', 'logs', -4, 5, 'bucket')}
+  <Link from="users" to="api" packets />
+  <Link from="api" to="db" kind="data" packets />
+  <Link from="api" to="logs" kind="event" packets />
+  <Tag for="logs" tone="plain">8.6 M lines</Tag>
+  <Note title="One line per request">100 requests a second × 86,400 seconds = 8.64 million lines a day, before any debug lines.</Note>
+</Scene>
+
+The shop's owner asks a simple question: "Has checkout got slower since Tuesday's deploy?"
+The logs hold the answer, in a sense. At about 100 requests a second the API writes one access line
+per request, **8.6 million a day**. To answer, you would filter a week of lines down to
+`POST /orders`, pull out each line's duration and compute the slowest 1% per hour. Possible, slow, and
+expensive to keep doing every minute on a dashboard.
+
+Most questions about a running service are about **many requests at once**: how many per second,
+what share failed, how slow the slow ones are, how deep the job queue is. For those, let the
+process count as it goes and report a handful of numbers. That is a **metric**: a number with a
+name, sampled every few seconds and stored as a time series. A month of one metric is a few
+megabytes at most, whatever the traffic.
+
+The other question, "*where* did this slow request spend its time?", needs a **trace**: one
+request's timeline, cut into timed pieces. Metrics say *that* something is wrong, traces say
+*where*, and the log lines from Logging say *why*.
+
+## Counters, gauges, histograms
+<StepMeta short="Metric types" kind="idea" />
+
+<Scene label="The blue shop API block sends muted dots to three plain blocks labelled counter, gauge and histogram. The counter is tagged only up and the gauge up and down. Beside the histogram, a row of six tiles reads cumulative bucket counts: at most 25 ms 610, 50 880, 100 960, 250 990, 500 1000, +Inf 1000. A number card reads requests counted 1,000.">
+  <Stat id="stat-count" label="Requests counted" value="1,000" />
+  {blk('api', 'shop API', -8, 3, 'server', 'active')}
+  {blk('counter', 'counter', 0, 0)}
+  {blk('gauge', 'gauge', 0, 3.5)}
+  {blk('hist', 'histogram', 0, 7)}
+  {row('buckets', buckets, 3, 7.5, [])}
+  <Link from="api" to="counter" kind="event" packets />
+  <Link from="api" to="gauge" kind="event" packets />
+  <Link from="api" to="hist" kind="event" packets />
+  <Tag for="counter" tone="good">only up</Tag>
+  <Tag for="gauge" tone="plain">up and down</Tag>
+  <Note title="Histogram buckets">Each count includes everything faster: 610 of the 1,000 requests took at most 25 ms, 880 at most 50 ms, and so on.</Note>
+</Scene>
+
+Almost every metric is one of three types. Pick by the question it answers.
+
+- A **counter** only goes up: `orders_created_total`, `http_requests_total`. Its raw value
+  (12,408 orders since the process started) is rarely interesting; what you chart is its **rate**,
+  orders per second over the last five minutes. The metrics server computes that from two samples,
+  and it understands that a counter dropping to 0 means the process restarted, not that orders were
+  refunded.
+- A **gauge** is a current level that moves both ways: requests in flight, pool connections in use,
+  jobs waiting, memory. You read it as it is.
+- A **histogram** records how a value is **spread**, usually durations. It does not keep each
+  request's time. It keeps a few counters, one per **bucket** ("at most 25 ms", "at most 50 ms",
+  ...), plus a total count and a running sum of all values. The buckets are cumulative: the 50 ms
+  bucket counts everything that also fits under 25 ms.
+
+Because a histogram is just counters, it is as cheap as a counter: recording a request adds 1 to
+a few numbers, however many requests there are. The sum divided by the count gives the mean, and
+the buckets give percentiles, as the next step shows.
+
+## Percentiles from buckets
+<StepMeta short="Percentiles" kind="technique" />
+
+<Scene label="The plain histogram block beside the row of six cumulative bucket tiles. The 250 ms tile is raised, and three pins mark p50 on the 25 ms tile, p95 on the 100 ms tile and p99 on the 250 ms tile. Number cards read POST /orders mean 34 ms, p50 20 ms and p99 250 ms.">
+  <Stat id="stat-mean" label="POST /orders mean" value="34 ms" />
+  <Stat id="stat-p50" label="POST /orders p50" value="20 ms" />
+  <Stat id="stat-p99" label="POST /orders p99" value="250 ms" />
+  {blk('hist', 'histogram', 0, 7)}
+  {row('buckets', buckets, 3, 7.5, [3], { p50: 0, p95: 2, p99: 3 })}
+  <Note title="Rank 990 of 1,000">p99 is the 990th fastest request. 960 fit under 100 ms and 990 under 250 ms, so it lies in the 100 to 250 ms bucket, at its top.</Note>
+</Scene>
+
+Take 1,000 `POST /orders` requests with the buckets above and a sum of 34.4 seconds. The mean is
+34.4 ÷ 1,000 = **34 ms**. Latency & Throughput showed why that number misleads; the percentiles are
+what you watch. The metrics server estimates them from the buckets:
+
+- **p50** is the 500th request. 610 requests fit under 25 ms, so it is in the first bucket. Assuming
+  times spread evenly inside a bucket, 500 of 610 is 82% of the way from 0 to 25 ms: about **20 ms**.
+- **p95** is the 950th. 880 fit under 50 ms and 960 under 100 ms, so it is 70 of the 80 requests
+  into the 50–100 ms bucket: about **94 ms**.
+- **p99** is the 990th, exactly at the top of the 100–250 ms bucket: **250 ms**.
+
+In Prometheus the query is
+`histogram_quantile(0.99, sum by (le) (rate(http_request_duration_seconds_bucket{route="/orders"}[5m])))`,
+and `le` ("less or equal") is the label that names each bucket. The answer is an estimate: it can
+be no more precise than the bucket it lands in, so put bucket edges near the times you care about.
+
+The big win of buckets: **they add up**. Four workers each report their own bucket counts, and the
+sum is the histogram of all four, from which you get a correct p99 for the whole service. Four
+separate p99 values cannot be combined; their average is not the p99 of anything.
+
+Try it below. The page keeps a histogram with buckets from 25 ms to 2.5 s; add fast and slow requests and
+watch the mean, the p50 and the p99. A few slow requests move the mean straight away. The p99
+ignores them until they are more than 1% of the total, and then jumps.
+
+<Demo
+  height={250}
+  caption="a simulation: a latency histogram in the page, with percentiles estimated from its buckets"
+  html={`<button data-n="100" data-ms="20">+100 fast (~20 ms)</button>
+<button data-n="10" data-ms="300">+10 slow (~300 ms)</button>
+<button data-n="2" data-ms="2000">+2 very slow (~2 s)</button>
+<button data-n="0">reset</button>
+<pre id="out"></pre>`}
+  css={`button { margin: 0 6px 6px 0; padding: 4px 10px; border: 1.5px solid var(--line); border-radius: 8px; background: var(--card); color: var(--ink); cursor: pointer; }
+pre { margin: 6px 0 0; font-size: 12px; line-height: 1.45; }`}
+  js={`const LE = [0.025, 0.05, 0.1, 0.25, 0.5, 1, 2.5, Infinity];
+let counts = LE.map(() => 0), sum = 0, total = 0;
+function quantile(q) {
+  let below = 0, i = 0;
+  while (i < LE.length - 1 && below + counts[i] < q * total) below += counts[i++];
+  const lo = i ? LE[i - 1] : 0, hi = LE[i] === Infinity ? lo : LE[i];
+  return counts[i] ? lo + (hi - lo) * (q * total - below) / counts[i] : lo;
+}
+function show() {
+  let run = 0;
+  const rows = LE.map((le, i) => 'le=' + (le === Infinity ? '+Inf' : le) + '  ' + (run += counts[i]));
+  const ms = (s) => Math.round(s * 1000) + ' ms';
+  document.querySelector('#out').textContent = rows.join('\\n') + '\\n\\ncount ' + total + '   mean ' + ms(total ? sum / total : 0) + '   p50 ' + ms(quantile(0.5)) + '   p99 ' + ms(quantile(0.99));
+}
+document.querySelectorAll('button').forEach((b) => b.addEventListener('click', () => {
+  if (b.dataset.n === '0') { counts = LE.map(() => 0); sum = 0; total = 0; }
+  for (let k = 0; k < Number(b.dataset.n); k++) { const v = (b.dataset.ms / 1000) * (0.5 + Math.random()); counts[LE.findIndex((le) => v <= le)]++; sum += v; total++; }
+  show();
+}));
+show();`}
+/>
+
+## Timing every request
+<StepMeta short="Instrument" kind="technique" />
+
+<Scene label="A crowd sends orange dots to the blue shop API, which sends violet dots to Postgres. A database block labelled Prometheus sends muted dots to the API along a link labelled GET /metrics. Below the API, a row of three raised tiles reads GET /products, POST /orders and GET /orders/:id. A red hatched block labelled /orders/106 is tagged raw path in red. A number card reads time series 720.">
+  <Stat id="stat-series" label="Time series" value="720" />
+  {crowd('users', 6, -9, 0)}
+  {blk('api', 'shop API', 0, 0, 'server', 'active')}
+  {blk('db', 'Postgres', 8, 0, 'db')}
+  {blk('prom', 'Prometheus', -8, 5, 'db')}
+  {row('routes', ['GET /products', 'POST /orders', 'GET /orders/:id'], -2, 5, [0, 1, 2])}
+  {blk('raw', '/orders/106', 8, 6, 'hatched', 'down')}
+  <Link from="users" to="api" packets />
+  <Link from="api" to="db" kind="data" packets />
+  <Link from="prom" to="api" label="GET /metrics" kind="event" packets />
+  <Tag for="raw" tone="down">raw path</Tag>
+  <Note title="Series count">15 method and route pairs × 4 status codes × 12 series per histogram (10 buckets, sum, count) = 720.</Note>
+</Scene>
+
+The shop uses the Prometheus client for Node, published as **`@prometheus-io/client`** since
+August 2026 (it was `prom-client` before; for code like this only the import changes). One middleware times every request
+into a histogram, and `collectDefaultMetrics` adds the process's own numbers for free:
+
+```ts
+import * as prom from '@prometheus-io/client';
+prom.collectDefaultMetrics(); // memory, GC, event loop delay and utilization, open handles
+const httpDuration = new prom.Histogram({
+  name: 'http_request_duration_seconds', help: 'Time until the response finished',
+  labelNames: ['method', 'route', 'status'],
+  buckets: [0.005, 0.01, 0.025, 0.05, 0.1, 0.25, 0.5, 1, 2.5],
+});
+app.use((req, res, next) => {
+  const end = httpDuration.startTimer({ method: req.method }); // records seconds when called
+  res.on('finish', () => {
+    const route = req.route ? req.baseUrl + req.route.path : 'unmatched';
+    end({ route, status: res.statusCode });
+  });
+  next();
+});
+```
+
+Then a `GET /metrics` route answers with `await prom.register.metrics()`, a plain-text page of
+lines such as `http_request_duration_seconds_bucket{le="0.25",method="POST",route="/orders",status="201"} 990`.
+**Prometheus** (or any server that reads this format) fetches that page on a fixed interval, often 15
+seconds (Prometheus's own default is one minute), and stores each line as a point in a time series. The API only keeps the current totals.
+
+This one histogram already gives the **RED** numbers System Design's Observability asks for per
+endpoint: the rate is the rate of its `_count`, errors are the part of that count with a `5xx`
+status, and durations come from the buckets.
+
+The label line is where most mistakes happen. `route` must be the **pattern** the router matched,
+`/orders/:id` (REST Design), never the raw path `/orders/106`: every order would start a new set of
+series, and a few weeks of orders would swamp the metrics server. The same goes for user ids, emails,
+request ids and error messages; those belong in log lines and traces. Requests that matched no route
+(scanners probing `/wp-login.php`) share one label value, `unmatched`, for the same reason.
+
+## The numbers promised earlier
+<StepMeta short="Shop metrics" kind="case" />
+
+<Scene label="Prometheus sends muted dots to the blue shop API along a link labelled scrape. The API links to a cache block labelled Valkey, tagged 94% hit in green, and sends violet dots to Postgres, tagged 12 due. A worker block labelled job worker sends violet dots to Postgres. Number cards read cache hit ratio 94%, jobs due 12 and loop delay p99 11 ms.">
+  <Stat id="stat-hit" label="Cache hit ratio" value="94%" />
+  <Stat id="stat-due" label="Jobs due" value="12" />
+  <Stat id="stat-lag" label="Loop delay p99" value="11 ms" />
+  {blk('prom', 'Prometheus', -8, 5, 'db')}
+  {blk('api', 'shop API', 0, 0, 'server', 'active')}
+  {blk('cache', 'Valkey', 0, 5, 'cache')}
+  {blk('db', 'Postgres', 8, 0, 'db')}
+  {blk('worker', 'job worker', 8, 5, 'worker')}
+  <Link from="prom" to="api" label="scrape" kind="event" packets />
+  <Link from="api" to="cache" />
+  <Link from="api" to="db" kind="data" packets />
+  <Link from="worker" to="db" kind="data" packets />
+  <Tag for="cache" tone="good">94% hit</Tag>
+  <Tag for="db" tone="plain">12 due</Tag>
+  <Note title="Three promises">Event loop delay and utilization (The Node.js Event Loop), cache hit ratio (Caching in an App), queue depth and failed jobs (Background Jobs).</Note>
+</Scene>
+
+Three earlier lessons left a measurement for this one.
+
+**The event loop.** The Node.js Event Loop measured loop delay and utilization with `perf_hooks`
+and printed them. `collectDefaultMetrics` already exports both:
+`nodejs_eventloop_lag_p99_seconds` (with p50, p90, mean and max beside it) and
+`nodejs_eventloop_utilization_summary`. Nothing to write; just put them on the dashboard next to
+request latency, because a busy loop slows every route at once.
+
+**The cache and the jobs.** These need a few lines of your own:
+
+```ts
+const cacheLookups = new prom.Counter({
+  name: 'cache_lookups_total', help: 'Cache lookups by result', labelNames: ['cache', 'result'],
+});
+// in getProducts(): cacheLookups.inc({ cache: 'products', result: hit ? 'hit' : 'miss' });
+new prom.Gauge({
+  name: 'jobs_by_state', help: 'Job rows by state', labelNames: ['state'],
+  aggregator: 'max', // every process reads the same table: see the next step
+  async collect() {
+    const { rows } = await pool.query(`SELECT
+      count(*) FILTER (WHERE status = 'queued' AND run_at <= now())::int AS due,
+      count(*) FILTER (WHERE status = 'failed')::int AS failed FROM jobs`);
+    this.set({ state: 'due' }, rows[0].due);
+    this.set({ state: 'failed' }, rows[0].failed);
+  },
+});
+```
+
+The hit ratio is not stored anywhere; it is computed from the counter when you chart it:
+`sum(rate(cache_lookups_total{result="hit"}[5m])) / sum(rate(cache_lookups_total[5m]))`. Count
+hits and misses, never a ready-made ratio, because counts from several processes add up and ratios
+don't. A ratio that falls from 94% to 40% after a deploy usually means the cache key changed.
+
+The jobs gauge has no code in the hot path at all. Its `collect` function runs **when Prometheus
+scrapes**, so the `jobs` table is counted once per scrape, not on every request. Background
+Jobs listed what to watch: **due jobs** (queue depth), **failed jobs** and the age of the oldest
+due job (a third `FILTER`, on `now() - min(run_at)`). The workers add a counter of their own,
+`jobs_finished_total` labelled by `kind` and `outcome` (`done`, `retry`, `failed`).
+
+## One scrape, four workers
+<StepMeta short="Cluster" kind="technique" />
+
+<Scene label="Prometheus sends muted dots to a blue server block labelled primary along a link labelled GET /metrics. The primary sends muted dots to four server blocks, w1 to w4. The primary is tagged sums workers in green. A number card reads cluster workers 4.">
+  <Stat id="stat-workers" label="Cluster workers" value="4" />
+  {blk('prom', 'Prometheus', -10, 0, 'db')}
+  {blk('primary', 'primary', -3, 0, 'server', 'active')}
+  {blk('w1', 'w1', 5, -4.5, 'server')}
+  {blk('w2', 'w2', 5, -1.5, 'server')}
+  {blk('w3', 'w3', 5, 1.5, 'server')}
+  {blk('w4', 'w4', 5, 4.5, 'server')}
+  <Link from="prom" to="primary" label="GET /metrics" kind="event" packets />
+  <Link from="primary" to="w1" kind="event" packets />
+  <Link from="primary" to="w2" kind="event" packets />
+  <Link from="primary" to="w3" kind="event" packets />
+  <Link from="primary" to="w4" kind="event" packets />
+  <Tag for="primary" tone="good">sums workers</Tag>
+  <Note title="Ask all four">Each worker has its own registry. The primary collects all four over IPC and answers once.</Note>
+</Scene>
+
+Processes & Threads ran the shop as four `cluster` workers sharing port 3000, and each one has its
+own memory, so each has its **own registry** of counters. If `/metrics` is an ordinary route, the
+scrape lands on whichever worker accepts the connection. Prometheus sees worker 2's request count
+now, worker 4's one scrape later, and the "rate" jumps up and down meaninglessly.
+
+The client library ships a fix. Create a `prom.ClusterRegistry` (its old name,
+`AggregatorRegistry`, still works) **in every process, before** the code branches on
+`cluster.isPrimary`; its constructor sets up the messages between processes. The primary then
+serves `/metrics` on a separate port, say 9100, with `await registry.clusterMetrics()`: it asks
+each worker for its numbers and merges them.
+
+How it merges is a choice per metric. Counters and histograms are **summed**, which is exactly
+right, as the last step showed for buckets. A gauge such as `jobs_by_state` is a problem: all four
+workers run the same `SELECT` and report 12 due jobs, and the sum says 48. That is why it carries
+`aggregator: 'max'` (`first` would do too). Default metrics already pick sensible merges, though
+the docs admit that event loop lag percentiles are averaged, which is only an approximation.
+
+The other common setup skips the primary: each worker (or each container) exposes `/metrics` on
+its own port, Prometheus scrapes all of them, and the query sums them, with an `instance` label
+telling them apart. Either way, do not add a worker id label to your own metrics just to separate
+them; that multiplies every series by four.
+
+## A trace of POST /orders
+<StepMeta short="Spans" kind="idea" />
+
+<Scene label="A span tree. A blue server block labelled POST /orders, tagged 60 ms, links down to six plain blocks in a row: BEGIN, INSERT orders, INSERT items, UPDATE products, INSERT jobs and COMMIT. UPDATE products is orange and tagged 35 ms in orange. A number card reads POST /orders trace 60 ms.">
+  <Stat id="stat-trace" label="POST /orders trace" value="60 ms" />
+  {spans('hot')}
+  <Tag for="root" tone="plain">60 ms</Tag>
+  <Tag for="s-stock" tone="hot">35 ms</Tag>
+  <Note title="Where the 60 ms went">Queries: 1 + 3 + 2 + 35 + 3 + 4 = 48 ms. The other 12 ms is JavaScript in the handler, between the queries.</Note>
+</Scene>
+
+The p99 for `POST /orders` says some checkouts take 250 ms. It cannot say whether that is
+Postgres, the code or a lock. A **trace** of one slow request can.
+
+A trace is a tree of **spans**. A span is one timed operation: a name, a start time, a duration,
+attributes (`http.route`, the SQL statement) and a status. Every span carries the **trace id**
+(16 random bytes, the same for the whole request) and its own **span id** (8 bytes), and every
+span except the first records its **parent's** span id. That is all it takes to rebuild the tree.
+
+You rarely write these by hand. The **OpenTelemetry** SDK for Node, whose tracing and metrics APIs
+are stable (logs are still in development), comes with instrumentations for `http`, Express, `pg`,
+`ioredis` and many more. Start the API with them loaded before anything else:
+
+`OTEL_SERVICE_NAME=shop-api node --require @opentelemetry/auto-instrumentations-node/register server.js`
+
+The library patches those modules as they load. Every incoming request becomes a server span, and
+every `client.query` inside it becomes a child span with the SQL text; by default the spans go
+over OTLP to an **OpenTelemetry Collector** on `localhost:4318`, which forwards them to a trace
+store such as Jaeger or Grafana Tempo. The cluster workers are instrumented too: `cluster.fork()`
+starts each one with the primary's `--require` flag.
+
+Opened in the trace viewer, Ana's slow checkout reads like the scene. Six queries took 48 ms of
+the 60, and one of them took 35: `UPDATE products SET stock = stock - 1` sat waiting for a row
+lock, because another checkout was buying the same Mug and held the row until its `COMMIT`
+(Transactions). No log line said "waited for a lock"; the span length did. The fix belongs in the
+transaction (keep it short, so the row lock is held briefly); the trace only pointed at it.
+
+## Passing the trace along
+<StepMeta short="traceparent" kind="technique" />
+
+<Scene label="The span tree again, with UPDATE products back to plain. A dashed link labelled payload runs from the INSERT jobs block to a worker block labelled job order-email, tagged same trace in green. A number card reads POST /orders trace 60 ms.">
+  <Stat id="stat-trace" label="POST /orders trace" value="60 ms" />
+  {spans()}
+  {blk('s-email', 'job order-email', 6, 9, 'worker')}
+  <Link from="s-jobs" to="s-email" label="payload" dashed />
+  <Tag for="root" tone="plain">60 ms</Tag>
+  <Tag for="s-email" tone="good">same trace</Tag>
+  <Note title="Context travels">Over HTTP it rides in the traceparent header. In a job row it rides in the payload.</Note>
+</Scene>
+
+To join spans made in different processes, the trace id and the current span id must travel with
+the work. Over HTTP the standard carrier is the **W3C Trace Context** `traceparent` header
+(Level 1 is a W3C Recommendation; Level 2, still a Candidate Recommendation, adds a flag for random ids). It has four dash-separated
+fields:
+
+`traceparent: 00-4bf92f3577b34da6a3ce929d0e0e4736-00f067aa0ba902b7-01`
+
+The **version** (`00`), the **trace id** (32 hex characters), the **parent id** (16 hex
+characters, the caller's span) and the **flags**, whose lowest bit says the caller **sampled**
+(recorded) this trace. When the shop API receives such a header, its server span joins that trace
+instead of starting a new one. When it calls the payment provider with `fetch`, the
+instrumentation adds a new `traceparent` with the same trace id and *its own* span id as parent.
+
+Nothing does that for the `jobs` table, so the shop puts the context into the payload itself:
+
+```ts
+import { context, propagation, trace } from '@opentelemetry/api';
+// POST /orders, inside the transaction: save the current context with the job
+const carrier: Record<string, string> = {};
+propagation.inject(context.active(), carrier); // sets carrier.traceparent
+await client.query("INSERT INTO jobs (kind, payload) VALUES ('order-email', $1)",
+  [{ orderId, trace: carrier }]);
+
+// The worker, after claiming a job: continue the same trace
+const parent = propagation.extract(context.active(), job.payload.trace ?? {});
+const tracer = trace.getTracer('shop-worker');
+await tracer.startActiveSpan(`job ${job.kind}`, {}, parent, async (span) => {
+  try { await handlers[job.kind](job.payload); } finally { span.end(); }
+});
+```
+
+Now the email job, seconds later and in another process, shows up under Ana's checkout, retries
+included.
+
+**Trace ids in log lines.** Logging put a `reqId` on every pino line. With OpenTelemetry running,
+the pino instrumentation (part of the auto-instrumentations) also adds `trace_id` and `span_id` to
+every line written inside a span, including the worker's lines for the email job. From a slow span
+you jump to its log lines, and from an error line to its trace. Keep `reqId` if clients already
+quote it from the `X-Request-Id` header; the trace id is what joins processes together.
+
+Paste a header into the box to see how a service reads it. This runs only in the page.
+
+<Demo
+  height={190}
+  caption="parsing a version-00 traceparent header and making the one we would send on"
+  html={`<input id="tp" size="60" value="00-4bf92f3577b34da6a3ce929d0e0e4736-00f067aa0ba902b7-01">
+<pre id="out"></pre>`}
+  css={`input { width: 100%; padding: 4px 6px; border: 1.5px solid var(--line); border-radius: 6px; background: var(--card); color: var(--ink); font: inherit; }
+pre { margin: 8px 0 0; font-size: 12px; line-height: 1.5; white-space: pre-wrap; }`}
+  js={`const out = document.querySelector('#out');
+const box = document.querySelector('#tp');
+const hex = (n) => Array.from(crypto.getRandomValues(new Uint8Array(n)), (b) => b.toString(16).padStart(2, '0')).join('');
+function parse() {
+  const m = /^00-([0-9a-f]{32})-([0-9a-f]{16})-([0-9a-f]{2})$/.exec(box.value.trim());
+  if (!m || /^0+$/.test(m[1]) || /^0+$/.test(m[2])) {
+    out.textContent = 'not a valid version-00 header: ignore it and start a new trace, id ' + hex(16);
+    return;
+  }
+  const sampled = (parseInt(m[3], 16) & 1) === 1;
+  const mine = hex(8);
+  out.textContent = ['trace id   ' + m[1], 'parent id  ' + m[2] + '  (the caller span)', 'sampled    ' + sampled, '',
+    'our span   ' + mine, 'we send    00-' + m[1] + '-' + mine + '-' + m[3]].join('\\n');
+}
+box.addEventListener('input', parse);
+parse();`}
+/>
+
+## Sampling and alerts
+<StepMeta short="Keep and alert" kind="solution" />
+
+<Scene label="The blue shop API sends muted dots to a plain block labelled OTel Collector, tagged keeps errors, which sends muted dots to a database block labelled trace store. Prometheus sends muted dots along a link labelled p99 alert to a phone block labelled on-call. A number card reads traces kept about 10%.">
+  <Stat id="stat-kept" label="Traces kept" value="~10%" />
+  {blk('api', 'shop API', 0, 0, 'server', 'active')}
+  {blk('collector', 'OTel Collector', 0, 5, 'plain')}
+  {blk('tstore', 'trace store', 0, 10, 'db')}
+  {blk('prom', 'Prometheus', -8, 5, 'db')}
+  {blk('pager', 'on-call', -8, 10, 'phone')}
+  <Link from="api" to="collector" kind="event" packets />
+  <Link from="collector" to="tstore" kind="event" packets />
+  <Link from="prom" to="pager" label="p99 alert" kind="event" packets />
+  <Tag for="collector" tone="good">keeps errors</Tag>
+  <Note title="Count all, keep some">Metrics count every request. Traces keep every error and slow one, plus a slice of the rest.</Note>
+</Scene>
+
+Recording every span of every request costs CPU in the API and a lot of storage, so traces are
+**sampled**. Metrics never are: the histogram counted all 8.6 million requests, so the p99 is
+right even when most traces are thrown away.
+
+- **Head sampling** decides when the trace starts. `OTEL_TRACES_SAMPLER=parentbased_traceidratio`
+  with `OTEL_TRACES_SAMPLER_ARG=0.1` keeps about one trace in ten, decided from the trace id, and
+  "parent based" means a request that arrives with a `traceparent` follows the caller's sampled
+  flag, so a trace is never kept in one service and dropped in the next. Cheap, but blind: the
+  one slow checkout is as likely to be dropped as any other.
+- **Tail sampling** decides after the trace is complete. The Collector's tail sampling processor
+  holds a trace's spans for a while (30 seconds by default), then keeps it if it has an error or ran longer than,
+  say, 500 ms, plus a share of the rest. That keeps the interesting traces, at the cost of a
+  Collector that buffers spans and sees every span of a trace.
+
+**Alerts** come from metrics, and they should describe what Ana feels, not what the machine feels:
+`POST /orders` p99 above 500 ms for ten minutes, more than 1% of requests answered with `5xx`,
+any `failed` job, the oldest due job older than five minutes. Event loop delay, CPU and pool usage
+belong on the dashboard you open after the page arrives. How to turn "fast enough" into an SLO and
+alert on how quickly its error budget burns is System Design's Observability.
+
+## Looking back at the track
+<StepMeta short="Recap" kind="recap" />
+
+<Scene label="A green shop API block sends violet dots to a green Postgres block. Below, a row of seven raised tiles gives the track's modules in short: HTTP, APIs, Databases, Auth, Runtime, Caching and Jobs, Observability. Number cards read modules 7 and lessons 25.">
+  <Stat id="stat-modules" label="Modules" value="7" />
+  <Stat id="stat-lessons" label="Lessons" value="25" />
+  {blk('api', 'shop API', 0, 0, 'server', 'done')}
+  {blk('db', 'Postgres', 8, 0, 'db', 'done')}
+  {row('track', ['HTTP', 'APIs', 'Databases', 'Auth', 'Runtime', 'Caching and Jobs', 'Observability'], -9, 5, [0, 1, 2, 3, 4, 5, 6])}
+  <Link from="api" to="db" kind="data" packets />
+  <Note title="Remember">Count everything with metrics, follow single requests with traces, and read the logs last.</Note>
+</Scene>
+
+This lesson in short:
+
+- Counters for things that happen, gauges for levels, histograms for durations. Percentiles come
+  from buckets, and buckets add up across processes while percentiles don't.
+- Time every request in one middleware, labelled by method, **route pattern** and status. No ids
+  in labels.
+- Export what earlier lessons promised: event loop delay and utilization, cache hits and misses,
+  due and failed jobs. Compute ratios at query time.
+- With `cluster`, merge the workers' registries (or scrape each one), and mark shared gauges `max`.
+- Traces are trees of spans sharing a trace id; auto-instrumentation records `http` and `pg` for
+  you, `traceparent` carries the context, and a job payload can carry it too.
+- Sample traces, never metrics; alert on symptoms.
+
+And the track as a whole. It started with a browser sending `GET /products` and `POST /orders` as
+plain HTTP messages, and followed those requests all the way in: **HTTP** (the message, methods and
+status codes, headers and cookies, TLS), **APIs** (resource design, validation and error bodies,
+pagination, versioning), **Databases** (Postgres tables, joins, indexes, transactions and
+migrations), **Auth in an App** (hashed passwords, sessions or tokens, OAuth), **Server Runtime**
+(processes, threads, concurrency models and the one event loop), **Caching & Background Jobs**
+(work kept out of the request, and retries made safe), and finally **Testing & Observability**:
+tests, logs, metrics and traces that tell you it all still works. Each module added a layer to the same small shop API.
+For the same system spread over many machines, the System Design track takes over.
