@@ -43,9 +43,12 @@ describe('clampSide', () => {
   test('keeps the panel between the minimum and what leaves the stage room', () => {
     expect(clampSide(100, 1200)).toBe(SIDE_MIN);
     expect(clampSide(500, 1200)).toBe(500);
-    // 1200 wide: the stage keeps at least 460px, so the panel tops out at 740 - but never over 760.
-    expect(clampSide(2000, 1200)).toBe(740);
-    expect(clampSide(2000, 3000)).toBe(760);
+    // 1200 wide: the stage keeps 520px (460 stage + padding and grip), so the panel tops out at 680.
+    expect(clampSide(2000, 1200)).toBe(680);
+    // A wide lesson box (big screen, or the course sidebar hidden) lets it pass the old 760 cap...
+    expect(clampSide(2000, 1600)).toBe(1080);
+    // ...up to the new ceiling of 1400.
+    expect(clampSide(3000, 3000)).toBe(1400);
     // A box too small for both still gives the panel its minimum.
     expect(clampSide(500, 400)).toBe(SIDE_MIN);
   });
@@ -75,7 +78,7 @@ describe('SideResizer', () => {
     fireEvent.keyDown(handle(), { key: 'Home' });
     expect(screen.getByTestId('w')).toHaveTextContent(String(SIDE_MIN));
     fireEvent.keyDown(handle(), { key: 'End' });
-    expect(screen.getByTestId('w')).toHaveTextContent('740');
+    expect(screen.getByTestId('w')).toHaveTextContent('680');
   });
 
   test('arrow keys on the handle do not reach window listeners (they change steps there)', () => {
@@ -96,20 +99,20 @@ describe('SideResizer', () => {
     fireEvent.pointerMove(h, { clientX: 700, pointerId: 1 });
     expect(screen.getByTestId('w')).toHaveTextContent('500');
     fireEvent.pointerMove(h, { clientX: 0, pointerId: 1 });
-    expect(screen.getByTestId('w')).toHaveTextContent('740');
+    expect(screen.getByTestId('w')).toHaveTextContent('680');
     fireEvent.pointerUp(h, { clientX: 0, pointerId: 1 });
     // After release, moving does nothing.
     fireEvent.pointerMove(h, { clientX: 900, pointerId: 1 });
-    expect(screen.getByTestId('w')).toHaveTextContent('740');
+    expect(screen.getByTestId('w')).toHaveTextContent('680');
   });
 
-  test('on a wide-layout window, End stops where the layout caps the panel (100vw - 770px)', () => {
+  test('the limit follows the lesson box, not a guess about the left sidebar', () => {
     const before = window.innerWidth;
     window.innerWidth = 1200;
     try {
       render(<Harness initial={400} />);
       fireEvent.keyDown(handle(), { key: 'End' });
-      expect(screen.getByTestId('w')).toHaveTextContent('430');
+      expect(screen.getByTestId('w')).toHaveTextContent('680');
     } finally {
       window.innerWidth = before;
     }

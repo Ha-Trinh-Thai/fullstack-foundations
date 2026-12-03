@@ -4,17 +4,16 @@ import s from './LessonPage.module.css';
 
 /** Narrowest the side panel may get, and the widest it may ever get. */
 export const SIDE_MIN = 300;
-export const SIDE_MAX = 760;
-/** Room the stage keeps when the panel grows. */
-const STAGE_MIN = 460;
+export const SIDE_MAX = 1400;
+/** Room the rest of the lesson keeps when the panel grows: a 460px stage plus the lesson's padding
+ * and the grip (must match the `- 520px` in LessonPage.module.css). */
+const STAGE_ROOM = 520;
 const KEY_STEP = 24;
-/** Window width where the two-column reader (and this handle) appears; see LessonPage.module.css. */
-const WIDE = 1100;
 const STORE_KEY = 'foundations:side-width';
 
 /** Clamp a panel width to what fits a lesson box `boxWidth` wide. */
 export function clampSide(width: number, boxWidth: number): number {
-  const max = Math.max(SIDE_MIN, Math.min(SIDE_MAX, boxWidth - STAGE_MIN));
+  const max = Math.max(SIDE_MIN, Math.min(SIDE_MAX, boxWidth - STAGE_ROOM));
   return Math.round(Math.min(max, Math.max(SIDE_MIN, width)));
 }
 
@@ -57,10 +56,9 @@ export function SideResizer({
   const [dragging, setDragging] = useState(false);
 
   const measure = (el: HTMLElement) => {
-    // The layout CSS also caps the panel at 100vw - 770px; match it in the wide layout so the
-    // handle never asks for more than the page will draw.
-    const viewportBox = window.innerWidth >= WIDE ? window.innerWidth - 310 : Infinity;
-    const box = Math.min(el.parentElement?.getBoundingClientRect().width ?? 0, viewportBox);
+    // The lesson box is the main area, whatever the course sidebar is doing; the layout CSS caps
+    // the panel at the same box minus STAGE_ROOM, so the handle never asks for more than it draws.
+    const box = el.parentElement?.getBoundingClientRect().width ?? 0;
     const side = el.parentElement?.querySelector<HTMLElement>('[data-side]');
     const drawn = side?.getBoundingClientRect().width ?? SIDE_MIN;
     return { box, current: width ?? Math.round(drawn) };
