@@ -3,6 +3,7 @@ import { Link, useParams } from 'react-router-dom';
 import index from 'virtual:content-index';
 import { findLesson, findTrack } from '../content-index/lookup';
 import { Icon } from '../ui/Icon';
+import { Search } from './Search';
 import { currentTheme, setTheme, type Theme } from './theme';
 import s from './Layout.module.css';
 
@@ -68,6 +69,7 @@ export function Topbar({
           </>
         )}
       </nav>
+      <Search />
       <ThemeToggle />
     </header>
   );

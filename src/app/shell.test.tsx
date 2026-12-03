@@ -262,3 +262,47 @@ describe('collapsible sidebar', () => {
     expect(document.querySelector('[data-drawer]')).toHaveAttribute('data-sidebar', 'collapsed');
   });
 });
+
+describe('search', () => {
+  const box = () => screen.getByRole('combobox', { name: 'Search lessons' });
+  const options = () => screen.queryAllByRole('option').map((o) => o.textContent);
+
+  test('finds a lesson and shows "Module - Lesson"; Enter opens it', async () => {
+    const router = renderAt('/');
+    await userEvent.type(box(), 'box');
+    expect(options()).toEqual(['CSS - Box model']);
+    await userEvent.keyboard('{Enter}');
+    expect(router.state.location.pathname).toBe('/frontend/box-model');
+    expect(box()).toHaveValue('');
+  });
+
+  test('a module name lists its lessons', async () => {
+    renderAt('/');
+    await userEvent.type(box(), 'foundations');
+    expect(options()).toEqual(
+      expect.arrayContaining(['Foundations - Big o', 'Foundations - Napkin math', 'Foundations - Next one']),
+    );
+  });
+
+  test('arrows move the highlight, Escape closes the list, and no match says so', async () => {
+    const router = renderAt('/');
+    await userEvent.type(box(), 'foundations');
+    await userEvent.keyboard('{ArrowDown}{ArrowDown}');
+    const active = box().getAttribute('aria-activedescendant');
+    expect(active).toBeTruthy();
+    const second = screen.getAllByRole('option')[1];
+    expect(second.id).toBe(active);
+    await userEvent.keyboard('{Enter}');
+    expect(router.state.location.pathname).not.toBe('/');
+    await userEvent.type(box(), 'zzzz');
+    expect(screen.getByText('No matches')).toBeInTheDocument();
+    await userEvent.keyboard('{Escape}');
+    expect(screen.queryByRole('listbox')).not.toBeInTheDocument();
+  });
+
+  test('"/" focuses the search box', async () => {
+    renderAt('/');
+    await userEvent.keyboard('/');
+    expect(box()).toHaveFocus();
+  });
+});

@@ -1,0 +1,40 @@
+import type { ContentIndex, Status } from '../content-index/types';
+
+export interface SearchHit {
+  /** "Module - Lesson" */
+  label: string;
+  to: string;
+  status: Status;
+}
+
+const norm = (s: string) => s.toLowerCase();
+
+/**
+ * Lessons whose module or lesson title contains every word of the query. Best first: lesson title
+ * starts with the query, then lesson title contains it, then the rest (module matches), in course order.
+ */
+export function searchLessons(index: ContentIndex, query: string, limit = 12): SearchHit[] {
+  const q = norm(query.trim());
+  if (!q) return [];
+  const words = q.split(/\s+/);
+  const scored: { hit: SearchHit; rank: number; order: number }[] = [];
+  let order = 0;
+  for (const t of index.tracks)
+    for (const m of t.modules)
+      for (const l of m.lessons) {
+        order++;
+        const title = norm(l.title);
+        const hay = `${norm(m.title)} ${title}`;
+        if (!words.every((w) => hay.includes(w))) continue;
+        const rank = title.startsWith(q) ? 0 : title.includes(q) ? 1 : 2;
+        scored.push({
+          hit: { label: `${m.title} - ${l.title}`, to: `/${t.id}/${l.slug}`, status: l.status },
+          rank,
+          order,
+        });
+      }
+  return scored
+    .sort((a, b) => a.rank - b.rank || a.order - b.order)
+    .slice(0, limit)
+    .map((s) => s.hit);
+}
