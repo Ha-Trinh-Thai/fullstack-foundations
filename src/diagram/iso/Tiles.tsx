@@ -18,6 +18,8 @@ export interface TilesProps {
   highlight?: number[];
   /** Named pins above an index; the same name glides when its index changes. */
   pointers?: Record<string, number>;
+  /** Width of every tile in floor units (default 1); widen it for labels longer than ~6 characters. */
+  w?: number;
 }
 
 const THICK = 0.25;
@@ -28,20 +30,25 @@ const r1 = (n: number) => Math.round(n * 10) / 10;
 const TILE_RADIUS = 0.12;
 
 // Every tile is drawn at slot 0 and offset to its slot, so a key that changes slot slides there.
-const SLOT: Footprint = { x: 0, y: 0, z: 0, w: 1, d: 1, h: THICK };
-const corners = { ...softSides(SLOT, TILE_RADIUS), top: roundedTop(SLOT, TILE_RADIUS) };
-const labelAt = project(0.5, 0.5, THICK);
+function shape(w: number) {
+  const slot: Footprint = { x: 0, y: 0, z: 0, w, d: 1, h: THICK };
+  return { corners: { ...softSides(slot, TILE_RADIUS), top: roundedTop(slot, TILE_RADIUS) }, labelAt: project(w / 2, 0.5, THICK) };
+}
+const SHAPES = new Map<number, ReturnType<typeof shape>>();
+const shapeFor = (w: number) => SHAPES.get(w) ?? SHAPES.set(w, shape(w)).get(w)!;
 
 interface TileProps {
   k: string | number;
   i: number;
   value: string | number;
   on: boolean;
+  w: number;
 }
 
-function Tile({ k, i, value, on }: TileProps) {
+function Tile({ k, i, value, on, w }: TileProps) {
   const scene = useScene();
-  const slot = project(i, 0, 0);
+  const { corners, labelAt } = shapeFor(w);
+  const slot = project(i * w, 0, 0);
   const [x, y] = [r1(slot.sx), r1(slot.sy)];
   // Replay's snapping frame mounts tiles in place (AnimatePresence initial={false}); then they
   // move like other pieces. Reduced motion jumps.
@@ -69,8 +76,8 @@ function Tile({ k, i, value, on }: TileProps) {
 /** Vertical gap between pins that point at the same slot, in pixels. */
 const PIN_STACK = 16;
 
-function Pin({ name, index, stack }: { name: string; index: number; stack: number }) {
-  const base = project(index + 0.5, 0.5, THICK + PIN);
+function Pin({ name, index, stack, w }: { name: string; index: number; stack: number; w: number }) {
+  const base = project((index + 0.5) * w, 0.5, THICK + PIN);
   const at = { sx: base.sx, sy: base.sy - stack * PIN_STACK };
   return (
     <motion.g
@@ -100,9 +107,9 @@ function stackPins(pointers: Record<string, number>): [string, number, number][]
   });
 }
 
-type RowProps = Required<Pick<TilesProps, 'values' | 'highlight' | 'pointers'>> & { v: SceneValues; keys: (string | number)[] };
+type RowProps = Required<Pick<TilesProps, 'values' | 'highlight' | 'pointers' | 'w'>> & { v: SceneValues; keys: (string | number)[] };
 
-function Row({ v, values, keys, highlight, pointers }: RowProps) {
+function Row({ v, values, keys, highlight, pointers, w }: RowProps) {
   const x = useLive(v, (f) => r1(project(f.x, f.y, f.z).sx));
   const y = useLive(v, (f) => r1(project(f.x, f.y, f.z).sy));
   const initial = !useScene()?.snapping;
@@ -110,12 +117,12 @@ function Row({ v, values, keys, highlight, pointers }: RowProps) {
     <motion.g style={{ x, y }}>
       <AnimatePresence initial={initial}>
         {values.map((value, i) => (
-          <Tile key={`tile:${keys[i]}`} k={keys[i]} i={i} value={value} on={highlight.includes(i)} />
+          <Tile key={`tile:${keys[i]}`} k={keys[i]} i={i} value={value} on={highlight.includes(i)} w={w} />
         ))}
       </AnimatePresence>
       <AnimatePresence initial={initial}>
         {stackPins(pointers).map(([name, index, stack]) => (
-          <Pin key={name} name={name} index={index} stack={stack} />
+          <Pin key={name} name={name} index={index} stack={stack} w={w} />
         ))}
       </AnimatePresence>
     </motion.g>
@@ -132,13 +139,13 @@ function tileKeys(id: string, values: TilesProps['values'], keys: TilesProps['ke
 }
 
 /** A row of value tiles (an array, a sorted list) with optional raised tiles and named pins. */
-export function Tiles({ id, values, keys, highlight, pointers }: TilesProps) {
+export function Tiles({ id, values, keys, highlight, pointers, w }: TilesProps) {
   const v = usePieceValues('Tiles', id);
   if (!v) return null;
   return (
     <motion.g data-id={id} animate={{ opacity: 1 }} exit={{ opacity: 0, transition: EXIT }}>
-      <Row v={v} values={values} keys={tileKeys(id, values, keys)} highlight={highlight ?? []} pointers={pointers ?? {}} />
+      <Row v={v} values={values} keys={tileKeys(id, values, keys)} highlight={highlight ?? []} pointers={pointers ?? {}} w={w ?? 1} />
     </motion.g>
   );
 }
-Tiles.iso = (p: TilesProps): Footprint => ({ x: p.x, y: p.y, z: 0, w: p.values.length, d: 1, h: THICK + RAISE });
+Tiles.iso = (p: TilesProps): Footprint => ({ x: p.x, y: p.y, z: 0, w: p.values.length * (p.w ?? 1), d: 1, h: THICK + RAISE });

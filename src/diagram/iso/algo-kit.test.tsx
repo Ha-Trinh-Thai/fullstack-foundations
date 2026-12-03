@@ -153,3 +153,23 @@ describe('Tiles with empty props', () => {
     expect(container.querySelector('[data-pointer]')).toBeNull();
   });
 });
+
+describe('Tiles width', () => {
+  it('w widens every slot: tiles sit w units apart and the footprint grows', async () => {
+    const { container } = render(
+      <Scene label="s">
+        <Tiles id="wide" x={0} y={0} values={['job email', 'job invoice']} w={2} pointers={{ next: 1 }} />
+      </Scene>,
+    );
+    const second = tile(container, 1) as SVGGElement;
+    const slot = project(2, 0, 0);
+    expect(second.style.transform).toContain(`translateX(${r1(slot.sx)}px)`);
+    expect(Tiles.iso({ id: 'wide', x: 0, y: 0, values: ['a', 'b'], w: 2 }).w).toBe(4);
+    const pin = container.querySelector('[data-pointer="next"]') as SVGGElement;
+    await waitFor(() => expect(pin.style.transform).toContain(`translateX(${r1(project(3, 0.5, 0.25 + 0.9).sx)}px)`));
+  });
+
+  it('w defaults to 1', () => {
+    expect(Tiles.iso({ id: 'n', x: 0, y: 0, values: ['a', 'b', 'c'] }).w).toBe(3);
+  });
+});
