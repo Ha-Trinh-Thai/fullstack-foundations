@@ -48,3 +48,13 @@ test('vue fences (single-file components) are highlighted for the Vue module', a
   expect(pre).not.toBeNull();
   expect(pre!.querySelectorAll('span[style]').length).toBeGreaterThan(5);
 });
+
+test('Markdown tables render as real tables', async () => {
+  const { default: Table } = await import('./__fixtures__/table.mdx');
+  const { container } = render(<Table components={mdxComponents} />);
+  const table = container.querySelector('table');
+  expect(table).not.toBeNull();
+  expect([...table!.querySelectorAll('th')].map((th) => th.textContent)).toEqual(['', 'Offset', 'Cursor']);
+  expect(table!.querySelectorAll('tbody tr')).toHaveLength(2);
+  expect(container.textContent).not.toContain('|---');
+});
