@@ -1,6 +1,6 @@
 /**
  * Per-track size limits on code in a lesson, checked by content-lint.test.ts.
- * Frontend lessons may show more code (they are about code); every other track keeps one block.
+ * Frontend and Backend lessons may show more code (they are about code); every other track keeps one block.
  */
 export const FENCE_LIMITS = {
   frontend: { count: 3, lines: 15 },
