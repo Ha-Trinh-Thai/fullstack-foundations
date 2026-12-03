@@ -1,6 +1,10 @@
 import type { CSSProperties } from 'react';
 import type { IconName } from '../ui/Icon';
-export const accent = (color: string) => ({ '--accent': `var(--track-${color}, var(--text))` }) as CSSProperties;
+export const accent = (color: string) =>
+  ({
+    '--accent': `var(--track-${color}, var(--text))`,
+    '--accent-text': `var(--track-text-${color}, var(--text))`,
+  }) as CSSProperties;
 export const moduleNum = (i: number) => String(i + 1).padStart(2, '0');
 
 /** Module folder colour: index into a 6-colour palette (see `data-folder-color` in Layout.module.css). */

@@ -92,3 +92,26 @@ describe('palette tokens', () => {
     }
   });
 });
+
+function contrast(a: string, b: string) {
+  const lum = (h: string) => {
+    const c = [1, 3, 5].map((i) => parseInt(h.slice(i, i + 2), 16) / 255);
+    const [r, g, bl] = c.map((x) => (x <= 0.03928 ? x / 12.92 : ((x + 0.055) / 1.055) ** 2.4));
+    return 0.2126 * r + 0.7152 * g + 0.0722 * bl;
+  };
+  const [hi, lo] = [lum(a), lum(b)].sort((x, y) => y - x);
+  return (hi + 0.05) / (lo + 0.05);
+}
+
+describe('track title colours', () => {
+  const tracks = ['generic-cs', 'frontend', 'backend', 'system-design'];
+  it('reach 4.5:1 on the card in both themes', () => {
+    for (const t of tracks) {
+      for (const [theme, vars] of [['light', light], ['dark', dark]] as const) {
+        const ink = vars[`--track-text-${t}`];
+        expect(ink, `${t} ${theme}`).toMatch(/^#[0-9a-f]{6}$/);
+        expect(contrast(ink, vars['--card']), `${t} ${theme}`).toBeGreaterThanOrEqual(4.5);
+      }
+    }
+  });
+});
