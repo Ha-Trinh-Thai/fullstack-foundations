@@ -18,6 +18,12 @@ export function Search() {
   const hits = useMemo(() => searchLessons(index, query), [query]);
   const showList = open && query.trim() !== '';
 
+  // Keep the highlighted result visible when arrows move it past the scrolled part of the list.
+  useEffect(() => {
+    if (active < 0) return;
+    document.getElementById(`${listId}-${active}`)?.scrollIntoView?.({ block: 'nearest' });
+  }, [active, listId]);
+
   // "/" jumps to the search box from anywhere except a text field.
   useEffect(() => {
     const onKey = (e: KeyboardEvent) => {

@@ -10,10 +10,10 @@ export interface SearchHit {
 const norm = (s: string) => s.toLowerCase();
 
 /**
- * Lessons whose module or lesson title contains every word of the query. Best first: lesson title
+ * Every lesson whose module or lesson title contains every word of the query (no cap; the dropdown scrolls). Best first: lesson title
  * starts with the query, then lesson title contains it, then the rest (module matches), in course order.
  */
-export function searchLessons(index: ContentIndex, query: string, limit = 12): SearchHit[] {
+export function searchLessons(index: ContentIndex, query: string): SearchHit[] {
   const q = norm(query.trim());
   if (!q) return [];
   const words = q.split(/\s+/);
@@ -35,6 +35,5 @@ export function searchLessons(index: ContentIndex, query: string, limit = 12): S
       }
   return scored
     .sort((a, b) => a.rank - b.rank || a.order - b.order)
-    .slice(0, limit)
     .map((s) => s.hit);
 }
