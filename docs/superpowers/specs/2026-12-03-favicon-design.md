@@ -1,6 +1,6 @@
 # Staircase favicon (design)
 
-Date: 2026-12-03 · Status: approved 2026-12-03 · Size: small change
+Date: 2026-12-03 · Status: approved 2026-12-03 · Size: small change · Superseded 2026-12-03: the owner replaced the staircase with an orange open book (Lucide "book-open", stroke #d0683a, pages #fcdcbd).
 
 ## Intent
 Give the site a logo. The owner picked the **Staircase** sketch (four isometric blocks rising as
