@@ -2,5 +2,443 @@
 title: "Processes & Threads"
 order: 1
 summary: "Units of execution and what they share."
-status: stub
+minutes: 16
+level: intermediate
+status: ready
+learn:
+  - text: What a process owns (PID, memory, open files, environment) and how to inspect one with ps
+    step: 1
+  - text: What threads in one process share, and what each thread keeps for itself
+    step: 3
+  - text: How the OS scheduler time-slices threads across CPU cores, and what a context switch is
+    step: 4
+  - text: Which threads a Node process already runs, and why your JavaScript still uses one core
+    step: 5
+  - text: How cluster, a process manager or containers use every core, and when worker_threads fit better
+    step: 7
+  - text: How to shut down cleanly on SIGTERM, and what an exit code tells the supervisor
+    step: 9
 ---
+
+The Auth module ended with Ana logging in, her password checked and a session issued. All of that
+ran inside "the shop API" without asking what the shop API actually *is* once it runs. On the
+server it is a command, `node server.js` (compiled from the TypeScript sources), started by
+something that keeps it alive. This lesson looks at that running thing: the **process** the
+operating system creates for it, the **threads** inside it, and how the OS shares a handful of CPU
+cores between all of them.
+
+We stay on **one machine** and use Linux, since that is what the shop runs on. Spreading the shop
+over many machines is the System Design lesson Vertical vs Horizontal; here the question is how
+to use one server well, and how to stop the API without dropping Ana's order halfway.
+
+## A program becomes a process
+<StepMeta short="Process" kind="idea" />
+
+<Scene label="A hatched block labelled server.js links to a server block labelled node inside a dashed zone titled process 4242. Also in the zone: a plain block labelled memory and a row of tiles reading fd 0, fd 1, fd 2 and socket :3000. A number card reads PID 4242.">
+  <Stat id="stat-pid" label="PID" value="4242" />
+  <Block id="file" x={0} y={1} variant="hatched" label="server.js" />
+  <Zone id="proc" x={4} y={0} w={10} d={7} title="process 4242" />
+  <Block id="node" x={5} y={1} variant="server" label="node" />
+  <Block id="mem" x={9} y={1} label="memory" />
+  <Tiles id="fds" x={5} y={5} values={['fd 0', 'fd 1', 'fd 2', 'socket :3000']} />
+  <Link from="file" to="node" />
+  <Note title="What a process owns">Its own memory, open files and sockets, environment, working directory and user, all under one PID.</Note>
+</Scene>
+
+A **program** is a file on disk: the `node` binary plus the shop's `server.js`. Nothing happens
+until you run it. Running it asks the kernel to create a **process**, a program in the middle of
+running, with a set of resources that belong to it alone:
+
+- A **PID**, a number that names it (here 4242), and a parent PID: the shell or service manager
+  that started it.
+- Its own **virtual address space**. Code, the JavaScript heap, buffers: every address the
+  process uses points into memory that only it can see. Address `0x7f00...` in one process and
+  the same address in another are unrelated bytes.
+- A table of **file descriptors**, small numbers for everything it has open. 0, 1 and 2 are
+  stdin, stdout and stderr; the listening socket on port 3000, each client connection and each
+  Postgres connection get the next free numbers.
+- An **environment** (`NODE_ENV`, `PORT`, `DATABASE_URL`) copied from the parent at start, a
+  working directory, and the user it runs as, which decides what files it may touch.
+
+Two copies of `node server.js` are two processes with two PIDs, two heaps and two sets of
+descriptors. They run the same code and share nothing else unless they arrange it.
+
+## What ps and top show
+<StepMeta short="ps and top" kind="case" />
+
+<Scene label="The process 4242 zone with the node block, now blue, and its memory block and descriptor tiles. A laptop block labelled terminal outside the zone has a dashed link labelled ps to the node block. Number cards read PID 4242 and threads in node 11.">
+  <Stat id="stat-pid" label="PID" value="4242" />
+  <Stat id="stat-threads" label="Threads in node" value="11" />
+  <Block id="term" x={0} y={4} variant="client" label="terminal" />
+  <Zone id="proc" x={4} y={0} w={10} d={7} title="process 4242" />
+  <Block id="node" x={5} y={1} variant="server" label="node" status="active" />
+  <Block id="mem" x={9} y={1} label="memory" />
+  <Tiles id="fds" x={5} y={5} values={['fd 0', 'fd 1', 'fd 2', 'socket :3000']} />
+  <Link from="term" to="node" label="ps" dashed />
+  <Note title="Read-only views">ps prints a snapshot, top refreshes it, /proc is where both read from.</Note>
+</Scene>
+
+On the Linux box, the kernel exposes every process under `/proc/<pid>`, and the usual tools read
+from there. Here is the shop API after it has served some traffic:
+
+```bash
+$ node server.js &
+[1] 4242
+$ ps -o pid,ppid,nlwp,rss,cmd -p 4242
+    PID    PPID NLWP   RSS CMD
+   4242    3907   11 61840 node server.js
+$ ls /proc/4242/fd
+0  1  2  3  4  5  6  7  8  9  10  11  12  17  18
+$ tr '\0' '\n' < /proc/4242/environ | grep -E '^(NODE_ENV|PORT)='
+NODE_ENV=production
+PORT=3000
+$ top -H -p 4242     # one row per thread; q quits
+```
+
+`PPID` 3907 is the shell that started it. `RSS` is resident memory in KiB, about 60 MiB here.
+`NLWP` (number of lightweight processes) is the **thread count**, and it says 11, although the
+shop's code never created a thread. The next steps explain where those come from. `top -H` lists
+them one per line with their own CPU use, and `ls /proc/4242/task` shows their ids.
+
+(On macOS, `ps` has no `nlwp` column and there is no `/proc`; the ideas are the same, the tools
+differ.)
+
+## Threads share the heap, not the stack
+<StepMeta short="Threads" kind="idea" />
+
+<Scene label="Inside the dashed process 4242 zone, three small worker blocks T1, T2 and T3 stand in a row, each above its own small pile of cubes, its stack. All three link to one wide flat block labelled heap, shared.">
+  <Zone id="proc" x={4} y={0} w={10} d={8} title="process 4242" />
+  <Block id="t1" x={5} y={1} w={1} d={1} variant="worker" label="T1" />
+  <Block id="t2" x={8} y={1} w={1} d={1} variant="worker" label="T2" />
+  <Block id="t3" x={11} y={1} w={1} d={1} variant="worker" label="T3" />
+  <Cubes id="s1" x={5} y={3} count={3} cols={1} />
+  <Cubes id="s2" x={8} y={3} count={2} cols={1} />
+  <Cubes id="s3" x={11} y={3} count={1} cols={1} />
+  <Block id="heap" x={5} y={5.5} w={8} d={2} h={0.5} label="heap (shared)" />
+  <Link from="t1" to="heap" />
+  <Link from="t2" to="heap" />
+  <Link from="t3" to="heap" />
+  <Note title="Per thread / per process">Each thread: registers, program counter, stack. The process: heap, code, globals, descriptors.</Note>
+</Scene>
+
+A process is a container of resources. The thing that actually **runs** is a **thread**: a
+position in the code plus the values it is working with. Every process starts with one, and it
+can start more. All threads of a process live in the same address space, so the line between
+"mine" and "ours" is sharp:
+
+- **Each thread has its own** registers (including the program counter, which says what
+  instruction is next) and its own **stack**, where the function calls it is in the middle of keep
+  their local variables. On Linux a new thread's stack is typically up to 8 MiB of reserved
+  address space, filled in only as it is used.
+- **All threads share** the heap, global variables, the loaded code and the open descriptors. If
+  T1 writes an object at some address, T2 can read it at that same address immediately. No copy,
+  no message.
+
+That sharing is both the attraction and the danger. Threads are cheap to start (no new address
+space) and can hand each other large data for free. But two threads changing the same memory at
+the same moment can corrupt it, and nothing in the hardware stops them. The next lesson,
+Concurrency Models, shows that problem, the data race, and the tools against it.
+
+To Linux, a thread is just a **task** like a process's first one; threads of one process are
+tasks that happen to share an address space. That is why `ps` counted them as "lightweight
+processes".
+
+## The scheduler shares the cores
+<StepMeta short="Scheduler" kind="idea" />
+
+<Scene label="Two plain blocks labelled core 0 and core 1. Four small worker blocks T1 to T4: T1 and T3 are blue and send dots to core 0 and core 1; T2 and T4 are plain, waiting. A pill over core 0 reads short slices. A number card reads CPU cores 2.">
+  <Stat id="stat-cores" label="CPU cores" value="2" />
+  <Block id="core0" x={8} y={0} label="core 0" />
+  <Block id="core1" x={8} y={4} label="core 1" />
+  <Block id="t1" x={4} y={0.5} w={1} d={1} variant="worker" label="T1" status="active" />
+  <Block id="t3" x={4} y={4.5} w={1} d={1} variant="worker" label="T3" status="active" />
+  <Block id="t2" x={1} y={1.5} w={1} d={1} variant="worker" label="T2" />
+  <Block id="t4" x={1} y={5.5} w={1} d={1} variant="worker" label="T4" />
+  <Link from="t1" to="core0" packets />
+  <Link from="t3" to="core1" packets />
+  <Tag for="core0">short slices</Tag>
+  <Note title="Taking turns">A core runs one thread at a time. When its slice ends, the kernel saves that thread's registers and loads another's.</Note>
+</Scene>
+
+A CPU core executes one thread at any instant. A server has a few to a few dozen cores (`nproc`
+prints how many) and often hundreds of threads across all processes, most of them asleep, waiting
+for a socket, a disk or a timer. The kernel's **scheduler** decides which **runnable** threads get
+a core and for how long. On current Linux kernels that is EEVDF (since 6.6; CFS before it), which
+gives each runnable thread a fair share of CPU in slices of a few milliseconds.
+
+When a slice ends, or a thread blocks on I/O, the kernel performs a **context switch**: it saves
+the running thread's registers and stack pointer and loads another's. The switch itself takes on
+the order of microseconds, but the new thread also finds the CPU caches full of someone else's
+data, which costs more. Switching between threads of the *same* process is a little cheaper than
+between processes, since the memory mappings stay in place.
+
+The result: with more runnable threads than cores, each gets a fraction of a core and they all
+appear to run "at once". With more cores, more of them truly run at the same time. This
+simulation runs four CPU-bound threads under a plain round-robin scheduler (real schedulers also
+weigh priorities and history; nothing here touches your real CPU):
+
+<Demo
+  height={210}
+  caption="a simulation: four busy threads time-sliced over 1, 2 or 4 cores"
+  html={`<button data-c="1">1 core</button> <button data-c="2">2 cores</button> <button data-c="4">4 cores</button>`}
+  css={`button { margin: 0 4px 6px 0; padding: 5px 10px; border: 1.5px solid var(--line); border-radius: 8px; background: var(--card); color: var(--ink); cursor: pointer; }`}
+  js={`const SLICE = 2;
+const run = (cores) => {
+  let queue = [['A', 4], ['B', 8], ['C', 2], ['D', 4]].map(([id, left]) => ({ id, left }));
+  const strips = Array.from({ length: cores }, () => '');
+  const done = [];
+  let clock = 0;
+  while (queue.length) {
+    const now = queue.splice(0, cores);
+    now.forEach((t, c) => { const ran = Math.min(SLICE, t.left); t.left -= ran; strips[c] += t.id.repeat(ran); if (!t.left) done.push(t.id + ' at ' + (clock + ran)); });
+    strips.forEach((s, c) => { strips[c] = s.padEnd(clock + SLICE, '.'); });
+    clock += SLICE;
+    queue = queue.concat(now.filter((t) => t.left > 0));
+  }
+  console.log('--- ' + cores + ' core(s), one letter per ms, . = idle');
+  strips.forEach((s, c) => console.log('core ' + c + ' | ' + s));
+  console.log('finished: ' + done.join(', ') + ' ms');
+};
+document.querySelectorAll('button').forEach((b) => { b.onclick = () => run(Number(b.dataset.c)); });
+console.log('threads A 4 ms, B 8 ms, C 2 ms, D 4 ms of CPU work: pick a core count');`}
+/>
+
+With one core the total is 18 ms of work in 18 ms, interleaved. Two cores roughly halve it. Four
+cores finish when the longest thread, B, finishes: extra cores cannot split one thread's work.
+
+## The threads inside a Node process
+<StepMeta short="Node threads" kind="case" />
+
+<Scene label="A dashed zone titled node server.js holds a blue server block labelled main JS, a hatched block labelled V8 helpers, and a smaller dashed zone titled libuv pool with four small worker blocks pool 1 to pool 4. The main block sends muted dots into the pool zone along a link labelled fs, crypto, dns. A pill over main reads one JS thread. A number card reads threads in node 11.">
+  <Stat id="stat-threads" label="Threads in node" value="11" />
+  <Zone id="proc" x={0} y={0} w={14} d={9} title="node server.js" />
+  <Block id="main" x={1} y={1} variant="server" label="main JS" status="active" />
+  <Block id="v8" x={1} y={5.5} variant="hatched" label="V8 helpers" />
+  <Zone id="pool" x={6} y={1} w={7} d={7} title="libuv pool" />
+  <Block id="p1" x={7} y={2} w={1} d={1} variant="worker" label="pool 1" />
+  <Block id="p2" x={10} y={2} w={1} d={1} variant="worker" label="pool 2" />
+  <Block id="p3" x={7} y={5} w={1} d={1} variant="worker" label="pool 3" />
+  <Block id="p4" x={10} y={5} w={1} d={1} variant="worker" label="pool 4" />
+  <Link from="main" to="pool" label="fs, crypto, dns" kind="event" packets />
+  <Tag for="main">one JS thread</Tag>
+  <Note title="Where the 11 come from">1 main thread, 4 libuv pool threads, and about 6 helpers for V8 and Node itself.</Note>
+</Scene>
+
+So where do the shop API's 11 threads come from? Node is "single-threaded" only in one sense: **all
+of your JavaScript runs on one thread**, the main thread. Around it, Node starts others:
+
+- **The main thread** runs the event loop and every route handler, middleware and callback. Only
+  one piece of JavaScript runs at a time on it, which is what The Event Loop lesson in the
+  Frontend track showed for the browser.
+- **The libuv thread pool**, 4 threads by default, started the first time something needs it.
+  Blocking jobs such as most `fs` calls, `dns.lookup` and async `crypto` run there, and so do
+  the `argon2` hashes from Password Hashing. What else uses it, and how to size it, is part of
+  The Node.js Event Loop.
+- **V8 and Node helpers**: by default 4 background threads for garbage collection and compiling
+  (`--v8-pool-size`), plus a few for Node's own housekeeping. A freshly started `node` on Linux
+  typically shows about 7 threads; the pool adds 4 once it starts.
+
+The consequence that matters: however many cores the server has, the shop's JavaScript uses
+**about one of them**. A slow loop in a handler (building a big report, resizing an image in plain
+JS) blocks every other request in this process until it finishes. How the event loop juggles
+thousands of requests on that one thread is The Node.js Event Loop, two lessons ahead.
+
+## Processes keep failures apart
+<StepMeta short="Isolation" kind="idea" />
+
+<Scene label="Two dashed zones side by side. Zone process 4242 holds a green server block labelled shop API with a green pill still serving. Zone process 4310 holds a red worker block labelled image resize with a red pill crashed.">
+  <Zone id="proc" x={0} y={0} w={6} d={5} title="process 4242" />
+  <Block id="node" x={1.5} y={1.5} variant="server" label="shop API" status="done" />
+  <Zone id="proc2" x={8} y={0} w={6} d={5} title="process 4310" />
+  <Block id="resize" x={9.5} y={1.5} variant="worker" label="image resize" status="down" />
+  <Tag for="node" tone="good">still serving</Tag>
+  <Tag for="resize" tone="down">crashed</Tag>
+  <Note title="A wall between them">Separate address spaces: 4310 cannot corrupt 4242's memory, and its crash ends only 4310.</Note>
+</Scene>
+
+Because threads share everything, they also share fate. A segmentation fault in any thread (say,
+a bug in a native image library) kills the **whole process**, every thread with it. In Node, an
+uncaught exception on the main thread does the same: the process prints the stack and exits with
+code 1. Every request in flight on that process is lost.
+
+Separate processes have a wall between them. One cannot read or overwrite another's memory, so a
+bug in process 4310 cannot quietly corrupt the shop API's heap, and when 4310 crashes, 4242 keeps
+answering. Memory is accounted per process too: if a leaky process grows until the kernel's
+out-of-memory killer steps in, it is usually that process that goes. The price of the wall is
+that processes cannot share objects; they must talk through pipes, sockets, files or a database,
+which means copying data.
+
+How a process starts another: on Unix, a process calls **`fork`**, which creates a near-identical
+child (the memory is shared copy-on-write, so nothing is copied until one side writes), and the
+child usually calls **`exec`** to replace itself with a different program. Your shell did exactly
+that for `node server.js`, which is why its PID 3907 is the parent. In Node you rarely call these
+directly: `child_process.spawn` runs another program, and `child_process.fork` (despite the name,
+a fork *plus* exec) starts a new Node process with a message channel back to the parent.
+
+## Using every core with processes
+<StepMeta short="All cores" kind="solution" />
+
+<Scene label="A crowd of six people sends orange dots to a gateway block labelled primary :3000. Inside a dashed zone titled one machine, 4 cores, the primary sends orange dots to four server blocks labelled worker 1 to worker 4. A number card reads Node processes 5.">
+  <Stat id="stat-procs" label="Node processes" value="5" />
+  <Crowd id="users" x={0} y={4} count={6} cols={2} />
+  <Zone id="machine" x={3} y={0} w={11} d={11} title="one machine, 4 cores" />
+  <Block id="primary" x={4} y={4.5} variant="gateway" label="primary :3000" />
+  <Block id="w1" x={10} y={0.5} variant="server" label="worker 1" />
+  <Block id="w2" x={10} y={3} variant="server" label="worker 2" />
+  <Block id="w3" x={10} y={5.5} variant="server" label="worker 3" />
+  <Block id="w4" x={10} y={8} variant="server" label="worker 4" />
+  <Link from="users" to="primary" packets />
+  <Link from="primary" to="w1" packets />
+  <Link from="primary" to="w2" packets />
+  <Link from="primary" to="w3" packets />
+  <Link from="primary" to="w4" packets />
+  <Note title="Four heaps, four pools">Each worker is a full process: its own memory, its own Postgres pool (4 × 10 = 40 connections).</Note>
+</Scene>
+
+The simplest way to use four cores with one-threaded JavaScript is to run **four copies of the
+API**. They are separate processes, so a crash in one leaves three serving, and no JavaScript
+needs to change. The usual ways to do it:
+
+- **Node's `cluster` module.** One **primary** process forks N workers (each a
+  `child_process.fork`) that all accept connections on port 3000. On Linux the primary accepts
+  each connection and hands it to the workers in turn (round-robin, the default everywhere except
+  Windows). Size it with `os.availableParallelism()`, and restart a worker when its `exit` event
+  fires.
+- **A process manager.** PM2 does the same with `pm2 start server.js -i max` and restarts crashed
+  workers for you. With systemd, run several instances on different ports behind a local reverse
+  proxy.
+- **Containers.** One container runs one Node process, the orchestrator runs several of them, and
+  a load balancer spreads requests. This is the common setup today, and it is the same idea one
+  level up.
+
+Two things follow from "separate processes". **Nothing in memory is shared**: a cart or rate-limit
+counter kept in a `Map` exists four times, each different, and a user's next request may land on
+another worker. Keep that state in Postgres or a shared store; Stateless Services explains why in
+detail. And **each worker opens its own Postgres pool**: four workers with the default
+`node-postgres` pool of 10 can hold 40 connections, so size pools against Postgres's
+`max_connections` (100 by default).
+
+## worker_threads for CPU work
+<StepMeta short="Worker threads" kind="technique" />
+
+<Scene label="A dashed zone titled process 4242 holds the blue main JS server block and an orange worker block labelled report worker, tagged busy CPU in orange. The main block sends violet dots to the worker along a link labelled postMessage. Dashed lines join both to a hatched block labelled SharedArrayBuffer.">
+  <Zone id="proc" x={0} y={0} w={13} d={8} title="process 4242" />
+  <Block id="main" x={1} y={1.5} variant="server" label="main JS" status="active" />
+  <Block id="report" x={9} y={1.5} variant="worker" label="report worker" status="hot" />
+  <Block id="sab" x={4.5} y={5} w={4} d={2} variant="hatched" label="SharedArrayBuffer" />
+  <Link from="main" to="report" label="postMessage" kind="data" packets />
+  <Link from="main" to="sab" dashed arrow={false} />
+  <Link from="report" to="sab" dashed arrow={false} />
+  <Tag for="report" tone="hot">busy CPU</Tag>
+  <Note title="Copy by default, share on purpose">Messages are copied. Only a SharedArrayBuffer is truly shared memory.</Note>
+</Scene>
+
+Extra processes add capacity for *more requests*. They do not help when *one* request needs heavy
+computation, say the month's sales report over every order, which would block its worker's main
+thread for seconds. For that, Node has **`worker_threads`**: real threads inside the same process,
+each with its own V8 instance, its own heap and its own event loop.
+
+```ts
+import { Worker } from 'node:worker_threads';
+
+export function salesReport(orders: OrderRow[]): Promise<Report> {
+  return new Promise((resolve, reject) => {
+    const worker = new Worker(new URL('./report-worker.js', import.meta.url), {
+      workerData: orders, // copied into the worker's own heap
+    });
+    worker.once('message', resolve); // the finished report, copied back
+    worker.once('error', reject); // a throw in the worker rejects here, the API keeps running
+  });
+}
+```
+
+Inside `report-worker.js`, the code reads `workerData`, does the slow loop and calls
+`parentPort.postMessage(result)`. While it runs, the main thread keeps answering `GET /products`.
+Starting a worker costs tens of milliseconds and some megabytes, so a real API keeps a small pool
+of them (the `piscina` package does that) instead of one per request.
+
+Notice that, unlike threads in general, workers share **nothing** by default. Each message is
+copied (structured clone); an `ArrayBuffer` can be *transferred*, moving ownership without a copy.
+The exception is a **`SharedArrayBuffer`**: raw bytes both threads see at once, which brings back
+the danger from step 3. Why that sharing goes wrong, and the tools that make it safe (atomics,
+locks, or not sharing at all), is the subject of the next lesson, Concurrency Models.
+
+## Signals and a clean shutdown
+<StepMeta short="SIGTERM" kind="technique" />
+
+<Scene label="A plain block labelled process manager sends muted dots along a link labelled SIGTERM to a blue server block labelled node 4242, tagged draining. A link joins node 4242 to a Postgres database block. A number card reads exit code 0.">
+  <Stat id="stat-exit" label="Exit code" value="0" />
+  <Block id="pm" x={0} y={0} label="process manager" />
+  <Block id="node" x={5} y={0} variant="server" label="node 4242" status="active" />
+  <Block id="db" x={10} y={0} variant="db" label="Postgres" />
+  <Link from="pm" to="node" label="SIGTERM" kind="event" packets />
+  <Link from="node" to="db" />
+  <Tag for="node">draining</Tag>
+  <Note title="Drain, then exit">Stop accepting, finish open requests, close the Postgres pool, exit 0.</Note>
+</Scene>
+
+Deploys, restarts and scale-downs all end processes. The kernel's way to tell a process something
+from outside is a **signal**, a small numbered notice. The ones that matter here:
+
+- **`SIGTERM`** (15): "please stop". systemd, `docker stop` and Kubernetes send it first. A
+  process can catch it and clean up.
+- **`SIGINT`** (2): what Ctrl+C sends in a terminal. Also catchable.
+- **`SIGKILL`** (9): the kernel ends the process at once; it cannot be caught or delayed. It
+  arrives when the grace period runs out (10 s for `docker stop`, 30 s by default in Kubernetes,
+  90 s for systemd) or from the out-of-memory killer.
+
+Without a handler, Node exits straight away on `SIGTERM`, mid-request: Ana's `POST /orders` might
+be cut between "card charged" and the response. A **graceful shutdown** drains instead:
+
+```ts
+const server = app.listen(3000);
+let closing = false;
+
+process.on('SIGTERM', () => {
+  if (closing) return;
+  closing = true;
+  console.log('SIGTERM: no new connections, finishing open requests');
+  server.close(async () => { // called once every open connection has ended
+    await pool.end(); // then close the Postgres connections
+    process.exit(0);
+  });
+  setTimeout(() => process.exit(1), 10_000).unref(); // last resort before SIGKILL
+});
+```
+
+`server.close()` stops accepting connections and waits for open ones; since Node 19 it also
+closes idle keep-alive connections. A long-lived connection could still hold it open, hence the
+timer, set below the supervisor's grace period. In a container, make `node` itself the command
+(`CMD ["node", "server.js"]`), not `npm start` or a shell string, so the signal reaches Node
+rather than a wrapper. Running as PID 1, Node ignores `SIGTERM` unless it has a handler like this
+one; `docker run --init` adds a tiny init process that forwards signals properly.
+
+The **exit code** is how the process reports back. `0` means a clean exit; Node uses `1` for an
+uncaught exception. A process ended by a signal shows up as 128 + its number: **143** for an
+unhandled `SIGTERM`, **137** for `SIGKILL`, which in a container log often means "out of memory".
+Supervisors use the code to decide whether to restart and whether to alert.
+
+## Processes and threads, in short
+<StepMeta short="Recap" kind="recap" />
+
+<Scene label="A green server block labelled node 4242 beside a row of six raised tiles reading PID, threads, scheduler, cluster, worker_threads and SIGTERM.">
+  <Block id="node" x={0} y={0} variant="server" label="node 4242" status="done" />
+  <Tiles id="recap" x={4} y={0.5} values={['PID', 'threads', 'scheduler', 'cluster', 'worker_threads', 'SIGTERM']} highlight={[0, 1, 2, 3, 4, 5]} />
+  <Note title="Remember">Processes isolate, threads share. Node runs your JS on one thread, so add processes for traffic and workers for heavy CPU.</Note>
+</Scene>
+
+- A **process** is a running program with its own PID, address space, file descriptors and
+  environment. `ps`, `top -H` and `/proc/<pid>` show all of it on Linux.
+- **Threads** in a process share the heap, code and descriptors; each has its own stack and
+  registers. Sharing is fast and unsafe without care.
+- The **scheduler** time-slices runnable threads across cores; a context switch saves one
+  thread's registers and loads another's.
+- A Node process runs your JavaScript on **one main thread**, plus a libuv pool (4 threads by
+  default) for blocking jobs such as fs, dns and crypto, plus V8 helpers.
+- Use every core with **several processes** (`cluster`, PM2, containers), which isolate crashes
+  but share no memory; use **`worker_threads`** for CPU-heavy work, passing messages.
+- On **`SIGTERM`**, stop accepting, finish in-flight requests, close the Postgres pool and exit
+  `0` before the grace period ends.
+
+The next lesson, Concurrency Models, compares the ways servers juggle many requests at once:
+a thread per request, an event loop, or workers, and what each does about shared data.
