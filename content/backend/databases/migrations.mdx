@@ -2,5 +2,375 @@
 title: "Schema & Migrations"
 order: 5
 summary: "Changing the shape of data safely."
-status: stub
+minutes: 16
+level: intermediate
+status: ready
+learn:
+  - text: Why schema changes live in numbered files, and what a schema_migrations table records
+    step: 2
+  - text: Why each migration runs in its own transaction, and which statements cannot
+    step: 3
+  - text: Why teams roll forward instead of running down migrations, and never edit one that already ran
+    step: 4
+  - text: How ALTER TABLE locks queue up behind slow queries, and what lock_timeout does
+    step: 5
+  - text: Which changes are instant, which rewrite or scan the table, and how NOT VALID helps
+    step: 6
+  - text: How to rename a column with expand and contract while old and new code run together
+    step: 7
 ---
+
+The shop's tables are not finished. Every new feature wants a column, a rule or a new table, and
+the database already holds real rows: Ana's orders, the Mug's price, the lines of order 101. You
+cannot delete it and start again. This lesson is about changing the **schema** (the tables,
+columns, types and constraints) of one live Postgres database, from the developer's side: how the
+changes are written, how they run, and how to keep the shop answering requests while they do.
+
+The questions: how does every copy of the database end up with the same shape, what happens when a
+change fails halfway, and which harmless-looking `ALTER TABLE` can stall the whole API?
+
+import { screen } from '/src/diagram/iso';
+
+export const node = (id, label, col, row, status) => {
+  const p = screen(col, row);
+  return <Block id={id} x={p.x + 6} y={p.y + 6} w={1} d={1} label={label} status={status} />;
+};
+
+## Three databases, three shapes
+<StepMeta short="Schema drift" kind="problem" />
+
+<Scene label="A laptop block on the left with links to three database blocks: laptop db tagged 004, staging tagged 003, and production, orange and tagged hand edit, reached by a dashed link.">
+  <Block id="dev" x={0} y={3} w={2} d={2} variant="client" label="developer" />
+  <Block id="dblocal" x={5} y={0} w={2} d={2} variant="db" label="laptop db" />
+  <Block id="dbstage" x={5} y={3.5} w={2} d={2} variant="db" label="staging" />
+  <Block id="dbprod" x={5} y={7} w={2} d={2} variant="db" status="hot" label="production" />
+  <Link from="dev" to="dblocal" />
+  <Link from="dev" to="dbstage" />
+  <Link from="dev" to="dbprod" dashed />
+  <Tag for="dblocal" tone="good">004</Tag>
+  <Tag for="dbstage">003</Tag>
+  <Tag for="dbprod" tone="hot">hand edit</Tag>
+  <Note title="Drift">Each copy was changed by hand, at different times. Nobody knows which shape is right.</Note>
+</Scene>
+
+The shop runs at least three copies of its database: one on each developer's laptop, one for
+staging or CI, and production. The code expects a certain shape. If one laptop has the new
+`products.active` column, staging does not, and somebody once typed an `ALTER TABLE` straight into
+the production console, the three have **drifted** apart. Code that passes tests on one copy breaks
+on another, and nobody can rebuild production's shape from scratch.
+
+The fix is to treat the schema like code: **schema as code**. Every change is a file in the
+repository, reviewed in a pull request like any other change, and applied to every copy by the same
+program in the same order. Then the shape of any database is simply "the files up to number N".
+
+Nobody edits production by hand any more. If a change is needed, it is a new file.
+
+## Numbered migration files
+<StepMeta short="Migration files" kind="technique" />
+
+<Scene label="A row of four tiles reading 001, 002, 003 and 004, with the first three raised, beside a database block labelled shop db tagged 3 rows. A number card above reads schema version 003.">
+  <Stat id="stat-version" label="Schema version" value="003" />
+  <Tiles id="files" x={0} y={0.5} values={['001', '002', '003', '004']} highlight={[0, 1, 2]} />
+  <Block id="db" x={7} y={0} w={2} d={2} variant="db" label="shop db" />
+  <Tag for="db">3 rows</Tag>
+  <Note title="Files and a record">Raised files are recorded in schema_migrations. 004 is new, so it is pending.</Note>
+</Scene>
+
+A **migration** is one small, ordered change to the schema, stored as a file. The shop keeps them in
+a `migrations/` folder, named so that sorting by name gives the order they must run in:
+`001_products.sql`, `002_users_orders.sql`, `003_order_items.sql`, and now a new one.
+
+```sql
+-- migrations/004_products_active.sql
+ALTER TABLE products ADD COLUMN active boolean NOT NULL DEFAULT true;
+
+-- the runner's own table, created on its first run
+CREATE TABLE schema_migrations (
+  version    text PRIMARY KEY,                    -- e.g. '003_order_items'
+  applied_at timestamptz NOT NULL DEFAULT now()
+);
+SELECT version FROM schema_migrations ORDER BY version;
+-- 001_products | 002_users_orders | 003_order_items
+```
+
+How does the program know which files a given database already has? The database tells it. A
+bookkeeping table, often called `schema_migrations`, holds one row per migration that has run.
+Compare the folder with the table and the difference is the **pending** list: here, only `004`.
+
+Some tools use a timestamp instead of a counter (`20261203_1015_products_active`), so two people on
+different branches cannot both create a `004`. The idea is the same. Tools such as Flyway,
+node-pg-migrate, Knex or Prisma Migrate all work this way, with their own table name.
+
+## Running the pending files
+<StepMeta short="The runner" kind="technique" />
+
+<Scene label="A worker block labelled migrate, tagged one txn each, with a link carrying dots to the shop db block. The row of tiles 001 to 004 now has all four raised, with a pin named next on 004. Schema version reads 004.">
+  <Stat id="stat-version" label="Schema version" value="004" />
+  <Tiles id="files" x={0} y={0.5} values={['001', '002', '003', '004']} highlight={[0, 1, 2, 3]} pointers={{ next: 3 }} />
+  <Block id="runner" x={2} y={4} w={2} d={2} variant="worker" label="migrate" />
+  <Block id="db" x={7} y={0} w={2} d={2} variant="db" label="shop db" />
+  <Link from="runner" to="db" packets kind="data" />
+  <Tag for="runner">one txn each</Tag>
+  <Note title="Apply and record together">The change and its schema_migrations row commit in the same transaction.</Note>
+</Scene>
+
+The **migration runner** is a small program, usually one command such as `npm run migrate`. It does
+the same thing every time:
+
+1. Read the versions in `schema_migrations`, and list the files in the folder.
+2. For each pending file, in order: `BEGIN`, run the file, insert its version, `COMMIT`.
+3. If a file fails, `ROLLBACK` and stop. Later files depend on earlier ones, so it never skips ahead.
+
+The second point relies on a Postgres strength: **DDL is transactional**. `CREATE TABLE` and `ALTER TABLE`
+roll back like an `INSERT` does, so a file that fails on its third statement leaves no trace of the
+first two, and no row in `schema_migrations`. Fix it and run again. (MySQL, by contrast, commits
+most DDL statements implicitly, so a half-applied file can stay half-applied.) A few Postgres
+commands refuse to run inside a transaction block at all, `CREATE INDEX CONCURRENTLY` being the one
+you will meet; runners let you mark such a file to run without one.
+
+Two servers starting at the same moment must not both migrate. Many runners first take a Postgres
+**advisory lock**, a named lock only they use, so the second one waits and then finds nothing
+pending. The simulation below plays a runner over five files with plain JavaScript arrays; nothing
+touches a real database.
+
+<Demo
+  height={200}
+  caption="a simulation: a runner applying pending migrations"
+  html={`<button id="go">run migrate</button>
+<button id="fix">fix 005</button>
+<button id="reset">reset</button>`}
+  css={`button { margin: 0 6px 6px 0; padding: 4px 10px; border: 1.5px solid var(--line); border-radius: 8px; background: var(--card); color: var(--ink); cursor: pointer; }`}
+  js={`const start = ['001_products', '002_users_orders', '003_order_items'];
+const fresh = () => [...start, '004_products_active', '005_status_check_typo'];
+let files = fresh();
+let applied = [...start];
+const exec = (f) => { if (f.includes('typo')) throw new Error('syntax error at or near CHEK'); };
+document.querySelector('#go').onclick = () => {
+  const pending = files.filter((f) => !applied.includes(f));
+  console.log(applied.length + ' recorded, pending: ' + (pending.join(', ') || 'none'));
+  for (const f of pending) {
+    try { exec(f); applied.push(f); console.log('BEGIN; ' + f + '; INSERT version; COMMIT'); }
+    catch (e) { console.log('ROLLBACK ' + f + ' (' + e.message + '), stopping'); return; }
+  }
+  console.log('up to date at ' + applied[applied.length - 1]);
+};
+document.querySelector('#fix').onclick = () => {
+  files = files.map((f) => f.replace('_typo', ''));
+  console.log('005 edited: allowed, because it never ran');
+};
+document.querySelector('#reset').onclick = () => { files = fresh(); applied = [...start]; console.log('reset: 3 recorded'); };
+console.log('5 files, 3 recorded: press run migrate');`}
+/>
+
+Run it once: `004` commits, `005` fails and rolls back. Fix `005` and run again, and only `005`
+runs. Run a third time and nothing is pending: running the runner twice is harmless.
+
+## Up, down, and rolling forward
+<StepMeta short="Roll forward" kind="idea" />
+
+<Scene label="Three blocks in a row: 004 up in green, 004 down in orange tagged data lost, and 005 fix in green tagged new file. Lines lead from 004 up to each of the other two.">
+  {node('up', '004 up', -4, 0, 'done')}
+  {node('down', '004 down', 0, 0, 'hot')}
+  {node('fwd', '005 fix', 4, 0, 'done')}
+  <Link from="up" to="down" />
+  <Link from="up" to="fwd" />
+  <Tag for="down" tone="hot">data lost</Tag>
+  <Tag for="fwd" tone="good">new file</Tag>
+  <Note title="Undo by adding">A down migration can drop a column, but it cannot bring back the values it held.</Note>
+</Scene>
+
+Many tools let each migration have two halves: **up** applies the change and **down** reverses it,
+so `004` down would be `ALTER TABLE products DROP COLUMN active`. Down migrations are handy on your
+laptop while you are still shaping a change.
+
+In production they are less useful than they look. Down for "drop column" cannot restore the values
+that column held, and by the time you want to undo, real orders may already depend on the new
+shape. So many teams **roll forward**: if `004` was a mistake, write `005` that corrects it, and
+send it through the same review and runner as everything else. History only grows.
+
+<Callout kind="rule" title="Never edit a migration that already ran">Once a file has run anywhere others depend on, its version is recorded and the runner will never run it again. Editing it changes nothing in those databases, while fresh databases get the new text: the copies drift apart silently. Some tools store a checksum of each file and refuse to continue when one changes. Fix mistakes with a new file.</Callout>
+
+Editing is fine before a file is shared, as in the simulation, where `005` had never succeeded
+anywhere.
+
+## Locks and the queue behind them
+<StepMeta short="Lock queue" kind="problem" />
+
+<Scene label="A lock block labelled orders. In front of it a row of tiles: long SELECT raised, then ALTER, SELECT, INSERT and SELECT, tagged waiting in orange, with a failed link of red dots to the lock. A number card reads queries waiting 4.">
+  <Stat id="stat-waiting" label="Queries waiting" value="4" />
+  <Block id="lock" x={8} y={0} w={2} d={2} variant="lock" label="orders" />
+  <Tiles id="queue" x={0} y={0.5} values={['long SELECT', 'ALTER', 'SELECT', 'INSERT', 'SELECT']} highlight={[0]} />
+  <Link from="queue" to="lock" packets status="failed" />
+  <Tag for="queue" tone="hot">waiting</Tag>
+  <Note title="First in line blocks the rest">The ALTER waits for the long SELECT, and every new query waits behind the ALTER.</Note>
+</Scene>
+
+Most forms of `ALTER TABLE` take an **ACCESS EXCLUSIVE** lock on the table: while it is held, no
+other query can even read the table. For an instant change that is fine; the lock lasts
+milliseconds. The surprise is what happens *before* the lock is granted.
+
+Say a report query has been reading `orders` for two minutes. The migration's `ALTER TABLE orders`
+must wait for it. Postgres queues lock requests: a new request that conflicts with one already
+waiting lines up behind it, and ACCESS EXCLUSIVE conflicts with everything. So every query that
+arrives after the `ALTER`, including the shop's ordinary `SELECT`s and `INSERT`s, queues **behind**
+the waiting `ALTER`, even though they would not conflict with the report. A one-millisecond change has stopped all order
+traffic for two minutes.
+
+The guard is `lock_timeout`. With `SET lock_timeout = '3s'` at the top of the migration, the `ALTER`
+gives up after waiting three seconds, the transaction rolls back, the queue drains, and you retry
+later. A failed migration is far cheaper than a stalled API. (`statement_timeout` limits how long a
+statement may *run*; `lock_timeout` limits how long it may *wait* for a lock.) The transactions
+lesson covered row locks; here the point is that most DDL takes the strongest table lock.
+
+## Cheap changes and costly ones
+<StepMeta short="Safe ALTERs" kind="technique" />
+
+<Scene label="Six small blocks in two rows. Top row, green: add nullable, constant default, NOT VALID. Bottom row, orange: volatile default tagged rewrite, type change tagged rewrite, SET NOT NULL tagged scan.">
+  {node('nullable', 'add nullable', -5, 0, 'done')}
+  {node('constdef', 'constant default', 0, 0, 'done')}
+  {node('notvalid', 'NOT VALID', 5, 0, 'done')}
+  {node('voldef', 'volatile default', -5, 4, 'hot')}
+  {node('retype', 'type change', 0, 4, 'hot')}
+  {node('setnn', 'SET NOT NULL', 5, 4, 'hot')}
+  <Tag for="voldef" tone="hot">rewrite</Tag>
+  <Tag for="retype" tone="hot">rewrite</Tag>
+  <Tag for="setnn" tone="hot">scan</Tag>
+  <Note title="What the lock is held for">Green ones only touch the catalog. Orange ones read or rewrite every row while holding the lock.</Note>
+</Scene>
+
+The lock matters most when it is held for a long time, and that depends on whether Postgres has to
+visit every row. In current Postgres:
+
+- **Adding a nullable column**, or one with a **non-volatile default** (`DEFAULT true`, or even
+  `now()`, evaluated once so every existing row gets the same value), only updates the catalog, so it is instant even on a huge table. Before Postgres 11 a default
+  forced a rewrite; that is why older advice warns against it.
+- A **volatile default** such as `clock_timestamp()` or `gen_random_uuid()` gives each row a
+  different value, so the whole table is **rewritten** under the lock. So are most **type changes**,
+  for example `integer` to `bigint`.
+- **`SET NOT NULL`** scans every row to check it, holding the lock throughout.
+- Adding a **`CHECK`** or **foreign key** normally scans too. Add it `NOT VALID` instead: new writes
+  are checked at once, and a later `VALIDATE CONSTRAINT` checks old rows under a lighter lock that
+  lets reads and writes continue.
+- Dropping a column is fast (it is only hidden), and `CREATE INDEX CONCURRENTLY` builds an index
+  without blocking writes, outside a transaction.
+
+```sql
+-- 005_orders_status_check.sql
+SET lock_timeout = '3s';
+ALTER TABLE orders ADD CONSTRAINT orders_status_known
+  CHECK (status IN ('new', 'paid', 'shipped')) NOT VALID;
+
+-- 006_validate_status_check.sql (a separate file, a separate transaction)
+ALTER TABLE orders VALIDATE CONSTRAINT orders_status_known;
+```
+
+Two files, because a transaction keeps its locks until it commits: validating inside `005` would
+hold the strong lock from the `ADD` during the whole scan.
+
+## Renaming with expand and contract
+<StepMeta short="Expand, contract" kind="case" />
+
+<Scene label="Two server blocks, v1 and v2, both linked to the order_items database block. A row of two column tiles, price_cents and unit_price_cents, with the second raised. v1 is tagged old column, v2 is tagged writes both.">
+  <Block id="v1" x={0} y={0} w={2} d={2} variant="server" label="app v1" />
+  <Block id="v2" x={0} y={4} w={2} d={2} variant="server" label="app v2" />
+  <Block id="items" x={6} y={2} w={2} d={2} variant="db" label="order_items" />
+  <Tiles id="cols" x={10} y={2.5} values={['price_cents', 'unit_price_cents']} highlight={[1]} />
+  <Link from="v1" to="items" packets kind="data" />
+  <Link from="v2" to="items" packets kind="data" />
+  <Tag for="v1">old column</Tag>
+  <Tag for="v2" tone="good">writes both</Tag>
+  <Note title="Both shapes at once">During a deploy, old and new app versions share one database, so both columns must work.</Note>
+</Scene>
+
+`order_items.price_cents` is easy to confuse with `products.price_cents`, so the team wants it named
+`unit_price_cents`. `ALTER TABLE ... RENAME COLUMN` is instant, but the app servers still running
+the previous version would fail on their next insert. During a deploy, old and new code run side
+by side against the same database, so every intermediate shape must work for both. The System
+Design lesson **CI/CD & Deployments** shows this from the pipeline's side; here are the files and releases a
+developer writes:
+
+1. **Expand.** Migration: add `unit_price_cents`, nullable. Old code ignores it.
+2. Release **app v2**, which writes both columns and still reads the old one.
+3. **Backfill** old rows (next step), then enforce the rule: `CHECK (unit_price_cents IS NOT
+   NULL) NOT VALID`, `VALIDATE`, then `SET NOT NULL`. Since Postgres 12 that last step skips its
+   scan when a validated check already proves no row is null.
+4. Release **app v3**, which reads the new column and still writes both (v2 reads the old one).
+5. Migration: drop `NOT NULL` from the old column, then release **app v4**, which stops writing it.
+6. **Contract.** Migration: drop `price_cents`.
+
+Six small steps instead of one rename, and each one can be deployed, watched and stopped on its
+own. Only the last one throws anything away.
+
+## Backfilling in batches
+<StepMeta short="Backfill" kind="technique" />
+
+<Scene label="A worker block labelled backfill, tagged short txns, sends dots to the order_items database block. A row of batch tiles reads batch 1, batch 2, batch 3 and the rest, with the first two raised. A number card reads batch size 1,000.">
+  <Stat id="stat-batch" label="Batch size" value="1,000" />
+  <Block id="bf" x={0} y={3} w={2} d={2} variant="worker" label="backfill" />
+  <Block id="items" x={6} y={3} w={2} d={2} variant="db" label="order_items" />
+  <Tiles id="batches" x={0} y={0} values={['batch 1', 'batch 2', 'batch 3', '...']} highlight={[0, 1]} />
+  <Link from="bf" to="items" packets kind="data" />
+  <Tag for="bf" tone="good">short txns</Tag>
+  <Note title="Small and often">Each batch commits on its own, so row locks are brief and progress survives a crash.</Note>
+</Scene>
+
+Filling the new column for existing rows looks like one line:
+`UPDATE order_items SET unit_price_cents = price_cents`. On a few rows it is. On millions, that one
+statement is one huge transaction: it locks every row it touches until the end, so any checkout
+that updates an old line waits; it writes a new version of every row at once; and if it fails at 90%,
+all the work rolls back.
+
+Instead, update a **batch** at a time, each in its own short transaction, until no rows are left.
+
+```ts
+import { Pool } from 'pg';
+const pool = new Pool();
+export async function backfillUnitPrice() {
+  for (;;) {
+    const { rowCount } = await pool.query(`
+      UPDATE order_items SET unit_price_cents = price_cents
+      WHERE (order_id, product_id) IN (
+        SELECT order_id, product_id FROM order_items
+        WHERE unit_price_cents IS NULL LIMIT 1000)`);
+    if (!rowCount) break;                            // nothing left to fill
+    await new Promise((r) => setTimeout(r, 200));    // give live traffic room
+  }
+}
+```
+
+Postgres has no `LIMIT` on `UPDATE`, so the subquery picks the batch. Run the backfill as a script
+or a background job, not inside a migration file, which would wrap it in one transaction again.
+It is safe to stop and restart, because it only picks rows still `NULL`. On a very large table,
+walk the primary key in ranges instead, so each batch does not search for the remaining `NULL`s
+from the start.
+
+## Migrations, in short
+<StepMeta short="Recap" kind="recap" />
+
+<Scene label="Five green blocks in a row labelled FILES, RECORD, TXN, LOCKS and EXPAND, joined by lines.">
+  {node('r1', 'FILES', -6, 0, 'done')}
+  {node('r2', 'RECORD', -3, 0, 'done')}
+  {node('r3', 'TXN', 0, 0, 'done')}
+  {node('r4', 'LOCKS', 3, 0, 'done')}
+  {node('r5', 'EXPAND', 6, 0, 'done')}
+  <Link from="r1" to="r2" arrow={false} />
+  <Link from="r2" to="r3" arrow={false} />
+  <Link from="r3" to="r4" arrow={false} />
+  <Link from="r4" to="r5" arrow={false} />
+  <Note title="Remember">Every change is a new file. Keep locks short, and keep every shape working for old and new code.</Note>
+</Scene>
+
+- **Schema as code**: every change is a numbered file in the repo, and nobody edits production by
+  hand.
+- A **`schema_migrations`** table records what ran; the runner applies the rest in order.
+- Each file runs in a **transaction** with its version row (Postgres DDL is transactional), except
+  commands like `CREATE INDEX CONCURRENTLY`.
+- **Roll forward** with a new file. Never edit a migration that already ran.
+- `ALTER TABLE` takes the strongest lock, and waiting for it blocks everyone behind it: set
+  **`lock_timeout`**.
+- Constant defaults are instant; volatile defaults and type changes rewrite; `SET NOT NULL` scans;
+  add constraints `NOT VALID`, then validate.
+- Rename with **expand and contract**, and **backfill in batches** of short transactions.
+
+That closes the Databases module. The next module, Auth, starts with the most sensitive column the
+shop will add to `users`: the password hash.
