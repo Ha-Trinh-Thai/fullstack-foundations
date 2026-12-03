@@ -2,7 +2,7 @@ import {
   Activity, AlertTriangle, AppWindow, Archive, ArrowLeft, ArrowRight, BookOpen, Check, ChevronDown,
   ChevronRight, Circle, CircleCheck,
   Clock, Code, Cog, Cpu, Database, DoorOpen, Folder, FolderOpen, Gauge, Globe, HardDrive, Info,
-  Laptop, Layers, Lightbulb, List, ListOrdered, Lock, Network, Pause, Play, RotateCcw, Server,
+  Laptop, Layers, Lightbulb, List, ListOrdered, Lock, Network, PanelLeftClose, PanelLeftOpen, Pause, Play, RotateCcw, Server,
   Smartphone, Sparkles, Terminal, Timer, User, Zap,
   type LucideIcon,
 } from 'lucide-react';
@@ -54,6 +54,8 @@ const icons = {
   timer: Timer,
   'hard-drive': HardDrive,
   activity: Activity,
+  'panel-left-close': PanelLeftClose,
+  'panel-left-open': PanelLeftOpen,
 } satisfies Record<string, LucideIcon>;
 
 export type IconName = keyof typeof icons;

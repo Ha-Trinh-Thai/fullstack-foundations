@@ -24,7 +24,15 @@ function ThemeToggle() {
   );
 }
 
-export function Topbar({ onMenu }: { onMenu: () => void }) {
+export function Topbar({
+  onMenu,
+  sidebarCollapsed,
+  onToggleSidebar,
+}: {
+  onMenu: () => void;
+  sidebarCollapsed: boolean;
+  onToggleSidebar: () => void;
+}) {
   const { track: trackId, lesson: slug } = useParams();
   const track = trackId ? findTrack(index, trackId) : undefined;
   const lesson = track && slug ? findLesson(index, track.id, slug) : undefined;
@@ -32,6 +40,16 @@ export function Topbar({ onMenu }: { onMenu: () => void }) {
     <header className={s.topbar}>
       <button type="button" className={`${s.iconBtn} ${s.menuBtn}`} aria-label="Open menu" onClick={onMenu}>
         ☰
+      </button>
+      <button
+        type="button"
+        className={`${s.iconBtn} ${s.collapseBtn}`}
+        aria-label={sidebarCollapsed ? 'Show sidebar' : 'Hide sidebar'}
+        aria-expanded={!sidebarCollapsed}
+        title={sidebarCollapsed ? 'Show sidebar' : 'Hide sidebar'}
+        onClick={onToggleSidebar}
+      >
+        <Icon name={sidebarCollapsed ? 'panel-left-open' : 'panel-left-close'} size={18} />
       </button>
       <nav aria-label="Breadcrumb" className={s.crumbs}>
         <Link to="/" className={s.brand}>

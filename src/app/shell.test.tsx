@@ -237,3 +237,28 @@ describe('lesson groups', () => {
     expect(within(main).getByRole('heading', { level: 3, name: 'Layout' })).toBeInTheDocument();
   });
 });
+
+describe('collapsible sidebar', () => {
+  test('the sidebar button hides and shows the course sidebar', async () => {
+    renderAt('/');
+    const shell = document.querySelector('[data-drawer]')!;
+    expect(shell).toHaveAttribute('data-sidebar', 'open');
+    const hide = screen.getByRole('button', { name: 'Hide sidebar' });
+    expect(hide).toHaveAttribute('aria-expanded', 'true');
+    await userEvent.click(hide);
+    expect(shell).toHaveAttribute('data-sidebar', 'collapsed');
+    const show = screen.getByRole('button', { name: 'Show sidebar' });
+    expect(show).toHaveAttribute('aria-expanded', 'false');
+    await userEvent.click(show);
+    expect(shell).toHaveAttribute('data-sidebar', 'open');
+  });
+
+  test('a collapsed sidebar stays collapsed after a reload', async () => {
+    renderAt('/');
+    await userEvent.click(screen.getByRole('button', { name: 'Hide sidebar' }));
+    expect(localStorage.getItem('foundations:sidebar')).toBe('collapsed');
+    document.body.innerHTML = '';
+    renderAt('/');
+    expect(document.querySelector('[data-drawer]')).toHaveAttribute('data-sidebar', 'collapsed');
+  });
+});
