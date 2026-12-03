@@ -38,3 +38,15 @@ test('nextReadableLesson skips stubs and empty modules', () => {
 test('nextReadableLesson returns null at the end of the track', () => {
   expect(nextReadableLesson(index, findLesson(index, 't', 'c')!)).toBeNull();
 });
+
+test('lessonGroups returns runs per group, or one untitled run', async () => {
+  const { lessonGroups } = await import('./lookup');
+  const mk = (slug: string, group?: string) => ({ slug, ...(group && { group }) }) as unknown as LessonMeta;
+  const grouped = { id: 'r', title: 'R', groups: ['Core', 'Hooks'], lessons: [mk('a', 'Core'), mk('b', 'Core'), mk('c', 'Hooks')] };
+  expect(lessonGroups(grouped).map((g) => [g.title, g.lessons.map((l) => l.slug)])).toEqual([
+    ['Core', ['a', 'b']],
+    ['Hooks', ['c']],
+  ]);
+  const plain = { id: 'p', title: 'P', lessons: [mk('x'), mk('y')] };
+  expect(lessonGroups(plain)).toEqual([{ lessons: plain.lessons }]);
+});

@@ -32,7 +32,7 @@ export const fixtureIndex: ContentIndex = {
     },
     {
       id: 'frontend', title: 'Frontend', description: 'Browsers', color: 'frontend', order: 2,
-      modules: [{ id: 'css', title: 'CSS', lessons: [L('frontend', 'css', 'box-model', 1, 'draft')] }],
+      modules: [{ id: 'css', title: 'CSS', groups: ['Layout'], lessons: [{ ...L('frontend', 'css', 'box-model', 1, 'draft'), group: 'Layout' }] }],
     },
     {
       id: 'backend', title: 'Backend', description: 'One service', color: 'backend', order: 3,

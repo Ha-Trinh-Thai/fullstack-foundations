@@ -45,7 +45,16 @@ function parseTrack(raw: RawTrackFile, errors: string[]): TrackInfo | null {
       errors.push(`${where}: each module needs "id" and "title"`);
       continue;
     }
-    modules.push({ id: m.id, title: m.title, lessons: [] as LessonMeta[] });
+    if (m.groups !== undefined && !(Array.isArray(m.groups) && m.groups.every((g) => typeof g === 'string'))) {
+      errors.push(`${where}: module "${m.id}": "groups" must be a list of titles`);
+      continue;
+    }
+    modules.push({
+      id: m.id,
+      title: m.title,
+      ...(Array.isArray(m.groups) && { groups: m.groups as string[] }),
+      lessons: [] as LessonMeta[],
+    });
   }
   return {
     id: raw.track,
@@ -150,6 +159,15 @@ export function buildContentIndex(
 
     const learn = parseLearn(data.learn, stepInfo.length, file.path, errors);
 
+    const group = data.group;
+    if (mod.groups) {
+      if (group === undefined) errors.push(`${file.path}: module "${moduleId}" has groups, so the lesson needs a "group"`);
+      else if (typeof group !== 'string' || !mod.groups.includes(group))
+        errors.push(`${file.path}: group "${String(group)}" is not listed in module "${moduleId}" (use ${mod.groups.join(' | ')})`);
+    } else if (group !== undefined) {
+      errors.push(`${file.path}: "group" is set but module "${moduleId}" has no groups`);
+    }
+
     const key = `${trackId}/${slug}`;
     const prev = seenSlugs.get(key);
     if (prev) errors.push(`${file.path}: duplicate slug "${slug}" in track "${trackId}" (also ${prev})`);
@@ -170,11 +188,15 @@ export function buildContentIndex(
       steps: stepInfo.map((s) => s.title),
       stepInfo,
       learn,
+      ...(typeof group === 'string' && { group }),
     });
   }
 
   for (const t of tracks.values())
-    for (const mod of t.modules) mod.lessons.sort((a, b) => a.order - b.order);
+    for (const mod of t.modules) {
+      const rank = (l: LessonMeta) => (mod.groups && l.group ? mod.groups.indexOf(l.group) : 0);
+      mod.lessons.sort((a, b) => rank(a) - rank(b) || a.order - b.order);
+    }
   const ordered = [...tracks.values()].sort((a, b) => a.order - b.order || a.id.localeCompare(b.id));
   return { index: { tracks: ordered }, errors };
 }

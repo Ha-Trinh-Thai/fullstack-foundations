@@ -169,3 +169,54 @@ test('learn item needs text and numeric step', () => {
   expect(all).toMatch(/learn\[1\]: needs "text" and numeric "step"/);
   expect(all).toMatch(/learn\[2\]: needs "text" and numeric "step"/);
 });
+
+describe('lesson groups', () => {
+  const grouped: RawTrackFile = {
+    track: 'frontend',
+    yamlText:
+      'title: Frontend\norder: 1\nmodules:\n  - id: react\n    title: React\n    groups: ["Core", "Hooks"]\n  - id: css\n    title: CSS\n',
+  };
+  const g = (path: string, title: string, order: number, group?: string) =>
+    lesson(path, `${ok(title, order)}${group ? `\ngroup: "${group}"` : ''}`);
+
+  test('groups are parsed and lessons sort by group, then order', () => {
+    const { index, errors } = buildContentIndex(
+      [grouped],
+      [
+        g('/content/frontend/react/hooks.mdx', 'Hooks', 1, 'Hooks'),
+        g('/content/frontend/react/model.mdx', 'Model', 2, 'Core'),
+        g('/content/frontend/react/state.mdx', 'State', 3, 'Core'),
+      ],
+    );
+    expect(errors).toEqual([]);
+    const react = index.tracks[0].modules[0];
+    expect(react.groups).toEqual(['Core', 'Hooks']);
+    expect(react.lessons.map((l) => [l.slug, l.group])).toEqual([
+      ['model', 'Core'],
+      ['state', 'Core'],
+      ['hooks', 'Hooks'],
+    ]);
+    expect(index.tracks[0].modules[1]).toEqual({ id: 'css', title: 'CSS', lessons: [] });
+  });
+
+  test('a group not listed on the module is an error', () => {
+    const errs = buildContentIndex([grouped], [g('/content/frontend/react/a.mdx', 'A', 1, 'Basics')]).errors;
+    expect(errs.join('\n')).toMatch(/\/content\/frontend\/react\/a\.mdx.*group "Basics"/);
+  });
+
+  test('a lesson without a group in a grouped module is an error', () => {
+    const errs = buildContentIndex([grouped], [g('/content/frontend/react/a.mdx', 'A', 1)]).errors;
+    expect(errs.join('\n')).toMatch(/\/content\/frontend\/react\/a\.mdx.*needs a "group"/);
+  });
+
+  test('a group on a lesson whose module has no groups is an error', () => {
+    const errs = buildContentIndex([grouped], [g('/content/frontend/css/a.mdx', 'A', 1, 'Core')]).errors;
+    expect(errs.join('\n')).toMatch(/\/content\/frontend\/css\/a\.mdx.*no groups/);
+  });
+
+  test('groups must be a list of strings', () => {
+    const bad = { track: 'frontend', yamlText: grouped.yamlText.replace('["Core", "Hooks"]', 'Core') };
+    const errs = buildContentIndex([bad], []).errors;
+    expect(errs.join('\n')).toMatch(/frontend\/_track\.yaml.*"groups"/);
+  });
+});

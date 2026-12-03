@@ -1,7 +1,7 @@
-import { useEffect, useState } from 'react';
+import { Fragment, useEffect, useState } from 'react';
 import { NavLink, useParams } from 'react-router-dom';
 import index from 'virtual:content-index';
-import { progressKey } from '../content-index/lookup';
+import { lessonGroups, progressKey } from '../content-index/lookup';
 import { useProgress } from '../lesson/progress';
 import { Icon } from '../ui/Icon';
 import { accent, folderColor, moduleNum, TRACK_ICONS } from './accent';
@@ -76,27 +76,36 @@ export function Sidebar({ onNavigate }: { onNavigate?: () => void }) {
                     {!moduleOpen ? null : m.lessons.length === 0 ? (
                       <div className={s.navEmpty}>coming soon</div>
                     ) : (
-                      m.lessons.map((l) => {
-                        const done = !!progress[progressKey(l)]?.done;
-                        const current = t.id === currentTrack && l.slug === currentLesson;
-                        return (
-                          <NavLink
-                            key={l.slug}
-                            to={`/${t.id}/${l.slug}`}
-                            className={s.navLesson}
-                            data-status={l.status}
-                            data-done={String(done)}
-                            aria-current={current ? 'page' : undefined}
-                            onClick={onNavigate}
-                          >
-                            <span className={s.mark} aria-hidden>
-                              <Icon name={done ? 'circle-check' : 'circle'} size={14} />
-                            </span>
-                            <span className={s.navLessonTitle}>{l.title}</span>
-                            {l.status === 'draft' && <span className={s.badge}>draft</span>}
-                          </NavLink>
-                        );
-                      })
+                      lessonGroups(m).map((run) => (
+                        <Fragment key={run.title ?? m.id}>
+                          {run.title && (
+                            <div className={s.navGroup} data-group>
+                              {run.title}
+                            </div>
+                          )}
+                          {run.lessons.map((l) => {
+                            const done = !!progress[progressKey(l)]?.done;
+                            const current = t.id === currentTrack && l.slug === currentLesson;
+                            return (
+                              <NavLink
+                                key={l.slug}
+                                to={`/${t.id}/${l.slug}`}
+                                className={s.navLesson}
+                                data-status={l.status}
+                                data-done={String(done)}
+                                aria-current={current ? 'page' : undefined}
+                                onClick={onNavigate}
+                              >
+                                <span className={s.mark} aria-hidden>
+                                  <Icon name={done ? 'circle-check' : 'circle'} size={14} />
+                                </span>
+                                <span className={s.navLessonTitle}>{l.title}</span>
+                                {l.status === 'draft' && <span className={s.badge}>draft</span>}
+                              </NavLink>
+                            );
+                          })}
+                        </Fragment>
+                      ))
                     )}
                   </div>
                 );

@@ -221,3 +221,19 @@ describe('sidebar modules', () => {
     expect(moduleBtn()).toHaveAttribute('aria-expanded', 'true');
   });
 });
+
+describe('lesson groups', () => {
+  test('the sidebar shows a module\'s group headings, hidden when the module folds', async () => {
+    renderAt('/frontend');
+    const nav = screen.getByRole('navigation', { name: 'Course' });
+    expect(within(nav).getByText('Layout')).toHaveAttribute('data-group');
+    await userEvent.click(within(nav).getByRole('button', { name: /CSS/ }));
+    expect(within(nav).queryByText('Layout')).not.toBeInTheDocument();
+  });
+
+  test('the track page shows group headings inside the module', () => {
+    renderAt('/frontend');
+    const main = screen.getByRole('main');
+    expect(within(main).getByRole('heading', { level: 3, name: 'Layout' })).toBeInTheDocument();
+  });
+});

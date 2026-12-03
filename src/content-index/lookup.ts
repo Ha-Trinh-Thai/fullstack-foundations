@@ -1,5 +1,5 @@
 import type { MDXContent } from 'mdx/types';
-import type { ContentIndex, LessonMeta, TrackInfo } from './types';
+import type { ContentIndex, LessonMeta, ModuleInfo, TrackInfo } from './types';
 
 export const findTrack = (index: ContentIndex, trackId: string): TrackInfo | undefined =>
   index.tracks.find((t) => t.id === trackId);
@@ -23,3 +23,15 @@ export function nextReadableLesson(index: ContentIndex, lesson: LessonMeta): Les
 export const progressKey = (lesson: Pick<LessonMeta, 'track' | 'slug'>) => `${lesson.track}/${lesson.slug}`;
 
 export const lessonLoaders = import.meta.glob<{ default: MDXContent }>('/content/**/*.mdx');
+
+/** Consecutive runs of a module's lessons by group; one untitled run when the module has no groups. */
+export function lessonGroups(mod: ModuleInfo): { title?: string; lessons: LessonMeta[] }[] {
+  if (!mod.groups) return [{ lessons: mod.lessons }];
+  const runs: { title?: string; lessons: LessonMeta[] }[] = [];
+  for (const l of mod.lessons) {
+    const last = runs[runs.length - 1];
+    if (last && last.title === l.group) last.lessons.push(l);
+    else runs.push({ title: l.group, lessons: [l] });
+  }
+  return runs;
+}

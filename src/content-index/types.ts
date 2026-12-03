@@ -34,11 +34,15 @@ export interface LessonMeta {
   stepInfo: StepInfo[];
   /** "You'll learn" checklist from frontmatter; empty when missing. */
   learn: LearnItem[];
+  /** Group title inside its module; set only when the module declares `groups`. */
+  group?: string;
 }
 
 export interface ModuleInfo {
   id: string;
   title: string;
+  /** Ordered group titles; lessons are sorted by group, then order. Absent for ungrouped modules. */
+  groups?: string[];
   lessons: LessonMeta[];
 }
 
