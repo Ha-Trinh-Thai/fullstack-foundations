@@ -1,0 +1,349 @@
+---
+title: "Performance & Load Testing with k6"
+order: 10
+group: "Beyond Functional"
+summary: "Find out how the shop API behaves under load with k6: test types, virtual users vs arrival rate, checks, thresholds as pass/fail, and reading results."
+minutes: 15
+level: advanced
+status: ready
+learn:
+  - text: The six kinds of performance test and which question each one answers
+    step: 2
+  - text: How to write a first k6 script with a request, checks and think time
+    step: 3
+  - text: Why a closed model (VUs) hides a slow server and an open model (arrival rate) does not
+    step: 4
+  - text: How thresholds turn p(95) latency and error rate into a pass or fail
+    step: 6
+  - text: How to read percentiles, errors and throughput, and match them to server metrics
+    step: 7
+  - text: What makes a load test realistic, and what to keep out of it
+    step: 8
+---
+
+A functional test asks "is the answer right?" A load test asks "is the answer still right, and
+still fast, when five hundred shoppers ask at once?" The Automation module has so far run one user
+at a time. This lesson adds many, with **k6**, a load tool whose tests are plain JavaScript files.
+
+System Design explains why latency has a "knee" and why capacity must be planned
+([Testing Distributed Systems](#/system-design/testing)). Here the question is smaller and
+practical: how to **write, run and judge** a load test of the shop API so it can fail a pipeline.
+
+Every step has a flow on the stage. **Pause**, **Step** and **Replay** sit next to the note, and the
+dots under it jump to any hop.
+
+## Fast for one user
+<StepMeta short="One user" kind="problem" />
+
+<Flow
+  label="One tester sees an 80 ms response, then 500 shoppers on sale day exhaust the database pool and time out"
+  w={24}
+  h={10}
+  nodes={[
+    { id: 'tester', label: 'tester', x: 0.5, y: 0.8, w: 4, h: 2, kind: 'client' },
+    { id: 'crowd', label: 'shoppers', sub: '500 at once', x: 0.5, y: 7, w: 4, h: 2, kind: 'client' },
+    { id: 'api', label: 'shop API', x: 10, y: 3.8, w: 4.5, h: 2.4, kind: 'server' },
+    { id: 'db', label: 'orders db', sub: 'pool of 10', x: 19.5, y: 3.8, w: 4, h: 2.4, kind: 'db' },
+  ]}
+  hops={[
+    { from: 'tester', to: 'api', label: 'GET /products', note: 'The functional test sends one request. It passes, so the endpoint looks healthy.', tag: { api: '80 ms' } },
+    { from: 'api', to: 'db', label: 'SELECT', kind: 'data', note: 'One query borrows one of the 10 pooled connections and returns at once.' },
+    { from: 'crowd', to: 'api', label: '500 requests', note: 'Sale day. Every shopper opens the product page in the same minute.', set: { api: 'hot' } },
+    { from: 'api', to: 'db', label: 'queries queue', kind: 'data', note: 'Only 10 queries run at a time. The rest wait for a free connection, and the wait grows.', set: { db: 'hot' }, tag: { db: 'pool full' } },
+    { from: 'api', to: 'crowd', label: 'timeout', kind: 'error', note: 'Responses arrive after the client gave up. No single request was slow in a test, which is why nothing warned us.', set: { api: 'down' } },
+  ]}
+/>
+
+Nothing in the code is wrong. `GET /products` is correct, covered by tests and fast on a laptop. The
+failure only exists **in the crowd**: a pool of 10 connections, a slow query that holds each one for
+60 ms, a CPU shared by 500 requests.
+
+That kind of bug cannot be found by reading code or running one request. You find it by **sending
+the crowd before the shoppers do**, in an environment you can break.
+
+## Kinds of performance test
+<StepMeta short="Test types" kind="idea" />
+
+<Flow
+  label="One k6 tool runs six kinds of test, each asking a different question about the shop API"
+  w={24}
+  h={11.5}
+  nodes={[
+    { id: 'k6', label: 'k6', sub: 'one script', x: 0.5, y: 4.8, w: 4, h: 2, kind: 'pattern' },
+    { id: 'smoke', label: 'Smoke', sub: 'does it run?', x: 19.5, y: 0.3, w: 4.2, h: 1.5, kind: 'plain' },
+    { id: 'avg', label: 'Average load', sub: 'normal hour', x: 19.5, y: 2.2, w: 4.2, h: 1.5, kind: 'plain' },
+    { id: 'stress', label: 'Stress', sub: 'above normal', x: 19.5, y: 4.1, w: 4.2, h: 1.5, kind: 'plain' },
+    { id: 'spike', label: 'Spike', sub: 'sudden jump', x: 19.5, y: 6, w: 4.2, h: 1.5, kind: 'plain' },
+    { id: 'soak', label: 'Soak', sub: 'for hours', x: 19.5, y: 7.9, w: 4.2, h: 1.5, kind: 'plain' },
+    { id: 'break', label: 'Breakpoint', sub: 'until it fails', x: 19.5, y: 9.8, w: 4.2, h: 1.5, kind: 'plain' },
+  ]}
+  hops={[
+    { from: 'k6', to: 'smoke', label: '1 VU, 1 min', note: 'Smoke: a tiny run that proves the script and the environment work before anything bigger.' },
+    { from: 'k6', to: 'avg', label: '50 VUs, 30 min', note: 'Average load: the traffic you expect on a normal busy day. Do the targets hold?' },
+    { from: 'k6', to: 'stress', label: '150% of normal', note: 'Stress: more than normal, to see how it degrades and whether it recovers.' },
+    { from: 'k6', to: 'spike', label: '0 to 500 fast', note: 'Spike: a sale email lands. Does autoscaling or the pool cope with a jump, not a ramp?' },
+    { from: 'k6', to: 'soak', label: '50 VUs, 4 h', note: 'Soak: leaks show up late, such as memory, connections or a log disk filling.' },
+    { from: 'k6', to: 'break', label: 'ramp to failure', note: 'Breakpoint: keep adding load until a limit is hit, so you know the number.', set: { break: 'hot' } },
+  ]}
+/>
+
+The names are conventions, not different tools. All six are the same k6 script with a different
+**load shape**. Run **smoke** on every change, **average load** before a release, and the heavier
+shapes (stress, spike, soak, breakpoint) on a schedule, because they take time and a production-like
+environment.
+
+Pick the test by the question. "Will Black Friday work?" is a spike plus a stress test. "Why is the
+API slower every Monday?" is a soak test.
+
+## A first k6 script
+<StepMeta short="First script" kind="technique" />
+
+<Flow
+  label="A k6 virtual user requests the product list, checks status and speed, then waits one second"
+  w={24}
+  h={9}
+  nodes={[
+    { id: 'vu', label: 'virtual user', sub: 'runs the default function', x: 0.5, y: 3.5, w: 5.5, h: 2, kind: 'pattern' },
+    { id: 'api', label: 'shop API', x: 10.5, y: 0.8, w: 4.5, h: 2, kind: 'server' },
+    { id: 'res', label: 'results', sub: 'checks and timings', x: 19, y: 6.5, w: 4.5, h: 2, kind: 'worker' },
+  ]}
+  hops={[
+    { from: 'vu', to: 'api', label: 'GET /products', note: 'Each iteration runs the exported default function from the top.' },
+    { from: 'api', to: 'vu', label: '200 in 120 ms', kind: 'response', note: 'The response carries the status and a timing breakdown.' },
+    { from: 'vu', to: 'res', label: 'check()', kind: 'data', note: 'A check records pass or fail for each condition. A failed check does not stop the run.', tag: { res: '2 checks' } },
+    { at: 'vu', note: 'sleep(1) is think time: a real shopper reads the page before the next click.', tag: { vu: 'sleep 1 s' } },
+    { at: 'res', note: 'k6 prints totals at the end: requests, checks passed, latency percentiles.', set: { res: 'good' } },
+  ]}
+/>
+
+A k6 script is a JavaScript module. The default export is what **one virtual user (VU)** does once;
+k6 repeats it for as long as the test runs, for as many VUs as you ask. Run it with `k6 run
+shop.js`. It runs on k6's own engine, not Node, so you import from `k6/*` modules.
+
+```js
+import http from 'k6/http';
+import { check, sleep } from 'k6';
+
+export default function () {
+  const res = http.get('https://shop.test/products');
+  check(res, {
+    'status is 200': (r) => r.status === 200,
+    'under 300 ms': (r) => r.timings.duration < 300,
+  });
+  sleep(1);
+}
+```
+
+`check` and a **threshold** differ: a check records a boolean per response and never fails the run
+by itself. Thresholds (step 6) are what fail it.
+
+## VUs vs arrival rate
+<StepMeta short="Open vs closed" kind="idea" />
+
+<Flow
+  label="With a fixed number of VUs a slow server receives fewer requests, while a fixed arrival rate keeps the pressure on"
+  w={24}
+  h={10}
+  nodes={[
+    { id: 'vus', label: '10 VUs', sub: 'closed model', x: 0.5, y: 0.8, w: 4.5, h: 2, kind: 'client' },
+    { id: 'rate', label: '50 per second', sub: 'open model', x: 0.5, y: 7.2, w: 4.5, h: 2, kind: 'client' },
+    { id: 'api', label: 'shop API', x: 10.5, y: 4, w: 4.5, h: 2, kind: 'server' },
+  ]}
+  hops={[
+    { from: 'vus', to: 'api', label: 'request', note: 'A VU sends its next request only after the last reply and its 1 s sleep. At 100 ms, 10 VUs make about 9 requests per second.', tag: { vus: '9 req/s' } },
+    { at: 'api', note: 'The server slows to 2 seconds per request.', set: { api: 'hot' }, tag: { api: '2 s each' } },
+    { from: 'api', to: 'vus', label: 'slow reply', kind: 'response', note: 'Now each loop takes 2 s plus the 1 s sleep, so the same 10 VUs send only about 3 requests per second. The test eased off just when the server struggled.', tag: { vus: '3 req/s' } },
+    { from: 'rate', to: 'api', label: '50 req/s', note: 'The open model starts a new iteration every 20 ms no matter what. Real shoppers do not wait for each other.' },
+    { at: 'api', note: 'Work arrives faster than it finishes, so the backlog grows, as it would on sale day.', set: { api: 'down' }, tag: { api: 'backlog grows' } },
+    { from: 'api', to: 'rate', label: 'timeouts', kind: 'error', note: 'The slowdown shows up as errors and long waits, the truth a closed test would have hidden.' },
+  ]}
+/>
+
+k6 can model users two ways. In a **closed model** you fix the number of VUs. Each VU loops: request,
+wait for the reply, think, repeat. Throughput then depends on response time, so when the server
+slows, the test sends **less**. This "coordinated omission" makes a failing server look better than
+it is.
+
+In an **open model** you fix the **arrival rate**: new iterations start at a set pace whatever the
+server does. Public traffic works like this, so use the open model for a shop on the internet. Use
+VUs when the real system has a fixed pool of users, such as 20 call-centre agents.
+
+## Stages and scenarios
+<StepMeta short="Stages" kind="technique" />
+
+<Flow
+  label="A ramping stage test climbs to 50 VUs, holds and ramps down, while a scenario holds 50 iterations per second"
+  w={24}
+  h={10.5}
+  nodes={[
+    { id: 'up', label: 'ramp up', sub: '0 to 50 VUs, 2 min', x: 0.5, y: 0.8, w: 5.5, h: 2, kind: 'plain' },
+    { id: 'hold', label: 'hold', sub: '50 VUs, 5 min', x: 9.5, y: 0.8, w: 5.5, h: 2, kind: 'pattern' },
+    { id: 'down', label: 'ramp down', sub: '50 to 0, 1 min', x: 18, y: 0.8, w: 5.5, h: 2, kind: 'plain' },
+    { id: 'scn', label: 'constant-arrival-rate', sub: 'a scenario', x: 0.5, y: 7.5, w: 8, h: 2, kind: 'pattern' },
+    { id: 'api', label: 'shop API', x: 17, y: 7.5, w: 5, h: 2, kind: 'server' },
+  ]}
+  hops={[
+    { at: 'up', note: 'stages with ramping VUs let caches, pools and autoscaling warm up like a real morning rush.', tag: { up: 'ramp' } },
+    { from: 'up', to: 'hold', label: 'at 50 VUs', note: 'Hold long enough for averages to settle. A 30 second hold measures the warm-up, not the system.' },
+    { from: 'hold', to: 'down', label: 'then stop', note: 'Ramp down so the last requests are not cut off and counted as errors.' },
+    { at: 'scn', note: 'A scenario names an executor. constant-arrival-rate is the open model: a fixed number of iterations per time unit.', tag: { scn: 'open model' } },
+    { from: 'scn', to: 'api', label: '50 iters / s', note: 'k6 starts 50 iterations every second and allocates VUs as needed, up to preAllocatedVUs.', set: { api: 'hot' } },
+    { at: 'api', note: 'ramping-vus covers the closed shape with stages. Both executors can run side by side in one test.', tag: { api: 'measured' } },
+  ]}
+/>
+
+`export const options` configures the run. Two ways to shape load:
+
+- **`stages`** with the default executor: a list of targets and durations (ramp up, hold, ramp down).
+- **`scenarios`**: named executors, each with its own shape. `ramping-vus` is the closed model with
+  stages, and `constant-arrival-rate` is the open model with a rate.
+
+With `constant-arrival-rate`, set `preAllocatedVUs` high enough. If the server slows and k6 runs out
+of VUs, it reports **dropped iterations**: a sign the test, not the server, was the limit.
+
+## Thresholds
+<StepMeta short="Thresholds" kind="solution" />
+
+<Flow
+  label="k6 compares measured p95 latency and error rate with thresholds and exits non-zero when one fails, which fails CI"
+  w={24}
+  h={10}
+  nodes={[
+    { id: 'run', label: 'k6 run', x: 0.5, y: 3.8, w: 4, h: 2.4, kind: 'worker' },
+    { id: 'thr', label: 'thresholds', sub: 'p(95) and error rate', x: 9.5, y: 3.8, w: 5.5, h: 2.4, kind: 'pattern' },
+    { id: 'ci', label: 'CI', x: 19.5, y: 3.8, w: 4, h: 2.4, kind: 'worker' },
+  ]}
+  hops={[
+    { at: 'run', note: 'The run collects http_req_duration for every request and counts failures in http_req_failed.' },
+    { from: 'run', to: 'thr', label: 'p95 = 240 ms', kind: 'data', note: 'At the end, k6 compares each metric with its threshold: p(95) under 300 ms, failures under 1%.', tag: { thr: 'pass' } },
+    { from: 'thr', to: 'ci', label: 'exit 0', kind: 'response', note: 'All thresholds hold, so the command succeeds and the pipeline stays green.', set: { thr: 'good', ci: 'good' } },
+    { from: 'run', to: 'thr', label: 'p95 = 410 ms', kind: 'data', note: 'After a slow change the same test measures 410 ms.', set: { thr: 'normal', ci: 'normal' } },
+    { from: 'thr', to: 'ci', label: 'non-zero exit', kind: 'error', note: 'A failed threshold makes k6 exit non-zero. The pipeline fails with the metric named, nobody has to read a graph.', set: { thr: 'down', ci: 'down' }, tag: { thr: 'fail' } },
+  ]}
+/>
+
+A load test that only prints numbers gets read once. A **threshold** is a pass/fail rule on a
+metric, so the test works like any other automated check. Put the scenario and the thresholds in
+`options`:
+
+```js
+export const options = {
+  scenarios: {
+    browse: {
+      executor: 'constant-arrival-rate',
+      rate: 50,
+      timeUnit: '1s',
+      duration: '5m',
+      preAllocatedVUs: 100, maxVUs: 300,
+    },
+  },
+  thresholds: {
+    http_req_duration: ['p(95)<300'],
+    http_req_failed: ['rate<0.01'],
+  },
+};
+```
+
+Take the numbers from a service-level objective, not from what the API happened to do last week. A
+threshold set to today's result guards nothing but today.
+
+## Reading results
+<StepMeta short="Results" kind="technique" />
+
+<Flow
+  label="The k6 summary shows a harmless average, a bad p95 and errors, which are then matched with server metrics from the same minute"
+  w={24}
+  h={10.5}
+  nodes={[
+    { id: 'sum', label: 'k6 summary', x: 0.5, y: 4, w: 4.5, h: 2.4, kind: 'worker' },
+    { id: 'avg', label: 'average', sub: '120 ms', x: 10, y: 0.5, w: 4.5, h: 2, kind: 'plain' },
+    { id: 'p95', label: 'p95', sub: '900 ms', x: 10, y: 4.2, w: 4.5, h: 2, kind: 'plain' },
+    { id: 'err', label: 'failed requests', sub: '3.2%', x: 10, y: 8, w: 4.5, h: 2, kind: 'plain' },
+    { id: 'srv', label: 'server metrics', sub: 'CPU, pool, db', x: 19, y: 4.2, w: 4.5, h: 2, kind: 'server' },
+  ]}
+  hops={[
+    { from: 'sum', to: 'avg', label: 'mean', note: 'An average of 120 ms sounds fine, because most requests are fast and a few are very slow.' },
+    { from: 'sum', to: 'p95', label: 'percentile', note: 'p95 means 95% of requests were faster than this. 1 in 20 shoppers waited 900 ms or more.', set: { p95: 'hot' } },
+    { from: 'sum', to: 'err', label: 'http_req_failed', note: 'Errors count too. A fast 500 response lowers the average and is still a failure.', set: { err: 'hot' } },
+    { at: 'sum', note: 'Throughput (requests per second) tells whether the target load was actually reached. Dropped iterations mean it was not.' },
+    { from: 'p95', to: 'srv', label: 'same minute', kind: 'event', note: 'Line the slow minute up with the server graphs. A full pool or 100% CPU names the bottleneck.', tag: { srv: 'pool waits' }, set: { srv: 'hot' } },
+  ]}
+/>
+
+Read results in this order:
+
+1. **Did the test do its job?** Check the achieved request rate and any dropped iterations.
+2. **Errors first**, then latency. Failed requests are cheap to produce and easy to miss.
+3. **Percentiles, not averages.** p95 and p99 describe the shoppers who suffered. The average hides
+   them.
+4. **Match it with the server**: CPU, database pool wait, garbage collection, queue depth.
+
+k6 tells you **that** it is slow. Only the metrics and traces on the server tell you **why**.
+
+## A realistic test
+<StepMeta short="Realistic" kind="case" />
+
+<Flow
+  label="Virtual users with their own data and think time hit a production-like shop API, which talks to a payment stub instead of the real provider"
+  w={24}
+  h={10.5}
+  nodes={[
+    { id: 'data', label: 'test data', sub: '500 seeded users', x: 0.5, y: 0.5, w: 4.5, h: 2, kind: 'db' },
+    { id: 'run', label: 'test runner', sub: 'k6', x: 0.5, y: 7.5, w: 4.5, h: 2, kind: 'worker' },
+    { id: 'api', label: 'shop API', sub: 'production-like', x: 10, y: 4, w: 4.5, h: 2, kind: 'server' },
+    { id: 'real', label: 'payment provider', sub: 'shared sandbox', x: 19, y: 0.5, w: 4.5, h: 2, kind: 'external' },
+    { id: 'stub', label: 'payment stub', sub: 'answers in 200 ms', x: 19, y: 7.5, w: 4.5, h: 2, kind: 'plain' },
+  ]}
+  hops={[
+    { from: 'data', to: 'run', label: 'one user each', kind: 'data', note: 'Each VU signs in as its own seeded user with its own cart. 500 VUs on one account would just fight over one cart.' },
+    { at: 'run', note: 'Think time between steps, 1 to 3 seconds, makes 50 VUs behave like 50 shoppers and not like 50 bots.', tag: { run: 'think time' } },
+    { from: 'run', to: 'api', label: 'POST /orders', note: 'The target runs production-like: the same instance size, database size and settings. A laptop proves nothing about sale day.' },
+    { from: 'api', to: 'real', label: 'charge', kind: 'error', note: 'Never at full load. A shared sandbox has rate limits and other teams, and the numbers would be theirs, not ours.', set: { real: 'down' } },
+    { from: 'api', to: 'stub', label: 'charge', note: 'A stub answers in a fixed 200 ms, so the test measures our code and its dependencies, not the provider.', set: { stub: 'good' } },
+    { from: 'stub', to: 'api', label: 'approved', kind: 'response', note: 'The order is saved and the response goes back, ready to count in the p95.' },
+  ]}
+/>
+
+A realistic test is mostly **setup**:
+
+- **Data**: one account per VU, products with real stock, enough rows that queries behave like
+  production (an empty table is always fast).
+- **Think time**: a pause between actions, with some random spread.
+- **Environment**: production-like and **not shared**. Run it where a slowdown will not hurt real
+  users or other teams.
+- **Dependencies**: stub third parties you do not own, as in [Test Doubles](#/testing/test-doubles).
+  Agree a separate load-test run with any provider you do want in the loop.
+
+Start with a smoke run, then average load, then heavier shapes. Put the average-load run with
+thresholds in the nightly pipeline ([Tests in CI](#/testing/tests-in-ci)).
+
+## Recap
+<StepMeta short="Recap" kind="recap" />
+
+<Flow
+  label="Choose the test type, script it, shape the load, set thresholds, then gate the pipeline on them"
+  w={24}
+  h={10}
+  nodes={[
+    { id: 'type', label: 'Pick the type', sub: 'smoke to breakpoint', x: 0.5, y: 0.5, w: 5.5, h: 2, kind: 'plain' },
+    { id: 'script', label: 'Script + checks', sub: 'http, check, sleep', x: 9.5, y: 0.5, w: 5.5, h: 2, kind: 'pattern' },
+    { id: 'shape', label: 'Shape the load', sub: 'stages or arrival rate', x: 18, y: 0.5, w: 5.5, h: 2, kind: 'pattern' },
+    { id: 'thr', label: 'Thresholds', sub: 'p(95), error rate', x: 18, y: 7, w: 5.5, h: 2, kind: 'pattern' },
+    { id: 'ci', label: 'CI gate', sub: 'non-zero exit', x: 9.5, y: 7, w: 5.5, h: 2, kind: 'worker' },
+  ]}
+  hops={[
+    { from: 'type', to: 'script', label: 'the question', note: 'Start from the question: will it hold, where does it break, does it leak?' },
+    { from: 'script', to: 'shape', label: 'what a VU does', note: 'The script says what one shopper does. The options say how many and how fast.' },
+    { from: 'shape', to: 'thr', label: 'measured', kind: 'data', note: 'Prefer an open model for public traffic, so a slow server cannot slow the test.' },
+    { from: 'thr', to: 'ci', label: 'pass or fail', kind: 'response', note: 'Thresholds from your objectives turn the numbers into a verdict.', set: { ci: 'good' } },
+    { at: 'ci', note: 'Read percentiles and errors, match them with server metrics, and keep the environment realistic.', tag: { ci: 'trusted' } },
+  ]}
+/>
+
+- A load test finds what one-user tests cannot: queues, pools and limits that only fill in a crowd.
+- The six types are one script with different load shapes. Pick by the question.
+- Use an **open model** (arrival rate) for public traffic; VUs hide a slow server.
+- **Thresholds** make a load test a check that can fail a build.
+- Read **percentiles and errors**, then explain them with server metrics.
+
+Next, [BDD & Gherkin](#/testing/bdd-gherkin) turns acceptance criteria into executable examples.

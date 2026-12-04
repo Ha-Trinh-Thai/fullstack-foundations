@@ -1,0 +1,312 @@
+---
+title: "API Testing"
+order: 4
+group: "APIs & Services"
+summary: "Test the shop API from the outside: status codes, bodies and schemas, auth, negative cases and idempotency, with supertest and Playwright's request fixture."
+minutes: 14
+level: intermediate
+status: ready
+learn:
+  - text: Why the API needs its own tests even when the page validates input
+    step: 1
+  - text: What to check in a response beyond the status code
+    step: 2
+  - text: How to test the happy path with supertest
+    step: 3
+  - text: How to derive negative cases from partitions and boundaries
+    step: 5
+  - text: How to test that one shopper cannot read another's order
+    step: 6
+  - text: How to test idempotency and run API checks with Playwright's request fixture
+    step: 7
+---
+
+The shop API is the real product: the web page, a mobile app and a partner all call it. If a rule is checked only on the page, anyone with `curl` can skip it. API tests call the endpoints **from the outside**, with real HTTP, and check what comes back.
+
+The backend lesson [Unit & Integration Tests](#/backend/unit-integration-tests) already shows how to run Postgres for tests and how to wire supertest through the Express app. This lesson does not redo that setup. It is about **what to check and which cases to write**, plus one more way to run the same checks: Playwright. Press **Replay**, **Pause** or **Step** under each Flow.
+
+## The UI hides API bugs
+<StepMeta short="UI hides bugs" kind="problem" />
+
+<Flow
+  label='The page blocks quantity 0 so the UI test passes, but a direct request creates an order with quantity 0'
+  w={24}
+  h={10.5}
+  nodes={[
+    { id: 'web', label: 'web shop', sub: 'validates 1-10', x: 0.5, y: 0.8, w: 5, h: 2, kind: 'client' },
+    { id: 'tester', label: 'direct request', sub: 'curl or test', x: 0.5, y: 7.4, w: 5, h: 2, kind: 'client' },
+    { id: 'api', label: 'shop API', x: 10, y: 4.1, w: 4.5, h: 2, kind: 'server' },
+    { id: 'db', label: 'orders db', x: 19, y: 4.1, w: 4.5, h: 2, kind: 'db' },
+  ]}
+  hops={[
+    { at: 'web', note: 'The page disables Add when the quantity is 0 or above 10. A UI test confirms it, and all is green.', tag: { web: 'blocks 0' } },
+    { from: 'web', to: 'api', label: 'quantity 3', note: 'Through the page only valid quantities ever reach the API.' },
+    { from: 'tester', to: 'api', label: 'POST quantity 0', note: 'A script, an old app version or a partner skips the page and sends 0 directly.' },
+    { from: 'api', to: 'db', label: 'INSERT qty 0', kind: 'data', note: 'The API trusts its caller and saves it.', set: { db: 'hot' }, tag: { db: 'qty 0' } },
+    { from: 'api', to: 'tester', label: '201 Created', kind: 'error', note: 'An order of zero Mugs exists. The UI test could never have found this.', set: { api: 'down' } },
+  ]}
+/>
+
+Page validation is a **convenience** for the shopper. The API validation is the **rule**. A check on the page protects nobody who does not use the page, so the API must refuse bad input itself, and a test must prove it does.
+
+The test-value thinking is the same one from [Equivalence Partitions & Boundary Values](#/testing/equivalence-boundaries): quantity 1-10 is valid, and 0, 11, `abc` and an empty body are not. Now we send them at the real endpoint.
+
+## What to check
+<StepMeta short="What to check" kind="technique" />
+
+<Flow
+  label='One call to POST orders is checked at five layers: status, headers, body, schema and the row in the database'
+  w={24}
+  h={11.5}
+  nodes={[
+    { id: 'test', label: 'API test', x: 0.5, y: 4.7, w: 4, h: 2, kind: 'client' },
+    { id: 'api', label: 'shop API', x: 8.5, y: 0.6, w: 4.5, h: 2, kind: 'server' },
+    { id: 'chk', label: 'checks', sub: 'status, header, body, schema', x: 16.5, y: 1.2, w: 7, h: 2.2, kind: 'pattern' },
+    { id: 'db', label: 'orders db', sub: 'side effect', x: 16.5, y: 8.4, w: 7, h: 2, kind: 'db' },
+  ]}
+  hops={[
+    { from: 'test', to: 'api', label: 'POST /orders', note: 'One real HTTP call, as a client would make it.' },
+    { from: 'api', to: 'test', label: '201 + body', kind: 'response', note: 'Four things come back: a status code, headers, a body and timing.' },
+    { from: 'test', to: 'chk', label: 'status, Location', note: 'Check the status (201, not just 2xx) and headers such as Location. A wrong code breaks clients that branch on it.', set: { chk: 'good' } },
+    { from: 'test', to: 'chk', label: 'body fields, schema', note: 'Check the values that matter and the shape. A schema catches a renamed or missing field.', tag: { chk: 'shape ok' } },
+    { from: 'test', to: 'db', label: 'SELECT the order', note: 'Check the side effect. A 201 means little if no row was written, or two were.', set: { db: 'good' } },
+    { from: 'db', to: 'test', label: '1 row', kind: 'response', note: 'The API did what it said. Never trust the response alone for a write.' },
+  ]}
+/>
+
+A status code is the weakest assertion in an API test. For each call, think in layers:
+
+- **Status**: the exact code (`201`, not "something 2xx"), because clients branch on it.
+- **Headers**: `Location` after a create, `Content-Type`, caching and rate-limit headers.
+- **Body**: the fields and values that matter, such as the total and the status.
+- **Schema**: the whole shape and types, so a renamed field fails (next step).
+- **Side effects**: the row in `orders db`, a message on the queue, an email.
+
+Not every test needs all five. Pick the layers that match the risk of the endpoint.
+
+## Happy path with supertest
+<StepMeta short="supertest" kind="technique" />
+
+<Flow
+  label='supertest sends POST orders to the Express app in memory and the test asserts on the 201 response'
+  w={24}
+  h={10}
+  nodes={[
+    { id: 'test', label: 'test', sub: 'supertest', x: 0.5, y: 3.8, w: 4.5, h: 2, kind: 'client' },
+    { id: 'api', label: 'shop API', sub: 'Express app', x: 10, y: 3.8, w: 5, h: 2, kind: 'server' },
+    { id: 'db', label: 'orders db', sub: 'test Postgres', x: 19, y: 3.8, w: 4.5, h: 2, kind: 'db' },
+  ]}
+  hops={[
+    { at: 'db', note: 'Arrange: a clean test database with the Mug in stock. Created in the setup from the backend lesson.', tag: { db: 'Mug x 20' } },
+    { from: 'test', to: 'api', label: 'POST /orders', note: 'request(app) starts the app on a random port for the test and sends a real HTTP request.' },
+    { from: 'api', to: 'db', label: 'INSERT order', kind: 'data', note: 'The route runs for real, with real SQL.', set: { db: 'active' } },
+    { from: 'db', to: 'api', label: 'order 17', kind: 'response', note: 'The database assigns the id.' },
+    { from: 'api', to: 'test', label: '201 + Location', kind: 'response', note: 'The test checks the status and that Location points at the new order.', set: { test: 'good' }, tag: { test: 'PASS' } },
+  ]}
+/>
+
+supertest takes your Express `app` and sends requests to it without you starting a server:
+
+```ts
+import request from 'supertest';
+import { app } from '../src/app';
+
+it('creates an order', async () => {
+  const res = await request(app)
+    .post('/orders')
+    .set('Idempotency-Key', 'k-1')
+    .send({ items: [{ productId: 1, quantity: 2 }] })
+    .expect(201);
+
+  expect(res.headers.location).toMatch(/^\/orders\/\d+$/);
+  expect(res.body).toMatchObject({ status: 'PENDING', total: 16 });
+});
+```
+
+`.expect(201)` fails the test if the status differs. The body assertion uses `toMatchObject`, so the test names only the fields that matter (two Mugs at $8 is a total of 16) and survives new fields being added.
+
+## Schemas
+<StepMeta short="Schemas" kind="technique" />
+
+<Flow
+  label='The response is parsed against a schema, which accepts the Mug and rejects a body that renamed price to unitPrice'
+  w={24}
+  h={10}
+  nodes={[
+    { id: 'api', label: 'shop API', x: 0.5, y: 3.8, w: 4.5, h: 2, kind: 'server' },
+    { id: 'schema', label: 'product schema', sub: 'zod or OpenAPI', x: 10, y: 3.8, w: 5.5, h: 2, kind: 'pattern' },
+    { id: 'test', label: 'test', x: 19.5, y: 3.8, w: 4, h: 2, kind: 'client' },
+  ]}
+  hops={[
+    { from: 'api', to: 'schema', label: '{ price: 8 }', note: 'The body of GET /products/1 is handed to a schema: id is a number, name a string, price a number.' },
+    { from: 'schema', to: 'test', label: 'valid', kind: 'response', note: 'Every field is present with the right type, so the check passes.', set: { test: 'good', schema: 'good' } },
+    { at: 'api', note: 'A release renames price to unitPrice. A single value assertion on name would still pass.', set: { api: 'hot' }, tag: { api: 'unitPrice' } },
+    { from: 'api', to: 'schema', label: '{ unitPrice: 8 }', note: 'The same check runs again on the new body.' },
+    { from: 'schema', to: 'test', label: 'price missing', kind: 'error', note: 'The schema names the missing field. One check covers every endpoint that returns a product.', set: { test: 'down', schema: 'hot' }, tag: { test: 'FAIL' } },
+  ]}
+/>
+
+Asserting a few fields misses the field nobody thought to assert. A **schema** describes the entire shape: which fields exist, their types, which may be null. Validate each response against it.
+
+Two common sources: a library schema such as **zod** (`schema.parse(res.body)` throws with a readable message) or the **JSON Schema in the OpenAPI document**, so the spec and the tests cannot disagree. One shared `productSchema` then protects every test that touches a product.
+
+A schema proves shape, not meaning: `price: 8` passes whether it is right or not. Keep a value assertion for the numbers that matter. When one team owns both sides of the call, a schema is enough; across teams, see [Contract Testing with Pact](#/testing/contract-testing).
+
+## Negative cases
+<StepMeta short="Negative cases" kind="technique" />
+
+<Flow
+  label='Four bad requests are sent to the API, and each is refused with the right 4xx status instead of reaching the database'
+  w={24}
+  h={11.5}
+  nodes={[
+    { id: 'test', label: 'negative tests', sub: 'from EP and BVA', x: 0.5, y: 4.7, w: 5.5, h: 2, kind: 'client' },
+    { id: 'api', label: 'shop API', x: 10, y: 4.7, w: 4.5, h: 2, kind: 'server' },
+    { id: 'db', label: 'orders db', sub: 'stays empty', x: 19, y: 4.7, w: 4.5, h: 2, kind: 'db' },
+  ]}
+  hops={[
+    { from: 'test', to: 'api', label: 'quantity 0 or 11', note: 'Boundary values just outside 1-10. These are the cases the page hides.' },
+    { from: 'api', to: 'test', label: '400', kind: 'response', note: 'Refused with a clear 400 and a message that names the field.', set: { api: 'good' } },
+    { from: 'test', to: 'api', label: 'no token', note: 'A request with no credentials.' },
+    { from: 'api', to: 'test', label: '401', kind: 'response', note: '401 means who are you; it must not become 500 or, worse, 200.' },
+    { from: 'test', to: 'api', label: 'product 9999', note: 'A valid shape, but a product that does not exist.' },
+    { from: 'api', to: 'test', label: '404', kind: 'response', note: 'Not found is a different answer from bad input.' },
+    { from: 'test', to: 'api', label: 'SAVE10 used twice', note: 'The one-code-per-order rule, broken on purpose.' },
+    { from: 'api', to: 'test', label: '409', kind: 'response', note: 'A conflict with the current state. In all four cases the database was never written.', tag: { db: '0 rows' } },
+  ]}
+/>
+
+For every endpoint, the **negative tests** usually outnumber the happy path. Derive them from the manual techniques instead of guessing:
+
+- **400**: quantity `0` and `11`, a string quantity, an empty body, a missing field.
+- **401**: no token, an expired token.
+- **404**: an unknown product or order id.
+- **409**: the second `SAVE10` on the same order, stock already gone.
+
+Use one table (`it.each`, as in [Unit Tests with Vitest](#/testing/unit-tests)) with the input, the expected status and a fragment of the message. Each row also asserts that nothing was written. A refusal that still saves a row is the worst kind of bug.
+
+## Auth and roles
+<StepMeta short="Auth and roles" kind="technique" />
+
+<Flow
+  label='Shopper A reads their own order, shopper B asks for the same order id and is refused'
+  w={24}
+  h={10.5}
+  nodes={[
+    { id: 'a', label: 'shopper A', sub: 'token A', x: 0.5, y: 0.8, w: 4.5, h: 2, kind: 'client' },
+    { id: 'b', label: 'shopper B', sub: 'token B', x: 0.5, y: 7.4, w: 4.5, h: 2, kind: 'client' },
+    { id: 'api', label: 'shop API', sub: 'GET /orders/:id', x: 10, y: 4.1, w: 5, h: 2, kind: 'server' },
+    { id: 'db', label: 'orders db', sub: 'order 17 is A', x: 19, y: 4.1, w: 4.5, h: 2, kind: 'db' },
+  ]}
+  hops={[
+    { from: 'a', to: 'api', label: 'GET /orders/17', note: 'First the positive case: the owner can read the order.' },
+    { from: 'api', to: 'db', label: 'order 17', kind: 'data', note: 'The API loads the order and compares its owner with the token.' },
+    { from: 'api', to: 'a', label: '200', kind: 'response', note: 'Allowed. Without this test, a refusal bug could hide behind a refuse-everything bug.', set: { a: 'good' } },
+    { from: 'b', to: 'api', label: 'GET /orders/17', note: 'Now B, a valid signed-in shopper, asks for the same id. Being signed in is not being allowed.' },
+    { from: 'api', to: 'b', label: '404', kind: 'error', note: 'Refuse. 403 is honest; 404 also hides that the order exists. Pick one and assert it.', set: { b: 'down' } },
+    { from: 'api', to: 'db', label: 'no leak', kind: 'event', note: 'The body must not contain A\'s address or items either. Assert on the body too.', tag: { api: 'no data' } },
+  ]}
+/>
+
+**Authentication** asks who you are (401 when missing); **authorization** asks what you may do. The bug class to test for is **broken object-level access**: shopper B guesses id 17 and reads shopper A's order. It is easy to write, easy to miss, and serious.
+
+Write the pair for each sensitive endpoint: the owner gets `200`; a different valid user gets `403` or `404`, with **no** private data in the body. Add the role cases too: a shopper cannot call an admin endpoint such as refunds. Create the two users in the test, so the test shows its own setup.
+
+## Idempotency and retries
+<StepMeta short="Idempotency" kind="case" />
+
+<Flow
+  label='The same POST orders with the same Idempotency-Key is sent twice and the API returns the same order, creating one row'
+  w={24}
+  h={10.5}
+  nodes={[
+    { id: 'test', label: 'test', sub: 'client retry', x: 0.5, y: 4, w: 4.5, h: 2, kind: 'client' },
+    { id: 'api', label: 'shop API', x: 10, y: 4, w: 4.5, h: 2, kind: 'server' },
+    { id: 'db', label: 'orders db', x: 19, y: 4, w: 4.5, h: 2, kind: 'db' },
+  ]}
+  hops={[
+    { from: 'test', to: 'api', label: 'POST key k-1', note: 'The first attempt. The client will not see the response, so it must retry.' },
+    { from: 'api', to: 'db', label: 'INSERT order 17', kind: 'data', note: 'The order is created and stored under the key k-1.', set: { db: 'good' }, tag: { db: '1 order' } },
+    { from: 'api', to: 'test', label: '201, order 17', kind: 'response', note: 'In real life this reply is lost to a timeout.' },
+    { from: 'test', to: 'api', label: 'POST key k-1', note: 'The retry carries the same Idempotency-Key. A phone on a bad network does this all the time.' },
+    { at: 'api', note: 'The API finds the key and does not insert again.', set: { api: 'active' }, tag: { api: 'key seen' } },
+    { from: 'api', to: 'test', label: 'order 17 again', kind: 'response', note: 'The same id comes back. Assert the ids are equal and the table has one row, not two.', set: { test: 'good' }, tag: { test: 'PASS' } },
+  ]}
+/>
+
+A mobile client times out on `POST /orders` and sends it again. Without protection, the shopper is charged twice. The shop's `Idempotency-Key` header means the same key must give the same result.
+
+The test sends the identical request twice and asserts three things: both return the same order id, the second response is `200` or `201` as designed, and a `SELECT count(*)` finds **one** row. Add the variant with a *different* body under the same key, which should be refused with `409` or `422`. Fire both calls with `Promise.all` to test the race, where they arrive at the same instant.
+
+## API tests in Playwright
+<StepMeta short="request fixture" kind="technique" />
+
+<Flow
+  label='A Playwright test uses the request fixture to call a deployed environment and checks the status and body'
+  w={24}
+  h={10}
+  nodes={[
+    { id: 'runner', label: 'test runner', sub: 'Playwright Test', x: 0.5, y: 3.8, w: 5, h: 2, kind: 'worker' },
+    { id: 'api', label: 'shop API', sub: 'staging', x: 10.5, y: 3.8, w: 5, h: 2, kind: 'server' },
+    { id: 'db', label: 'orders db', x: 19.5, y: 3.8, w: 4, h: 2, kind: 'db' },
+  ]}
+  hops={[
+    { at: 'runner', note: 'baseURL points at the staging API. No browser opens, so the check takes milliseconds.', tag: { runner: 'no browser' } },
+    { from: 'runner', to: 'api', label: 'GET /products/1', note: 'The request fixture sends real HTTP to a deployed environment, not an in-memory app.' },
+    { from: 'api', to: 'db', label: 'SELECT', kind: 'data', note: 'The deployed API uses its own database and configuration, so config bugs show up here.' },
+    { from: 'api', to: 'runner', label: '200 Mug', kind: 'response', note: 'The body and status come back as an APIResponse.', set: { api: 'good' } },
+    { from: 'runner', to: 'api', label: 'POST /orders', note: 'The same fixture sends the order.' },
+    { from: 'api', to: 'runner', label: '201', kind: 'response', note: 'The same runner, reports and traces as the E2E tests, so one tool covers both.', set: { runner: 'good' }, tag: { runner: 'PASS' } },
+  ]}
+/>
+
+supertest tests the app in-process. To check a **deployed** environment (staging, or production smoke tests after a release), Playwright's built-in `request` fixture sends the same HTTP calls with no browser:
+
+```ts
+import { test, expect } from '@playwright/test';
+
+test('a missing product is a 404', async ({ request }) => {
+  const res = await request.get('/products/9999');
+  expect(res.status()).toBe(404);
+});
+
+test('creates an order', async ({ request }) => {
+  const res = await request.post('/orders', {
+    headers: { 'Idempotency-Key': 'k-2' },
+    data: { items: [{ productId: 1, quantity: 1 }] },
+  });
+  expect(res.status()).toBe(201);
+});
+```
+
+`baseURL` in the Playwright config is prefixed to these paths. The same fixture can also **set up data for a browser test**, such as creating an order through the API instead of clicking through the page; [Page Objects, Fixtures & Test Data](#/testing/page-objects-data) builds on that.
+
+## API tests in short
+<StepMeta short="Recap" kind="recap" />
+
+<Flow
+  label='An API test sends valid and invalid requests to the shop API and checks status, body, schema and the database'
+  w={24}
+  h={10}
+  nodes={[
+    { id: 'test', label: 'API test suite', x: 0.5, y: 3.8, w: 5, h: 2, kind: 'client' },
+    { id: 'api', label: 'shop API', x: 10, y: 3.8, w: 4.5, h: 2, kind: 'server' },
+    { id: 'db', label: 'orders db', x: 19, y: 3.8, w: 4.5, h: 2, kind: 'db' },
+  ]}
+  hops={[
+    { from: 'test', to: 'api', label: 'valid order', note: 'Happy path: exact status, headers, and a body that matches the schema.' },
+    { from: 'api', to: 'db', label: 'INSERT', kind: 'data', note: 'The side effect is checked in the database, not assumed.', set: { db: 'good' } },
+    { from: 'test', to: 'api', label: '0, 11, no token', note: 'Negative cases from boundaries: each must be refused with the right 4xx.' },
+    { from: 'api', to: 'test', label: '400, 401', kind: 'error', note: 'A refusal is a pass for the test, and nothing is written.', tag: { db: '1 row' } },
+    { from: 'test', to: 'api', label: 'same key twice', note: 'Retries must not create a second order.' },
+    { from: 'api', to: 'test', label: 'same order', kind: 'response', note: 'Auth, roles and idempotency are the bugs the page can never show.', set: { test: 'good' }, tag: { test: 'PASS' } },
+  ]}
+/>
+
+- The page validates for convenience; the API must enforce every rule, and a test must prove it.
+- Check the status, headers, body, schema and side effects, matched to the risk of the endpoint.
+- supertest for the in-process app; Playwright's `request` fixture for a deployed environment.
+- Build negative cases from partitions and boundaries: 400, 401, 404, 409.
+- Test that another user cannot read an order, and that a retry with the same key creates one order.
+
+Next, [Contract Testing with Pact](#/testing/contract-testing) covers the case where the API and its callers live in different teams.
