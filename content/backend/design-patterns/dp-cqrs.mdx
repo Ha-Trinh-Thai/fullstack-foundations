@@ -1,0 +1,396 @@
+---
+title: "CQRS & Event Sourcing"
+order: 5
+group: "Application Architecture"
+summary: "Separate models for writing and reading, and state rebuilt from events."
+minutes: 18
+level: advanced
+status: ready
+learn:
+  - text: The difference between a command and a query, and why CQRS gives each its own model
+    step: 2
+  - text: How a write model guards invariants and saves with optimistic concurrency
+    step: 3
+  - text: How a denormalized read model serves a screen with one SELECT, and why a materialized view is the first one to try
+    step: 4
+  - text: What eventual consistency looks like to a user, and how to give read-your-writes
+    step: 6
+  - text: How Event Sourcing stores events and rebuilds state by replaying them
+    step: 7
+  - text: How snapshots and projections work, and when all of this is overkill
+    step: 8
+---
+
+So far the shop API has had **one model** of an order: the `Order` entity, saved by a repository
+into the `orders` and `order_items` tables, and read back from the same tables for every screen.
+Hexagonal Architecture kept that model clean of technology. This lesson asks a different question:
+should the model you **change** be the same one you **read**?
+
+**CQRS** (Command Query Responsibility Segregation) says not necessarily: give writes a model built
+for rules and consistency, and reads a model built for the screens. **Event Sourcing** goes further
+and stores the **events** that happened (`OrderPlaced`, `ItemAdded`, `OrderPaid`) instead of the
+current row, rebuilding state by replaying them. They are often used together, but each stands on
+its own, and both are easy to overuse.
+
+The flows use dashed zones for the **write side** and the **read side**, blue messages for events,
+and a tag that shows the state an object holds as events arrive.
+
+## One model, pulled two ways
+<StepMeta short="One model" kind="problem" />
+
+<Flow
+  label="Checkout, the My orders page and the admin dashboard all go through one Order model and the same tables, until reads slow down writes"
+  w={24}
+  h={10}
+  nodes={[
+    { id: 'checkout', label: 'checkout', sub: 'POST /orders', x: 0.5, y: 0.8, w: 5, h: 1.8, kind: 'client' },
+    { id: 'mine', label: 'My orders page', x: 0.5, y: 4.1, w: 5, h: 1.8, kind: 'client' },
+    { id: 'admin', label: 'admin dashboard', x: 0.5, y: 7.4, w: 5, h: 1.8, kind: 'client' },
+    { id: 'model', label: 'Order model', sub: 'one for all', x: 9, y: 3.9, w: 5.5, h: 2.2, kind: 'server' },
+    { id: 'pg', label: 'Postgres', sub: 'normalized tables', x: 18.5, y: 3.9, w: 5, h: 2.2, kind: 'db' },
+  ]}
+  hops={[
+    { from: 'checkout', to: 'model', label: 'place order', note: 'Writes need rules: stock, totals, a valid status change. The model is built for that.' },
+    { from: 'model', to: 'pg', label: 'INSERT ×3', kind: 'data', note: 'Normalized tables (orders, order_items, payments) make writes small and consistent.', set: { pg: 'good' } },
+    { from: 'mine', to: 'model', label: 'list my orders', note: 'The My orders page wants product names, thumbnails, item counts, payment and shipping status.' },
+    { from: 'model', to: 'pg', label: '5-table JOIN', kind: 'data', note: 'So every page view joins five tables and builds Order objects only to flatten them again.', set: { pg: 'hot' }, tag: { pg: 'slow reads' } },
+    { from: 'admin', to: 'model', label: 'revenue by day', kind: 'error', note: 'The dashboard aggregates a year of orders on the same tables. Checkout latency climbs while it runs.', set: { pg: 'down' }, tag: { pg: 'p99 2s' } },
+    { at: 'model', note: 'And the Order class grows getters and DTOs for every screen. One model, pulled two ways.', set: { model: 'hot' }, tag: { model: 'too many jobs' } },
+  ]}
+/>
+
+Writes and reads want opposite things. A **write** touches one order, must obey the rules, and must
+never lose data: that favours normalized tables and a rich entity. A **read** touches many orders,
+has no rules, and must be fast in the exact shape of a screen: that favours wide, pre-joined rows.
+And there are usually far more reads than writes.
+
+With one model you compromise both ways. The Caching lesson offered one escape (cache the slow
+reads); CQRS is the structural one.
+
+## Commands and queries
+<StepMeta short="CQRS" kind="idea" />
+
+<Flow
+  label="A command goes to the write side and returns only an id; a query goes to the read side and returns rows, changing nothing"
+  w={24}
+  h={10}
+  zones={[
+    { x: 7.5, y: 0.2, w: 16.3, h: 4.5, title: 'write side' },
+    { x: 7.5, y: 5.3, w: 16.3, h: 4.5, title: 'read side' },
+  ]}
+  nodes={[
+    { id: 'client', label: 'client', x: 0.5, y: 4, w: 4.5, h: 2, kind: 'client' },
+    { id: 'cmd', label: 'PlaceOrder', sub: 'command', x: 9, y: 1.5, w: 5.5, h: 2, kind: 'pattern' },
+    { id: 'wm', label: 'orders', sub: 'write model', x: 18, y: 1.5, w: 5.5, h: 2, kind: 'db' },
+    { id: 'qry', label: 'GetMyOrders', sub: 'query', x: 9, y: 6.6, w: 5.5, h: 2, kind: 'pattern' },
+    { id: 'rm', label: 'order_summaries', sub: 'read model', x: 18, y: 6.6, w: 5.5, h: 2, kind: 'cache' },
+  ]}
+  hops={[
+    { from: 'client', to: 'cmd', label: 'PlaceOrder', note: 'A command asks to change something, in the imperative. It can be refused.' },
+    { from: 'cmd', to: 'wm', label: 'save', kind: 'data', note: 'It goes through the write model, which enforces the rules.', set: { wm: 'good' }, tag: { wm: 'order 42' } },
+    { from: 'cmd', to: 'client', label: 'orderId: 42', kind: 'response', note: 'A command returns little: success or an error, plus an id. Not a page of data.' },
+    { from: 'client', to: 'qry', label: 'GetMyOrders', note: 'A query asks for data and changes nothing, so it can be cached, retried, or sent to a replica.' },
+    { from: 'qry', to: 'rm', label: 'SELECT', kind: 'data', note: 'It reads from a model shaped for the screen.' },
+    { from: 'qry', to: 'client', label: 'rows', kind: 'response', note: 'Two paths with different needs, each with the model that suits it. That is all CQRS means.' },
+  ]}
+/>
+
+Bertrand Meyer's **Command-Query Separation** (CQS) is a rule for methods: a method either changes
+state (a command) or returns data (a query), never both. **CQRS**, named by Greg Young, lifts it to
+the architecture: commands and queries get **separate models**, and often separate code paths,
+tables or even databases.
+
+- A **command** is a request to change state, named for intent: `PlaceOrder`, `PayOrder`,
+  `CancelOrder`. It is validated against the rules and may be rejected.
+- A **query** returns data and has no side effects: `GetMyOrders`, `GetRevenueByDay`.
+
+CQRS does **not** require two databases, events or a message broker. The smallest version is two
+sets of classes over one Postgres: command handlers that use the `Order` entity and repository, and
+query handlers that run hand-written SQL straight into response DTOs.
+
+## The write model
+<StepMeta short="Write model" kind="technique" />
+
+<Flow
+  label="PayOrder loads the Order aggregate, which checks its invariants, then saves it only if the version has not changed"
+  w={24}
+  h={10}
+  zones={[
+    { x: 7.2, y: 0.2, w: 16.6, h: 9.6, title: 'write side' },
+  ]}
+  nodes={[
+    { id: 'client', label: 'POST /pay', sub: 'order 42', x: 0.5, y: 4, w: 4.5, h: 2, kind: 'client' },
+    { id: 'h', label: 'PayOrder', sub: 'command handler', x: 8, y: 3.9, w: 5.5, h: 2.2, kind: 'pattern' },
+    { id: 'agg', label: 'Order 42', sub: 'aggregate', x: 17.5, y: 1, w: 6, h: 2, kind: 'server' },
+    { id: 'db', label: 'orders', sub: 'write tables', x: 17.5, y: 7.2, w: 6, h: 2, kind: 'db' },
+  ]}
+  hops={[
+    { from: 'client', to: 'h', label: 'PayOrder(42)', note: 'The command names the intent and carries only what is needed: the order and the amount.' },
+    { from: 'db', to: 'agg', label: 'load v3', kind: 'data', note: 'The handler loads the aggregate, remembering the version it read.', tag: { agg: 'placed' } },
+    { from: 'h', to: 'agg', label: 'pay($135)', note: 'The aggregate checks its invariants: not cancelled, not already paid, amount equals total.' },
+    { at: 'agg', note: 'All rules pass, so its status changes. A cancelled order would throw here and nothing would be saved.', set: { agg: 'good' }, tag: { agg: 'paid' } },
+    { from: 'h', to: 'db', label: 'UPDATE v3→v4', kind: 'data', note: 'Saved with WHERE version = 3. If someone else changed the order meanwhile, zero rows match and the command fails.', tag: { db: 'v4' } },
+    { from: 'h', to: 'client', label: '202 Accepted', kind: 'response', note: 'The response says the command succeeded. Fetching the new view is a query\'s job.' },
+  ]}
+/>
+
+The write model is where the domain lives. Its unit is the **aggregate**: a cluster of objects (an
+order and its items) changed together and guarded by one root that enforces the **invariants**,
+the rules that must always hold. A command handler is a thin script around it.
+
+```ts
+export class PayOrderHandler {
+  constructor(private orders: OrderRepository, private events: EventBus) {}
+
+  async handle(cmd: { orderId: string; amountCents: number }) {
+    const order = await this.orders.byId(cmd.orderId);
+    if (!order) throw new NotFound(cmd.orderId);
+    order.pay(cmd.amountCents); // throws if cancelled, already paid, or the amount is wrong
+    await this.orders.save(order); // UPDATE ... WHERE id = $1 AND version = $loadedVersion
+    await this.events.publish({ type: 'OrderPaid', orderId: order.id, cents: cmd.amountCents });
+  }
+}
+```
+
+**Optimistic concurrency** protects the invariants when two commands race: each save says which
+version it read, and the loser gets a conflict to retry instead of silently overwriting the winner.
+Freed from serving screens, the write model can stay small: no getters for the UI, no joins, just
+behaviour.
+
+## The read model
+<StepMeta short="Read model" kind="technique" />
+
+<Flow
+  label="Two screens each read their own pre-shaped table: My orders reads order_summaries, the dashboard reads daily_revenue"
+  w={24}
+  h={10}
+  zones={[
+    { x: 7.5, y: 0.2, w: 16.3, h: 9.6, title: 'read side' },
+  ]}
+  nodes={[
+    { id: 'page', label: 'My orders page', x: 0.5, y: 1.1, w: 5, h: 1.8, kind: 'client' },
+    { id: 'admin', label: 'dashboard', x: 0.5, y: 7.1, w: 5, h: 1.8, kind: 'client' },
+    { id: 'q1', label: 'GetMyOrders', sub: 'query', x: 8.5, y: 1.1, w: 5, h: 1.8, kind: 'pattern' },
+    { id: 'q2', label: 'RevenueByDay', sub: 'query', x: 8.5, y: 7.1, w: 5, h: 1.8, kind: 'pattern' },
+    { id: 'sum', label: 'order_summaries', sub: 'one row per order', x: 17, y: 1.1, w: 6.5, h: 1.8, kind: 'cache' },
+    { id: 'daily', label: 'daily_revenue', sub: 'one row per day', x: 17, y: 7.1, w: 6.5, h: 1.8, kind: 'cache' },
+  ]}
+  hops={[
+    { from: 'page', to: 'q1', label: 'GET /me/orders', note: 'The My orders page asks its query.' },
+    { from: 'q1', to: 'sum', label: 'SELECT', kind: 'data', note: 'One row per order already holds product names, item count, total, status and thumbnail. No joins.', tag: { sum: 'index scan' } },
+    { from: 'q1', to: 'page', label: '20 rows', kind: 'response', note: 'The row is the screen. The query handler maps nothing and checks no rules.', set: { sum: 'good' } },
+    { from: 'admin', to: 'q2', label: 'GET /revenue', note: 'The dashboard has its own read model, pre-aggregated.' },
+    { from: 'q2', to: 'daily', label: 'SELECT', kind: 'data', note: 'One row per day: a year of revenue is 365 rows, not a scan of a million orders.', tag: { daily: '365 rows' } },
+    { from: 'q2', to: 'admin', label: 'chart data', kind: 'response', note: 'Each read model serves one screen, and can be dropped and rebuilt from the write side at any time.', set: { daily: 'good' } },
+  ]}
+/>
+
+A **read model** (or view, or projection) is data shaped for a query, **denormalized** on purpose:
+the product name is copied into every summary row, totals are precomputed. Duplication is fine
+here because the read model is never the source of truth; the write side is.
+
+Read models can be anything that answers fast: a table in the same Postgres, a read replica, a Redis
+hash, an Elasticsearch index for search. Each screen or API can have its own, and adding one never
+touches the write side.
+
+The simplest one needs no new code at all: a Postgres **materialized view** over the write tables,
+`CREATE MATERIALIZED VIEW order_summaries AS SELECT …`, refreshed on a schedule with
+`REFRESH MATERIALIZED VIEW CONCURRENTLY`. Try that before building anything event-driven.
+
+## Syncing the read side with events
+<StepMeta short="Projections" kind="technique" />
+
+<Flow
+  label="PayOrder commits and publishes OrderPaid; a projector consumes it and updates the summary and revenue tables"
+  w={24}
+  h={10}
+  zones={[
+    { x: 0.2, y: 0.2, w: 5.1, h: 9.6, title: 'write side' },
+    { x: 13.7, y: 0.2, w: 10.1, h: 9.6, title: 'read side' },
+  ]}
+  nodes={[
+    { id: 'h', label: 'PayOrder', x: 0.5, y: 1.1, w: 4.5, h: 1.8, kind: 'pattern' },
+    { id: 'orders', label: 'orders', x: 0.5, y: 7.2, w: 4.5, h: 1.8, kind: 'db' },
+    { id: 'bus', label: 'event bus', sub: 'queue / stream', x: 7.5, y: 4, w: 4, h: 2, kind: 'queue' },
+    { id: 'proj', label: 'projector', sub: 'consumer', x: 14, y: 4, w: 4, h: 2, kind: 'worker' },
+    { id: 'sum', label: 'order_summaries', x: 20.5, y: 1.1, w: 3.3, h: 1.8, kind: 'cache' },
+    { id: 'daily', label: 'daily_revenue', x: 20.5, y: 7.2, w: 3.3, h: 1.8, kind: 'cache' },
+  ]}
+  hops={[
+    { from: 'h', to: 'orders', label: 'COMMIT', kind: 'data', note: 'The command commits to the write tables first. That is the truth.', tag: { orders: 'paid' } },
+    { from: 'h', to: 'bus', label: 'OrderPaid', kind: 'event', note: 'Then it publishes what happened. (The Transactional Outbox, later in this module, makes this step reliable.)' },
+    { from: 'bus', to: 'proj', label: 'OrderPaid', kind: 'event', note: 'A projector subscribes: a plain consumer, like the background jobs from earlier in the track.' },
+    { from: 'proj', to: ['sum', 'daily'], label: 'update', kind: 'data', note: 'It updates every read model that cares: the order\'s row says paid, the day\'s revenue grows.', tag: { sum: 'paid', daily: '+$135' } },
+    { at: 'proj', note: 'Delivery is at least once, so the projector records each event id it applied and skips repeats.', tag: { proj: 'deduped' } },
+    { from: 'bus', to: 'proj', label: 'OrderPaid', kind: 'event', note: 'Here a redelivery arrives. The id is known, so nothing is counted twice.', set: { sum: 'good', daily: 'good' } },
+  ]}
+/>
+
+When a materialized view is too slow to refresh or the read model lives elsewhere (Redis, a search
+index), sync it with the **domain events** from the Observer lesson. A **projector** consumes events
+and updates read models. It must be **idempotent**, because brokers redeliver.
+
+```ts
+export async function onOrderPaid(e: OrderPaid, db: PoolClient) {
+  await db.query('BEGIN');
+  const fresh = await db.query(
+    'INSERT INTO projected_events (event_id) VALUES ($1) ON CONFLICT DO NOTHING', [e.id]);
+  if (fresh.rowCount === 1) {
+    await db.query("UPDATE order_summaries SET status = 'paid' WHERE order_id = $1", [e.orderId]);
+    await db.query(
+      `INSERT INTO daily_revenue (day, cents) VALUES ($1::date, $2)
+       ON CONFLICT (day) DO UPDATE SET cents = daily_revenue.cents + $2`, [e.at, e.cents]);
+  }
+  await db.query('COMMIT');
+}
+```
+
+The dedupe row and the updates commit together, so an event is applied exactly once even if it is
+delivered twice. A projector that crashed just resumes from where its consumer group left off; a
+read model that went wrong is dropped and rebuilt by replaying events from the start.
+
+## Eventual consistency
+<StepMeta short="Consistency" kind="problem" />
+
+<Flow
+  label="A user pays and immediately opens My orders; the read model has not caught up yet and shows the order unpaid until the event arrives"
+  w={24}
+  h={10}
+  nodes={[
+    { id: 'user', label: 'browser', x: 0.5, y: 4, w: 4.5, h: 2, kind: 'client' },
+    { id: 'cmd', label: 'PayOrder', sub: 'write side', x: 9, y: 0.8, w: 5, h: 2, kind: 'pattern' },
+    { id: 'rm', label: 'order_summaries', sub: 'read side', x: 9, y: 7.2, w: 5, h: 2, kind: 'cache' },
+    { id: 'proj', label: 'projector', x: 18.5, y: 4, w: 5, h: 2, kind: 'worker' },
+  ]}
+  hops={[
+    { from: 'user', to: 'cmd', label: 'pay order 42', note: 'The user pays.' },
+    { from: 'cmd', to: 'user', label: '202 Accepted', kind: 'response', note: 'The write side commits at once: the order is paid, version 4.', set: { cmd: 'good' }, tag: { cmd: 'paid v4' } },
+    { from: 'user', to: 'rm', label: 'GET /me/orders', note: 'The app redirects straight to My orders, which reads the read model.' },
+    { from: 'rm', to: 'user', label: 'status: placed', kind: 'error', note: 'The projector is 80 ms behind, so the order still shows unpaid. The user worries and pays again.', set: { rm: 'hot' }, tag: { rm: 'stale v3' } },
+    { from: 'cmd', to: 'proj', label: 'OrderPaid', kind: 'event', note: 'Only now does the event reach the projector.' },
+    { from: 'proj', to: 'rm', label: 'status: paid', kind: 'data', note: 'The read model catches up. That window is eventual consistency: correct soon, not at once.', set: { rm: 'good' }, tag: { rm: 'v4' } },
+    { at: 'user', note: 'The fix is read-your-writes: the browser keeps v4 from the response and waits, or shows it, until the read side reaches v4.', tag: { user: 'knows v4' } },
+  ]}
+/>
+
+Once the read model is updated **after** the write commits, there is a window where they disagree.
+Usually it is milliseconds; during a broker hiccup it can be minutes. Most screens are fine with
+that. The one that is not is **the user's own change**: having just paid, seeing "unpaid" looks
+like a bug. Ways to give **read-your-writes**:
+
+- **Return the new state** from the command and render it directly, instead of re-querying.
+- **Track versions**: the command returns `version: 4`; the client sends it with the next query,
+  which waits briefly (or falls back to the write model) until the projection has reached it.
+- **Read the write side** for the user's own recent orders, and the read side for everything else.
+- **Optimistic UI**: show "paid" on the client at once, and reconcile later.
+
+<Callout kind="rule">Decide, screen by screen, how stale is acceptable. "Eventually" needs a number: a dashboard can lag a minute; a checkout confirmation cannot lag at all.</Callout>
+
+## Event Sourcing: events as the truth
+<StepMeta short="Event Sourcing" kind="technique" />
+
+<Flow
+  label="Order 42 is rebuilt by applying its stored events in order, then a new command appends OrderShipped"
+  w={24}
+  h={10}
+  zones={[
+    { x: 0.2, y: 0.2, w: 7.1, h: 9.6, title: 'event store' },
+  ]}
+  nodes={[
+    { id: 'e1', label: 'OrderPlaced', sub: 'v1 · total $120', x: 0.6, y: 1.1, w: 6.3, h: 1.6, kind: 'queue' },
+    { id: 'e2', label: 'ItemAdded', sub: 'v2 · +$15', x: 0.6, y: 3.3, w: 6.3, h: 1.6, kind: 'queue' },
+    { id: 'e3', label: 'OrderPaid', sub: 'v3 · $135', x: 0.6, y: 5.5, w: 6.3, h: 1.6, kind: 'queue' },
+    { id: 'e4', label: 'OrderShipped', sub: 'v4 · appended next', x: 0.6, y: 7.7, w: 6.3, h: 1.6, kind: 'plain' },
+    { id: 'state', label: 'Order 42', sub: 'state in memory', x: 15.5, y: 3.9, w: 6.5, h: 2.2, kind: 'pattern' },
+  ]}
+  hops={[
+    { at: 'state', note: 'Load order 42. There is no orders row to read: the state is not stored anywhere. Start from empty.', tag: { state: 'empty' } },
+    { from: 'e1', to: 'state', label: 'apply', kind: 'event', note: 'Apply the first event: an order exists, placed, total $120.', tag: { state: 'placed · $120' } },
+    { from: 'e2', to: 'state', label: 'apply', kind: 'event', note: 'An item was added: the total grows. Nothing was overwritten; the history keeps both facts.', tag: { state: 'placed · $135' } },
+    { from: 'e3', to: 'state', label: 'apply', kind: 'event', note: 'It was paid. Folding all events in order gives the current state.', set: { state: 'good' }, tag: { state: 'paid · $135' } },
+    { at: 'state', note: 'Now ShipOrder can check its invariant against the rebuilt state: only a paid order ships. It does.' },
+    { from: 'state', to: 'e4', label: 'append', kind: 'data', note: 'The command does not UPDATE anything. It appends OrderShipped, expecting version 3, so a concurrent append fails.', set: { e4: 'good' } },
+    { from: 'e4', to: 'state', label: 'apply', kind: 'event', note: 'The new event is applied like the others. The log is the truth; the state is just a fold over it.', tag: { state: 'shipped · $135' } },
+  ]}
+/>
+
+In a normal system the `orders` row **is** the state, and each change overwrites it: why and when
+it changed is lost, unless you add an audit table. **Event Sourcing** flips this. The source of
+truth is an append-only log of events per aggregate (a **stream**, such as `order-42`), and current
+state is computed by replaying them.
+
+```ts
+type OrderEvent =
+  | { type: 'OrderPlaced'; orderId: string; totalCents: number }
+  | { type: 'ItemAdded'; sku: string; cents: number }
+  | { type: 'OrderPaid'; cents: number };
+
+function apply(state: OrderState, e: OrderEvent): OrderState {
+  switch (e.type) {
+    case 'OrderPlaced': return { id: e.orderId, status: 'placed', totalCents: e.totalCents };
+    case 'ItemAdded': return { ...state, totalCents: state.totalCents + e.cents };
+    case 'OrderPaid': return { ...state, status: 'paid' };
+  }
+}
+
+const events = await store.read('order-42'); // SELECT ... WHERE stream_id = $1 ORDER BY version
+const order = events.reduce(apply, EMPTY_ORDER);
+```
+
+The store can be one Postgres table, `events(stream_id, version, type, data, at)` with a unique
+constraint on `(stream_id, version)`: two writers appending version 4 at once collide, which is
+optimistic concurrency for free. Events are named in the past tense, are facts, and are **never
+updated or deleted**: a mistake is fixed by a new event (`OrderRefunded`), as an accountant would.
+
+What you gain: a full audit trail, the ability to answer "what did this order look like last
+Tuesday?", and events that feed projections directly, since they are already the change log.
+
+## Snapshots, projections, and when not to
+<StepMeta short="Trade-offs" kind="recap" />
+
+<Flow
+  label="A long stream loads from a snapshot plus recent events; a brand-new read model is built by replaying the whole history"
+  w={24}
+  h={10}
+  nodes={[
+    { id: 'store', label: 'event store', sub: 'order-42 stream', x: 0.5, y: 3.8, w: 5, h: 2.4, kind: 'db' },
+    { id: 'snap', label: 'snapshot', sub: 'state at v4900', x: 9.5, y: 0.6, w: 5, h: 1.8, kind: 'cache' },
+    { id: 'state', label: 'Order 42', sub: 'loaded', x: 18.5, y: 3.9, w: 5, h: 2.2, kind: 'pattern' },
+    { id: 'fraud', label: 'fraud_report', sub: 'new projection', x: 18.5, y: 7.6, w: 5, h: 1.8, kind: 'cache' },
+  ]}
+  hops={[
+    { at: 'store', note: 'Some streams grow long: a subscription or a busy account. Replaying every event on each load gets slow.', tag: { store: '5,000 events' } },
+    { from: 'store', to: 'snap', label: 'every 100', kind: 'data', note: 'So every 100 events the folded state is saved as a snapshot, with the version it covers.', tag: { snap: 'v4900' } },
+    { from: 'snap', to: 'state', label: 'load v4900', kind: 'data', note: 'Loading starts from the latest snapshot ...' },
+    { from: 'store', to: 'state', label: 'replay 100', kind: 'event', note: '... and applies only the events after it. A snapshot is a cache: delete it and the result is the same.', set: { state: 'good' }, tag: { state: 'v5000' } },
+    { from: 'store', to: 'fraud', label: 'replay from 0', kind: 'event', note: 'A new question, such as orders paid then refunded within an hour, gets a new projection built from the full history.', set: { fraud: 'good' }, tag: { fraud: 'built' } },
+    { at: 'store', note: 'The costs: events live forever, so their format needs versioning, personal data needs crypto-shredding, and every read is eventually consistent.', set: { store: 'hot' } },
+  ]}
+/>
+
+Two tools make Event Sourcing practical. **Snapshots** cap load time for long streams; keep them
+disposable. **Projections** are the read models of the previous steps, fed from the event store:
+because every fact since day one is kept, a projection added next year can be built over all past
+orders, which a CRUD table could never offer.
+
+The bill is large, and paid forever:
+
+- **Event schemas are permanent.** Old events must still be readable, so you version them and write
+  **upcasters** that translate old shapes to new ones on read.
+- **Deleting data is hard.** GDPR erasure in an append-only log needs crypto-shredding (encrypt
+  personal fields per user, delete the key) or a stream rewrite.
+- **Everything is eventual**, debugging means reading streams, and few developers have done it before.
+
+Use plain CQRS (separate query code, maybe a materialized view) whenever reads and writes pull the
+model apart; it is cheap. Add events and projectors when read models live elsewhere or must scale
+separately. Reach for full Event Sourcing only where history **is** the domain: ledgers, payments,
+bookings, audits. For most of the shop API, a row per order is the right answer.
+
+- A command changes state through a write model that guards invariants; a query reads and changes nothing.
+- Read models are denormalized for one screen and can always be rebuilt from the write side.
+- Sync them with a materialized view first, idempotent projectors on events second.
+- Separate models mean eventual consistency: give users read-your-writes for their own changes.
+- Event Sourcing stores facts and folds them into state; snapshots and projections make it workable.
+
+That closes the Application Architecture group. The next lesson starts on reliability: Retry and
+Circuit Breaker, for when the network, a broker or another service fails.

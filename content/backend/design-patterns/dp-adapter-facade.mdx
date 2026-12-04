@@ -1,0 +1,386 @@
+---
+title: "Adapter & Facade"
+order: 3
+group: "Classic Patterns"
+summary: "Wrapping third-party APIs so your code speaks one language."
+minutes: 17
+level: intermediate
+status: ready
+learn:
+  - text: How an Adapter wraps a vendor SDK behind an interface your code owns
+    step: 2
+  - text: Why a second payment provider becomes one new class instead of a change to checkout
+    step: 3
+  - text: How to translate vendor errors into a decline your code expects and an outage it can retry
+    step: 4
+  - text: What an anti-corruption layer keeps out of your domain, webhooks included
+    step: 5
+  - text: How a Facade gives a route one call over inventory, payments, orders and email
+    step: 6
+  - text: Where facades go wrong, by leaking vendor types or growing into a god object
+    step: 7
+---
+
+The shop API talks to services it does not own: a payment provider, an email provider, maybe a
+shipping carrier. Each ships an SDK with its own idea of money (cents or a decimal string), its own
+status words and its own errors. Left alone, those ideas spread into checkout, the database and the
+tests.
+
+Two structural patterns keep them out. An **Adapter** wraps one vendor and makes it look like an
+interface **you** designed. A **Facade** wraps a whole group of objects (inventory, payments, orders,
+email) behind one simple call, so a route does not orchestrate them itself.
+
+Both are wrappers. The difference is what they wrap and why: an adapter changes the **shape** of
+one thing; a facade hides the **number** of things.
+
+## Two SDKs, two shapes
+<StepMeta short="Two SDKs" kind="problem" />
+
+<Flow
+  label="Checkout talks to two payment SDKs directly and has to understand each one's money format, statuses and errors"
+  w={24}
+  h={10}
+  nodes={[
+    { id: 'co', label: 'checkout', sub: 'if provider === ...', x: 0.5, y: 4, w: 5.5, h: 2, kind: 'server' },
+    { id: 'stripe', label: 'Stripe SDK', x: 17.5, y: 0.5, w: 6, h: 2, kind: 'external' },
+    { id: 'paypal', label: 'PayPal SDK', x: 17.5, y: 7.5, w: 6, h: 2, kind: 'external' },
+  ]}
+  hops={[
+    { from: 'co', to: 'stripe', label: 'amount: 1250', note: 'For Stripe, checkout sends an integer amount in the smallest unit: 1250 means €12.50.' },
+    { from: 'stripe', to: 'co', label: "'succeeded'", kind: 'response', note: 'Success is a status string, succeeded.' },
+    { from: 'co', to: 'paypal', label: "value: '12.50'", note: 'For PayPal, the same charge is a decimal string with an upper-case currency code. Checkout now does both conversions.' },
+    { from: 'paypal', to: 'co', label: "'COMPLETED'", kind: 'response', note: 'Success is a different word in a different field.' },
+    { from: 'paypal', to: 'co', label: 'INSTRUMENT_DECLINED', kind: 'error', note: 'A declined card arrives as an HTTP 422 with an issue code. Stripe signals the same thing as card_declined.', set: { co: 'hot' } },
+    { at: 'co', note: 'Checkout, its tests and maybe the orders table now speak two vendor dialects. A third provider adds a third.', tag: { co: 'vendor words' } },
+  ]}
+/>
+
+The shop added PayPal next to Stripe, and the simplest change was an `if` in checkout. The two
+SDKs (simplified here) disagree on almost everything:
+
+| | Stripe | PayPal |
+|---|---|---|
+| Money | integer `1250` | string `'12.50'` |
+| Currency | `'gbp'` | `'GBP'` |
+| Success | `status: 'succeeded'` | `status: 'COMPLETED'` |
+| Declined | error code `card_declined` | 422, issue `INSTRUMENT_DECLINED` |
+
+None of these is wrong; they are just not **yours**. Once checkout branches on them, every new
+provider, SDK upgrade or renamed field is a change to checkout, and a unit test of checkout has to
+fake two vendor SDKs.
+
+## Adapter: translate to your interface
+<StepMeta short="Adapter" kind="idea" />
+
+<Flow
+  label="Checkout calls charge on the Stripe adapter, which translates the call to the Stripe SDK and translates the answer back"
+  w={24}
+  h={9}
+  zones={[
+    { x: 0.2, y: 0.4, w: 15.3, h: 8.2, title: 'your code' },
+    { x: 17.2, y: 0.4, w: 6.6, h: 8.2, title: 'vendor' },
+  ]}
+  nodes={[
+    { id: 'co', label: 'checkout', x: 0.8, y: 3.5, w: 4.5, h: 2, kind: 'server' },
+    { id: 'ad', label: 'StripeGateway', sub: 'implements PaymentGateway', x: 8.3, y: 3.5, w: 6.7, h: 2, kind: 'pattern' },
+    { id: 'sdk', label: 'Stripe SDK', x: 17.7, y: 3.5, w: 5.6, h: 2, kind: 'external' },
+  ]}
+  hops={[
+    { from: 'co', to: 'ad', label: 'charge(1250 gbp)', note: 'Checkout calls charge() on a PaymentGateway, an interface the shop wrote in its own words.' },
+    { at: 'ad', note: 'The adapter translates: our order id becomes metadata and an idempotency key, our fields become Stripe fields.', tag: { ad: 'translating' } },
+    { from: 'ad', to: 'sdk', label: 'intents.create', kind: 'data', note: 'Only the adapter imports the SDK and knows its method names.' },
+    { from: 'sdk', to: 'ad', label: "'succeeded'", kind: 'response', note: 'Stripe answers in its own vocabulary.' },
+    { from: 'ad', to: 'co', label: "status: 'paid'", kind: 'response', note: 'Checkout gets our word, paid, and a reference to store. It never sees a Stripe object.', set: { co: 'good' }, tag: { ad: '' } },
+  ]}
+/>
+
+An **Adapter** implements the interface your code expects and, inside, calls the interface the
+vendor provides. It is a translator: no business rules, just mapping in and mapping out.
+
+```ts
+export type Charge = { orderId: string; cents: number; currency: 'gbp' | 'eur'; method: string };
+export type ChargeResult = { status: 'paid' | 'declined'; ref: string };
+export interface PaymentGateway { charge(c: Charge): Promise<ChargeResult> }
+
+export class StripeGateway implements PaymentGateway {
+  constructor(private stripe: Stripe) {}
+
+  async charge(c: Charge): Promise<ChargeResult> {
+    const intent = await this.stripe.paymentIntents.create(
+      { amount: c.cents, currency: c.currency, payment_method: c.method, confirm: true },
+      { idempotencyKey: `order-${c.orderId}` },
+    );
+    return { status: intent.status === 'succeeded' ? 'paid' : 'declined', ref: intent.id };
+  }
+}
+```
+
+The interface is the important part, and it is written from checkout's point of view: what does
+checkout need to say, and what does it need to hear back? Two outcomes and a reference. Everything
+else Stripe returns stays inside the adapter. (The idempotency key is the same idea as in Caching &
+Background Jobs: a retried charge must not charge twice.)
+
+## A second adapter
+<StepMeta short="Second adapter" kind="technique" />
+
+<Flow
+  label="Config selects PayPal; checkout makes the same call, the PayPal adapter converts cents to a decimal string and maps COMPLETED to paid"
+  w={24}
+  h={10}
+  zones={[{ x: 8.2, y: 0.2, w: 7.6, h: 9.6, title: 'PaymentGateway' }]}
+  nodes={[
+    { id: 'co', label: 'checkout', x: 0.5, y: 4, w: 4.5, h: 2, kind: 'server' },
+    { id: 'sg', label: 'StripeGateway', x: 8.7, y: 1.2, w: 6.6, h: 1.9, kind: 'pattern' },
+    { id: 'pg', label: 'PaypalGateway', x: 8.7, y: 7.2, w: 6.6, h: 1.9, kind: 'pattern' },
+    { id: 'ssdk', label: 'Stripe SDK', x: 18.5, y: 1.2, w: 5, h: 1.9, kind: 'external' },
+    { id: 'psdk', label: 'PayPal SDK', x: 18.5, y: 7.2, w: 5, h: 1.9, kind: 'external' },
+  ]}
+  hops={[
+    { from: 'co', to: 'pg', label: 'charge(1250 gbp)', note: 'This deployment is configured for PayPal. Checkout makes exactly the same call as before.' },
+    { at: 'pg', note: 'The PayPal adapter turns 1250 cents into the string 12.50 with integer maths, not floating point. Rounding bugs stay in one tested place.', tag: { pg: "'12.50' GBP" } },
+    { from: 'pg', to: 'psdk', label: 'capture order', kind: 'data', note: 'It calls the PayPal SDK the way PayPal wants.' },
+    { from: 'psdk', to: 'pg', label: "'COMPLETED'", kind: 'response', note: 'PayPal answers in its words.' },
+    { from: 'pg', to: 'co', label: "status: 'paid'", kind: 'response', note: 'Checkout gets the same paid it got from Stripe. Its code and its tests did not change.', set: { co: 'good' } },
+    { at: 'sg', note: 'StripeGateway is untouched. Adding a provider added one class and one line in the factory from the first lesson.', tag: { sg: 'unchanged' } },
+  ]}
+/>
+
+The second provider is now one new class, `PaypalGateway implements PaymentGateway`, plus a case in
+`createPayments`. Checkout is unchanged, and its unit tests use a `FakeGateway` that returns
+`paid` or `declined` on demand, with no SDK in sight.
+
+The same move works for every vendor the shop calls. A `Mailer` interface with
+`sendReceipt(userId, orderId)` gets an SES adapter in production and a "write to the log" adapter in
+development. A `Carrier` interface hides two shipping APIs. The adapters are also where the Testing
+& Observability habits go: one place to log the vendor's request id, time the call and record its
+errors.
+
+<Callout kind="rule">Design the interface for your caller, not as a copy of the first vendor's API. If `PaymentGateway` had mirrored Stripe's fields, the PayPal adapter would be translating PayPal into Stripe.</Callout>
+
+## Translating errors
+<StepMeta short="Errors" kind="technique" />
+
+<Flow
+  label="A declined card comes back as a normal declined result; a timeout comes back as a retryable ProviderUnavailable error"
+  w={24}
+  h={8}
+  nodes={[
+    { id: 'co', label: 'checkout', x: 0.5, y: 3, w: 4.5, h: 2, kind: 'server' },
+    { id: 'ad', label: 'PaypalGateway', x: 8, y: 3, w: 6, h: 2, kind: 'pattern' },
+    { id: 'sdk', label: 'PayPal SDK', x: 18, y: 3, w: 5.5, h: 2, kind: 'external' },
+  ]}
+  hops={[
+    { from: 'co', to: 'ad', label: 'charge()', note: 'Checkout charges an order.' },
+    { from: 'ad', to: 'sdk', label: 'capture', kind: 'data', note: 'The adapter calls PayPal.' },
+    { from: 'sdk', to: 'ad', label: '422 DECLINED', kind: 'error', note: 'The card is declined. PayPal reports it as an HTTP error with an issue code.' },
+    { from: 'ad', to: 'co', label: "status: 'declined'", kind: 'response', note: 'A decline is a normal business answer, not a failure. The adapter returns it as a result; checkout replies 402.', tag: { co: '402' } },
+    { from: 'ad', to: 'sdk', label: 'capture', kind: 'data', note: 'A later order. This time PayPal is having a bad minute.', tag: { co: '' } },
+    { from: 'sdk', to: 'ad', label: 'ETIMEDOUT', kind: 'error', note: 'The request times out. The raw error is a socket error that says nothing about payments.', set: { sdk: 'down' } },
+    { from: 'ad', to: 'co', label: 'ProviderUnavailable', kind: 'error', note: 'The adapter wraps it in our own error type marked retryable. Checkout answers 503, and Retry & Circuit Breaker later in this module builds on that flag.', tag: { co: '503, retry' }, set: { co: 'hot' } },
+  ]}
+/>
+
+Errors are part of a vendor's API too, and they leak just as easily. Translate them into the few
+cases your caller can actually act on:
+
+```ts
+export class ProviderUnavailable extends Error { readonly retryable = true; }
+
+export class PaypalGateway implements PaymentGateway {
+  constructor(private paypal: PaypalClient) {}
+  async charge(c: Charge): Promise<ChargeResult> {
+    try {
+      const res = await this.paypal.capture(c.method, { value: toDecimalString(c.cents), currency_code: c.currency.toUpperCase() });
+      return { status: 'paid', ref: res.id };
+    } catch (err) {
+      if (isPaypalError(err) && err.issue === 'INSTRUMENT_DECLINED') return { status: 'declined', ref: err.debugId };
+      if (isPaypalError(err) && err.status < 500) throw err; // a bug on our side: let it surface
+      throw new ProviderUnavailable('paypal unavailable', { cause: err }); // timeouts, 5xx
+    }
+  }
+}
+```
+
+Three buckets cover almost every vendor:
+
+- **An expected outcome** (declined card, unknown address): return it as a value.
+- **The vendor is down or slow** (timeouts, 5xx): throw your own retryable error.
+- **You sent something wrong** (4xx other than the expected ones): let it surface as a bug.
+
+Keep the original error as `cause`, so the logs still show what PayPal really said.
+
+## Keep vendor shapes out
+<StepMeta short="Anti-corruption" kind="idea" />
+
+<Flow
+  label="A Stripe webhook arrives at an inbound adapter, which verifies and translates it before the order service marks the order paid"
+  w={24}
+  h={10}
+  zones={[
+    { x: 0.2, y: 0.2, w: 5.2, h: 9.6, title: 'vendor' },
+    { x: 7.6, y: 0.2, w: 6.8, h: 9.6, title: 'adapter' },
+    { x: 16.4, y: 0.2, w: 7.4, h: 9.6, title: 'your domain' },
+  ]}
+  nodes={[
+    { id: 'stripe', label: 'Stripe', x: 0.5, y: 4, w: 4.5, h: 2, kind: 'external' },
+    { id: 'hook', label: 'POST /webhooks', sub: 'inbound adapter', x: 8, y: 4, w: 6, h: 2, kind: 'pattern' },
+    { id: 'svc', label: 'OrderService', x: 17, y: 1.2, w: 6.4, h: 2 },
+    { id: 'db', label: 'orders', sub: 'Postgres', x: 17, y: 7.2, w: 6.4, h: 2, kind: 'db' },
+  ]}
+  hops={[
+    { from: 'stripe', to: 'hook', label: 'intent.succeeded', kind: 'event', note: 'Vendors also call you. A webhook arrives in Stripe\'s shape, with Stripe\'s event names.' },
+    { at: 'hook', note: 'The inbound adapter checks the signature, then reads the two facts the shop cares about: which order, and paid.', tag: { hook: 'verified' } },
+    { from: 'hook', to: 'svc', label: 'markPaid(o1, ref)', note: 'The service receives a call in the shop\'s own words. It has no idea the news came from Stripe.' },
+    { from: 'svc', to: 'db', label: "status = 'paid'", kind: 'data', note: 'The table stores our status and the provider reference, never a Stripe status string.', set: { db: 'good' } },
+    { from: 'hook', to: 'stripe', label: '200', kind: 'response', note: 'Event types the shop does not handle are acknowledged and ignored, not crashed on.' },
+    { at: 'svc', note: 'Nothing inside the domain imports a vendor SDK. Switching providers touches the adapters and nothing else.', tag: { svc: 'no SDK import' } },
+  ]}
+/>
+
+Domain-Driven Design calls this boundary an **anti-corruption layer**: a ring of adapters that
+keeps an outside model from leaking into yours. It works in both directions:
+
+- **Outbound**: calls you make (charge, send email) go through adapters like `StripeGateway`.
+- **Inbound**: calls they make (webhooks, callbacks, files they drop) arrive at an adapter that
+  verifies them and turns them into calls on your services.
+
+A good test is to search for the vendor's name. It should appear in the adapters, the factory and
+the config, and nowhere else: not in services, not in table columns, not in API responses. The
+APIs module's rule applies here as well: your public API should never expose a field just because
+a vendor had it.
+
+## Facade: one door to a subsystem
+<StepMeta short="Facade" kind="idea" />
+
+<Flow
+  label="The route calls placeOrder on CheckoutFacade, which reserves stock, creates the order, charges, marks it paid and sends the receipt"
+  w={24}
+  h={10}
+  nodes={[
+    { id: 'route', label: 'POST /orders', x: 0.5, y: 4, w: 4.5, h: 2, kind: 'client' },
+    { id: 'fac', label: 'CheckoutFacade', x: 8, y: 4, w: 6, h: 2, kind: 'pattern' },
+    { id: 'inv', label: 'Inventory', x: 17.5, y: 0.3, w: 6, h: 1.8 },
+    { id: 'pay', label: 'PaymentGateway', x: 17.5, y: 2.85, w: 6, h: 1.8, kind: 'interface' },
+    { id: 'ord', label: 'OrderRepo', x: 17.5, y: 5.4, w: 6, h: 1.8, kind: 'db' },
+    { id: 'mail', label: 'Mailer', x: 17.5, y: 7.95, w: 6, h: 1.8, kind: 'interface' },
+  ]}
+  hops={[
+    { from: 'route', to: 'fac', label: 'placeOrder(cart)', note: 'The route makes one call. It does not know that four subsystems sit behind it, or in which order to use them.' },
+    { from: 'fac', to: 'inv', label: 'reserve(items)', note: 'First hold the stock, so nobody else buys the last box while the card is charged.', set: { inv: 'good' } },
+    { from: 'fac', to: 'ord', label: 'create pending', kind: 'data', note: 'Then create the order as pending: the charge needs an order id for its idempotency key.' },
+    { from: 'fac', to: 'pay', label: 'charge()', note: 'Charge through the adapter from earlier steps.' },
+    { from: 'pay', to: 'fac', label: "status: 'paid'", kind: 'response', note: 'Paid. On declined, the facade would release the stock and stop here.', set: { pay: 'good' } },
+    { from: 'fac', to: 'ord', label: 'markPaid', kind: 'data', note: 'Record the payment reference.', set: { ord: 'good' } },
+    { from: 'fac', to: 'mail', label: 'sendReceipt', note: 'The receipt goes last, and a failure there is logged, not thrown: the customer has paid.' },
+    { from: 'fac', to: 'route', label: '201 order', kind: 'response', note: 'The route turns the result into HTTP. The order of operations lives in one tested class, not in a handler.' },
+  ]}
+/>
+
+A **Facade** is a simple front for a group of objects. It does not translate one interface like an
+adapter does; it **coordinates** several, so its callers get one method that does the whole job.
+
+```ts
+export class CheckoutFacade {
+  constructor(private inventory: Inventory, private payments: PaymentGateway,
+              private orders: OrderRepo, private mailer: Mailer) {}
+
+  async placeOrder(userId: string, cart: Cart, method: string): Promise<Order> {
+    const hold = await this.inventory.reserve(cart.items);
+    const order = await this.orders.create(userId, cart); // status 'pending'
+    const result = await this.payments.charge({ orderId: order.id, cents: cart.totalCents, currency: 'gbp', method });
+    if (result.status === 'declined') { await this.inventory.release(hold); throw new PaymentDeclined(order.id); }
+    await this.orders.markPaid(order.id, result.ref);
+    await this.mailer.sendReceipt(userId, order.id).catch((err) => log.warn({ err }, 'receipt failed'));
+    return order;
+  }
+}
+```
+
+The route shrinks to parsing the request, calling `placeOrder` and mapping `PaymentDeclined` to
+402. The same facade serves the HTTP route, an admin "place order for customer" button and a test,
+and they all get the same sequence. `PaymentDeclined` is the shop's own error class, so the route
+still never sees a vendor error.
+
+<Callout kind="in-real-life">Many libraries are facades: an ORM's `save()` hides connection checkout, SQL building and type mapping; `fetch()` hides sockets, TLS and redirects. You use one call and the subsystem stays reachable when you need it.</Callout>
+
+## Leaky facades and god objects
+<StepMeta short="Pitfalls" kind="problem" />
+
+<Flow
+  label="More and more callers add methods to one ShopFacade until it is a god object, and it starts returning raw Stripe objects"
+  w={24}
+  h={10}
+  nodes={[
+    { id: 'orders', label: 'POST /orders', x: 0.5, y: 0.5, w: 4.5, h: 2, kind: 'client' },
+    { id: 'admin', label: 'admin panel', x: 0.5, y: 4, w: 4.5, h: 2, kind: 'client' },
+    { id: 'job', label: 'nightly job', x: 0.5, y: 7.5, w: 4.5, h: 2, kind: 'worker' },
+    { id: 'fac', label: 'ShopFacade', x: 9.5, y: 4, w: 5.5, h: 2, kind: 'pattern' },
+    { id: 'stripe', label: 'Stripe SDK', x: 18.5, y: 4, w: 5, h: 2, kind: 'external' },
+  ]}
+  hops={[
+    { from: 'orders', to: 'fac', label: 'placeOrder()', note: 'It started as CheckoutFacade with three methods.', tag: { fac: '3 methods' } },
+    { from: 'admin', to: 'fac', label: 'refund()', note: 'Refunds were added here because this class already had the payment gateway. It was renamed ShopFacade.', tag: { fac: '12 methods' } },
+    { from: 'job', to: 'fac', label: 'exportOrders()', note: 'Then exports, reports and admin search. Every feature lands in the class that already knows everything: a god object.', tag: { fac: '34 methods' }, set: { fac: 'hot' } },
+    { from: 'fac', to: 'stripe', label: 'refunds.create', kind: 'data', note: 'To save time, refund() calls the Stripe SDK directly instead of going through the adapter.' },
+    { from: 'stripe', to: 'fac', label: 'Refund object', kind: 'response', note: 'Stripe returns its own refund object.' },
+    { from: 'fac', to: 'admin', label: 'Stripe.Refund', kind: 'error', note: 'And the facade hands it straight back. The admin panel now depends on Stripe through the facade: the facade leaks.', set: { admin: 'hot' } },
+    { at: 'fac', note: 'The fix is to split by use case, CheckoutFacade and RefundService, and return only the shop\'s own types.', tag: { fac: 'split it' }, set: { fac: 'normal' } },
+  ]}
+/>
+
+Facades fail in two typical ways.
+
+A **leaky facade** lets the subsystem's types through: it returns a Stripe object, takes a `pg`
+client as a parameter, or requires callers to know they must call `reserve` first. Callers now
+depend on what the facade was supposed to hide. Return your own types, and keep the order of
+operations inside.
+
+A **god object** is a facade that never stopped growing. Because it can reach everything, every new
+feature is "just one more method", until it has thirty dependencies, a test setup of a hundred lines
+and conflicts in every merge. Split facades by **use case** (checkout, refunds, reporting), each with
+the few dependencies it needs.
+
+<Callout kind="watch-out">A facade is a convenience, not a wall. Code that needs the subsystem directly (a backfill script, a test of the inventory rules) may still use it. If the facade is the only way in, every special case ends up as another facade method.</Callout>
+
+## When to use which
+<StepMeta short="Trade-offs" kind="recap" />
+
+<Flow
+  label="The route calls the checkout facade, which uses a payment adapter and a mail adapter, each talking to its vendor"
+  w={24}
+  h={10}
+  nodes={[
+    { id: 'route', label: 'routes', x: 0.3, y: 4, w: 4, h: 2, kind: 'client' },
+    { id: 'fac', label: 'Checkout', sub: 'Facade', x: 6.8, y: 4, w: 4.6, h: 2, kind: 'pattern' },
+    { id: 'sg', label: 'StripeGateway', sub: 'Adapter', x: 13.9, y: 1, w: 4.6, h: 2, kind: 'pattern' },
+    { id: 'mg', label: 'SesMailer', sub: 'Adapter', x: 13.9, y: 7, w: 4.6, h: 2, kind: 'pattern' },
+    { id: 'stripe', label: 'Stripe', x: 21, y: 1, w: 2.7, h: 2, kind: 'external' },
+    { id: 'ses', label: 'SES', x: 21, y: 7, w: 2.7, h: 2, kind: 'external' },
+  ]}
+  hops={[
+    { from: 'route', to: 'fac', label: 'placeOrder', note: 'The facade turns many calls into one for the route.' },
+    { from: 'fac', to: 'sg', label: 'charge()', note: 'It speaks to payments through our PaymentGateway interface.' },
+    { from: 'sg', to: 'stripe', label: 'create', kind: 'data', note: 'The adapter turns one interface into another: ours into Stripe\'s.' },
+    { from: 'stripe', to: 'sg', label: 'succeeded', kind: 'response', note: 'Stripe\'s vocabulary stops at the adapter.' },
+    { from: 'sg', to: 'fac', label: 'paid', kind: 'response', note: 'Our vocabulary from here on.', set: { sg: 'good' } },
+    { from: 'fac', to: 'mg', label: 'sendReceipt', note: 'Email goes through another adapter with the same idea.' },
+    { from: 'mg', to: 'ses', label: 'SendEmail', kind: 'data', note: 'Swapping SES for another provider is one new adapter class.', set: { mg: 'good' } },
+    { from: 'fac', to: 'route', label: '201', kind: 'response', note: 'Facade on the inside edge of the route, adapters on the outside edge of the shop.', set: { fac: 'good' } },
+  ]}
+/>
+
+Use an **Adapter** whenever your code would otherwise speak a vendor's language: SDKs, webhooks,
+legacy modules, a library you might replace. It is almost always worth it for anything you pay for
+or might switch. Skip it for stable, ubiquitous libraries (`pg` itself, Node's `fs`), where the
+wrapper would only rename things.
+
+Use a **Facade** when several callers repeat the same multi-step sequence over several objects.
+Skip it when there is one caller and two steps; a function is enough.
+
+- An adapter implements your interface and translates to and from one vendor.
+- Design the interface for the caller; keep vendor money formats, statuses and errors inside.
+- Map vendor errors to an expected outcome, a retryable outage, or a bug.
+- A facade gives one call over a subsystem; split it by use case before it becomes a god object.
+
+The next lesson keeps the interface and wraps it again, this time to **add** behaviour: caching,
+logging, timing and retries with Decorator, and controlled access with Proxy.

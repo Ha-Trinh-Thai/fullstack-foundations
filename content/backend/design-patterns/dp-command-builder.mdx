@@ -1,0 +1,366 @@
+---
+title: "Command & Builder"
+order: 7
+group: "Classic Patterns"
+summary: "Turning a request into an object you can queue, retry, undo, or assemble step by step."
+minutes: 17
+level: intermediate
+status: ready
+learn:
+  - text: Why a direct call inside a request loses work when a slow dependency fails
+    step: 1
+  - text: How a Command packs an action and its data into an object with execute()
+    step: 2
+  - text: How commands become jobs that can be queued, retried, logged and undone
+    step: 3
+  - text: How a command bus routes each command to exactly one handler, with its own middleware
+    step: 5
+  - text: How a Builder assembles a query step by step and checks the result in build()
+    step: 6
+  - text: Why a shared builder leaks state, and when a plain options object is simpler
+    step: 7
+---
+
+In the last lesson a request travelled down a chain of functions, all running **now**, inside one
+HTTP call. But some work should not happen now: sending an invoice can wait ten seconds, a refund
+must survive a crash, an admin's price change might need to be taken back.
+
+**Command** makes that possible by turning "do this, with this data" into an **object**. An object
+can be stored, sent to a queue, retried, logged and, sometimes, reversed. The caller that creates it
+and the code that runs it no longer need to be the same function, process or moment.
+
+The second half of the lesson is about building objects rather than calling them. **Builder**
+assembles something complex (a SQL query with optional filters) step by step and checks it before
+handing it over. Both are the last of the Classic Patterns.
+
+## A call you cannot keep
+<StepMeta short="Lost call" kind="problem" />
+
+<Flow
+  label="Checkout calls the invoice code directly; the email API times out and the paid order ends with a 500 and no invoice"
+  w={24}
+  h={9}
+  nodes={[
+    { id: 'c', label: 'client', x: 0.5, y: 3.5, w: 4, h: 2, kind: 'client' },
+    { id: 'co', label: 'checkout', x: 7, y: 3.5, w: 4.5, h: 2, kind: 'server' },
+    { id: 'inv', label: 'sendInvoice()', sub: 'PDF + email', x: 14, y: 3.5, w: 4.5, h: 2, kind: 'server' },
+    { id: 'mail', label: 'email API', x: 21, y: 3.5, w: 2.8, h: 2, kind: 'external' },
+  ]}
+  hops={[
+    { from: 'c', to: 'co', label: 'POST /checkout', note: 'The card has just been charged. Checkout wants to send the invoice.' },
+    { from: 'co', to: 'inv', label: 'sendInvoice(42)', note: 'It calls the invoice code directly, inside the HTTP request.' },
+    { from: 'inv', to: 'mail', label: 'send', note: 'Rendering the PDF and calling the email API takes seconds on a good day.', tag: { mail: 'slow' } },
+    { from: 'mail', to: 'inv', label: 'timeout', kind: 'error', note: 'Today the email provider is having an incident.', set: { mail: 'down' } },
+    { from: 'inv', to: 'co', label: 'throws', kind: 'error', note: 'The error climbs back up the stack.' },
+    { from: 'co', to: 'c', label: '500', kind: 'error', note: 'The customer paid and sees an error. The invoice is gone: the call only ever existed on the stack, so there is nothing to retry.', tag: { co: 'paid, no invoice' }, set: { co: 'hot' } },
+  ]}
+/>
+
+A function call is **ephemeral**. It happens once, in one process, at one moment, and when it fails
+the only trace is an exception that is already on its way to the user. You cannot hand it to
+another machine, try it again in a minute, show it in an admin screen, or ask "what did this user
+do yesterday?".
+
+The shop API keeps running into this: invoices, refunds, stock imports, emails after signup. Each is
+work that matters but does not have to finish before the response. To keep such work, it has to
+become **data**.
+
+## A request as an object
+<StepMeta short="Command" kind="idea" />
+
+<Flow
+  label="Checkout wraps the work in a SendInvoice command, an invoker runs execute(), and the command calls the invoice service"
+  w={24}
+  h={10}
+  nodes={[
+    { id: 'co', label: 'checkout', sub: 'creates it', x: 0.5, y: 0.8, w: 4.5, h: 2, kind: 'server' },
+    { id: 'run', label: 'invoker', sub: 'queue, button, CLI', x: 0.5, y: 7, w: 4.5, h: 2, kind: 'worker' },
+    { id: 'cmd', label: 'SendInvoice', sub: 'orderId: 42', x: 9.5, y: 3.9, w: 5, h: 2.2, kind: 'pattern' },
+    { id: 'inv', label: 'InvoiceService', sub: 'the receiver', x: 18.5, y: 3.9, w: 5, h: 2.2, kind: 'server' },
+  ]}
+  hops={[
+    { from: 'co', to: 'cmd', label: 'new SendInvoice(42)', note: 'Instead of calling sendInvoice now, checkout packs the request into an object: which action, with which data.', tag: { cmd: 'created' } },
+    { from: 'co', to: 'run', label: 'submit(cmd)', note: 'It hands the object to an invoker. Checkout is done; it does not wait for the invoice.' },
+    { from: 'run', to: 'cmd', label: 'execute()', note: 'The invoker calls execute(). It knows nothing about invoices, only the Command interface, so the same invoker runs any command.' },
+    { from: 'cmd', to: 'inv', label: 'send(42)', note: 'The command calls its receiver, the object that really does the work.' },
+    { from: 'inv', to: 'cmd', label: 'sent', kind: 'response', note: 'The receiver reports back.', set: { inv: 'good' } },
+    { from: 'cmd', to: 'run', label: 'done', kind: 'response', note: 'The invoker can now log it, time it, or mark it finished.', tag: { cmd: 'done' } },
+  ]}
+/>
+
+The **Command** pattern has four roles. The **client** creates the command, the **command** holds
+the action and its arguments, the **invoker** decides when to run it, and the **receiver** does the
+actual work. Splitting "decide what" from "decide when and where" is the point.
+
+```ts
+interface Command {
+  readonly type: string;
+  execute(): Promise<void>;
+}
+
+class SendInvoice implements Command {
+  readonly type = 'SendInvoice';
+  constructor(private orderId: string, private invoices: InvoiceService) {}
+  execute() { return this.invoices.send(this.orderId); }
+}
+
+async function run(cmd: Command) {
+  log.info({ type: cmd.type }, 'running command');
+  await cmd.execute();
+}
+```
+
+`run` is a tiny invoker. Because every command has the same shape, it can wrap all of them in the
+same logging, timing and error handling, and it never grows a case for each action. A UI toolkit's
+menu items, a CLI's subcommands and a job runner are invokers of exactly this kind.
+
+## Queue it for later
+<StepMeta short="Queue + retry" kind="technique" />
+
+<Flow
+  label="Checkout enqueues a SendInvoice job and answers at once; a worker runs it, the email API fails once, and the retry succeeds"
+  w={24}
+  h={10}
+  nodes={[
+    { id: 'c', label: 'client', x: 0.5, y: 3.9, w: 3.8, h: 2, kind: 'client' },
+    { id: 'co', label: 'checkout', x: 6.8, y: 3.9, w: 4.5, h: 2, kind: 'server' },
+    { id: 'q', label: 'jobs queue', sub: 'Redis', x: 13.8, y: 0.8, w: 4.5, h: 2, kind: 'queue' },
+    { id: 'w', label: 'worker', x: 13.8, y: 7, w: 4.5, h: 2, kind: 'worker' },
+    { id: 'mail', label: 'email API', x: 20.8, y: 3.9, w: 2.9, h: 2, kind: 'external' },
+  ]}
+  hops={[
+    { from: 'c', to: 'co', label: 'POST /checkout', note: 'The card is charged inside the request, as before.' },
+    { from: 'co', to: 'q', label: 'SendInvoice #42', kind: 'data', note: 'The command is written to the queue as plain JSON: its type and its data. That record survives a crash.', tag: { q: '1 waiting' } },
+    { from: 'co', to: 'c', label: '201 Created', kind: 'response', note: 'Checkout answers at once. The invoice is now a promise written down, not work in progress.', set: { co: 'good' } },
+    { from: 'q', to: 'w', label: 'SendInvoice #42', kind: 'data', note: 'A worker takes the job, rebuilds the command from the JSON and calls execute().', tag: { q: '' } },
+    { from: 'w', to: 'mail', label: 'send', note: 'The worker calls the email API.' },
+    { from: 'mail', to: 'w', label: '503', kind: 'error', note: 'The provider is still down. The job fails, but it is not lost: the queue schedules a retry with backoff.', tag: { w: 'attempt 1 failed' }, set: { w: 'hot' } },
+    { from: 'w', to: 'mail', label: 'send (retry)', note: 'A minute later the same command runs again. That is why commands must be safe to run twice.', tag: { w: 'attempt 2' }, set: { w: 'normal' } },
+    { from: 'mail', to: 'w', label: 'sent', kind: 'response', note: 'This time it works. The customer never saw the incident.', tag: { w: 'done' }, set: { w: 'good', mail: 'good' } },
+  ]}
+/>
+
+A command that crosses a process boundary must be **pure data**: `{ type: 'SendInvoice', orderId: '42' }`.
+The receiver (the invoice service, with its pool and its API key) cannot be serialized; the worker
+looks it up on its own side from the `type`. This is exactly the job from Caching & Background Jobs,
+now seen as a pattern: the job payload is the command, and the worker is the invoker.
+
+Once work is data, the queue gives you the rest: retries with backoff, a dead-letter list for jobs
+that keep failing, delays ("send the review email in 3 days"), priorities and rate limits.
+
+<Callout kind="rule">A queued command will sometimes run twice (a worker crashes after sending but before acknowledging). Make it idempotent: check "invoice already sent for order 42" before sending.</Callout>
+
+## Log it, undo it
+<StepMeta short="Log + undo" kind="technique" />
+
+<Flow
+  label="An admin's price change runs as a command, is stored in a history and a log table, and undo writes the old price back"
+  w={24}
+  h={10}
+  nodes={[
+    { id: 'admin', label: 'admin panel', x: 0.5, y: 3.9, w: 4, h: 2, kind: 'client' },
+    { id: 'inv', label: 'invoker', sub: 'history stack', x: 7, y: 3.9, w: 4.5, h: 2, kind: 'pattern' },
+    { id: 'cmd', label: 'ChangePrice', sub: 'sku-7: 20 → 25', x: 14, y: 0.8, w: 4.5, h: 2, kind: 'pattern' },
+    { id: 'log', label: 'command_log', x: 14, y: 7, w: 4.5, h: 2, kind: 'db' },
+    { id: 'db', label: 'products', x: 21, y: 0.8, w: 2.8, h: 2, kind: 'db' },
+  ]}
+  hops={[
+    { from: 'admin', to: 'inv', label: 'ChangePrice 20→25', note: 'An admin raises the price of sku-7 from the panel.' },
+    { from: 'inv', to: 'cmd', label: 'execute()', note: 'The invoker runs the command and pushes it on its history stack.', tag: { inv: '1 in history' } },
+    { from: 'cmd', to: 'db', label: 'UPDATE price', kind: 'data', note: 'Before changing the price, the command remembers the old one. That saved value is what makes undo possible.', tag: { db: '25.00' } },
+    { from: 'inv', to: 'log', label: 'INSERT', kind: 'data', note: 'Every command is also written as a row: who, what, with which data, when. An audit trail with no extra design.', tag: { log: '1 row' } },
+    { from: 'admin', to: 'inv', label: 'undo', note: 'The admin meant sku-8. They press Undo.' },
+    { from: 'inv', to: 'cmd', label: 'undo()', note: 'The invoker pops the last command and calls its undo().', tag: { inv: '0 in history' } },
+    { from: 'cmd', to: 'db', label: 'UPDATE price', kind: 'data', note: 'undo() writes the saved old price back. The undo is itself logged, so the history stays honest.', tag: { db: '20.00' }, set: { db: 'good' } },
+  ]}
+/>
+
+Because a command is an object, the invoker can keep it after running it. A **history** of commands
+gives you undo (pop the last one and call `undo()`), an **audit log** (store each one as a row), and
+even replay (run the log again against a fresh database, an idea CQRS & Event Sourcing takes much
+further later in this module).
+
+Undo only works when the command can capture enough to reverse itself: the old price, the old
+status, the deleted row. Many real actions cannot be reversed at all. A `RefundOrder` command moves
+money to a bank; there is no "un-refund". What you can do is run a **new**, compensating command
+(charge again, with the customer's consent), and that is the idea behind the Saga lesson.
+
+## A command bus
+<StepMeta short="Command bus" kind="technique" />
+
+<Flow
+  label="The route dispatches a RefundOrder command to the bus, which runs its middleware and finds the one handler registered for that type"
+  w={24}
+  h={10}
+  nodes={[
+    { id: 'r', label: 'POST /refund', sub: 'route', x: 0.5, y: 3.9, w: 4.5, h: 2, kind: 'client' },
+    { id: 'bus', label: 'commandBus', x: 7.5, y: 3.9, w: 5, h: 2, kind: 'pattern' },
+    { id: 'h1', label: 'RefundOrderHandler', x: 15.5, y: 0.6, w: 7.5, h: 2, kind: 'server' },
+    { id: 'h2', label: 'SendInvoiceHandler', x: 15.5, y: 3.9, w: 7.5, h: 2, kind: 'server' },
+    { id: 'h3', label: 'ChangePriceHandler', x: 15.5, y: 7.2, w: 7.5, h: 2, kind: 'server' },
+  ]}
+  hops={[
+    { from: 'r', to: 'bus', label: 'RefundOrder', note: 'The route turns the HTTP request into a plain command object and dispatches it. It does not know who handles refunds.' },
+    { at: 'bus', note: 'The bus runs its own middleware first: log the command, check the permission, open a transaction. A chain, as in the last lesson.', tag: { bus: 'log, auth, tx' } },
+    { from: 'bus', to: 'h1', label: 'handle(cmd)', note: 'Exactly one handler is registered for each command type. The bus finds it by name.', set: { h1: 'active' } },
+    { at: 'h1', note: 'The handler does the work: refund through the payments provider, mark the order refunded.', tag: { h1: 'refunded' }, set: { h1: 'good' } },
+    { from: 'h1', to: 'bus', label: 'ok', kind: 'response', note: 'The result goes back through the bus, which commits the transaction and logs the outcome.' },
+    { from: 'bus', to: 'r', label: 'result', kind: 'response', note: 'The route maps it to a 200. Other entry points (a CLI, a job, a test) dispatch the very same command.' },
+  ]}
+/>
+
+In a bigger service, commands become plain data objects and a **command bus** connects them to their
+handlers. The sender only knows the command's shape; the bus looks up the one handler for its type
+and runs it, wrapped in shared middleware.
+
+```ts
+type RefundOrder = { type: 'RefundOrder'; orderId: string; cents: number; byUserId: string };
+const handlers = new Map<string, (cmd: any) => Promise<unknown>>();
+handlers.set('RefundOrder', (cmd: RefundOrder) => refunds.refund(cmd.orderId, cmd.cents));
+handlers.set('SendInvoice', (cmd: SendInvoice) => invoices.send(cmd.orderId));
+
+export async function dispatch(cmd: { type: string }) {
+  const handler = handlers.get(cmd.type);
+  if (!handler) throw new Error(`no handler for ${cmd.type}`);
+  log.info({ cmd }, 'command');
+  return handler(cmd);
+}
+
+router.post('/orders/:id/refund', async (req, res) => {
+  res.json(await dispatch({ type: 'RefundOrder', orderId: req.params.id, cents: req.body.cents, byUserId: req.user.id }));
+});
+```
+
+Compare with Observer & Domain Events: an **event** says "this happened" and has any number of
+listeners; a **command** says "do this" and has exactly one handler. Commands are named as
+imperatives (`RefundOrder`), events in the past tense (`OrderRefunded`). The bus pays off when many
+entry points share the same actions; for a dozen routes, calling the service directly is simpler.
+
+## Builder: one step at a time
+<StepMeta short="Builder" kind="technique" />
+
+<Flow
+  label="The orders route adds optional filters to a query builder one call at a time, build() checks the result, and the finished query goes to Postgres"
+  w={24}
+  h={9}
+  nodes={[
+    { id: 'r', label: 'GET /orders', sub: 'route', x: 0.5, y: 3.5, w: 4.5, h: 2, kind: 'client' },
+    { id: 'b', label: 'OrderQuery', sub: 'builder', x: 9, y: 0.5, w: 5.5, h: 2, kind: 'pattern' },
+    { id: 'pg', label: 'Postgres', x: 19, y: 6.5, w: 4.5, h: 2, kind: 'db' },
+  ]}
+  hops={[
+    { from: 'r', to: 'b', label: "status('paid')", note: 'The route reads the optional query parameters and adds only the ones that are present.', tag: { b: '1 filter' } },
+    { from: 'r', to: 'b', label: "since('2026-11-01')", note: 'Each call adds one piece and returns the builder, so calls chain.', tag: { b: '2 filters' } },
+    { from: 'r', to: 'b', label: 'limit(50)', note: 'The caller never touches SQL text or placeholder numbers.', tag: { b: '2 filters, limit' } },
+    { from: 'r', to: 'b', label: 'build()', note: 'build() is where the rules live.' },
+    { at: 'b', note: 'It checks the whole combination: limit between 1 and 100, filters numbered $1, $2 in order. A bad query fails here, with a clear message, not deep in Postgres.', tag: { b: 'checked' }, set: { b: 'good' } },
+    { from: 'b', to: 'r', label: 'text + values', kind: 'response', note: 'It returns a finished query: SQL with placeholders, and the values kept separate, which is what stops SQL injection.' },
+    { from: 'r', to: 'pg', label: 'pool.query()', kind: 'data', note: 'The route runs it. The builder is thrown away.', set: { pg: 'good' } },
+  ]}
+/>
+
+Some objects are awkward to create in one go: many optional parts, parts that depend on each other,
+rules that only make sense once everything is known. A constructor with nine optional arguments is
+unreadable, and gluing SQL strings together in a route invites both bugs and injection.
+
+A **Builder** separates *assembling* an object from *using* it. You call one method per part, in any
+order, and a final `build()` checks the whole thing and returns the finished product.
+
+```ts
+class OrderQuery {
+  private where: string[] = [];
+  private values: unknown[] = [];
+  private max = 20;
+
+  status(s: OrderStatus) { this.values.push(s); this.where.push(`status = $${this.values.length}`); return this; }
+  since(d: Date) { this.values.push(d); this.where.push(`created_at >= $${this.values.length}`); return this; }
+  limit(n: number) { this.max = n; return this; }
+
+  build() {
+    if (!Number.isInteger(this.max) || this.max < 1 || this.max > 100) throw new Error('limit must be 1-100');
+    const where = this.where.length ? `WHERE ${this.where.join(' AND ')}` : '';
+    return { text: `SELECT * FROM orders ${where} ORDER BY created_at DESC LIMIT ${this.max}`, values: this.values };
+  }
+}
+```
+
+Used as `new OrderQuery().status('paid').limit(50).build()`, it reads like the request it describes.
+You have used builders all through the track: Knex and Kysely queries, and Supertest in Testing &
+Observability (`request(app).post('/orders').set(...).send(body)` builds an HTTP request step by step).
+
+## The cost of fluent APIs
+<StepMeta short="Fluent costs" kind="problem" />
+
+<Flow
+  label="Two requests share one builder instance; the second request silently inherits the first request's status filter"
+  w={24}
+  h={10}
+  nodes={[
+    { id: 'a', label: 'GET ?status=paid', sub: 'request A', x: 0.5, y: 0.8, w: 5, h: 2, kind: 'client' },
+    { id: 'b', label: 'GET /orders', sub: 'request B', x: 0.5, y: 7, w: 5, h: 2, kind: 'client' },
+    { id: 'q', label: 'shared builder', sub: 'one module-level instance', x: 9, y: 3.9, w: 6, h: 2.2, kind: 'pattern' },
+    { id: 'pg', label: 'Postgres', x: 19, y: 3.9, w: 4.5, h: 2.2, kind: 'db' },
+  ]}
+  hops={[
+    { from: 'a', to: 'q', label: "status('paid')", note: 'To save an allocation, someone made the builder a module-level instance. Request A adds its filter.', tag: { q: 'status = paid' } },
+    { from: 'q', to: 'pg', label: 'paid orders', kind: 'data', note: 'A gets the paid orders it asked for.' },
+    { from: 'b', to: 'q', label: 'build()', note: 'Request B wants every order, so it adds no filter and calls build() on the same instance.' },
+    { at: 'q', note: 'But the builder is mutable, and it still holds A\'s filter.', tag: { q: 'still paid' }, set: { q: 'hot' } },
+    { from: 'q', to: 'pg', label: 'paid orders', kind: 'error', note: 'B silently gets only paid orders. No exception, no log line: just wrong data.', set: { pg: 'hot' } },
+    { at: 'b', note: 'Bugs like this only show up under concurrency, which is the worst place to debug them.', tag: { b: 'wrong rows' }, set: { b: 'down' } },
+  ]}
+/>
+
+A builder is **mutable, half-made state** by design. That is fine as long as each builder is used
+once, by one caller: `new OrderQuery()` per request, thrown away after `build()`. Share one (as a
+singleton, a default export, a field on a long-lived service) and requests leak into each other.
+Libraries that expect reuse return a **new** builder from every method (immutable builders), or
+offer `.clone()`.
+
+Fluent chains have other costs. Errors surface in `build()`, far from the call that caused them;
+required parts are easy to forget unless `build()` checks them; and in TypeScript, a single options
+object (`findOrders({ status: 'paid', limit: 50 })`) often does the same job with type-checked
+fields and no class at all.
+
+<Callout kind="insight">Reach for a Builder when construction has **steps, order or rules** across parts. When it is just "many optional fields", an options object with defaults is simpler.</Callout>
+
+## When to use which
+<StepMeta short="Trade-offs" kind="recap" />
+
+<Flow
+  label="The orders route uses a builder to assemble a query, and dispatches a command that the bus puts on a queue"
+  w={24}
+  h={10}
+  nodes={[
+    { id: 'r', label: 'orders route', x: 0.5, y: 3.9, w: 4.5, h: 2, kind: 'client' },
+    { id: 'b', label: 'OrderQuery', sub: 'Builder', x: 8.5, y: 0.8, w: 5, h: 2, kind: 'pattern' },
+    { id: 'bus', label: 'commandBus', sub: 'Command', x: 8.5, y: 7, w: 5, h: 2, kind: 'pattern' },
+    { id: 'pg', label: 'Postgres', x: 18, y: 0.8, w: 5, h: 2, kind: 'db' },
+    { id: 'q', label: 'jobs queue', x: 18, y: 7, w: 5, h: 2, kind: 'queue' },
+  ]}
+  hops={[
+    { from: 'r', to: 'b', label: 'filters + build()', note: 'Builder: assemble one complex object in steps, and check it in build().' },
+    { from: 'b', to: 'pg', label: 'text + values', kind: 'data', note: 'The finished, validated query is what reaches the database.', set: { pg: 'good' } },
+    { from: 'r', to: 'bus', label: 'SendInvoice', note: 'Command: the request becomes data, so it can run later, elsewhere, or again.' },
+    { from: 'bus', to: 'q', label: 'enqueue', kind: 'data', note: 'Queued, it is retried when the email API is down, and logged for the audit trail.', tag: { q: '1 waiting' } },
+    { at: 'q', note: 'Nothing is lost if a dependency fails while the customer waits.', set: { q: 'good' } },
+  ]}
+/>
+
+**Command** fits work that must outlive the call: background jobs, retries, scheduled actions, audit
+trails, undo in admin tools, and one action shared by several entry points (HTTP, CLI, jobs). It is
+overkill for a synchronous call that is only ever made from one place: a class with an `execute()`
+method around one function call is ceremony.
+
+**Builder** fits objects with many optional parts and rules across them: queries, HTTP requests,
+emails with attachments, test fixtures. It costs a class and mutable state; keep builders short-lived.
+
+- A Command is an action plus its data, as an object with `execute()`.
+- As plain data, it can be queued, retried, logged, replayed, and sometimes undone.
+- A command bus routes each command type to exactly one handler; events go to many.
+- A Builder assembles an object step by step, and `build()` checks the whole before returning it.
+- Never share a builder between callers; prefer an options object when there are no real rules.
+
+That closes the Classic Patterns. The next group zooms out from single objects to the shape of the
+whole service, starting with Layered Architecture: controller, service, repository, and who may call
+whom.

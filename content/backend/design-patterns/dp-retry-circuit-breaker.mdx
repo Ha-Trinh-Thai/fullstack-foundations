@@ -1,0 +1,374 @@
+---
+title: "Retry & Circuit Breaker"
+order: 1
+group: "Reliability Patterns"
+summary: "Surviving a flaky dependency without making the outage worse."
+minutes: 18
+level: intermediate
+status: ready
+learn:
+  - text: Why every network call needs a timeout before it needs a retry
+    step: 2
+  - text: Which errors are worth retrying, and which ones a retry only makes worse
+    step: 3
+  - text: How exponential backoff with jitter spreads retries out instead of sending them in waves
+    step: 4
+  - text: How retries multiply across layers into a retry storm, and how a retry budget caps them
+    step: 5
+  - text: Why a retried charge needs an idempotency key
+    step: 6
+  - text: How a circuit breaker moves between CLOSED, OPEN and HALF-OPEN, and what a fallback and a bulkhead add
+    step: 7
+---
+
+The classic patterns shaped objects, and the architecture patterns shaped the service. This last
+group, **Reliability Patterns**, is about what happens at the edges of the shop API: the moments it
+talks to something it does not control. The payment provider, the email API, the inventory
+service, even Postgres: every one of them sits across a network, and networks drop packets,
+restart servers and slow down at the worst possible time.
+
+The naive answers are "just try again" and "just wait longer". Both are how a small blip in one
+dependency becomes an outage of the whole shop. This lesson builds the grown-up versions:
+**timeouts** first, then **retries** with backoff and jitter, kept in check by budgets and
+idempotency keys, and finally the **circuit breaker**, which stops calling a dependency that is
+clearly down.
+
+## Calls that fail
+<StepMeta short="Flaky calls" kind="problem" />
+
+<Flow
+  label="Checkout calls the payments API, which sometimes fails fast and sometimes hangs until the customer gives up"
+  w={24}
+  h={9}
+  nodes={[
+    { id: 'c', label: 'customer', x: 0.5, y: 3.5, w: 4, h: 2, kind: 'client' },
+    { id: 'co', label: 'checkout', sub: 'shop API', x: 8.5, y: 3.5, w: 5, h: 2, kind: 'server' },
+    { id: 'pay', label: 'payments API', sub: 'over the network', x: 18, y: 3.5, w: 5.5, h: 2, kind: 'external' },
+  ]}
+  hops={[
+    { from: 'c', to: 'co', label: 'POST /checkout', note: 'A customer pays for order 42. Checkout cannot finish without asking the payment provider.' },
+    { from: 'co', to: 'pay', label: 'charge()', note: 'Most days this takes 300 ms and nobody thinks about it.' },
+    { from: 'pay', to: 'co', label: '503', kind: 'error', note: 'Sometimes it fails fast: a 503 while the provider deploys. That is the easy case: we know it failed.' },
+    { from: 'co', to: 'pay', label: 'charge()', note: 'Sometimes it does neither. The request goes out and no answer comes back.', tag: { pay: 'no reply' }, set: { pay: 'hot' } },
+    { at: 'co', note: 'Without a timeout, checkout just waits. Each waiting request holds a socket, memory and maybe a DB connection.', tag: { co: '200 waiting' }, set: { co: 'hot' } },
+    { from: 'co', to: 'c', label: '504', kind: 'error', note: 'After a minute the load balancer gives up for us. The customer sees an error anyway, and the server spent a minute producing it.', set: { co: 'down' } },
+  ]}
+/>
+
+A remote call can end in three ways: it **succeeds**, it **fails fast** (connection refused, a
+`503`), or it **hangs** (a slow server, a dropped packet, a full queue on the other side). The
+third is the dangerous one. A fast failure costs a few milliseconds; a hang costs everything the
+request is holding, for as long as it hangs.
+
+In the Server Runtime module we saw that one Node process serves thousands of requests at once
+because waiting is cheap. Cheap is not free: a few hundred requests stuck on a silent provider
+still pin sockets and pool connections, and soon the endpoints that never touch payments slow down
+too. A slow dependency is worse than a dead one.
+
+## Timeouts first
+<StepMeta short="Timeouts" kind="technique" />
+
+<Flow
+  label="The request gets a 3 second budget; inventory answers quickly, payments hangs and is aborted at its limit"
+  w={24}
+  h={9}
+  nodes={[
+    { id: 'c', label: 'customer', x: 0.5, y: 3.5, w: 4, h: 2, kind: 'client' },
+    { id: 'co', label: 'checkout', sub: 'deadline 3 s', x: 8.5, y: 3.5, w: 5, h: 2, kind: 'server' },
+    { id: 'inv', label: 'inventory API', x: 17.5, y: 0.6, w: 6, h: 2, kind: 'external' },
+    { id: 'pay', label: 'payments API', x: 17.5, y: 6.4, w: 6, h: 2, kind: 'external' },
+  ]}
+  hops={[
+    { from: 'c', to: 'co', label: 'POST /checkout', note: 'The request gets one overall budget: whatever happens, answer within 3 seconds.', tag: { co: '3 s left' } },
+    { from: 'co', to: 'inv', label: 'reserve()', note: 'Every call inside it is limited by the time left, and by its own cap.' },
+    { from: 'inv', to: 'co', label: 'ok, 200 ms', kind: 'response', note: 'Inventory answers quickly.', tag: { co: '2.8 s left' }, set: { inv: 'good' } },
+    { from: 'co', to: 'pay', label: 'charge(), max 2 s', note: 'Payments gets at most 2 seconds, less if the budget is lower.' },
+    { at: 'pay', note: 'The provider hangs. This time nobody waits forever.', tag: { pay: 'no reply' }, set: { pay: 'hot' } },
+    { from: 'pay', to: 'co', label: 'AbortError', kind: 'error', note: 'At 2 s the signal aborts the fetch and frees the socket. A hang has become an ordinary error.', tag: { co: '0.8 s left' } },
+    { from: 'co', to: 'c', label: '503, try again', kind: 'response', note: 'The customer gets a fast, honest answer instead of a spinner. Retries and breakers can only work with errors, so timeouts come first.' },
+  ]}
+/>
+
+A **timeout** turns "no answer" into a clear failure you can handle. Node's `fetch` will wait
+minutes for a response by default, and `pg` waits forever for a free connection unless you set
+`connectionTimeoutMillis`. Set every limit explicitly:
+
+```ts
+export async function charge(orderId: string, cents: number, deadline: AbortSignal) {
+  const res = await fetch(`${PAY_URL}/charges`, {
+    method: 'POST',
+    headers: { 'content-type': 'application/json', 'idempotency-key': `charge-${orderId}` },
+    body: JSON.stringify({ orderId, cents }),
+    signal: AbortSignal.any([deadline, AbortSignal.timeout(2000)]), // whichever ends first
+  });
+  if (!res.ok) throw new HttpError(res.status, res.headers.get('retry-after'));
+  return res.json();
+}
+
+const deadline = AbortSignal.timeout(3000); // in the route: one budget for the whole request
+await reserveStock(order, deadline);
+await charge(order.id, order.totalCents, deadline);
+```
+
+Pick the number from data, not hope: a little above the dependency's p99 latency (Testing &
+Observability showed how to read those percentiles). And pass the **deadline** down, so a call deep
+in the request never outlives the request that started it.
+
+## What to retry
+<StepMeta short="Retryable?" kind="idea" />
+
+<Flow
+  label="A retry wrapper retries a 503, waits as told after a 429, and stops at once on a declined card"
+  w={24}
+  h={9}
+  nodes={[
+    { id: 'co', label: 'checkout', x: 0.5, y: 3.5, w: 4.5, h: 2, kind: 'server' },
+    { id: 'r', label: 'withRetry', sub: 'classifies errors', x: 8.5, y: 3.5, w: 5.5, h: 2, kind: 'pattern' },
+    { id: 'pay', label: 'payments API', x: 17.5, y: 3.5, w: 6, h: 2, kind: 'external' },
+  ]}
+  hops={[
+    { from: 'co', to: 'r', label: 'charge()', note: 'Checkout does not retry by hand. It wraps the call, and the wrapper decides what each error means.' },
+    { from: 'r', to: 'pay', label: 'attempt 1', note: 'The first attempt goes out.' },
+    { from: 'pay', to: 'r', label: '503', kind: 'error', note: 'Service unavailable: a temporary state on their side. Trying again later may well work.', tag: { r: 'retryable' } },
+    { from: 'r', to: 'pay', label: 'attempt 2', note: 'So the wrapper tries again, after a short wait.' },
+    { from: 'pay', to: 'r', label: '429, wait 2 s', kind: 'error', note: 'Too many requests, with Retry-After: 2. The server said when to come back, so the wrapper obeys that instead of its own timer.', tag: { r: 'wait 2 s' } },
+    { from: 'r', to: 'pay', label: 'attempt 3', note: 'Two seconds later, attempt 3.' },
+    { from: 'pay', to: 'r', label: '402 declined', kind: 'error', note: 'The card is declined. Asking again gives the same answer, so this error is final.', tag: { r: 'final' }, set: { r: 'hot' } },
+    { from: 'r', to: 'co', label: '402', kind: 'error', note: 'Permanent errors go straight back to the caller, which can show the customer a useful message.' },
+  ]}
+/>
+
+A retry only helps when the failure is **transient**: the same request, sent again a little later,
+could succeed. Sort errors into two buckets before you write a single loop.
+
+**Worth retrying:** connection refused or reset, a timeout, `502`, `503`, `504`, and `429` (after
+the wait its `Retry-After` header asks for). In Postgres, a serialization failure (`40001`) or a
+deadlock (`40P01`) means "run the whole transaction again".
+
+**Never retrying:** `400`, `401`, `403`, `404`, `409`, `422`, and business answers such as a
+declined card or an out-of-stock item. The request itself is wrong, or the answer is a real "no".
+Retrying it wastes time, and for a declined card may even trip the bank's fraud checks.
+
+<Callout kind="watch-out">A timeout on a `POST` does not mean "it failed". It means "I do not know". The charge may have gone through and only the reply was lost. Retrying it is safe only with an idempotency key (step 6).</Callout>
+
+## Backoff and jitter
+<StepMeta short="Backoff + jitter" kind="technique" />
+
+<Flow
+  label="Three API instances fail at the same instant, then retry after random, growing waits so they reach payments one by one"
+  w={24}
+  h={10}
+  nodes={[
+    { id: 'a', label: 'API #1', x: 0.5, y: 0.5, w: 4.5, h: 1.8, kind: 'server' },
+    { id: 'b', label: 'API #2', x: 0.5, y: 4.1, w: 4.5, h: 1.8, kind: 'server' },
+    { id: 'c', label: 'API #3', x: 0.5, y: 7.7, w: 4.5, h: 1.8, kind: 'server' },
+    { id: 'pay', label: 'payments API', x: 17.5, y: 3.8, w: 6, h: 2.4, kind: 'external' },
+  ]}
+  hops={[
+    { at: 'pay', note: 'The provider restarts. For about a second, every call fails.', tag: { pay: 'restarting' }, set: { pay: 'down' } },
+    { at: ['a', 'b', 'c'], note: 'Three instances of the shop API had calls in flight. All three fail at the same instant.', tag: { a: 'failed', b: 'failed', c: 'failed' } },
+    { from: 'b', to: 'pay', label: 'retry +40 ms', note: 'Each one waits a random time between 0 and a cap. API #2 drew 40 ms: too early.' },
+    { from: 'pay', to: 'b', label: '503', kind: 'error', note: 'After each failure the cap doubles (200, 400, 800 ms...), so a struggling server gets more room every round.', tag: { b: 'next ≤ 400 ms' } },
+    { from: 'a', to: 'pay', label: 'retry +130 ms', note: 'API #1 drew 130 ms. The provider is back, so it succeeds.', tag: { a: 'ok' }, set: { pay: 'good', a: 'good' } },
+    { from: 'c', to: 'pay', label: 'retry +190 ms', note: 'API #3 arrives 60 ms later, not at the same moment.', tag: { c: 'ok' }, set: { c: 'good' } },
+    { from: 'b', to: 'pay', label: 'retry +310 ms', note: 'The retries arrive as a trickle, not a wave. With a fixed 1 s delay, all three would have hit the server at the same instant again.', tag: { b: 'ok' }, set: { b: 'good' } },
+  ]}
+/>
+
+Retrying **immediately** hammers a server that is already struggling. Retrying after a **fixed**
+delay is barely better: every client that failed together comes back together, in synchronized
+waves. Two ideas fix that:
+
+- **Exponential backoff**: the wait grows with each attempt (200 ms, 400 ms, 800 ms...), up to a cap.
+- **Jitter**: the actual wait is random, up to that growing limit ("full jitter"), so clients drift apart.
+
+```ts
+export async function withRetry<T>(call: (attempt: number) => Promise<T>, max = 4): Promise<T> {
+  for (let attempt = 1; ; attempt++) {
+    try {
+      return await call(attempt);
+    } catch (err) {
+      if (attempt >= max || !isRetryable(err)) throw err;
+      const cap = Math.min(5000, 100 * 2 ** attempt);          // 200, 400, 800 ms... at most 5 s
+      const wait = retryAfterMs(err) ?? Math.random() * cap;   // the server's hint, or full jitter
+      await new Promise((resolve) => setTimeout(resolve, wait));
+    }
+  }
+}
+```
+
+Keep `max` small (3 or 4 attempts in total) and make the whole thing respect the request's
+deadline: no point starting attempt 3 if only 100 ms are left.
+
+## Retry storms
+<StepMeta short="Retry storms" kind="problem" />
+
+<Flow
+  label="The browser, the gateway and the shop API each retry three times, so one click becomes 27 calls to payments"
+  w={24}
+  h={9}
+  nodes={[
+    { id: 'br', label: 'browser', x: 0.5, y: 3.5, w: 3.6, h: 2, kind: 'client' },
+    { id: 'gw', label: 'gateway', x: 6.6, y: 3.5, w: 3.6, h: 2, kind: 'server' },
+    { id: 'api', label: 'shop API', x: 12.7, y: 3.5, w: 3.6, h: 2, kind: 'server' },
+    { id: 'pay', label: 'payments', x: 18.8, y: 3.5, w: 4.6, h: 2, kind: 'external' },
+  ]}
+  hops={[
+    { at: 'pay', note: 'Payments is slow, not dead: about half its calls time out under the current load.', tag: { pay: 'overloaded' }, set: { pay: 'hot' } },
+    { from: 'br', to: 'gw', label: 'try ×3', note: 'The frontend retries a failed checkout 3 times.', tag: { gw: '3 calls' } },
+    { from: 'gw', to: 'api', label: 'try ×3', note: 'The gateway retries each failed upstream call 3 times too: 3 × 3 = 9.', tag: { api: '9 calls' } },
+    { from: 'api', to: 'pay', label: 'try ×3', note: 'And the shop API retries each charge 3 times: one click becomes 27 calls.', tag: { pay: '27 calls' }, set: { pay: 'down' } },
+    { at: 'pay', note: 'The extra load is exactly what keeps payments down. It cannot recover while every caller multiplies its traffic. That is a retry storm.' },
+    { at: 'api', note: 'Fix: retry at one layer only, the one next to the failing call, and give it a budget: retries may add at most 10% extra calls.', tag: { api: 'budget 10%', gw: 'no retry' }, set: { api: 'good' } },
+    { from: 'api', to: 'pay', label: '≤ 1.1× calls', note: 'Payments now sees at most 10% more traffic than normal, and it has room to recover.', tag: { pay: 'recovering' }, set: { pay: 'hot' } },
+  ]}
+/>
+
+Retries **multiply** across layers. Three layers that each try three times turn one user action
+into `3 × 3 × 3 = 27` calls, all aimed at the service that is already failing. The more it
+struggles, the harder it is hit. This is how a 30-second wobble becomes an hour-long outage.
+
+Three rules keep retries polite:
+
+- **Retry in one place**, usually the layer closest to the failing dependency. Others pass the error up.
+- **Use a retry budget.** Allow retries only while they stay under, say, 10% of normal calls. A
+  simple version is a token bucket: each success adds 0.1 token, each retry spends one, and with an
+  empty bucket the call fails without retrying.
+- **Stop retrying a dependency that is clearly down.** That is the circuit breaker, two steps on.
+
+## Idempotency keys
+<StepMeta short="Idempotency keys" kind="technique" />
+
+<Flow
+  label="A charge succeeds but its reply is lost; the retry carries the same key, so the provider returns the stored result instead of charging twice"
+  w={24}
+  h={10}
+  nodes={[
+    { id: 'co', label: 'checkout', x: 0.5, y: 3.5, w: 4.5, h: 2, kind: 'server' },
+    { id: 'pay', label: 'payments API', x: 11, y: 3.5, w: 6, h: 2, kind: 'external' },
+    { id: 'keys', label: 'idempotency keys', sub: 'at the provider', x: 11, y: 7.8, w: 6, h: 1.8, kind: 'db' },
+  ]}
+  hops={[
+    { from: 'co', to: 'pay', label: 'charge, key ord_42', note: 'Checkout sends Idempotency-Key: charge-ord_42. The key comes from the order, so every retry carries the same one.' },
+    { from: 'pay', to: 'keys', label: 'save ord_42', kind: 'data', note: 'The provider charges the card and stores the key together with the result.', tag: { keys: 'ord_42 → ch_9' }, set: { keys: 'good' } },
+    { from: 'pay', to: 'co', label: 'reply lost', kind: 'error', note: 'The reply never arrives: a reset connection, a timeout. Checkout cannot tell failed from succeeded-but-unheard.', set: { co: 'hot' } },
+    { from: 'co', to: 'pay', label: 'retry, key ord_42', note: 'So it retries, which is safe only because the key is the same.' },
+    { from: 'pay', to: 'keys', label: 'lookup ord_42', kind: 'data', note: 'The provider finds the key: this charge already happened.' },
+    { from: 'pay', to: 'co', label: '200, ch_9', kind: 'response', note: 'It returns the stored result instead of charging again. One charge, however many retries.', set: { co: 'good' } },
+  ]}
+/>
+
+Retrying a read is harmless. Retrying a **write** can do it twice: two charges, two emails, two
+orders. Since a lost reply looks exactly like a failure, any write you retry must be
+**idempotent**: doing it twice has the same effect as doing it once.
+
+The standard tool is an **idempotency key**: a unique id per logical operation, sent with every
+attempt. Payment providers such as Stripe accept an `Idempotency-Key` header and remember the
+result for 24 hours. Derive the key from something stable (`charge-` plus the order id), never from
+the attempt, or each retry becomes a new operation.
+
+Your own endpoints need the same treatment when **their** callers retry. The Idempotency lesson in
+Caching & Background Jobs built it for `POST /orders`: a unique constraint on the key, and the
+stored response replayed on a repeat.
+
+## Circuit breaker
+<StepMeta short="Circuit breaker" kind="technique" />
+
+<Flow
+  label="A breaker counts failures, trips to OPEN and fails fast, then lets one trial call through in HALF-OPEN and closes again"
+  w={24}
+  h={9}
+  nodes={[
+    { id: 'co', label: 'checkout', x: 0.5, y: 3.5, w: 4.5, h: 2, kind: 'server' },
+    { id: 'br', label: 'breaker', sub: 'around payments', x: 9, y: 3.4, w: 5.5, h: 2.2, kind: 'pattern', tone: 'good' },
+    { id: 'pay', label: 'payments API', x: 18, y: 3.5, w: 5.5, h: 2, kind: 'external' },
+  ]}
+  hops={[
+    { from: 'co', to: 'br', label: 'charge()', note: 'CLOSED is the normal state: calls pass through, and the breaker counts recent failures. Four so far.', tag: { br: 'CLOSED 4/5' } },
+    { from: 'br', to: 'pay', label: 'charge()', note: 'The call goes on to payments, which is having a bad minute.', set: { pay: 'hot' } },
+    { from: 'pay', to: 'br', label: 'timeout', kind: 'error', note: 'Fifth failure: the threshold is reached, so the breaker trips to OPEN.', tag: { br: 'OPEN' }, set: { br: 'down', pay: 'down' } },
+    { from: 'co', to: 'br', label: 'charge()', note: 'The next checkout calls as usual.' },
+    { from: 'br', to: 'co', label: 'fail fast', kind: 'error', note: 'OPEN answers at once, without calling payments: no 2 s timeout to wait for, and payments gets quiet time to recover.' },
+    { at: 'br', note: 'After a 30 s cool-down, the breaker goes HALF-OPEN: it will let one trial call through.', tag: { br: 'HALF-OPEN' }, set: { br: 'hot', pay: 'normal' } },
+    { from: 'br', to: 'pay', label: 'trial call', note: 'One real request tests the water. Everything else still fails fast meanwhile.' },
+    { from: 'pay', to: 'br', label: '200', kind: 'response', note: 'It succeeds, so the breaker closes and resets the count. Had it failed, it would go back to OPEN for another cool-down.', tag: { br: 'CLOSED 0/5' }, set: { br: 'good', pay: 'good' } },
+  ]}
+/>
+
+Retries assume the failure is brief. When a dependency is **down**, every call still waits for its
+timeout, and every retry adds load. A **circuit breaker** wraps the dependency and remembers
+recent results, like the fuse box in a house:
+
+- **CLOSED**: calls pass through; failures are counted (a count in a row, or a rate over a window).
+- **OPEN**: past the threshold, calls fail immediately for a cool-down period.
+- **HALF-OPEN**: after the cool-down, a few trial calls go through. Success closes the breaker;
+  failure opens it again.
+
+```ts
+import CircuitBreaker from 'opossum';
+
+const paymentsBreaker = new CircuitBreaker(chargeWithRetry, {
+  timeout: 2000,                // slower than this counts as a failure
+  errorThresholdPercentage: 50, // open when half the calls in the window fail...
+  volumeThreshold: 10,          // ...once there are at least 10 of them
+  resetTimeout: 30_000,         // stay OPEN for 30 s, then try HALF-OPEN
+});
+paymentsBreaker.on('open', () => logger.warn({ dep: 'payments' }, 'breaker OPEN'));
+
+const receipt = await paymentsBreaker.fire(order.id, order.totalCents);
+```
+
+Put the breaker **outside** the retry, so a retried call counts once, and keep one breaker per
+dependency (per host, not per request). Log and graph every state change: a breaker opening is
+exactly the alert you want on the dashboard from Testing & Observability.
+
+## Fallbacks and bulkheads
+<StepMeta short="Fallback + bulkhead" kind="recap" />
+
+<Flow
+  label="With the payments breaker open, checkout queues the charge and answers 202; a bulkhead keeps a slow email API to five slots"
+  w={24}
+  h={10}
+  nodes={[
+    { id: 'c', label: 'customer', x: 0.5, y: 3.6, w: 4, h: 2, kind: 'client' },
+    { id: 'co', label: 'checkout', x: 7.5, y: 3.6, w: 5, h: 2, kind: 'server' },
+    { id: 'pay', label: 'payments API', sub: 'breaker OPEN', x: 17.5, y: 0.4, w: 6, h: 1.8, kind: 'external', tone: 'down' },
+    { id: 'q', label: 'charge queue', sub: 'worker retries later', x: 17.5, y: 3.6, w: 6, h: 2, kind: 'queue' },
+    { id: 'mail', label: 'email API', sub: 'max 5 in flight', x: 17.5, y: 7.6, w: 6, h: 1.8, kind: 'external' },
+  ]}
+  hops={[
+    { from: 'c', to: 'co', label: 'POST /checkout', note: 'A customer checks out while the payments breaker is OPEN.' },
+    { at: 'co', note: 'The breaker answers at once: no charge possible right now. Instead of an error, checkout runs a fallback.', tag: { co: 'fallback' }, set: { co: 'hot' } },
+    { from: 'co', to: 'q', label: 'charge later', kind: 'event', note: 'It saves the order as payment_pending and queues the charge for a background worker.', set: { q: 'good' } },
+    { from: 'co', to: 'c', label: '202 Accepted', kind: 'response', note: 'The customer gets an honest answer: order received, payment confirmation by email. A degraded answer beats an error page.', set: { co: 'good' } },
+    { from: 'co', to: 'mail', label: 'send ×5', note: 'Bulkhead: email calls get their own pool of 5 slots. When the email API slows down, only those 5 wait.', tag: { mail: '5 / 5 busy' }, set: { mail: 'hot' } },
+    { at: 'co', note: 'Everything else keeps its sockets and memory. Like the watertight compartments of a ship, one leak floods one compartment, not the hull.', tag: { co: 'healthy' } },
+  ]}
+/>
+
+An open breaker still needs an answer for the user. A **fallback** is the plan B: a cached value,
+a sensible default, a feature switched off ("recommendations unavailable"), or, as here, queueing
+the work for later. Never fake success: a fallback that pretends a charge went through is worse
+than an error.
+
+A **bulkhead** limits how much of the service one dependency can use: a separate connection pool,
+or a concurrency limit (`p-limit`, an `undici` Agent with a `connections` cap) per dependency.
+Then a slow email provider can exhaust its own 5 slots, never the whole process.
+
+You rarely write these by hand. `opossum` gives you a breaker with fallbacks and events;
+`cockatiel` composes retry, breaker, timeout and bulkhead as policies; `p-retry` covers plain
+retries. Service meshes like Envoy can do the same outside your code. Whatever you use, the order
+of wrapping matters: **timeout inside retry inside breaker**.
+
+<Callout kind="rule">Add a timeout to every call, retry only what is transient and idempotent, in one layer, with jitter, and put a breaker around anything that can go down.</Callout>
+
+In short:
+
+- A hang costs more than a failure: put a timeout and a request deadline on every remote call.
+- Retry only transient errors, with exponential backoff and jitter, a small attempt count and a budget.
+- Retrying a write needs an idempotency key, or one charge becomes two.
+- A circuit breaker fails fast while a dependency is down (CLOSED, OPEN, HALF-OPEN), and a fallback
+  and a bulkhead keep the rest of the service working.
+
+The next lesson tackles a failure no retry can fix: saving an order and publishing its event, when
+the process can die between the two. That is the Transactional Outbox.

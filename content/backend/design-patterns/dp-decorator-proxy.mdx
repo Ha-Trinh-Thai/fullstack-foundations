@@ -1,0 +1,379 @@
+---
+title: "Decorator & Proxy"
+order: 4
+group: "Classic Patterns"
+summary: "Adding caching, logging and retries around an object without changing it."
+minutes: 17
+level: intermediate
+status: ready
+learn:
+  - text: Why timing, logging, caching and retries copied into every method drift apart
+    step: 1
+  - text: How a decorator implements the same interface, adds one behaviour and forwards the call
+    step: 2
+  - text: How to stack decorators, and why their order changes logs, metrics and retries
+    step: 4
+  - text: How to decorate an HTTP client with plain functions for timeouts and retries
+    step: 5
+  - text: How a proxy controls access to an object, by creating it lazily or by checking permissions
+    step: 6
+  - text: How JavaScript's built-in Proxy wraps every method at once, and how Proxy differs from Decorator
+    step: 7
+---
+
+The last lesson wrapped an object to change its **shape**. This one wraps an object and keeps the
+shape **exactly the same**, so the caller cannot tell the wrapper from the real thing. That one trick
+answers a constant backend question: how do I add caching, logging, timing or retries to this
+repository without editing it, and without copying the same lines into every method?
+
+Two structural patterns use the trick. A **Decorator** adds behaviour and always passes the call
+on; you stack as many as you need. A **Proxy** stands in for one object and **controls access** to
+it: it may create it late, refuse the call, or send it somewhere else.
+
+The flows in this lesson are mostly straight lines of boxes, each passing the same call to the next.
+Watch what each box adds on the way in, and on the way back out.
+
+## The same code in every method
+<StepMeta short="Copy-paste" kind="problem" />
+
+<Flow
+  label="Two repositories each contain their own copy of logging, timing, caching and retry code around a few lines of SQL"
+  w={24}
+  h={10}
+  nodes={[
+    { id: 'svc', label: 'OrderService', x: 0.5, y: 4, w: 5, h: 2, kind: 'server' },
+    { id: 'prod', label: 'ProductRepo', sub: 'findById: 40 lines', x: 9.5, y: 0.5, w: 6, h: 2 },
+    { id: 'user', label: 'UserRepo', sub: 'findById: 38 lines', x: 9.5, y: 7.5, w: 6, h: 2 },
+    { id: 'pg', label: 'Postgres', x: 19.5, y: 4, w: 4, h: 2, kind: 'db' },
+  ]}
+  hops={[
+    { from: 'svc', to: 'prod', label: 'findById(42)', note: 'findById is 40 lines. Four of them are SQL; the rest log, time the call, check the cache and retry on errors.', tag: { prod: '4 concerns' } },
+    { from: 'prod', to: 'pg', label: 'SELECT', kind: 'data', note: 'The query itself is the small part.' },
+    { from: 'pg', to: 'prod', label: 'row', kind: 'response', note: 'The answer goes back through the same tangle of try, catch and timers.' },
+    { from: 'svc', to: 'user', label: 'findById(7)', note: 'UserRepo does the same, copied a year ago and edited since.', tag: { user: 'copy' } },
+    { at: 'user', note: 'A bug fix to the retry rule went into ProductRepo only. UserRepo still retries a failed INSERT, which creates duplicates.', set: { user: 'hot' }, tag: { user: 'stale copy' } },
+    { at: 'prod', note: 'And no test can check the SQL without also setting up a cache, a logger and fake timers.', set: { prod: 'hot' } },
+  ]}
+/>
+
+Each of these concerns is reasonable on its own. Caching saves the database (Caching & Background
+Jobs), timing feeds the metrics and logging feeds the traces (Testing & Observability), and retries
+smooth over a dropped connection (Server Runtime). The trouble is **where** they were written:
+inside every method of every repository.
+
+They are **cross-cutting** concerns: they apply to many methods in the same way, and they have
+nothing to do with what each method is for. Mixed into the method, they hide the four lines that
+matter, drift apart in every copy, and make the SQL hard to test alone.
+
+## A decorator wraps and forwards
+<StepMeta short="Decorator" kind="idea" />
+
+<Flow
+  label="The service calls a caching decorator, which misses in Redis, forwards to the real repository, stores the result and returns it"
+  w={24}
+  h={10}
+  nodes={[
+    { id: 'svc', label: 'OrderService', x: 0.5, y: 6, w: 5, h: 2, kind: 'server' },
+    { id: 'cached', label: 'CachedProductRepo', sub: 'implements ProductRepo', x: 8.5, y: 6, w: 7, h: 2, kind: 'pattern' },
+    { id: 'redis', label: 'Redis', x: 9.5, y: 0.8, w: 5, h: 2, kind: 'cache' },
+    { id: 'inner', label: 'PgProductRepo', sub: 'implements ProductRepo', x: 18.5, y: 6, w: 5, h: 2 },
+  ]}
+  hops={[
+    { from: 'svc', to: 'cached', label: 'findById(42)', note: 'The service holds a ProductRepo. It cannot tell that this one caches.' },
+    { from: 'cached', to: 'redis', label: 'GET product:42', kind: 'data', note: 'The decorator does its one job first: look in the cache.' },
+    { from: 'redis', to: 'cached', label: 'miss', kind: 'response', note: 'Nothing there yet.' },
+    { from: 'cached', to: 'inner', label: 'findById(42)', note: 'Same method, same arguments: the decorator forwards to the object it wraps.', set: { inner: 'active' } },
+    { from: 'inner', to: 'cached', label: 'Product', kind: 'response', note: 'The real repository runs its four lines of SQL. It did not change at all.', set: { inner: 'normal' } },
+    { from: 'cached', to: 'redis', label: 'SET, TTL 60 s', kind: 'data', note: 'On the way back the decorator stores the result.', tag: { redis: 'product:42' } },
+    { from: 'cached', to: 'svc', label: 'Product', kind: 'response', note: 'The next findById(42) stops at Redis. Caching was added without opening PgProductRepo.', set: { cached: 'good' } },
+  ]}
+/>
+
+A **Decorator** implements the same interface as the object it wraps, holds that object, and
+forwards every call to it, doing a little extra before or after. Because the interface is the same,
+the caller is unchanged and the wrapped object is unchanged.
+
+```ts
+export interface ProductRepo { findById(id: string): Promise<Product | null> }
+
+export class CachedProductRepo implements ProductRepo {
+  constructor(private inner: ProductRepo, private redis: Redis, private ttlSec = 60) {}
+
+  async findById(id: string): Promise<Product | null> {
+    const hit = await this.redis.get(`product:${id}`);
+    if (hit) return JSON.parse(hit) as Product;
+    const product = await this.inner.findById(id);
+    if (product) await this.redis.set(`product:${id}`, JSON.stringify(product), 'EX', this.ttlSec);
+    return product;
+  }
+}
+```
+
+This is the cache-aside pattern from Caching & Background Jobs, moved into its own class. Note the
+constructor takes a `ProductRepo`, not a `PgProductRepo`: the decorator can wrap anything with that
+interface, including another decorator.
+
+## Stacking decorators
+<StepMeta short="Stacking" kind="technique" />
+
+<Flow
+  label="A call passes through logging, timing, caching and retry decorators before reaching the Postgres repository, which fails once and succeeds on the retry"
+  w={24}
+  h={9}
+  nodes={[
+    { id: 'svc', label: 'OrderService', x: 0.5, y: 0.5, w: 5, h: 2, kind: 'server' },
+    { id: 'log', label: 'Logged', x: 8.5, y: 0.5, w: 5, h: 2, kind: 'pattern' },
+    { id: 'time', label: 'Timed', x: 16.5, y: 0.5, w: 5, h: 2, kind: 'pattern' },
+    { id: 'cache', label: 'Cached', x: 16.5, y: 6.5, w: 5, h: 2, kind: 'pattern' },
+    { id: 'retry', label: 'Retrying', x: 8.5, y: 6.5, w: 5, h: 2, kind: 'pattern' },
+    { id: 'pg', label: 'PgProductRepo', x: 0.5, y: 6.5, w: 5, h: 2 },
+  ]}
+  hops={[
+    { from: 'svc', to: 'log', label: 'findById(42)', note: 'main.ts built the stack once. Each layer is a ProductRepo wrapping the next one.' },
+    { from: 'log', to: 'time', label: 'findById(42)', note: 'Logged notes the call and passes it on.', tag: { log: 'req 9f3' } },
+    { from: 'time', to: 'cache', label: 'findById(42)', note: 'Timed starts a clock and passes it on.', tag: { time: 'clock on' } },
+    { from: 'cache', to: 'retry', label: 'findById(42)', note: 'Cached misses and passes it on.', tag: { cache: 'miss' } },
+    { from: 'retry', to: 'pg', label: 'findById(42)', note: 'Retrying makes attempt 1.', tag: { retry: 'try 1' } },
+    { from: 'pg', to: 'retry', label: 'conn reset', kind: 'error', note: 'A pooled connection was dropped by the server. Only Retrying sees this error.', set: { pg: 'hot' } },
+    { from: 'retry', to: 'pg', label: 'findById(42)', note: 'It waits briefly and tries again. The layers above never notice.', tag: { retry: 'try 2' }, set: { pg: 'normal' } },
+    { from: 'pg', to: 'retry', label: 'Product', kind: 'response', note: 'Success. The result now travels back out: Cached stores it, Timed records 41 ms, Logged writes one line.', tag: { time: '41 ms', cache: 'stored' }, set: { retry: 'good' } },
+  ]}
+/>
+
+Because every decorator is a `ProductRepo`, they nest. Each one does a single job, and the stack is
+assembled in one place at startup, next to the singletons and factories from the first lesson:
+`new Logged(new Timed(new Cached(new Retrying(new PgProductRepo(pool)), redis), metrics), logger)`.
+
+A call goes **in** through the layers from the outside, and the result comes **out** in reverse.
+Each layer sees only its neighbour, so each can be tested with a fake inner `ProductRepo` and one
+assertion.
+
+The cost is in the reading. A stack trace now passes through four wrapper classes, and "where does
+this cache come from?" is answered in `main.ts`, not in the repository. Name the decorators plainly
+and keep the assembly in one file.
+
+<Callout kind="insight">Express middleware, Axios interceptors and higher-order React components are all the same idea: wrap a handler in something with the same signature that does a bit more.</Callout>
+
+## Stacking order matters
+<StepMeta short="Order" kind="problem" />
+
+<Flow
+  label="With logging inside retry, one call that succeeds on the third try writes two error lines and triggers an alert"
+  w={24}
+  h={9}
+  nodes={[
+    { id: 'svc', label: 'OrderService', x: 0.5, y: 1, w: 5, h: 2, kind: 'server' },
+    { id: 'retry', label: 'Retrying', sub: 'outside', x: 8.5, y: 1, w: 5, h: 2, kind: 'pattern' },
+    { id: 'log', label: 'Logged', sub: 'inside', x: 16.5, y: 1, w: 5, h: 2, kind: 'pattern' },
+    { id: 'errs', label: 'error log', sub: 'alerts on errors', x: 8.5, y: 6.5, w: 5, h: 2, kind: 'external' },
+    { id: 'pg', label: 'PgProductRepo', x: 16.5, y: 6.5, w: 5, h: 2 },
+  ]}
+  hops={[
+    { from: 'svc', to: 'retry', label: 'findById(42)', note: 'Someone built the stack as Retrying(Logged(pg)): retry on the outside, logging inside.' },
+    { from: 'retry', to: 'log', label: 'try 1', note: 'Every attempt now passes through the logger separately.' },
+    { from: 'log', to: 'pg', label: 'findById(42)', note: 'Attempt 1 reaches the database during a failover.' },
+    { from: 'pg', to: 'log', label: 'conn reset', kind: 'error', note: 'It fails, as expected during a failover.' },
+    { from: 'log', to: 'errs', label: 'ERROR', kind: 'error', note: 'The logger, seeing a failure, writes an error line.', tag: { errs: '1 error' } },
+    { from: 'retry', to: 'log', label: 'try 2', note: 'Attempt 2 fails the same way and is logged again.', tag: { errs: '2 errors' }, set: { errs: 'hot' } },
+    { from: 'retry', to: 'svc', label: 'Product', kind: 'response', note: 'Attempt 3 succeeds, so the caller is fine. But the error log shows two errors and the on-call alert fired for nothing.', set: { errs: 'down' } },
+    { at: 'retry', note: 'Swap them: Logged(Retrying(pg)) writes one line per call, with attempts: 3. The order of wrapping is part of the design.', tag: { retry: 'swap order' } },
+  ]}
+/>
+
+Each layer sees what the layers **inside** it do, and nothing of the layers outside. So the same
+four decorators give different results in a different order:
+
+- **Logging outside retry** logs one line per call (with the attempt count); inside, one line per
+  attempt, including failures that were later recovered.
+- **Timing outside the cache** measures what callers feel, cache hits included; inside, it measures
+  the database only. Both can be right, but the dashboard must say which.
+- **Caching outside retry** never retries a cache hit; retry outside the cache would re-read Redis on
+  every attempt.
+- **Access checks outside the cache**, always. A cache outside the check serves one user's data to
+  another.
+
+<Callout kind="rule">Write the stack order down where it is assembled, outermost first, with one comment per layer saying what it must see.</Callout>
+
+## Decorators as functions
+<StepMeta short="Functions" kind="technique" />
+
+<Flow
+  label="A carrier API call goes through a retry wrapper and a timeout wrapper; the first try is aborted after two seconds and the second succeeds"
+  w={24}
+  h={9.5}
+  nodes={[
+    { id: 'svc', label: 'ShippingService', x: 0.5, y: 1, w: 5.5, h: 2, kind: 'server' },
+    { id: 'retry', label: 'withRetry', x: 9, y: 1, w: 5, h: 2, kind: 'pattern' },
+    { id: 'tmo', label: 'withTimeout', sub: '2 s', x: 17.5, y: 1, w: 5.5, h: 2, kind: 'pattern' },
+    { id: 'api', label: 'carrier API', x: 17.5, y: 7, w: 5.5, h: 2, kind: 'external' },
+  ]}
+  hops={[
+    { from: 'svc', to: 'retry', label: 'GET /rates', note: 'The service calls httpClient, which looks exactly like fetch: same arguments, same Response.' },
+    { from: 'retry', to: 'tmo', label: 'try 1', note: 'withRetry calls the function it wraps, which is withTimeout.', tag: { retry: 'try 1' } },
+    { from: 'tmo', to: 'api', label: 'GET /rates', kind: 'data', note: 'withTimeout adds an abort signal and calls the real fetch.' },
+    { from: 'tmo', to: 'retry', label: 'aborted at 2 s', kind: 'error', note: 'The carrier does not answer within 2 s. The signal aborts the request, so a slow vendor cannot hold the request open forever.', set: { api: 'hot' } },
+    { from: 'retry', to: 'tmo', label: 'try 2', note: 'withRetry backs off 200 ms and tries again. Rates are a GET, so repeating it is safe.', tag: { retry: 'try 2' } },
+    { from: 'tmo', to: 'api', label: 'GET /rates', kind: 'data', note: 'A fresh 2 s budget for the new attempt.', set: { api: 'normal' } },
+    { from: 'api', to: 'tmo', label: '200 rates', kind: 'response', note: 'This time the carrier answers quickly.', set: { api: 'good' } },
+    { from: 'retry', to: 'svc', label: 'Response', kind: 'response', note: 'The 200 passes back out through both wrappers. The service never saw the first failure.' },
+  ]}
+/>
+
+When the interface is a single function, a decorator is a function that takes that function and
+returns another with the same type. `fetch` is the classic case:
+
+```ts
+type Fetch = typeof fetch;
+
+export const withTimeout = (inner: Fetch, ms: number): Fetch =>
+  (url, init) => inner(url, { ...init, signal: AbortSignal.timeout(ms) });
+
+export const withRetry = (inner: Fetch, attempts = 3): Fetch => async (url, init) => {
+  for (let i = 1; ; i++) {
+    const res = await inner(url, init).catch((e) => (i < attempts ? null : Promise.reject(e)));
+    if (res && (res.status < 500 || i >= attempts)) return res;
+    await new Promise((r) => setTimeout(r, 100 * 2 ** i)); // backoff: 200, 400 ms
+  }
+};
+
+export const httpClient: Fetch = withRetry(withTimeout(fetch, 2000), 3);
+```
+
+The order is visible in the last line: retry is outside, so **each attempt** gets its own 2 s
+timeout. With timeout outside, the 2 s would cover all three attempts together. Both are useful;
+choose on purpose.
+
+<Callout kind="watch-out">Only retry requests that are safe to repeat: GETs, or POSTs with an idempotency key (Caching & Background Jobs). A retry decorator wrapped around "charge the card" without one charges twice.</Callout>
+
+## Proxy: a stand-in that controls access
+<StepMeta short="Lazy proxy" kind="idea" />
+
+<Flow
+  label="A lazy proxy creates the expensive PDF renderer on the first call only, then forwards every call to it"
+  w={24}
+  h={9}
+  nodes={[
+    { id: 'svc', label: 'InvoiceService', x: 0.5, y: 3.5, w: 5.5, h: 2, kind: 'server' },
+    { id: 'proxy', label: 'LazyPdfRenderer', sub: 'implements PdfRenderer', x: 8.5, y: 3.5, w: 7, h: 2, kind: 'pattern' },
+    { id: 'real', label: 'ChromePdfRenderer', sub: 'headless browser', x: 18, y: 3.5, w: 5.5, h: 2, kind: 'worker' },
+  ]}
+  hops={[
+    { at: 'proxy', note: 'The server starts in 300 ms because the proxy is empty. Launching a headless browser takes 2 s and 150 MB, and most requests never need it.', tag: { proxy: 'empty' } },
+    { from: 'svc', to: 'proxy', label: 'render(order)', note: 'The first invoice request arrives. The service calls the proxy as if it were the renderer.' },
+    { from: 'proxy', to: 'real', label: 'launch()', kind: 'data', note: 'Only now does the proxy create the real object, once, and keep it.', tag: { proxy: 'loaded' }, set: { real: 'active' } },
+    { from: 'proxy', to: 'real', label: 'render(order)', note: 'Then it forwards the call it was given.' },
+    { from: 'real', to: 'proxy', label: 'PDF bytes', kind: 'response', note: 'The real renderer does the work.', set: { real: 'good' } },
+    { from: 'proxy', to: 'svc', label: 'PDF bytes', kind: 'response', note: 'Every later call skips the launch and goes straight through.' },
+  ]}
+/>
+
+A **Proxy** has the same interface as its subject too, but its job is not to add behaviour around
+every call. It **controls access** to one subject: whether the call happens, when, and where.
+
+- **Virtual (lazy) proxy**: creates an expensive subject on first use, like the lazy pool in the
+  first lesson, but invisible to the caller. ORMs use it for relations loaded on first access.
+- **Protection proxy**: checks permissions before forwarding (next step).
+- **Remote proxy**: looks like a local object but sends the call over the network. A generated gRPC
+  or OpenAPI client is one.
+
+Lazy proxies move cost, they do not remove it. The first invoice of the day pays the 2 s launch,
+so warm the subject up at startup if that first request matters.
+
+## Access control and JavaScript's Proxy
+<StepMeta short="JS Proxy" kind="technique" />
+
+<Flow
+  label="A protection proxy rejects a customer's delete with 403 and forwards an admin's delete to the repository"
+  w={24}
+  h={10}
+  nodes={[
+    { id: 'cust', label: 'customer', x: 0.5, y: 0.5, w: 4.5, h: 2, kind: 'client' },
+    { id: 'admin', label: 'admin', x: 0.5, y: 7.5, w: 4.5, h: 2, kind: 'client' },
+    { id: 'guard', label: 'GuardedOrderRepo', sub: 'protection proxy', x: 8.5, y: 4, w: 7, h: 2, kind: 'pattern' },
+    { id: 'repo', label: 'PgOrderRepo', x: 18.5, y: 4, w: 5, h: 2 },
+  ]}
+  hops={[
+    { from: 'cust', to: 'guard', label: 'delete(order 9)', note: 'A customer\'s request reaches the repository proxy with the current user attached.' },
+    { at: 'guard', note: 'The proxy checks the role before anything else happens. The real repository is not touched.', tag: { guard: 'role: customer' } },
+    { from: 'guard', to: 'cust', label: '403 Forbidden', kind: 'error', note: 'Refused. The check lives in one place, so a new route cannot forget it.', set: { cust: 'hot' } },
+    { from: 'admin', to: 'guard', label: 'delete(order 9)', note: 'An admin makes the same call.', tag: { guard: 'role: admin' } },
+    { from: 'guard', to: 'repo', label: 'delete(order 9)', kind: 'data', note: 'Allowed, so the proxy forwards it unchanged.', set: { repo: 'active' } },
+    { from: 'repo', to: 'guard', label: 'ok', kind: 'response', note: 'The repository knows nothing about roles. It stays simple and easy to test.', set: { repo: 'good' } },
+    { from: 'guard', to: 'admin', label: 'ok', kind: 'response', note: 'Same interface for both callers. Only the proxy decided who got through.' },
+  ]}
+/>
+
+A protection proxy keeps authorization (the Auth module's "who may do what") out of the repository
+while making sure no caller can skip it. It still belongs **behind** the route's own checks, not
+instead of them; it is a second, central line.
+
+Writing a proxy class means forwarding every method by hand. JavaScript has a built-in `Proxy` that
+intercepts **every** property access on an object, so one function can wrap them all:
+
+```ts
+export function traced<T extends object>(target: T, name: string, log: Logger): T {
+  return new Proxy(target, {
+    get(obj, prop, receiver) {
+      const value = Reflect.get(obj, prop, receiver);
+      if (typeof value !== 'function') return value;
+      return async (...args: unknown[]) => {
+        const start = performance.now();
+        try { return await value.apply(obj, args); }
+        finally { log.info({ call: `${name}.${String(prop)}`, ms: performance.now() - start }); }
+      };
+    },
+  });
+}
+
+const orders = traced(new PgOrderRepo(pool), 'orders', logger); // every method timed
+```
+
+Despite the name, this `traced` is a **decorator**: it adds timing and always forwards. The language
+feature is called Proxy because it can intercept anything, which is also how libraries build
+validation, change tracking and mocks. It costs some speed, hides the methods from "go to
+definition", and here turns sync methods async; prefer explicit classes for code you read often.
+
+## Decorator or Proxy?
+<StepMeta short="Trade-offs" kind="recap" />
+
+<Flow
+  label="The same caller uses a decorator that always forwards and adds caching, and a proxy that decides whether and when to forward"
+  w={24}
+  h={10}
+  nodes={[
+    { id: 'svc', label: 'OrderService', x: 0.5, y: 4, w: 5, h: 2, kind: 'server' },
+    { id: 'dec', label: 'Cached', sub: 'Decorator', x: 9.5, y: 0.5, w: 5, h: 2, kind: 'pattern' },
+    { id: 'prx', label: 'Guarded', sub: 'Proxy', x: 9.5, y: 7.5, w: 5, h: 2, kind: 'pattern' },
+    { id: 'real', label: 'real object', x: 19, y: 4, w: 4.5, h: 2 },
+  ]}
+  hops={[
+    { from: 'svc', to: 'dec', label: 'findById()', note: 'A decorator adds a behaviour around the call. Callers stack as many as they like.' },
+    { from: 'dec', to: 'real', label: 'findById()', note: 'And it always forwards, sooner or later. The subject is given to it from outside.' },
+    { from: 'real', to: 'dec', label: 'Product', kind: 'response', note: 'The extra work happens on the way back too.', set: { dec: 'good' } },
+    { from: 'svc', to: 'prx', label: 'delete()', note: 'A proxy stands in for one subject and decides about access.' },
+    { at: 'prx', note: 'It may refuse, delay, create the subject late or send the call across the network. Often it creates or owns the subject itself.', tag: { prx: 'allow?' } },
+    { from: 'prx', to: 'real', label: 'delete()', note: 'Here it allows it. Same interface for both, different intent: add behaviour, or control access.', set: { prx: 'good' } },
+  ]}
+/>
+
+Both patterns wrap an object behind its own interface. The difference is **intent**, and it shows in
+how they are used:
+
+| | Decorator | Proxy |
+|---|---|---|
+| Purpose | add behaviour | control access |
+| Forwards? | always | maybe, maybe later |
+| Subject | passed in, any implementation | often created or owned by the proxy |
+| Typical use | cache, log, time, retry | lazy load, permission check, remote call |
+
+Use them for concerns that apply the same way to many methods. Do **not** use them to hide business
+rules ("orders over €1,000 need approval" belongs in the service, where readers will look for it),
+and do not stack ten layers where two would do.
+
+- A decorator implements the same interface, holds the inner object and forwards with something extra.
+- Decorators stack; the order decides what each layer sees, so write it down.
+- One-function interfaces like `fetch` are decorated with plain higher-order functions.
+- A proxy controls access: lazy creation, permission checks, remote calls. JS `Proxy` is a tool for both.
+
+The next lesson turns from wrapping one object to telling many: Observer and domain events, where
+placing an order notifies email, inventory and analytics without checkout knowing any of them.

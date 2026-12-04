@@ -1,0 +1,363 @@
+---
+title: "Repository & Unit of Work"
+order: 2
+group: "Application Architecture"
+summary: "Hiding SQL behind a collection, and committing a whole change at once."
+minutes: 18
+level: intermediate
+status: ready
+learn:
+  - text: Why SQL spread across services breaks on schema changes and makes every test need a database
+    step: 1
+  - text: How a repository hides SQL behind a collection-like interface
+    step: 2
+  - text: How an in-memory repository makes service tests fast, and what keeps it honest
+    step: 3
+  - text: How BEGIN, COMMIT and ROLLBACK on one borrowed client make several writes all-or-nothing
+    step: 5
+  - text: How a Unit of Work collects changes and commits them in one transaction
+    step: 6
+  - text: What Prisma and TypeORM already provide, and when your own repository still pays off
+    step: 7
+---
+
+The last lesson put all SQL in the bottom layer and called that layer "the repository", without
+saying much about it. This lesson does: what a **Repository** looks like, why it pretends to be a
+collection, and how a fake one makes the service layer testable.
+
+Then a harder problem. Placing an order writes to several tables: the order, the stock, the payment.
+If the third write fails, the first two must disappear. That needs one Postgres **transaction**
+shared by several repositories, and the pattern that organizes it is the **Unit of Work**.
+
+The running example is still the shop API, on `pg` with a connection pool (Databases covered
+transactions; here we decide where in the code they live).
+
+## SQL everywhere
+<StepMeta short="SQL everywhere" kind="problem" />
+
+<Flow
+  label="Three services each embed SQL that names the total_cents column; a migration renames it and all three break"
+  w={24}
+  h={10}
+  nodes={[
+    { id: 'os', label: 'OrderService', x: 0.5, y: 0.5, w: 5.5, h: 1.8, kind: 'server' },
+    { id: 'rs', label: 'RefundService', x: 0.5, y: 4, w: 5.5, h: 1.8, kind: 'server' },
+    { id: 'rj', label: 'ReportJob', x: 0.5, y: 7.5, w: 5.5, h: 1.8, kind: 'worker' },
+    { id: 'pg', label: 'Postgres', sub: 'orders table', x: 18, y: 3.8, w: 5, h: 2.2, kind: 'db' },
+  ]}
+  hops={[
+    { from: 'os', to: 'pg', label: 'SELECT total_cents', note: 'OrderService writes its own SQL against the orders table.' },
+    { from: 'rs', to: 'pg', label: 'UPDATE total_cents', note: 'So does RefundService, with its own copy of the column names.' },
+    { from: 'rj', to: 'pg', label: 'SUM(total_cents)', note: 'And the nightly report job. Fourteen files mention total_cents.' },
+    { at: 'pg', note: 'A migration renames total_cents to amount_cents, to support other currencies.', tag: { pg: 'column renamed' }, set: { pg: 'hot' } },
+    { at: ['os', 'rs', 'rj'], note: 'Every service with that string breaks, and only at runtime: SQL inside strings is invisible to the compiler.', set: { os: 'down', rs: 'down', rj: 'down' } },
+    { at: 'os', note: 'And to unit test any rule in OrderService, you first need a running Postgres with the right schema.', tag: { os: 'needs a DB' } },
+  ]}
+/>
+
+When services build their own queries, knowledge of the schema spreads everywhere: table names,
+column names, how a row turns into an object, which joins are needed. A schema change becomes a
+search through the codebase, and a missed string is a runtime error in production.
+
+It also welds business rules to the database. "A refund cannot exceed the order total" is a rule
+about orders, yet testing it means seeding tables. The fix is to give the data its own home, with
+an interface that speaks the language of the domain.
+
+## A collection of orders
+<StepMeta short="Repository" kind="idea" />
+
+<Flow
+  label="The service calls the OrderRepository interface; in production PgOrderRepository runs SQL, and an in-memory version implements the same interface"
+  w={24}
+  h={10}
+  nodes={[
+    { id: 'svc', label: 'OrderService', x: 0.5, y: 0.6, w: 5, h: 2, kind: 'server' },
+    { id: 'repo', label: 'OrderRepository', sub: '«interface»', x: 8.5, y: 4, w: 6, h: 2, kind: 'interface' },
+    { id: 'pgr', label: 'PgOrderRepository', sub: 'SQL inside', x: 16, y: 0.6, w: 7.5, h: 2, kind: 'pattern' },
+    { id: 'mem', label: 'InMemoryOrderRepo', sub: 'Map<id, Order>', x: 16, y: 7.4, w: 7.5, h: 2, kind: 'pattern' },
+    { id: 't', label: 'order.test', x: 0.5, y: 7.4, w: 5, h: 2, kind: 'client' },
+  ]}
+  edges={[{ from: 'mem', to: 'repo', label: 'implements', dashed: true }]}
+  hops={[
+    { from: 'svc', to: 'repo', label: 'findById(42)', note: 'The service talks to something that looks like a collection of orders: find, save. No SQL, no client, no rows.' },
+    { from: 'repo', to: 'pgr', label: 'findById(42)', note: 'In production, the object behind that interface is PgOrderRepository.' },
+    { at: 'pgr', note: 'It runs the SELECT and maps the row into an Order. It is the one place that knows the table.', tag: { pgr: 'SQL + mapping' } },
+    { from: 'pgr', to: 'svc', label: 'Order', kind: 'response', note: 'The service gets a domain object back. A renamed column is now a one-file change.', set: { svc: 'good' } },
+    { from: 't', to: 'mem', label: 'save(order)', note: 'A test builds the same service with InMemoryOrderRepository: a Map behind the same interface.', tag: { mem: '1 order' } },
+    { at: 'mem', note: 'Same contract, no database. The service cannot tell the difference.', set: { mem: 'good' } },
+  ]}
+/>
+
+A **Repository** mediates between the domain and the database through an interface that looks like
+an in-memory **collection** of domain objects. Callers add, find and remove orders; how they are
+stored is the repository's business.
+
+```ts
+export interface OrderRepository {
+  findById(id: string): Promise<Order | null>;
+  findOpenByUser(userId: string): Promise<Order[]>;
+  save(order: Order): Promise<void>;
+}
+
+export class PgOrderRepository implements OrderRepository {
+  constructor(private db: Queryable) {} // a Pool, or one client inside a transaction
+  async findById(id: string) {
+    const { rows } = await this.db.query('SELECT * FROM orders WHERE id = $1', [id]);
+    return rows[0] ? toOrder(rows[0]) : null;
+  }
+  // findOpenByUser and save: SQL in, Order out
+}
+```
+
+Name methods after what the domain asks for (`findOpenByUser`, `findUnpaidOlderThan`), not after
+SQL. Resist a generic `query(sql)` method: it leaks the database straight back into the services.
+And note the constructor takes a `Queryable`, anything with a `query()` method, either the pool or a
+single client. That small choice is what makes transactions possible later in this lesson.
+
+## A fake for tests
+<StepMeta short="In-memory fake" kind="technique" />
+
+<Flow
+  label="A test seeds an in-memory repository, calls cancel on the service, and checks the repository state, with no Postgres involved"
+  w={24}
+  h={10}
+  nodes={[
+    { id: 't', label: 'cancel.test', x: 0.5, y: 3.9, w: 4.5, h: 2, kind: 'client' },
+    { id: 'svc', label: 'OrderService', x: 9.5, y: 0.6, w: 5.5, h: 2, kind: 'server' },
+    { id: 'mem', label: 'InMemoryOrderRepo', sub: 'Map<id, Order>', x: 9, y: 7.3, w: 7, h: 2, kind: 'pattern' },
+    { id: 'pg', label: 'Postgres', x: 19.5, y: 3.9, w: 4, h: 2, kind: 'db' },
+  ]}
+  hops={[
+    { from: 't', to: 'mem', label: 'save(order 42)', kind: 'data', note: 'Arrange: the test puts one unpaid order into the in-memory repository.', tag: { mem: '42: pending' } },
+    { from: 't', to: 'svc', label: 'cancel(42)', note: 'Act: it calls the real service, built with the fake.' },
+    { from: 'svc', to: 'mem', label: 'findById(42)', note: 'The service loads the order through the interface it always uses.' },
+    { from: 'mem', to: 'svc', label: 'Order', kind: 'response', note: 'The fake returns a copy of the stored order, the way a database would.' },
+    { from: 'svc', to: 'mem', label: 'save(cancelled)', note: 'The rule allows cancelling an unpaid order, so the service saves the change.', tag: { mem: '42: cancelled' } },
+    { from: 't', to: 'mem', label: 'findById(42)', note: 'Assert: the test checks the stored state, not SQL strings. It runs in a millisecond.', set: { t: 'good' }, tag: { t: 'pass', pg: 'untouched' } },
+  ]}
+/>
+
+An in-memory repository is a few lines: a `Map` keyed by id, with each method doing the obvious
+thing. Every service test can then build its own fresh repository, seeded with exactly the orders it
+needs, and no test can leak rows into another.
+
+Two details keep the fake honest. Return **copies** from `find` and store copies in `save`, or a
+test will pass because it mutated the stored object directly, which a database never allows. And
+run one shared **contract test** suite against both implementations ("save then find returns the
+same order", "findOpenByUser skips cancelled orders"), so the fake cannot drift from the real one.
+
+<Callout kind="watch-out">A fake proves the **service** is right, not the SQL. Keep a few integration tests for `PgOrderRepository` against a real Postgres, as in Testing & Observability.</Callout>
+
+## Two writes, one failure
+<StepMeta short="Partial writes" kind="problem" />
+
+<Flow
+  label="Placing an order runs three writes through three repositories on separate pool connections; the third fails and the first two stay committed"
+  w={24}
+  h={10}
+  nodes={[
+    { id: 'svc', label: 'placeOrder()', x: 0.5, y: 3.9, w: 5, h: 2, kind: 'server' },
+    { id: 'or', label: 'orders repo', x: 9, y: 0.6, w: 5.5, h: 1.8, kind: 'interface' },
+    { id: 'sr', label: 'stock repo', x: 9, y: 4, w: 5.5, h: 1.8, kind: 'interface' },
+    { id: 'pr', label: 'payments repo', x: 9, y: 7.4, w: 5.5, h: 1.8, kind: 'interface' },
+    { id: 'pg', label: 'Postgres', x: 19, y: 3.8, w: 4.5, h: 2.2, kind: 'db' },
+  ]}
+  hops={[
+    { from: 'svc', to: 'or', label: 'save(order)', note: 'The service saves the new order.' },
+    { from: 'or', to: 'pg', label: 'INSERT order', kind: 'data', note: 'The repository borrows any free connection from the pool. With no transaction, the INSERT commits on its own, at once.', tag: { pg: 'order saved' } },
+    { from: 'svc', to: 'sr', label: 'decrement(sku)', note: 'Next it takes the items out of stock.' },
+    { from: 'sr', to: 'pg', label: 'UPDATE stock', kind: 'data', note: 'Another connection, another instant commit.', tag: { pg: 'order + stock' } },
+    { from: 'svc', to: 'pr', label: 'record(charge)', note: 'Last, it records the pending payment.' },
+    { from: 'pr', to: 'pg', label: 'INSERT payment', kind: 'error', note: 'This write fails: a constraint, a timeout, a deploy restarting the process.', tag: { pg: 'half written' }, set: { pg: 'hot' } },
+    { at: 'svc', note: 'There is now an order with stock taken but no payment. The first two writes already committed, and nothing can roll them back.', set: { svc: 'down' } },
+  ]}
+/>
+
+One use case often changes several things that must stay consistent: an order and its stock, a
+refund and its ledger entry. Each repository on its own is fine. The trouble is **between** them.
+
+With the pool from the Singleton lesson, every `pool.query()` may run on a different connection, and
+outside a transaction Postgres commits each statement immediately. Three repository calls are three
+separate commits. A failure in the middle leaves the database in a state no business rule allows,
+and someone has to find and fix it by hand.
+
+What we need is the database's own all-or-nothing guarantee, spanning every write in the use case.
+
+## One transaction, one client
+<StepMeta short="Transaction" kind="technique" />
+
+<Flow
+  label="The service borrows one client from the pool, opens a transaction, the third write fails, and ROLLBACK undoes everything before the client is released"
+  w={24}
+  h={10}
+  nodes={[
+    { id: 'svc', label: 'placeOrder()', x: 0.5, y: 3.9, w: 4.5, h: 2, kind: 'server' },
+    { id: 'pool', label: 'pool', sub: '10 connections', x: 8, y: 0.6, w: 4.5, h: 2, kind: 'pattern' },
+    { id: 'cl', label: 'client #3', sub: 'one connection', x: 8, y: 7.2, w: 4.5, h: 2, kind: 'pattern' },
+    { id: 'pg', label: 'Postgres', x: 18.5, y: 3.9, w: 4.5, h: 2, kind: 'db' },
+  ]}
+  hops={[
+    { from: 'svc', to: 'pool', label: 'connect()', note: 'A transaction belongs to one connection. So the service borrows a single client for the whole use case.' },
+    { from: 'pool', to: 'cl', label: 'lend', kind: 'response', note: 'The pool hands out client #3. Every statement below must go through it.', tag: { cl: 'borrowed' } },
+    { from: 'cl', to: 'pg', label: 'BEGIN', kind: 'data', note: 'BEGIN opens a transaction on that connection.', tag: { pg: 'tx open' } },
+    { from: 'cl', to: 'pg', label: 'INSERT + UPDATE', kind: 'data', note: 'The order and the stock change are written, but nobody else can see them yet.', tag: { pg: '2 pending' } },
+    { from: 'cl', to: 'pg', label: 'INSERT payment', kind: 'error', note: 'The payment insert fails, exactly as before.', set: { pg: 'hot' } },
+    { from: 'cl', to: 'pg', label: 'ROLLBACK', kind: 'data', note: 'ROLLBACK discards everything since BEGIN: no order, stock untouched. All or nothing.', tag: { pg: 'nothing kept' }, set: { pg: 'normal' } },
+    { from: 'cl', to: 'pool', label: 'release()', kind: 'response', note: 'In finally, the client goes back to the pool. Forget this and every failed request leaks a connection.', tag: { cl: '' } },
+  ]}
+/>
+
+In `pg`, a transaction is three statements on **one** client: `BEGIN`, your queries, then `COMMIT`
+if all went well or `ROLLBACK` if anything threw. Wrap that once in a helper so no service ever gets
+it wrong:
+
+```ts
+export async function inTransaction<T>(pool: Pool, work: (tx: PoolClient) => Promise<T>): Promise<T> {
+  const client = await pool.connect();
+  try {
+    await client.query('BEGIN');
+    const result = await work(client);
+    await client.query('COMMIT');
+    return result;
+  } catch (err) {
+    await client.query('ROLLBACK');
+    throw err;
+  } finally {
+    client.release();
+  }
+}
+```
+
+The catch: every repository in the use case must use **that** client, not the pool. That is why
+`PgOrderRepository` takes a `Queryable` in its constructor: inside `inTransaction`, build the
+repositories with `tx` (`new PgOrderRepository(tx)`) and they all share the transaction. Passing
+`tx` around by hand works, but it is easy to forget one, and that is the job of the next pattern.
+
+## Unit of Work
+<StepMeta short="Unit of Work" kind="solution" />
+
+<Flow
+  label="The service registers a new order and a changed product with the Unit of Work; commit opens one transaction, gives both repositories the same client and commits"
+  w={24}
+  h={10.5}
+  zones={[{ x: 5.8, y: 5, w: 12.8, h: 5.3, title: 'one transaction, one client' }]}
+  nodes={[
+    { id: 'svc', label: 'placeOrder()', x: 0.3, y: 1, w: 4, h: 2, kind: 'server' },
+    { id: 'uow', label: 'UnitOfWork', sub: 'pending changes', x: 8, y: 1, w: 5, h: 2, kind: 'pattern' },
+    { id: 'pg', label: 'Postgres', x: 19.5, y: 1, w: 4.2, h: 2, kind: 'db' },
+    { id: 'or', label: 'orders repo', x: 6.6, y: 6.6, w: 4.6, h: 1.8, kind: 'interface' },
+    { id: 'prr', label: 'products repo', x: 13.2, y: 6.6, w: 4.8, h: 1.8, kind: 'interface' },
+  ]}
+  hops={[
+    { from: 'svc', to: 'uow', label: 'registerNew(order)', note: 'The service tells the Unit of Work about the new order. Nothing is written yet.', tag: { uow: '1 pending' } },
+    { from: 'svc', to: 'uow', label: 'registerDirty(sku-7)', note: 'It took 2 items from a product in memory and marks that product as changed. The UoW is a list of what to write.', tag: { uow: '2 pending' } },
+    { from: 'svc', to: 'uow', label: 'commit()', note: 'At the end of the use case, and only then, it asks for one commit.' },
+    { from: 'uow', to: 'pg', label: 'BEGIN', kind: 'data', note: 'commit() borrows one client and opens a transaction.', tag: { pg: 'tx open' } },
+    { from: 'uow', to: ['or', 'prr'], label: 'new Repo(tx)', note: 'It builds each repository on that same client, so they cannot end up on different connections.' },
+    { from: 'or', to: 'pg', label: 'INSERT', kind: 'data', note: 'The orders repository writes the new order...' },
+    { from: 'prr', to: 'pg', label: 'UPDATE', kind: 'data', note: '...and the products repository writes the changed stock.' },
+    { from: 'uow', to: 'pg', label: 'COMMIT', kind: 'data', note: 'Both become visible at once, or, if anything threw, neither does. The list is cleared.', tag: { pg: 'all saved', uow: '0 pending' }, set: { pg: 'good' } },
+  ]}
+/>
+
+A **Unit of Work** keeps track of everything a business transaction changes (new objects, changed
+objects, removed objects) and, at the end, writes all of it in one database transaction. The service
+works with objects in memory; the UoW decides when and how they reach the database.
+
+```ts
+class UnitOfWork {
+  private added: Order[] = [];
+  private changed = new Map<string, Product>();
+  registerNew(order: Order) { this.added.push(order); }
+  registerDirty(product: Product) { this.changed.set(product.sku, product); }
+
+  async commit(pool: Pool) {
+    await inTransaction(pool, async (tx) => {
+      const orders = new PgOrderRepository(tx), products = new PgProductRepository(tx);
+      for (const o of this.added) await orders.save(o);
+      for (const p of this.changed.values()) await products.save(p);
+    });
+    this.added = []; this.changed.clear();
+  }
+}
+```
+
+The transaction is now **short**: it opens only when everything is known, writes, and commits. No
+connection is held while the service calls a payment API or waits on anything slow. And one place
+owns the transaction, so a forgotten `tx` is no longer possible.
+
+A lighter variant is common in Node: the UoW simply opens the transaction up front and exposes
+repositories bound to it (`uow.orders`, `uow.stock`), writing immediately and committing at the end.
+It tracks less, but gives the same all-or-nothing result.
+
+<Callout kind="watch-out">A Unit of Work covers **one database**. If the use case also calls Stripe or publishes to a broker, the transaction cannot roll those back. The Transactional Outbox and Saga lessons deal with that.</Callout>
+
+## ORMs already do this
+<StepMeta short="ORMs" kind="case" />
+
+<Flow
+  label="The service calls your OrderRepository, which wraps Prisma's transaction client, which already acts as a repository over Postgres"
+  w={24}
+  h={9}
+  nodes={[
+    { id: 'svc', label: 'OrderService', x: 0.3, y: 3.5, w: 4.5, h: 2, kind: 'server' },
+    { id: 'repo', label: 'OrderRepository', sub: 'yours', x: 7.3, y: 3.5, w: 5.2, h: 2, kind: 'interface' },
+    { id: 'prisma', label: 'Prisma tx', sub: '$transaction', x: 15, y: 3.5, w: 4.2, h: 2, kind: 'pattern' },
+    { id: 'pg', label: 'Postgres', x: 21.2, y: 3.5, w: 2.6, h: 2, kind: 'db' },
+  ]}
+  hops={[
+    { from: 'svc', to: 'repo', label: 'save(order)', note: 'The service saves through your own repository interface, as before.' },
+    { from: 'repo', to: 'prisma', label: 'order.create()', note: 'Inside, it calls tx.order.create() on the client Prisma gives to $transaction.' },
+    { at: 'prisma', note: 'tx.order is already a repository: typed, collection-like, SQL hidden. And $transaction is already a unit of work on one connection.', tag: { prisma: 'repo + UoW' } },
+    { from: 'prisma', to: 'pg', label: 'INSERT', kind: 'data', note: 'Prisma writes the SQL.', set: { pg: 'good' } },
+    { at: 'repo', note: 'So your repository is a thin wrapper around one. It pays off only if it keeps Prisma types and queries out of the service.', tag: { repo: 'thin wrapper' } },
+  ]}
+/>
+
+ORMs ship both patterns. **Prisma**'s `prisma.order` is a repository per model, and
+`prisma.$transaction(async (tx) => ...)` hands you a client bound to one transaction. **TypeORM**
+has `Repository<Order>` and `dataSource.transaction((manager) => ...)`. **MikroORM** and Hibernate
+go furthest: an identity map plus a real Unit of Work, where you change objects and `em.flush()`
+works out the INSERTs and UPDATEs.
+
+Should you still write your own repository on top? Wrap the ORM when you want the service to depend
+on **domain** types rather than generated ORM types, when the same queries are repeated across
+services, or when service tests should use an in-memory fake. Skip the wrapper for small services:
+a repository that forwards every call to Prisma is the ceremony from the last lesson, one layer down.
+
+## Repository & UoW in short
+<StepMeta short="Trade-offs" kind="recap" />
+
+<Flow
+  label="In production the service saves through PgOrderRepository inside a transaction; in tests the same service saves into an in-memory repository"
+  w={24}
+  h={10}
+  nodes={[
+    { id: 'http', label: 'POST /orders', x: 0.3, y: 0.8, w: 4.8, h: 2, kind: 'client' },
+    { id: 't', label: 'order.test', x: 0.3, y: 7, w: 4.8, h: 2, kind: 'client' },
+    { id: 'svc', label: 'OrderService', x: 8, y: 3.9, w: 5, h: 2, kind: 'server' },
+    { id: 'pgr', label: 'PgOrderRepository', sub: 'inside a UoW', x: 16, y: 0.8, w: 7.5, h: 2, kind: 'pattern' },
+    { id: 'mem', label: 'InMemoryOrderRepo', x: 16, y: 7, w: 7.5, h: 2, kind: 'pattern' },
+  ]}
+  hops={[
+    { from: 'http', to: 'svc', label: 'placeOrder()', note: 'In production, a request reaches the service.' },
+    { from: 'svc', to: 'pgr', label: 'save(order)', note: 'It saves through PgOrderRepository, sharing one transaction with every other write of the use case.', tag: { pgr: 'COMMIT' }, set: { pgr: 'good' } },
+    { from: 't', to: 'svc', label: 'placeOrder()', note: 'In a test, the same service runs...' },
+    { from: 'svc', to: 'mem', label: 'save(order)', note: '...against a Map, in a millisecond.', tag: { mem: '1 order' }, set: { mem: 'good' } },
+    { at: 'svc', note: 'The service never saw SQL or a connection: only a collection, and one place that commits.', tag: { svc: 'no SQL' } },
+  ]}
+/>
+
+A **Repository** fits whenever business rules should not know about SQL: it gives schema changes one
+home and services a fakeable dependency. A **Unit of Work** fits any use case that writes more than
+one row that must stay consistent. Both cost an extra layer, and with an ORM much of it is already
+done for you.
+
+- A repository is a collection-like interface (`findById`, `save`) with SQL and mapping behind it.
+- An in-memory implementation makes service tests fast; a contract test keeps it honest.
+- Writes on different pool connections commit separately; a transaction needs one client.
+- `BEGIN`, then `COMMIT` or `ROLLBACK`, then always `release()`.
+- A Unit of Work collects changes and commits them together, in one short transaction.
+
+The next lesson answers the question this one kept dodging: who builds the pool, the repositories
+and the services, and hands each one exactly what it needs? That is Dependency Injection.

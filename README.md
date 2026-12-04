@@ -4,7 +4,7 @@ A personal course site for full-stack fundamentals, organized in four tracks:
 
 - **Generic CS**: data structures and algorithms
 - **Frontend**: browsers, CSS, the JavaScript runtime, components
-- **Backend**: HTTP, APIs, databases, and auth within one service
+- **Backend**: HTTP, APIs, databases, auth, and the design patterns that shape one service
 - **System Design**: scaling, data, reliability, and whole systems
 
 Each lesson is a short series of steps. A step pairs a little text with a diagram that animates

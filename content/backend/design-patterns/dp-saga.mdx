@@ -1,0 +1,379 @@
+---
+title: "Saga"
+order: 3
+group: "Reliability Patterns"
+summary: "A business transaction across services, undone step by step when one fails."
+minutes: 19
+level: advanced
+status: ready
+learn:
+  - text: Why a checkout that spans four services cannot use one database transaction
+    step: 1
+  - text: How a saga pairs each local transaction with a compensating action, run in reverse on failure
+    step: 2
+  - text: How an orchestrator drives the steps as a state machine and saves its progress to survive crashes
+    step: 3
+  - text: How choreography runs the same saga with events, and when each style fits
+    step: 5
+  - text: Why every step and compensation must be idempotent, and where the irreversible pivot step goes
+    step: 6
+  - text: Where durable workflow engines such as Temporal fit
+    step: 8
+---
+
+Checkout in the shop API used to be one `BEGIN ... COMMIT`: insert the order, decrement stock,
+record the payment, all in one Postgres database. As the shop grows, those pieces move into their
+own services, each owning its own database: **order**, **inventory**, **payment**, **shipping**.
+Hexagonal Architecture and the outbox made each of them reliable on its own.
+
+Checkout is still **one business action**, though. Either the customer pays, the stock is reserved
+and a parcel ships, or none of that should remain. Without a shared database there is no shared
+transaction. A **Saga** gets the same outcome another way: a sequence of local transactions, each
+paired with a way to undo it. This is the last lesson of the module and of the Backend track.
+
+## One order, four services
+<StepMeta short="Four services" kind="problem" />
+
+<Flow
+  label="Checkout reserves stock and charges the card in two services, then shipping fails and both changes are left behind"
+  w={24}
+  h={10}
+  nodes={[
+    { id: 'ord', label: 'order service', sub: 'own DB', x: 0.5, y: 3.8, w: 5.5, h: 2.2, kind: 'server' },
+    { id: 'inv', label: 'inventory service', sub: 'own DB', x: 15.5, y: 0.4, w: 7.5, h: 1.9, kind: 'server' },
+    { id: 'pay', label: 'payment service', sub: 'own DB', x: 15.5, y: 4, w: 7.5, h: 1.9, kind: 'server' },
+    { id: 'ship', label: 'shipping service', sub: 'own DB', x: 15.5, y: 7.6, w: 7.5, h: 1.9, kind: 'server' },
+  ]}
+  hops={[
+    { at: 'ord', note: 'Order 42: two mugs, 80 dollars. Checkout now needs three other services, each with its own database.', tag: { ord: 'order 42' } },
+    { from: 'ord', to: 'inv', label: 'reserve 2 mugs', note: 'Inventory reserves the mugs and commits, in its own database.', tag: { inv: 'reserved' }, set: { inv: 'good' } },
+    { from: 'ord', to: 'pay', label: 'charge $80', note: 'Payment charges the card and commits, in its own database.', tag: { pay: 'charged' }, set: { pay: 'good' } },
+    { from: 'ord', to: 'ship', label: 'create shipment', note: 'Shipping is asked to book a courier.' },
+    { from: 'ship', to: 'ord', label: 'no courier', kind: 'error', note: 'It fails: no courier serves that address.', set: { ship: 'down' } },
+    { at: 'ord', note: 'The card is charged and the mugs are held for an order that will never ship. No ROLLBACK reaches across three databases.', tag: { ord: 'stuck' }, set: { ord: 'hot' } },
+  ]}
+/>
+
+The Databases module gave us transactions: all of it commits, or none of it does. That promise
+holds **inside one database**. Here the work is spread over four, and the payment service may in
+turn call an outside provider that has never heard of our transaction.
+
+The classic answer is a **distributed transaction** using two-phase commit: a coordinator asks
+every participant to prepare, then tells all of them to commit. It needs every participant to
+support the protocol (a card provider's HTTP API does not), it holds locks in every database while
+waiting for the slowest one, and if the coordinator dies at the wrong moment, those locks stay
+held. Across services, it is almost never the answer.
+
+## Steps and compensations
+<StepMeta short="Compensations" kind="idea" />
+
+<Flow
+  label="Two steps succeed, the third fails, and the saga runs the compensations of the completed steps in reverse order"
+  w={24}
+  h={10}
+  nodes={[
+    { id: 'ord', label: 'order service', x: 0.5, y: 3.8, w: 5.5, h: 2.2, kind: 'server' },
+    { id: 'inv', label: 'inventory service', x: 15.5, y: 0.4, w: 7.5, h: 1.9, kind: 'server' },
+    { id: 'pay', label: 'payment service', x: 15.5, y: 4, w: 7.5, h: 1.9, kind: 'server' },
+    { id: 'ship', label: 'shipping service', x: 15.5, y: 7.6, w: 7.5, h: 1.9, kind: 'server' },
+  ]}
+  hops={[
+    { from: 'ord', to: 'inv', label: 'T1: reserve', note: 'Step 1 is a local transaction in inventory. Its compensation, C1, is release.', tag: { inv: 'T1 done' }, set: { inv: 'good' } },
+    { from: 'ord', to: 'pay', label: 'T2: charge', note: 'Step 2 is a local transaction in payment. Its compensation, C2, is refund.', tag: { pay: 'T2 done' }, set: { pay: 'good' } },
+    { from: 'ord', to: 'ship', label: 'T3: ship', note: 'Step 3 is the shipment.' },
+    { from: 'ship', to: 'ord', label: 'failed', kind: 'error', note: 'T3 fails. The saga cannot go forward, so it goes backward.', set: { ship: 'down' } },
+    { from: 'ord', to: 'pay', label: 'C2: refund', note: 'Compensations run in reverse order: the last completed step is undone first.', tag: { pay: 'refunded' }, set: { pay: 'active' } },
+    { from: 'ord', to: 'inv', label: 'C1: release', note: 'Then the one before it. The mugs go back on the shelf.', tag: { inv: 'released' }, set: { inv: 'active' } },
+    { at: 'ord', note: 'The order ends CANCELLED, with a reason and an email to the customer. Consistent again, by new actions rather than by erasing history.', tag: { ord: 'CANCELLED' }, set: { ord: 'good' } },
+  ]}
+/>
+
+A **saga** splits the business transaction into steps `T1, T2, ... Tn`. Each step is an ordinary
+**local transaction** in one service, committed on its own. Each step that can be undone also gets
+a **compensating action** `C1, C2, ...`. If step `Tk` fails, the saga runs the compensations of the
+steps that already completed, **in reverse**: `C(k-1)` down to `C1`.
+
+A compensation is **not** a rollback. The charge really happened, the customer may have seen it on
+their banking app, so you cannot delete it: you issue a **refund**, a new fact that cancels the
+old one. Some things cannot be compensated at all (an email that went out can only be followed by a
+"sorry" email). Designing a saga is mostly designing these undo actions.
+
+<Callout kind="watch-out">A saga gives up isolation. Between steps, other requests can see half-done work: stock reserved for an order that is about to be cancelled. Mark such records with a status (`PENDING`, `RESERVED`) that other code respects, instead of pretending they are final.</Callout>
+
+## Orchestration
+<StepMeta short="Orchestrator" kind="technique" />
+
+<Flow
+  label="An orchestrator sends each step as a command, waits for the reply, and moves its state forward until the saga is done"
+  w={24}
+  h={10}
+  nodes={[
+    { id: 'o', label: 'CheckoutSaga', sub: 'orchestrator', x: 0.5, y: 3.8, w: 6, h: 2.2, kind: 'pattern' },
+    { id: 'inv', label: 'inventory service', x: 15.5, y: 0.4, w: 7.5, h: 1.9, kind: 'server' },
+    { id: 'pay', label: 'payment service', x: 15.5, y: 4, w: 7.5, h: 1.9, kind: 'server' },
+    { id: 'ship', label: 'shipping service', x: 15.5, y: 7.6, w: 7.5, h: 1.9, kind: 'server' },
+  ]}
+  hops={[
+    { at: 'o', note: 'POST /checkout creates a saga for order 42 and hands it to the orchestrator: one object that owns the whole process.', tag: { o: 'STARTED' } },
+    { from: 'o', to: 'inv', label: 'reserve', note: 'It sends the first command and waits for the reply.', tag: { o: 'RESERVING' } },
+    { from: 'inv', to: 'o', label: 'reserved', kind: 'response', note: 'Inventory answers. The orchestrator moves to the next state.', set: { inv: 'good' } },
+    { from: 'o', to: 'pay', label: 'charge', note: 'The next command goes to payment.', tag: { o: 'CHARGING' } },
+    { from: 'pay', to: 'o', label: 'charged', kind: 'response', note: 'Payment answers. The services never talk to each other; each one only answers commands.', set: { pay: 'good' } },
+    { from: 'o', to: 'ship', label: 'create shipment', note: 'The last step.', tag: { o: 'SHIPPING' } },
+    { from: 'ship', to: 'o', label: 'shipment 9', kind: 'response', note: 'Done. To learn how checkout works, you read one file: the orchestrator.', tag: { o: 'DONE' }, set: { ship: 'good', o: 'good' } },
+  ]}
+/>
+
+In **orchestration**, one component, the **orchestrator**, knows the steps and tells each service
+what to do. It is a state machine: each reply moves it to the next state, and a failure moves it
+into compensating. Written down, the saga is just a list of steps, each with an optional undo:
+
+```ts
+export const checkoutSteps: SagaStep[] = [
+  { name: 'reserveStock',   run: (o, key) => inventory.reserve(o.id, o.items, key),
+                            undo: (o, key) => inventory.release(o.id, key) },
+  { name: 'chargeCard',     run: (o, key) => payments.charge(o.id, o.totalCents, key),
+                            undo: (o, key) => payments.refund(o.id, key) },
+  { name: 'createShipment', run: (o, key) => shipping.create(o.id, o.address, key) },
+  { name: 'confirmOrder',   run: (o) => orders.confirm(o.id) },
+];
+```
+
+That list is a Command-pattern table from earlier in the module: each step is an object with
+`run` and `undo`. The orchestrator can live inside the order service; it does not have to be a
+service of its own.
+
+## Saving saga state
+<StepMeta short="Saga state" kind="technique" />
+
+<Flow
+  label="The orchestrator saves each step to a sagas table, crashes, and another instance resumes the saga from the saved step"
+  w={24}
+  h={10}
+  nodes={[
+    { id: 'db', label: 'sagas', sub: 'saga 42', x: 0.5, y: 3.8, w: 5, h: 2.2, kind: 'db' },
+    { id: 'o1', label: 'orchestrator #1', x: 9, y: 0.5, w: 6, h: 2, kind: 'pattern' },
+    { id: 'o2', label: 'orchestrator #2', x: 9, y: 7.5, w: 6, h: 2, kind: 'pattern' },
+    { id: 'pay', label: 'payment service', x: 17.5, y: 3.8, w: 6, h: 2.2, kind: 'server' },
+  ]}
+  hops={[
+    { from: 'o1', to: 'db', label: 'step 2: CHARGING', kind: 'data', note: 'Before each step, the orchestrator writes down where it is: saga 42, step 2, RUNNING.', tag: { db: 'step 2' } },
+    { from: 'o1', to: 'pay', label: 'charge, key s42-2', note: 'It sends the command with an idempotency key made of the saga id and the step.' },
+    { at: 'o1', note: 'The process dies before the reply arrives. In memory the saga is gone; in the table it is not.', tag: { o1: 'crashed' }, set: { o1: 'down' } },
+    { from: 'o2', to: 'db', label: 'find RUNNING', kind: 'data', note: 'Another instance (or the same one after a restart) looks for unfinished sagas, like a job queue does.' },
+    { from: 'db', to: 'o2', label: 'saga 42, step 2', kind: 'response', note: 'It finds saga 42, stopped at step 2.', tag: { o2: 'resuming' } },
+    { from: 'o2', to: 'pay', label: 'charge, key s42-2', note: 'It repeats step 2 with the same key, so payment returns the first result instead of charging twice.' },
+    { from: 'pay', to: 'o2', label: 'charged', kind: 'response', note: 'The saga carries on from step 3. A crash costs a delay, never a half-finished order.', tag: { o2: 'next: ship' }, set: { pay: 'good', o2: 'good' } },
+  ]}
+/>
+
+A saga can run for seconds or days (waiting for a courier, a manual fraud review), far longer than
+any process is guaranteed to live. So its state goes in a table,
+`sagas(id, order, state, step, updated_at)`, and the runner is written to be **resumed** at any
+point:
+
+```ts
+export async function runCheckout(saga: SagaRow) {
+  while (saga.state === 'RUNNING' && saga.step < checkoutSteps.length) {
+    try {
+      await checkoutSteps[saga.step].run(saga.order, `${saga.id}-${saga.step}`);
+      saga = await sagas.update(saga.id, { step: saga.step + 1 });
+    } catch (err) {
+      if (isRetryable(err)) throw err; // the job queue runs runCheckout again later
+      saga = await sagas.update(saga.id, { state: 'COMPENSATING', error: String(err) });
+    }
+  }
+  for (let i = saga.step - 1; saga.state === 'COMPENSATING' && i >= 0; i--) {
+    await checkoutSteps[i].undo?.(saga.order, `${saga.id}-undo-${i}`);
+    saga = await sagas.update(saga.id, { step: i });
+  }
+}
+```
+
+When both loops end, one last update marks the saga `DONE` or `CANCELLED`.
+
+Run it from a background job (Caching & Background Jobs), and start the saga from the
+`OrderPlaced` event in the outbox, so even **starting** it cannot be lost. Transient errors are
+retried with the last lesson's backoff; only a real "no" turns the saga around.
+
+## Choreography
+<StepMeta short="Choreography" kind="technique" />
+
+<Flow
+  label="Services react to each other's events; a payment failure event makes inventory release stock and the order service cancel"
+  w={24}
+  h={10}
+  nodes={[
+    { id: 'ord', label: 'order service', x: 0.5, y: 3.9, w: 5.5, h: 2, kind: 'server' },
+    { id: 'bus', label: 'event bus', x: 9.5, y: 3.9, w: 5, h: 2, kind: 'queue' },
+    { id: 'inv', label: 'inventory service', x: 17, y: 0.4, w: 6.5, h: 1.9, kind: 'server' },
+    { id: 'pay', label: 'payment service', x: 17, y: 4, w: 6.5, h: 1.9, kind: 'server' },
+    { id: 'ship', label: 'shipping service', x: 17, y: 7.6, w: 6.5, h: 1.9, kind: 'server' },
+  ]}
+  hops={[
+    { from: 'ord', to: 'bus', label: 'OrderPlaced', kind: 'event', note: 'No orchestrator. The order service publishes a fact, through its outbox, and that is all it does.' },
+    { from: 'bus', to: 'inv', label: 'OrderPlaced', kind: 'event', note: 'Inventory is subscribed. It reserves the mugs.', tag: { inv: 'reserved' }, set: { inv: 'good' } },
+    { from: 'inv', to: 'bus', label: 'StockReserved', kind: 'event', note: 'And publishes its own fact.' },
+    { from: 'bus', to: 'pay', label: 'StockReserved', kind: 'event', note: 'Payment is subscribed to that. It tries the card, which is declined.', tag: { pay: 'declined' }, set: { pay: 'down' } },
+    { from: 'pay', to: 'bus', label: 'PaymentFailed', kind: 'error', note: 'Payment publishes the failure as an event.' },
+    { from: 'bus', to: ['inv', 'ord'], label: 'PaymentFailed', kind: 'error', note: 'Each service that did a step listens for failures and compensates its own work: inventory releases, the order is cancelled.', tag: { inv: 'released', ord: 'CANCELLED' }, set: { inv: 'active', ord: 'hot' } },
+    { at: 'bus', note: 'Nothing central to fail or to change, but the checkout process now exists only as the sum of the subscriptions. No file shows it whole.' },
+  ]}
+/>
+
+In **choreography** there is no conductor. Each service listens for events, does its local
+transaction, and publishes the next event. Failures are events too, and every service that did a
+step subscribes to them and runs its own compensation. This is Observer & Domain Events stretched
+across services, with the outbox and inbox making every hop reliable.
+
+How to choose:
+
+- **Choreography** suits short flows (two or three steps) owned by different teams. Services stay
+  loosely coupled, but the flow is hard to see, hard to change, and easy to tangle into cycles.
+  You need the tracing and correlation ids from Testing & Observability to follow one order.
+- **Orchestration** suits longer or changing flows. The process is in one place, its state is one
+  row you can query ("which sagas are stuck?"), and timeouts are easy to add. The cost is one
+  component that knows about all the others.
+
+Most teams start with orchestration for anything with money in it.
+
+## Idempotent steps
+<StepMeta short="Idempotency" kind="technique" />
+
+<Flow
+  label="A refund is retried after its reply is lost; the status column and a stable key make the second attempt safe"
+  w={24}
+  h={10}
+  nodes={[
+    { id: 'o', label: 'CheckoutSaga', sub: 'compensating', x: 0.5, y: 3, w: 5.5, h: 2, kind: 'pattern' },
+    { id: 'pay', label: 'payment service', x: 9.5, y: 3, w: 6, h: 2, kind: 'server' },
+    { id: 'prov', label: 'card provider', x: 19, y: 3, w: 4.5, h: 2, kind: 'external' },
+    { id: 'tbl', label: 'payments table', x: 9.5, y: 7.5, w: 6, h: 1.8, kind: 'db' },
+  ]}
+  hops={[
+    { from: 'o', to: 'pay', label: 'refund 42', note: 'The saga is compensating: C2 asks payment to refund order 42.' },
+    { from: 'pay', to: 'tbl', label: 'captured → refunding', kind: 'data', note: 'Payment first records its intent in its own table.', tag: { tbl: 'refunding' }, set: { tbl: 'hot' } },
+    { from: 'pay', to: 'prov', label: 'refund, key r-42', note: 'Then it calls the provider with a key derived from the saga, never a fresh one.' },
+    { from: 'prov', to: 'pay', label: 'timeout', kind: 'error', note: 'The reply is lost. Did the refund happen? Payment cannot know.', tag: { pay: 'unknown' }, set: { pay: 'hot' } },
+    { from: 'o', to: 'pay', label: 'refund 42 again', note: 'The saga retries the compensation. Compensations must eventually succeed, so they are retried until they do.' },
+    { from: 'pay', to: 'prov', label: 'refund, key r-42', note: 'Status is still refunding, so payment calls again with the same key. The provider refunds at most once.', set: { prov: 'good' } },
+    { from: 'pay', to: 'tbl', label: 'refunded', kind: 'data', note: 'Now it records the result. A third call would find nothing to undo and simply return OK.', tag: { tbl: 'refunded', pay: '' }, set: { tbl: 'good', pay: 'good' } },
+  ]}
+/>
+
+Sagas run on at-least-once messages and retries, so every step **and every compensation** will
+sometimes run twice. Each must be idempotent, using the same tools as before: a key per saga step,
+an inbox for commands, and status columns that make a repeat a no-op.
+
+```ts
+export async function refund(orderId: number, key: string) {
+  const { rows } = await pool.query(
+    `UPDATE payments SET status = 'refunding' WHERE order_id = $1
+     AND status IN ('captured', 'refunding') RETURNING provider_charge_id`, [orderId]);
+  if (rows.length === 0) return; // never charged, or already refunded: nothing to undo
+  await provider.refund(rows[0].provider_charge_id, { idempotencyKey: key });
+  await pool.query(`UPDATE payments SET status = 'refunded' WHERE order_id = $1`, [orderId]);
+}
+```
+
+Two more traps. A compensation may arrive **before** the step it undoes (the charge command was
+delayed, the saga timed out and compensated). So "refund an order I never charged" records a
+`cancelled` row, and a late charge for it is refused. And a compensation that keeps failing must
+not be dropped: retry with backoff, then alert a human. A saga stuck in `COMPENSATING` is a ticket,
+not a log line.
+
+## The pivot step
+<StepMeta short="Pivot" kind="idea" />
+
+<Flow
+  label="Reversible steps run first, then the irreversible pivot, then steps that are only ever retried, never compensated"
+  w={24}
+  h={10}
+  zones={[
+    { x: 0.3, y: 4.8, w: 11.2, h: 4.9, title: 'compensable' },
+    { x: 11.8, y: 4.8, w: 5.6, h: 4.9, title: 'pivot' },
+    { x: 17.7, y: 4.8, w: 6, h: 4.9, title: 'retriable' },
+  ]}
+  nodes={[
+    { id: 'o', label: 'CheckoutSaga', sub: 'orchestrator', x: 9.5, y: 0.5, w: 5.5, h: 2, kind: 'pattern' },
+    { id: 'res', label: 'reserve stock', x: 0.8, y: 6.6, w: 4.8, h: 1.9 },
+    { id: 'auth', label: 'authorize card', x: 6.3, y: 6.6, w: 4.8, h: 1.9 },
+    { id: 'ship', label: 'hand to courier', x: 12.2, y: 6.6, w: 4.8, h: 1.9, kind: 'pattern' },
+    { id: 'cap', label: 'capture $80', x: 18.2, y: 6.6, w: 5, h: 1.9 },
+  ]}
+  hops={[
+    { from: 'o', to: 'res', label: 'reserve', note: 'Cheap, reversible steps go first. If anything later fails, a reservation is easy to release.', tag: { res: 'can release' }, set: { res: 'good' } },
+    { from: 'o', to: 'auth', label: 'authorize $80', note: 'Authorize the card, do not capture yet: the money is held, and voiding a hold costs nothing, unlike a refund.', tag: { auth: 'can void' }, set: { auth: 'good' } },
+    { from: 'o', to: 'ship', label: 'hand over', note: 'The pivot: once the courier has the parcel, there is no undo. Everything before it can be compensated; after it, the saga only goes forward.', tag: { ship: 'PIVOT' }, set: { ship: 'good' } },
+    { from: 'o', to: 'cap', label: 'capture', note: 'Now capture the authorized payment.' },
+    { from: 'cap', to: 'o', label: '503', kind: 'error', note: 'It fails, but the parcel is already on its way. Compensating now would mean shipping for free, so the saga does not turn back.', tag: { cap: 'retrying' }, set: { cap: 'hot' } },
+    { from: 'o', to: 'cap', label: 'capture (retry)', note: 'Steps after the pivot must be retriable: idempotent, and certain to succeed in the end. It is retried until it does.', tag: { cap: 'captured' }, set: { cap: 'good' } },
+  ]}
+/>
+
+The order of steps is a design decision, and it follows one rule. A saga has three kinds of step:
+
+- **Compensable** steps can be undone. Put them first, cheapest and most likely to fail first:
+  check stock before you touch the card.
+- The **pivot** is the point of no return: once it commits, the saga is committed to finishing.
+  Shipping the parcel is a pivot; so is sending money out of your own account.
+- **Retriable** steps come after the pivot. They are never compensated, so they must be steps that
+  can always succeed eventually, given retries: capture an authorized payment, send an email, update
+  a read model.
+
+Reshaping steps makes sagas simpler: **authorize, then capture** turns an irreversible charge into
+a reversible hold plus a retriable capture. Payment providers offer exactly this split for that
+reason.
+
+## Tools, and when to use a saga
+<StepMeta short="Tools + wrap" kind="recap" />
+
+<Flow
+  label="A Temporal workflow records each finished step in its history; when a worker dies, another replays the history and continues"
+  w={24}
+  h={10}
+  nodes={[
+    { id: 'api', label: 'shop API', sub: 'POST /checkout', x: 0.5, y: 3.8, w: 5, h: 2.2, kind: 'client' },
+    { id: 't', label: 'Temporal', sub: 'event history', x: 9.5, y: 3.8, w: 5.5, h: 2.2, kind: 'pattern' },
+    { id: 'w1', label: 'worker #1', x: 18.5, y: 0.5, w: 5, h: 2, kind: 'worker' },
+    { id: 'w2', label: 'worker #2', x: 18.5, y: 7.5, w: 5, h: 2, kind: 'worker' },
+  ]}
+  hops={[
+    { from: 'api', to: 't', label: 'start checkout(42)', note: 'The API starts a workflow: ordinary async code with try/catch, written as if nothing ever crashes.' },
+    { from: 't', to: 'w1', label: 'run workflow', note: 'Worker 1 runs it. Each step (an activity) is retried by the engine with backoff.', set: { w1: 'good' } },
+    { from: 'w1', to: 't', label: 'reserved, charged', kind: 'response', note: 'Every finished step is recorded in the workflow history: that history is the saga state.', tag: { t: '2 steps done' } },
+    { at: 'w1', note: 'Worker 1 dies in the middle of the workflow.', tag: { w1: 'crashed' }, set: { w1: 'down' } },
+    { from: 't', to: 'w2', label: 'replay history', kind: 'data', note: 'Worker 2 replays the code against the history. Finished steps return their recorded results instead of running again.', set: { w2: 'good' } },
+    { from: 'w2', to: 't', label: 'shipped', kind: 'response', note: 'It continues exactly where worker 1 stopped. The sagas table, the resume loop and the retries are all done for you.', tag: { t: 'completed' }, set: { t: 'good' } },
+  ]}
+/>
+
+You can build an orchestrator with a table and a job queue, as above. **Durable workflow engines**
+do the bookkeeping for you: **Temporal** (and its relatives Restate, DBOS, AWS Step Functions)
+let you write the saga as plain code, persist every step, retry activities, and resume after
+crashes. In Temporal a saga is a `try` that pushes each step's compensation onto a list and, in the
+`catch`, runs that list backwards. The engine does not make steps idempotent for you; that part is
+still your job.
+
+**When not to use a saga.** If the data can live in one database, use one transaction: it is
+simpler, isolated and instant. Sagas are the price of splitting a business process across services,
+so the best saga is often the one you avoid by keeping data that changes together in one service.
+
+In short:
+
+- Across services there is no shared transaction, and two-phase commit rarely fits.
+- A saga is a sequence of local transactions; on failure, compensations undo the completed steps in reverse.
+- Orchestration keeps the flow in one state machine with saved state; choreography spreads it over events.
+- Every step and compensation must be idempotent, and steps after the irreversible pivot must be retriable.
+- Durable workflow engines like Temporal persist and resume sagas for you.
+
+That closes the Design Patterns module. The **classic patterns** gave the shop API's objects their
+shapes: a shared pool, swappable providers, wrappers, events and commands. The **architecture
+patterns** gave the service its structure: layers, repositories, injected dependencies, ports and
+adapters, separate reads and writes. The **reliability patterns** taught it to survive the network:
+timeouts, retries and breakers, the outbox, and sagas.
+
+It also closes the Backend track. From HTTP to sagas, you have followed one service from its first
+route to a group of services that keep each other consistent. What happens when there are many of
+them, on many machines, under real load (load balancers, replication, partitioning, queues at
+scale) is the subject of the **System Design** track.

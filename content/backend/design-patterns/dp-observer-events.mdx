@@ -1,0 +1,389 @@
+---
+title: "Observer & Domain Events"
+order: 5
+group: "Classic Patterns"
+summary: "Telling many parts of the service that something happened."
+minutes: 18
+level: intermediate
+status: ready
+learn:
+  - text: Why calling every side effect from checkout ties it to email, inventory and analytics
+    step: 1
+  - text: How Observer lets modules subscribe to OrderPlaced without checkout knowing them
+    step: 2
+  - text: How Node's EventEmitter calls listeners, synchronously and in order
+    step: 3
+  - text: How to isolate a failing handler so it cannot break checkout or the other handlers
+    step: 4
+  - text: Why side effects run after COMMIT, and the crash window that leaves open
+    step: 6
+  - text: When an in-process emitter is enough and when events need a broker
+    step: 7
+---
+
+Placing an order in the shop API is no longer one thing. The customer gets a receipt, the warehouse
+commits the reserved stock, analytics counts the sale, loyalty adds points, and next quarter someone
+will want a Slack message for big orders. Each of those is a reaction to the same fact: **an order
+was placed**.
+
+The **Observer** pattern turns that fact into an event. The code where it happened announces it
+once; any number of observers subscribe and react, and the announcer does not know who they are.
+In backend code the event usually has a business name, `OrderPlaced`, and is called a **domain
+event**.
+
+Events decouple code, and they also make the order of things harder to see. Most of this lesson is
+about the second part: what runs when, what happens when a listener fails, and what a transaction
+means for an event.
+
+## Checkout that knows too much
+<StepMeta short="Too many calls" kind="problem" />
+
+<Flow
+  label="Checkout saves the order and then calls email, inventory and analytics in turn; analytics times out and the customer gets an error for a paid order"
+  w={24}
+  h={10}
+  nodes={[
+    { id: 'route', label: 'POST /orders', x: 0.5, y: 4, w: 4.5, h: 2, kind: 'client' },
+    { id: 'co', label: 'checkout', x: 8, y: 4, w: 5, h: 2, kind: 'server' },
+    { id: 'pg', label: 'orders', sub: 'Postgres', x: 17.5, y: 0.3, w: 6, h: 1.8, kind: 'db' },
+    { id: 'mail', label: 'email', x: 17.5, y: 2.85, w: 6, h: 1.8 },
+    { id: 'inv', label: 'inventory', x: 17.5, y: 5.4, w: 6, h: 1.8 },
+    { id: 'ana', label: 'analytics', x: 17.5, y: 7.95, w: 6, h: 1.8, kind: 'external' },
+  ]}
+  hops={[
+    { from: 'route', to: 'co', label: 'placeOrder', note: 'The customer pays and checkout takes over.' },
+    { from: 'co', to: 'pg', label: 'INSERT, paid', kind: 'data', note: 'The order is saved and the card is charged. The important part is done.', set: { pg: 'good' } },
+    { from: 'co', to: 'mail', label: 'sendReceipt', note: 'Then checkout calls every interested module itself, one after another.' },
+    { from: 'co', to: 'inv', label: 'commitStock', note: 'Checkout imports email, inventory and analytics. Each new reaction is another import and another line here.' },
+    { from: 'co', to: 'ana', label: 'track sale', note: 'Analytics is a third-party API.' },
+    { from: 'ana', to: 'co', label: 'timeout', kind: 'error', note: 'It times out, and the error bubbles out of checkout.', set: { ana: 'down', co: 'hot' } },
+    { from: 'co', to: 'route', label: '500', kind: 'error', note: 'The customer sees an error for an order that is saved and paid, and clicks Pay again. A sales counter just broke checkout.', set: { route: 'hot' } },
+  ]}
+/>
+
+Checkout started by saving the order. Then it learned to send the receipt, then to commit stock,
+then to call analytics. Each step was one line. Together they mean that checkout:
+
+- **imports** every module that cares about orders, so it changes whenever any of them does;
+- **waits** for all of them, so the slowest one sets the response time;
+- **fails** when any of them fails, even when the order itself succeeded.
+
+The core job (save the order, take the money) and the reactions to it have very different
+importance. A failed analytics call should be logged, not shown to the customer.
+
+## Observer: subscribe to what happened
+<StepMeta short="Observer" kind="idea" />
+
+<Flow
+  label="Three modules subscribe to OrderPlaced; checkout emits it once and all of them receive it; a fourth module subscribes without changing checkout"
+  w={24}
+  h={10}
+  nodes={[
+    { id: 'co', label: 'checkout', x: 0.5, y: 4, w: 4.5, h: 2, kind: 'server' },
+    { id: 'bus', label: 'orderEvents', sub: 'subject', x: 8, y: 4, w: 5.5, h: 2, kind: 'pattern' },
+    { id: 'mail', label: 'email', x: 17.5, y: 0.3, w: 6, h: 1.8 },
+    { id: 'inv', label: 'inventory', x: 17.5, y: 2.85, w: 6, h: 1.8 },
+    { id: 'ana', label: 'analytics', x: 17.5, y: 5.4, w: 6, h: 1.8 },
+    { id: 'loy', label: 'loyalty', sub: 'new', x: 17.5, y: 7.95, w: 6, h: 1.8, kind: 'interface' },
+  ]}
+  hops={[
+    { at: 'bus', note: 'At startup, email, inventory and analytics each registered a listener for OrderPlaced. The subject keeps the list.', tag: { bus: '3 listeners' } },
+    { from: 'co', to: 'bus', label: 'emit OrderPlaced', kind: 'event', note: 'Checkout saves the order and announces one fact. It does not say who should react.' },
+    { from: 'bus', to: ['mail', 'inv', 'ana'], label: 'OrderPlaced', kind: 'event', note: 'The subject calls every listener with the same event.', set: { mail: 'good', inv: 'good', ana: 'good' } },
+    { at: 'co', note: 'Checkout imports none of them. It knows the event type, nothing else.', tag: { co: '0 imports' } },
+    { from: 'loy', to: 'bus', label: 'on(OrderPlaced)', kind: 'event', note: 'Loyalty points arrive as a feature. The loyalty module subscribes itself.', tag: { bus: '4 listeners' }, set: { mail: 'normal', inv: 'normal', ana: 'normal' } },
+    { from: 'co', to: 'bus', label: 'emit OrderPlaced', kind: 'event', note: 'The next order is announced exactly as before.' },
+    { from: 'bus', to: ['mail', 'inv', 'ana', 'loy'], label: 'OrderPlaced', kind: 'event', note: 'Four reactions now, and checkout was not edited. Adding a reaction is adding a subscriber.', set: { mail: 'good', inv: 'good', ana: 'good', loy: 'good' } },
+  ]}
+/>
+
+**Observer** has two roles. The **subject** keeps a list of observers and notifies them all when
+something happens. **Observers** register themselves with the subject and get called with the
+details. The subject depends only on the shape of the notification, never on the observers.
+
+A **domain event** is that notification with a business meaning: a small, immutable record of
+something that already happened, named in the past tense. `OrderPlaced` carries the order id, the
+customer, the total and the time. It is a fact, not a command: "send a receipt" would tie the event
+to one reaction, "order placed" lets each module decide its own.
+
+The dependency arrow flips. Before, checkout pointed at email. Now email points at the event, and
+checkout points at nothing.
+
+## Node's EventEmitter
+<StepMeta short="EventEmitter" kind="technique" />
+
+<Flow
+  label="emit calls each listener in registration order on the same call stack, and returns only after the last one; an async listener has only started"
+  w={24}
+  h={10}
+  nodes={[
+    { id: 'co', label: 'checkout', x: 0.5, y: 4, w: 4.5, h: 2, kind: 'server' },
+    { id: 'em', label: 'domainEvents', sub: 'EventEmitter', x: 8, y: 4, w: 6, h: 2, kind: 'pattern' },
+    { id: 'mail', label: 'email listener', sub: 'async', x: 17.5, y: 0.5, w: 6, h: 2 },
+    { id: 'inv', label: 'inventory listener', sub: 'sync', x: 17.5, y: 7.5, w: 6, h: 2 },
+  ]}
+  hops={[
+    { from: 'co', to: 'em', label: "emit('OrderPlaced')", kind: 'event', note: 'emit() is a plain function call. Checkout stops and waits inside it.' },
+    { from: 'em', to: 'mail', label: 'listener 1', kind: 'event', note: 'The emitter calls listeners one by one, in the order they registered, on the same call stack.', set: { mail: 'active' } },
+    { from: 'mail', to: 'em', label: 'Promise', kind: 'response', note: 'The email listener is async. It returns a promise at its first await, and emit does not wait for it.', tag: { mail: 'still running' } },
+    { from: 'em', to: 'inv', label: 'listener 2', kind: 'event', note: 'Then the next listener runs, synchronously.', set: { inv: 'active' } },
+    { from: 'inv', to: 'em', label: 'returns', kind: 'response', note: 'It finishes before emit moves on.', set: { inv: 'good' } },
+    { from: 'em', to: 'co', label: 'true', kind: 'response', note: 'emit returns true (someone was listening) only after every listener has returned. The receipt is still being sent in the background.', set: { mail: 'good' }, tag: { mail: '' } },
+  ]}
+/>
+
+Node ships the subject ready-made: `EventEmitter` from `node:events`. With a type map, TypeScript
+checks both the event name and its payload:
+
+```ts
+import { EventEmitter } from 'node:events';
+
+export type OrderPlaced = { orderId: string; userId: string; totalCents: number; at: Date };
+export type DomainEvents = { OrderPlaced: [OrderPlaced] };
+export const domainEvents = new EventEmitter<DomainEvents>();
+
+// email/listeners.ts
+domainEvents.on('OrderPlaced', (e) => mailer.sendReceipt(e.userId, e.orderId));
+// inventory/listeners.ts
+domainEvents.on('OrderPlaced', (e) => inventory.commitReservation(e.orderId));
+
+// checkout.ts, after the order is saved
+domainEvents.emit('OrderPlaced', { orderId: order.id, userId, totalCents: order.totalCents, at: new Date() });
+```
+
+Two facts about `EventEmitter` surprise people. It is **synchronous**: `emit` runs every listener
+before it returns, so a slow synchronous listener slows checkout down. And it **does not await**: an
+`async` listener runs until its first `await`, then `emit` moves on and ignores the promise. Both
+matter in the next step.
+
+<Callout kind="watch-out">Listener files must be imported at startup, or they never subscribe. Import them all from one `listeners/index.ts` in `main.ts`, as with the registry in the first lesson.</Callout>
+
+## One failing listener
+<StepMeta short="Error isolation" kind="technique" />
+
+<Flow
+  label="A throwing listener stops the next listener and throws out of emit into checkout; with wrapped listeners the error is logged and the others still run"
+  w={24}
+  h={10}
+  nodes={[
+    { id: 'co', label: 'checkout', x: 0.5, y: 4, w: 4.5, h: 2, kind: 'server' },
+    { id: 'em', label: 'domainEvents', x: 8, y: 4, w: 6, h: 2, kind: 'pattern' },
+    { id: 'ana', label: 'analytics listener', x: 17.5, y: 0.5, w: 6, h: 2 },
+    { id: 'mail', label: 'email listener', x: 17.5, y: 7.5, w: 6, h: 2 },
+  ]}
+  hops={[
+    { from: 'co', to: 'em', label: 'emit OrderPlaced', kind: 'event', note: 'Analytics registered first, email second.' },
+    { from: 'em', to: 'ana', label: 'listener 1', kind: 'event', note: 'The analytics listener runs first.' },
+    { from: 'ana', to: 'em', label: 'throws', kind: 'error', note: 'It throws: a missing field in its payload mapping.', set: { ana: 'down' } },
+    { from: 'em', to: 'co', label: 'TypeError', kind: 'error', note: 'EventEmitter does not catch. The error comes out of emit() into checkout, and email, registered second, never runs.', tag: { mail: 'skipped' }, set: { co: 'hot', mail: 'hot' } },
+    { at: 'em', note: 'The fix: register every handler through one wrapper that catches, logs and counts its errors.', tag: { em: 'wrapped' }, set: { co: 'normal', mail: 'normal', ana: 'normal' } },
+    { from: 'co', to: 'em', label: 'emit OrderPlaced', kind: 'event', note: 'The next order, same bug in analytics.', tag: { mail: '' } },
+    { from: 'em', to: ['ana', 'mail'], label: 'OrderPlaced', kind: 'event', note: 'Analytics fails again, but inside its wrapper: one error log line and a metric. Email runs as normal.', set: { ana: 'hot', mail: 'good' }, tag: { ana: 'logged' } },
+    { from: 'em', to: 'co', label: 'returns', kind: 'response', note: 'Checkout carries on and replies 201. A listener can fail; it cannot fail the order or its neighbours.', set: { co: 'good' } },
+  ]}
+/>
+
+One listener's bug must not become checkout's bug, and it must not stop the listeners after it.
+With a bare `EventEmitter`, a synchronous `throw` does both. An async listener that rejects is
+worse: nobody handles the promise, and since Node 15 an unhandled rejection **crashes the process**.
+
+So never call `on` directly. Subscribe through a helper that isolates each handler:
+
+```ts
+export function subscribe<K extends keyof DomainEvents>(
+  name: K,
+  handlerName: string,
+  handler: (e: DomainEvents[K][0]) => Promise<void> | void,
+) {
+  domainEvents.on(name, (e) => {
+    Promise.resolve()
+      .then(() => handler(e))
+      .catch((err) => {
+        log.error({ err, event: name, handler: handlerName }, 'event handler failed');
+        metrics.increment('event_handler_errors', { handler: handlerName });
+      });
+  });
+}
+```
+
+`Promise.resolve().then` also moves the handler off checkout's call stack: `emit` returns at once
+and handlers run right after, so a slow listener no longer delays the response. Name every handler,
+so the log says which one failed (Testing & Observability).
+
+## Ordering between events
+<StepMeta short="Ordering" kind="problem" />
+
+<Flow
+  label="OrderPlaced and OrderCancelled are emitted in order, but the slow handler for the first finishes last and commits stock for a cancelled order"
+  w={24}
+  h={10}
+  nodes={[
+    { id: 'co', label: 'checkout', x: 0.5, y: 4, w: 4.5, h: 2, kind: 'server' },
+    { id: 'em', label: 'domainEvents', x: 8, y: 4, w: 6, h: 2, kind: 'pattern' },
+    { id: 'inv', label: 'stock handler', x: 17.5, y: 0.5, w: 6, h: 2 },
+    { id: 'pg', label: 'stock', sub: 'Postgres', x: 17.5, y: 7.5, w: 6, h: 2, kind: 'db' },
+  ]}
+  hops={[
+    { from: 'co', to: 'em', label: 'OrderPlaced', kind: 'event', note: 'An order is placed.' },
+    { from: 'em', to: 'inv', label: 'OrderPlaced', kind: 'event', note: 'The stock handler starts and awaits a slow warehouse lookup.', tag: { inv: 'waiting 300 ms' } },
+    { from: 'co', to: 'em', label: 'OrderCancelled', kind: 'event', note: 'The customer cancels 100 ms later. The events were emitted in the right order.' },
+    { from: 'em', to: 'inv', label: 'OrderCancelled', kind: 'event', note: 'A second run of the handler starts while the first is still waiting. Async handlers overlap.' },
+    { from: 'inv', to: 'pg', label: 'release stock', kind: 'data', note: 'The cancel handler has nothing to wait for, so it finishes first and releases the stock.' },
+    { from: 'inv', to: 'pg', label: 'commit stock', kind: 'error', note: 'Then the slow OrderPlaced handler wakes up and commits the stock, for an order that no longer exists.', set: { pg: 'hot' }, tag: { pg: 'wrong' } },
+    { at: 'inv', note: 'Fix: handlers re-read the current state (commit only if the order is still placed) instead of trusting the order of arrival.', tag: { inv: 'check state' }, set: { pg: 'normal' } },
+  ]}
+/>
+
+Emitting events in order does not mean handling them in order. Once handlers are async, two events
+for the same order run **at the same time**, and the one that waits less finishes first.
+
+Three rules keep this from biting:
+
+- **Do not depend on listener order.** Registration order is an accident of import order. If B
+  needs A's result, B should react to an event A emits.
+- **Make handlers check the current state**, not the event alone: "commit stock if the order is
+  still placed", in one SQL statement with a `WHERE status = 'placed'`.
+- **Serialize per entity when it matters**: a per-order queue or a row lock (the Databases module's
+  `SELECT … FOR UPDATE`) makes the second handler wait for the first.
+
+## Inside the transaction or after commit
+<StepMeta short="Transactions" kind="technique" />
+
+<Flow
+  label="Inside one transaction checkout inserts the order and a stock handler updates stock; after COMMIT the email handler is notified; a crash between the two loses the email"
+  w={24}
+  h={10}
+  zones={[{ x: 0.2, y: 0.2, w: 16, h: 9.6, title: 'one Postgres transaction' }]}
+  nodes={[
+    { id: 'co', label: 'checkout', x: 1, y: 4, w: 4.5, h: 2, kind: 'server' },
+    { id: 'pg', label: 'Postgres', x: 11, y: 1.2, w: 4.5, h: 2, kind: 'db' },
+    { id: 'stock', label: 'stock handler', sub: 'same client', x: 10.5, y: 6.8, w: 5.5, h: 2 },
+    { id: 'mail', label: 'email handler', sub: 'after commit', x: 18.5, y: 4, w: 5, h: 2 },
+  ]}
+  hops={[
+    { from: 'co', to: 'pg', label: 'BEGIN; INSERT', kind: 'data', note: 'Checkout opens a transaction and inserts the order.' },
+    { from: 'co', to: 'stock', label: 'OrderPlaced (tx)', kind: 'event', note: 'Work that must succeed or fail with the order runs inside the transaction, on the same client.' },
+    { from: 'stock', to: 'pg', label: 'UPDATE stock', kind: 'data', note: 'If this fails, the whole order rolls back. No order without its stock change, and the other way round.' },
+    { from: 'co', to: 'pg', label: 'COMMIT', kind: 'data', note: 'Commit. Only now is the order a fact that other parts of the system may hear about.', set: { pg: 'good' } },
+    { from: 'co', to: 'mail', label: 'OrderPlaced', kind: 'event', note: 'Side effects outside the database go after COMMIT. A rolled-back order never sends a receipt.', set: { mail: 'good' } },
+    { at: 'co', note: 'The gap: if the process dies between COMMIT and emit, the order exists and the email is never sent. The event lived only in memory.', tag: { co: 'crash window' }, set: { co: 'hot', mail: 'normal' } },
+  ]}
+/>
+
+An event says something **happened**. If it is emitted before the transaction commits and the
+transaction then rolls back, it was a lie: the customer gets a receipt for an order that does not
+exist. So split handlers in two kinds:
+
+- **Inside the transaction**: changes to your own tables that must be atomic with the order. Run
+  them with the same `pg` client, or simply call them directly; they are part of the operation.
+- **After commit**: everything else (email, analytics, cache busting, other services).
+
+```ts
+export async function placeOrder(cmd: PlaceOrder): Promise<Order> {
+  const client = await pool.connect();
+  try {
+    await client.query('BEGIN');
+    const order = await insertOrder(client, cmd);
+    await reserveStock(client, order); // must succeed or fail with the order
+    await client.query('COMMIT');
+    domainEvents.emit('OrderPlaced', toEvent(order)); // only after the data is durable
+    return order;
+  } catch (err) {
+    await client.query('ROLLBACK');
+    throw err;
+  } finally { client.release(); }
+}
+```
+
+This is correct, but not complete. A crash, deploy or out-of-memory kill between `COMMIT` and
+`emit` loses the event for good, and nothing will ever notice. For a receipt that may be
+acceptable; for "charge the card" or "ship the parcel" it is not.
+
+<Callout kind="remember">The fix is to save the event in the same transaction as the order and publish it afterwards from the table. That is the Transactional Outbox, later in this module.</Callout>
+
+## In-process or a broker
+<StepMeta short="Broker" kind="idea" />
+
+<Flow
+  label="An in-process event reaches a cache listener in the same process; a published event goes through a broker to two other services, and one unacknowledged delivery is redelivered"
+  w={24}
+  h={10}
+  zones={[{ x: 0.2, y: 0.2, w: 12.2, h: 9.6, title: 'API process' }]}
+  nodes={[
+    { id: 'co', label: 'checkout', x: 0.6, y: 4, w: 4, h: 2, kind: 'server' },
+    { id: 'em', label: 'domainEvents', x: 7.2, y: 1.2, w: 4.8, h: 2, kind: 'pattern' },
+    { id: 'cache', label: 'cache listener', x: 7.2, y: 7.2, w: 4.8, h: 2 },
+    { id: 'broker', label: 'broker', sub: 'queue / topic', x: 14.4, y: 4, w: 3.4, h: 2, kind: 'queue' },
+    { id: 'mail', label: 'email svc', x: 20.3, y: 1, w: 3.5, h: 2, kind: 'worker' },
+    { id: 'ana', label: 'analytics', x: 20.3, y: 7, w: 3.5, h: 2, kind: 'worker' },
+  ]}
+  hops={[
+    { from: 'co', to: 'em', label: 'OrderPlaced', kind: 'event', note: 'In-process: only code in this one Node process can hear it.' },
+    { from: 'em', to: 'cache', label: 'OrderPlaced', kind: 'event', note: 'Fine for local reactions, like dropping this instance\'s cached product counts.', set: { cache: 'good' } },
+    { from: 'co', to: 'broker', label: 'publish', kind: 'event', note: 'For other services and other instances, publish to a broker. It stores the message until consumers take it.', tag: { broker: 'stored' } },
+    { from: 'broker', to: ['mail', 'ana'], label: 'OrderPlaced', kind: 'event', note: 'Each subscribed service gets its own copy and works at its own pace.' },
+    { from: 'mail', to: 'broker', label: 'ack', kind: 'response', note: 'The email service acknowledges once the receipt is sent.', set: { mail: 'good' } },
+    { at: 'ana', note: 'Analytics crashed before acknowledging. The broker still has the message.', set: { ana: 'down' }, tag: { ana: 'no ack' } },
+    { from: 'broker', to: 'ana', label: 'OrderPlaced again', kind: 'event', note: 'It is redelivered when analytics restarts. At-least-once delivery means handlers must be idempotent.', set: { ana: 'good' }, tag: { ana: 'retried' } },
+  ]}
+/>
+
+`EventEmitter` is an in-memory list of functions. That is its strength (no infrastructure, no
+network, typed) and its limit:
+
+| | In-process emitter | Broker (RabbitMQ, Kafka, SQS…) |
+|---|---|---|
+| Who hears it | this process only | any service, any instance |
+| Survives a crash | no | yes, until acknowledged |
+| Delivery | once, immediately | at least once, maybe later |
+| Cost | none | a system to run, idempotent handlers |
+
+Start in-process for reactions inside one service: it is the same Observer pattern, and moving to
+a broker later only changes how `subscribe` and `emit` are implemented. Move a reaction to a broker
+when it lives in another service, must survive a crash, or is slow enough to belong in a background
+job (Caching & Background Jobs used the same queue idea). Publishing to a broker after `COMMIT` has
+the same crash window as the last step, which is exactly what the Outbox closes.
+
+## When to use events
+<StepMeta short="Trade-offs" kind="recap" />
+
+<Flow
+  label="Checkout commits the order, emits OrderPlaced to three wrapped handlers, one fails in isolation, and the customer already has their answer"
+  w={24}
+  h={10}
+  nodes={[
+    { id: 'route', label: 'POST /orders', x: 0.5, y: 4, w: 4.5, h: 2, kind: 'client' },
+    { id: 'co', label: 'checkout', x: 8, y: 0.5, w: 5, h: 2, kind: 'server' },
+    { id: 'em', label: 'domainEvents', x: 8, y: 7.5, w: 5, h: 2, kind: 'pattern' },
+    { id: 'mail', label: 'email', x: 18.5, y: 0.5, w: 5, h: 2 },
+    { id: 'loy', label: 'loyalty', x: 18.5, y: 4, w: 5, h: 2 },
+    { id: 'ana', label: 'analytics', x: 18.5, y: 7.5, w: 5, h: 2, kind: 'external' },
+  ]}
+  hops={[
+    { from: 'route', to: 'co', label: 'placeOrder', note: 'Checkout does its own job: save the order and take the money, in one transaction.' },
+    { from: 'co', to: 'em', label: 'OrderPlaced', kind: 'event', note: 'After COMMIT it announces one fact and knows nothing about who listens.' },
+    { from: 'co', to: 'route', label: '201', kind: 'response', note: 'The customer has an answer before any reaction has finished.', set: { route: 'good' } },
+    { from: 'em', to: ['mail', 'loy', 'ana'], label: 'OrderPlaced', kind: 'event', note: 'Each wrapped handler runs on its own.', set: { mail: 'good', loy: 'good' } },
+    { from: 'ana', to: 'em', label: 'fails', kind: 'error', note: 'Analytics fails. It is logged and counted, and nothing else notices.', set: { ana: 'hot' }, tag: { ana: 'isolated' } },
+    { at: 'em', note: 'Decoupled and resilient, at a price: the flow of the feature is no longer readable in one function.', tag: { em: '3 handlers' } },
+  ]}
+/>
+
+Use **domain events** when one fact triggers several reactions that are **secondary** to it:
+receipts, counters, notifications, cache busting. Checkout stays about checkout, new reactions are
+new subscribers, and one failing reaction does not fail the order.
+
+Do **not** use them for steps that are part of the operation itself. If the order is invalid without
+its stock change, call the stock code directly inside the transaction; hiding it behind an event
+only makes it harder to see. And remember the price: "what happens when an order is placed?" is now
+answered by searching for subscribers, so keep listeners in predictable files and log every
+handler.
+
+- Observer: a subject keeps a list of observers and notifies them; it never knows who they are.
+- Domain events are past-tense facts with a payload, like `OrderPlaced`.
+- `EventEmitter` is synchronous and does not await; wrap every handler to isolate failures.
+- Emit after `COMMIT`; the crash window in between is what the Outbox fixes.
+- In-process events for one service; a broker, with idempotent handlers, across services.
+
+The next lesson sends one request through a line of handlers instead of fanning it out: Chain of
+Responsibility, the pattern behind Express middleware.

@@ -1,0 +1,375 @@
+---
+title: "Chain of Responsibility & Middleware"
+order: 6
+group: "Classic Patterns"
+summary: "Passing a request along a line of handlers that may stop it."
+minutes: 17
+level: intermediate
+status: ready
+learn:
+  - text: How Chain of Responsibility passes a request along handlers until one of them deals with it
+    step: 2
+  - text: How Express middleware forms a chain with next(), one concern per function
+    step: 3
+  - text: How a middleware short-circuits with 401 or 429, and why the order of the chain matters
+    step: 4
+  - text: How the onion model lets one middleware act both before and after the handler
+    step: 6
+  - text: How error middleware with four arguments catches sync and async failures in one place
+    step: 7
+---
+
+The last lesson fanned one event out to many listeners, all of which ran. This one lines handlers up
+**in a row** instead: a request enters at one end, and each handler either deals with it, passes it
+on, or stops it right there.
+
+That shape is **Chain of Responsibility**, one of the Gang of Four behavioral patterns. You have
+used it since the first Express route of the track, under another name: **middleware**. Every
+`app.use()` adds a link to a chain, and every `next()` passes the request along.
+
+We start with the classic form (a refund that climbs a line of approvers), then take Express's chain
+apart: how links pass and stop requests, why their order matters, the "onion" around the handler,
+and the separate path that errors take.
+
+## One request, many checks
+<StepMeta short="Many checks" kind="problem" />
+
+<Flow
+  label="Three route handlers each repeat the same auth, rate-limit and validation code, and one copy forgets a check"
+  w={24}
+  h={10}
+  nodes={[
+    { id: 'c', label: 'client', x: 0.5, y: 3.9, w: 4, h: 2, kind: 'client' },
+    { id: 'create', label: 'createOrder', sub: '80 lines', x: 9, y: 0.6, w: 5.5, h: 2, kind: 'server' },
+    { id: 'refund', label: 'refundOrder', sub: '75 lines', x: 9, y: 3.9, w: 5.5, h: 2, kind: 'server' },
+    { id: 'list', label: 'listOrders', sub: '50 lines', x: 9, y: 7.2, w: 5.5, h: 2, kind: 'server' },
+    { id: 'pg', label: 'Postgres', x: 19, y: 0.6, w: 4.5, h: 2, kind: 'db' },
+  ]}
+  hops={[
+    { from: 'c', to: 'create', label: 'POST /orders', note: 'A request to create an order reaches its route handler.' },
+    { at: 'create', note: 'Before any order logic, the handler reads the session, counts requests for the rate limit and checks the body: forty lines of guards.', tag: { create: 'guards first' } },
+    { from: 'create', to: 'pg', label: 'INSERT order', kind: 'data', note: 'Only then does the part that is about orders run.', set: { pg: 'good' } },
+    { at: ['refund', 'list'], note: 'refundOrder and listOrders open with the same forty lines, pasted. Each copy is edited on its own from now on.', tag: { refund: 'copy', list: 'copy' } },
+    { at: 'list', note: 'One copy forgets the rate limit. Nothing fails, so nobody notices until a scraper does.', tag: { list: 'no rate limit' }, set: { list: 'down' } },
+  ]}
+/>
+
+Most requests to the shop API need the same treatment before the real work starts: who is calling,
+are they calling too often, is the body well-formed. Written inline, every handler starts with the
+same block of guard code, and the interesting part (create the order) is buried at the bottom.
+
+Copies drift. A fix to the token check lands in two handlers out of three; a new route is written
+from the wrong copy. And a handler that does five things is hard to test: to check the order rule
+you have to fake a session, a rate counter and a valid body.
+
+What we want: each concern written **once**, as its own small piece, and a way to line the pieces
+up in front of any route.
+
+## Chain of Responsibility
+<StepMeta short="The pattern" kind="idea" />
+
+<Flow
+  label="A 300 dollar refund passes the support agent, who may only approve 50, and is approved by the team lead"
+  w={24}
+  h={9}
+  nodes={[
+    { id: 'c', label: 'refund $300', x: 0.5, y: 3.5, w: 4, h: 2, kind: 'client' },
+    { id: 'agent', label: 'SupportAgent', sub: 'up to $50', x: 7, y: 3.5, w: 4, h: 2, kind: 'pattern' },
+    { id: 'lead', label: 'TeamLead', sub: 'up to $500', x: 13.5, y: 3.5, w: 4, h: 2, kind: 'pattern' },
+    { id: 'fin', label: 'Finance', sub: 'any amount', x: 20, y: 3.5, w: 3.5, h: 2, kind: 'pattern' },
+  ]}
+  hops={[
+    { from: 'c', to: 'agent', label: 'handle()', note: 'The request goes to the first handler. The caller does not know, or care, who will end up approving it.' },
+    { at: 'agent', note: 'The agent may only refund up to $50. It cannot handle this one...', tag: { agent: 'too large' } },
+    { from: 'agent', to: 'lead', label: 'next.handle()', note: '...so it passes the request, unchanged, to its successor.' },
+    { at: 'lead', note: 'The lead can approve up to $500. It handles the request and stops the chain: Finance never sees it.', tag: { lead: 'approved' }, set: { lead: 'good' } },
+    { from: 'lead', to: 'agent', label: 'approved', kind: 'response', note: 'The answer travels back along the calls that brought the request here.' },
+    { from: 'agent', to: 'c', label: 'approved', kind: 'response', note: 'Adding a Director rule later means inserting one link. Neither the caller nor the other links change.' },
+  ]}
+/>
+
+**Chain of Responsibility** decouples the sender of a request from the object that handles it. The
+handlers form a line; each one knows only its successor. Given a request, a handler either handles
+it and returns, or calls the next one.
+
+```ts
+abstract class Approver {
+  private next?: Approver;
+  setNext(next: Approver): Approver { this.next = next; return next; }
+
+  handle(req: RefundRequest): Decision {
+    if (this.canApprove(req)) return { approvedBy: this.constructor.name };
+    if (!this.next) return { rejected: 'nobody may approve this amount' };
+    return this.next.handle(req);
+  }
+  protected abstract canApprove(req: RefundRequest): boolean;
+}
+
+class SupportAgent extends Approver {
+  protected canApprove(r: RefundRequest) { return r.cents <= 5_000; }
+}
+```
+
+The chain is assembled once (`agent.setNext(lead).setNext(finance)`) and callers only ever talk to
+the head. The same shape fits discount rules (the first rule that applies wins), fraud checks (any
+link may reject) and parsers that try formats in turn. Note the dead end: when nobody handles the
+request, the last link must say so, or the request is silently dropped.
+
+## Express middleware is a chain
+<StepMeta short="Middleware" kind="technique" />
+
+<Flow
+  label="A request passes auth, rateLimit and validate through next() before reaching createOrder, which answers 201"
+  w={24}
+  h={10}
+  nodes={[
+    { id: 'c', label: 'client', x: 1, y: 7, w: 5, h: 2, kind: 'client' },
+    { id: 'auth', label: 'requireUser', x: 1, y: 1, w: 5, h: 2, kind: 'pattern' },
+    { id: 'limit', label: 'rateLimit', x: 8.5, y: 1, w: 5.5, h: 2, kind: 'pattern' },
+    { id: 'val', label: 'validate', x: 16.5, y: 1, w: 5, h: 2, kind: 'pattern' },
+    { id: 'h', label: 'createOrder', sub: 'the handler', x: 16.5, y: 7, w: 5, h: 2, kind: 'server' },
+  ]}
+  hops={[
+    { from: 'c', to: 'auth', label: 'POST /orders', note: 'Express calls the first middleware with three arguments: req, res and next.' },
+    { at: 'auth', note: 'requireUser looks up the session and puts the user on req.user, for every link after it.', tag: { auth: 'req.user' } },
+    { from: 'auth', to: 'limit', label: 'next()', note: 'Calling next() hands the same req and res to the next function in the chain.' },
+    { from: 'limit', to: 'val', label: 'next()', note: 'rateLimit counts this request for the user and lets it through.', tag: { limit: '3 / 30' } },
+    { from: 'val', to: 'h', label: 'next()', note: 'validate checks the body against a schema, so the handler only ever sees well-formed input.', tag: { val: 'body ok' } },
+    { from: 'h', to: 'c', label: '201 Created', kind: 'response', note: 'Only the handler knows about orders. Each guard is written once and reused by every route that lists it.', set: { h: 'good' } },
+  ]}
+/>
+
+An Express middleware is a function `(req, res, next)`. It can read and change `req` and `res`, end
+the request by sending a response, or call `next()` to pass control to the next function. A route
+is the same thing: a list of middleware with the handler as the last link.
+
+```ts
+function requireUser(req: Request, res: Response, next: NextFunction) {
+  const user = sessions.get(req.cookies.sid);
+  if (!user) return res.status(401).json({ error: 'not signed in' });
+  req.user = user;
+  next();
+}
+
+const limiter = rateLimit({ windowMs: 60_000, limit: 30 });
+
+router.post('/orders',
+  requireUser,                   // who are you?
+  limiter,                       // not too often
+  validate(CreateOrderSchema),   // is the body well-formed?
+  createOrder,                   // the actual work
+);
+```
+
+This is Chain of Responsibility with one twist: in the classic form usually **one** link handles
+the request, while in middleware **many** links do a little each and pass it on. The links share
+state through `req` (that is how `req.user` reaches the handler), which is convenient and also the
+chain's weak spot: nothing in the types says which link sets what.
+
+## Stopping the chain
+<StepMeta short="Short-circuit" kind="technique" />
+
+<Flow
+  label="A request without a session is stopped by auth with 401; a request over the limit is stopped by rateLimit with 429"
+  w={24}
+  h={10}
+  nodes={[
+    { id: 'c', label: 'client', x: 1, y: 7, w: 5, h: 2, kind: 'client' },
+    { id: 'auth', label: 'requireUser', x: 1, y: 1, w: 5, h: 2, kind: 'pattern' },
+    { id: 'limit', label: 'rateLimit', x: 8.5, y: 1, w: 5.5, h: 2, kind: 'pattern' },
+    { id: 'val', label: 'validate', x: 16.5, y: 1, w: 5, h: 2, kind: 'pattern' },
+    { id: 'h', label: 'createOrder', sub: 'the handler', x: 16.5, y: 7, w: 5, h: 2, kind: 'server' },
+  ]}
+  hops={[
+    { from: 'c', to: 'auth', label: 'no cookie', note: 'A request arrives without a session cookie.' },
+    { from: 'auth', to: 'c', label: '401', kind: 'error', note: 'requireUser answers 401 and does not call next(). Nothing after it runs: no rate-limit slot used, no body parsed, no query.', tag: { auth: 'stopped' }, set: { auth: 'hot' } },
+    { from: 'c', to: 'auth', label: 'POST /orders', note: 'Now a signed-in user sends their 31st request this minute.', tag: { auth: '' }, set: { auth: 'normal' } },
+    { from: 'auth', to: 'limit', label: 'next()', note: 'requireUser is satisfied and passes it on.' },
+    { at: 'limit', note: 'rateLimit finds the counter over the limit for this user.', tag: { limit: '31 / 30' }, set: { limit: 'hot' } },
+    { from: 'limit', to: 'c', label: '429', kind: 'error', note: 'It answers 429 Too Many Requests with a Retry-After header. validate and createOrder never ran.', set: { val: 'down', h: 'down' } },
+  ]}
+/>
+
+A link **short-circuits** the chain by sending a response instead of calling `next()`. That is the
+whole trick behind guards: auth answers 401, the limiter 429, validation 400, and the handler is
+never reached. It is also cheap, because everything after the failing link is skipped.
+
+Each middleware must do exactly one of two things: respond, or call `next()`. Doing both throws
+"Cannot set headers after they are sent", which is why the guard above writes `return res.status(...)`.
+Doing **neither** is worse: the request hangs until the client times out.
+
+<Callout kind="watch-out">A middleware that forgets to call `next()` on one branch (a missing `else`, an early `return` without a response) produces requests that hang forever, with no error in the logs.</Callout>
+
+## Order matters
+<StepMeta short="Order" kind="problem" />
+
+<Flow
+  label="With validate mounted before auth and the limiter last, anonymous requests cost a full parse and the limiter never counts them"
+  w={24}
+  h={10}
+  nodes={[
+    { id: 'c', label: 'scraper', x: 1, y: 7, w: 5, h: 2, kind: 'external' },
+    { id: 'val', label: 'validate', x: 1, y: 1, w: 5, h: 2, kind: 'pattern' },
+    { id: 'auth', label: 'requireUser', x: 8.5, y: 1, w: 5.5, h: 2, kind: 'pattern' },
+    { id: 'limit', label: 'rateLimit', x: 16.5, y: 1, w: 5, h: 2, kind: 'pattern' },
+    { id: 'h', label: 'createOrder', sub: 'the handler', x: 16.5, y: 7, w: 5, h: 2, kind: 'server' },
+  ]}
+  hops={[
+    { from: 'c', to: 'val', label: 'junk body ×1000', note: 'Someone mounted the chain as validate, requireUser, rateLimit. A scraper sends a thousand anonymous requests.' },
+    { at: 'val', note: 'Every one of them is parsed against the full schema first: CPU spent on strangers.', set: { val: 'hot' } },
+    { from: 'val', to: 'c', label: '400 + field list', kind: 'error', note: 'Worse, the detailed 400 lists every field the schema expects: a free map of the API for someone not even signed in.' },
+    { from: 'c', to: 'val', label: 'valid body', note: 'Requests with a valid body get further...' },
+    { from: 'val', to: 'auth', label: 'next()', note: '...and are turned away by requireUser, after the expensive part.' },
+    { from: 'auth', to: 'c', label: '401', kind: 'error', note: 'Either way the request stops before the limiter.' },
+    { at: 'limit', note: 'The limiter sits at the end, so the flood it exists to stop is never counted. It only ever throttles real users.', tag: { limit: '0 counted' }, set: { limit: 'down' } },
+  ]}
+/>
+
+Middleware runs in the order it is registered, and each link sees only what the links before it
+did. That makes the order part of the program's meaning, not a style choice. Typical mistakes:
+
+- `express.json()` registered after the router: `req.body` is `undefined` in every handler.
+- The request logger registered after the router: it never sees 404s, because nothing calls `next()`
+  past a route that answered.
+- An expensive or chatty check (schema validation, a DB lookup) before the cheap gate that should
+  have rejected the request.
+
+A good default runs from **broad and cheap** to **narrow and expensive**: request id and logging,
+body parsing, an IP rate limit, authentication, a per-user limit, validation, then the handler. The
+error handler goes last of all, as the next step shows.
+
+## The onion: before and after next()
+<StepMeta short="Onion" kind="technique" />
+
+<Flow
+  label="The logger starts a timer on the way in and logs status and duration on the way out, after the handler has answered"
+  w={24}
+  h={9}
+  nodes={[
+    { id: 'c', label: 'client', x: 0.5, y: 3.5, w: 4, h: 2, kind: 'client' },
+    { id: 'log', label: 'logger', sub: 'outermost', x: 7, y: 3.5, w: 4, h: 2, kind: 'pattern' },
+    { id: 'auth', label: 'requireUser', x: 13.5, y: 3.5, w: 4, h: 2, kind: 'pattern' },
+    { id: 'h', label: 'createOrder', x: 20, y: 3.5, w: 3.5, h: 2, kind: 'server' },
+  ]}
+  hops={[
+    { from: 'c', to: 'log', label: 'POST /orders', note: 'The logger is the first link, so it is the outermost layer of the onion.', tag: { log: 't0 = now' } },
+    { from: 'log', to: 'auth', label: 'next()', note: 'Code before next() runs on the way in: start a timer, attach a request id.' },
+    { from: 'auth', to: 'h', label: 'next()', note: 'The request reaches the core.' },
+    { at: 'h', note: 'The handler writes the response.', tag: { h: '201' }, set: { h: 'good' } },
+    { from: 'h', to: 'auth', label: '201', kind: 'response', note: 'On the way out, control passes back through the layers in reverse order.' },
+    { from: 'auth', to: 'log', label: '201', kind: 'response', note: 'Inner layers finish first.' },
+    { at: 'log', note: 'First in, last out: only the logger sees both the start and the final status, so it can log the duration.', tag: { log: '201 in 38 ms' } },
+    { from: 'log', to: 'c', label: '201 Created', kind: 'response', note: 'Timing, metrics, tracing spans and response headers all live in this "after" half.' },
+  ]}
+/>
+
+Middleware wraps the handler like layers of an onion. Code **before** `next()` runs on the way in,
+outermost first; code **after** runs on the way out, innermost first. That second half is where
+timing, access logs and metrics belong, because only then are the status and duration known.
+
+Koa and Hono make the onion explicit: middleware is `async`, and `await next()` returns when every
+inner layer has finished, so the "after" code is simply the next line. Express is older: `next()`
+returns immediately, before the handler has responded. In Express you run "after" code by listening
+for the response instead: `res.on('finish', () => log(res.statusCode, Date.now() - t0))`. This is
+the access log from Testing & Observability, written as a link in the chain.
+
+## Errors take their own path
+<StepMeta short="Errors" kind="technique" />
+
+<Flow
+  label="A query timeout in createOrder is passed to next(err), which skips straight to the error handler and returns a safe 500"
+  w={24}
+  h={10}
+  nodes={[
+    { id: 'c', label: 'client', x: 1, y: 7, w: 5, h: 2, kind: 'client' },
+    { id: 'auth', label: 'requireUser', x: 1, y: 1, w: 5, h: 2, kind: 'pattern' },
+    { id: 'h', label: 'createOrder', x: 8.5, y: 1, w: 5.5, h: 2, kind: 'server' },
+    { id: 'pg', label: 'Postgres', x: 16.5, y: 1, w: 5, h: 2, kind: 'db' },
+    { id: 'err', label: 'errorHandler', sub: '(err, req, res, next)', x: 8.5, y: 7, w: 5.5, h: 2, kind: 'pattern' },
+  ]}
+  hops={[
+    { from: 'c', to: 'auth', label: 'POST /orders', note: 'A normal request passes requireUser.' },
+    { from: 'auth', to: 'h', label: 'next()', note: 'It reaches the handler.' },
+    { from: 'h', to: 'pg', label: 'INSERT order', kind: 'data', note: 'The handler writes the order.' },
+    { from: 'pg', to: 'h', label: 'query timeout', kind: 'error', note: 'The query times out. The promise rejects.', set: { pg: 'hot' } },
+    { from: 'h', to: 'err', label: 'next(err)', kind: 'error', note: 'Calling next with an argument switches the chain to error mode: Express skips every normal middleware and jumps to the first one with four parameters.', set: { h: 'down' } },
+    { at: 'err', note: 'One place logs the stack with the request id, and maps known errors to status codes.', tag: { err: 'logged' } },
+    { from: 'err', to: 'c', label: '500', kind: 'error', note: 'The client gets a short, safe message. The stack trace stays in the logs.' },
+  ]}
+/>
+
+Express tells error middleware apart by its **arity**: a function with four parameters,
+`(err, req, res, next)`, is skipped on the normal path and only runs after some link calls
+`next(err)` or throws synchronously. Mount it last, so it catches errors from everything above it.
+
+There is one gap. Express 4 only catches errors thrown **synchronously**; a rejected promise from an
+`async` handler is never passed to `next`, and the request hangs. Express 5 forwards rejected
+promises for you. On Express 4, wrap async handlers:
+
+```ts
+// Express 4 only: forward a rejected promise to next(err). Express 5 does this itself.
+const asyncHandler = (fn: RequestHandler): RequestHandler =>
+  (req, res, next) => Promise.resolve(fn(req, res, next)).catch(next);
+
+router.post('/orders', requireUser, asyncHandler(createOrder));
+
+// Four parameters: Express treats this as the error handler. Mount it after every route.
+app.use((err: Error, req: Request, res: Response, next: NextFunction) => {
+  const status = err instanceof HttpError ? err.status : 500;
+  req.log.error({ err, status }, 'request failed');
+  if (res.headersSent) return next(err);
+  res.status(status).json({ error: status === 500 ? 'internal error' : err.message });
+});
+```
+
+Keep the parameter list at four even if `next` is unused: removing it turns the error handler into
+a normal middleware that receives the error as `req`.
+
+## Where each link belongs
+<StepMeta short="Trade-offs" kind="recap" />
+
+<Flow
+  label="App-level links run for every request, router-level links for a group of routes, and route-level links for one route"
+  w={24}
+  h={10}
+  zones={[
+    { x: 5, y: 0.2, w: 5.5, h: 9.6, title: 'app.use' },
+    { x: 12, y: 0.2, w: 5.5, h: 9.6, title: '/orders router' },
+    { x: 19, y: 0.2, w: 4.8, h: 9.6, title: 'one route' },
+  ]}
+  nodes={[
+    { id: 'c', label: 'client', x: 0.3, y: 4, w: 3.4, h: 2, kind: 'client' },
+    { id: 'log', label: 'logger', x: 5.5, y: 1.2, w: 4.5, h: 1.8, kind: 'pattern' },
+    { id: 'json', label: 'express.json', x: 5.5, y: 7, w: 4.5, h: 1.8, kind: 'pattern' },
+    { id: 'auth', label: 'requireUser', x: 12.5, y: 1.2, w: 4.5, h: 1.8, kind: 'pattern' },
+    { id: 'limit', label: 'rateLimit', x: 12.5, y: 7, w: 4.5, h: 1.8, kind: 'pattern' },
+    { id: 'val', label: 'validate', x: 19.5, y: 1.2, w: 3.9, h: 1.8, kind: 'pattern' },
+    { id: 'h', label: 'createOrder', x: 19.5, y: 7, w: 3.9, h: 1.8, kind: 'server' },
+  ]}
+  hops={[
+    { from: 'c', to: 'log', label: 'POST /orders', note: 'app.use() links run for every request: request id, logging, body parsing.' },
+    { from: 'log', to: 'json', label: 'next()', note: 'They are the outer layers of every route in the service.' },
+    { from: 'json', to: 'auth', label: 'next()', note: 'router.use() links run for a group: everything under /orders needs a user and a rate limit.' },
+    { from: 'auth', to: 'limit', label: 'next()', note: 'Mounted once on the router, they cannot be forgotten on a new route.' },
+    { from: 'limit', to: 'val', label: 'next()', note: 'Route-level links are specific: this schema only fits POST /orders.' },
+    { from: 'val', to: 'h', label: 'next()', note: 'Each concern lives once, at the narrowest level that covers every route needing it.', set: { h: 'good' } },
+  ]}
+/>
+
+Use a **chain** when a request needs several independent checks or transformations and different
+routes need different combinations. Middleware is the right home for cross-cutting concerns:
+logging, auth, limits, parsing, CORS, compression, error mapping.
+
+It costs **visibility**. Control flow is spread over registrations in several files, the order is
+load-bearing, and links talk through `req`, so a handler can read `req.user` that no link set (type
+it with declaration merging and assert it in the handler). Business rules do not belong in
+middleware: "an order needs stock" is the service's job, not a guard's.
+
+- Chain of Responsibility: each handler deals with the request or passes it to its successor.
+- Express middleware is that chain; `next()` passes, sending a response stops.
+- Order is meaning: broad and cheap first, error handler last.
+- The onion: before `next()` on the way in, `res.on('finish')` (or `await next()`) on the way out.
+- Four-argument error middleware catches `next(err)`; async errors need Express 5 or a wrapper.
+
+The next lesson turns the request itself into an object that can be queued, retried, logged and
+undone: Command, together with its creational cousin, Builder.
