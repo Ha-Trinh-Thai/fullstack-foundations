@@ -24,7 +24,7 @@ export const isStageDemo = (n: AnyNode) =>
 
 export const isDiagram = (n: AnyNode) =>
   ((n.type === 'mdxJsxFlowElement' || n.type === 'mdxJsxTextElement') &&
-    (n.name === 'Diagram' || n.name === 'Scene')) ||
+    (n.name === 'Diagram' || n.name === 'Scene' || n.name === 'Flow')) ||
   isStageDemo(n);
 
 function countDiagrams(nodes: AnyNode[]): number {

@@ -6,3 +6,4 @@ export { Node } from './Node';
 export { Edge } from './Edge';
 export { Label } from './Label';
 export { Group } from './Group';
+export { Flow } from './flow/Flow';

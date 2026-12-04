@@ -372,6 +372,69 @@ the rest slide forward:
 (The step before showed `values={[6, 8, 3, 5]} keys={['k1', 'k2', 'k3', 'k4']}`: `k1` lifts away and
 the others slide one slot left.)
 
+## Flows (animated 2D)
+
+A `<Flow>` is a flat 2D drawing that **animates by itself**: boxes for objects or services, arrows
+between them, and messages that travel the arrows one **hop** at a time while a note under the
+drawing says what is happening. It loops; **Replay**, **Pause** and **Step** sit beside the note,
+one dot per hop lets the reader jump to any hop, and the reader's **R** / **Space** keys work as for
+a Scene. With reduced motion it starts paused and Step moves one hop with no travel. Used by the
+Backend Design Patterns module, where the order of calls is the lesson.
+
+Like `Diagram` and `Scene`: **at most one per step** (it takes the step's stage), and a step without
+one keeps the previous diagram. Everything is passed as props (arrays of plain objects), so a step's
+flow is self-contained.
+
+```mdx
+<Flow
+  label="A request goes through the service to the database and back"
+  w={24}
+  h={9}
+  nodes={[
+    { id: 'c', label: 'client', x: 0.5, y: 3.5, w: 4, h: 2, kind: 'client' },
+    { id: 's', label: 'OrderService', sub: 'service', x: 9, y: 3.5, w: 5, h: 2, kind: 'server' },
+    { id: 'd', label: 'Postgres', x: 19, y: 3.5, w: 4, h: 2, kind: 'db' },
+  ]}
+  hops={[
+    { from: 'c', to: 's', label: 'POST /orders', note: 'The request arrives.' },
+    { at: 's', note: 'The service checks the rules.', tag: { s: 'valid' } },
+    { from: 's', to: 'd', label: 'INSERT', kind: 'data', note: 'It saves the order.', set: { d: 'good' } },
+    { from: 's', to: 'c', label: '201', kind: 'response', note: 'The client gets 201 Created.' },
+  ]}
+/>
+```
+
+| Prop | Meaning |
+|---|---|
+| `label` | read by screen readers |
+| `w`, `h` | canvas in grid units (40px), default 24 × 12. Smaller canvases render larger |
+| `nodes` | `{ id, label, x, y, w=4, h=2, sub, kind, tone }`. `x`/`y` top-left in grid units. `sub` is a small second line (`«interface»`, a file name). `kind`: `plain` \| `client` \| `server` \| `db` \| `cache` \| `queue` \| `external` \| `worker` \| `interface` (dashed) \| `pattern` (violet, the object the lesson is about). `tone` is the starting tone |
+| `edges` | optional `{ from, to, label, dashed }`: arrows drawn from the start (structure such as "implements"). Every pair a hop joins gets an arrow anyway, so most flows need none |
+| `zones` | optional `{ x, y, w, h, title }`: dashed areas (layers, a process, the domain) drawn under everything |
+| `hops` | the animation, in order (below) |
+| `loop` | default `true` |
+
+A **hop** is one of:
+
+- `{ from, to, label, note, kind }`: a message with `label` travels `from` → `to`. `to` may be a list:
+  one message per target at the same time (fan-out). `kind`: `request` (orange, default) \|
+  `response` (green) \| `event` (blue) \| `data` (violet) \| `error` (red).
+- `{ at, note }`: no travel; the node(s) in `at` pulse (work done inside one object).
+
+Any hop can also carry `set: { id: tone }` (tones `normal` \| `hot` \| `down` \| `good` \| `active`) and
+`tag: { id: 'text' }` (a small badge above the node; `''` removes it). Both apply **when the message
+arrives** and stay for the following hops, so a flow can show state: a counter, a circuit breaker
+going `OPEN`, a row marked `sent`. They reset when the flow loops.
+
+Tips:
+
+- 4-8 hops per flow. Each `note` is one or two short sentences: it is the narration, so say **why**,
+  not only what.
+- Keep at least 2.5 units between boxes that a message travels between, so the label is readable,
+  and keep labels short (a message label of about 20 characters at most).
+- Node labels shrink to fit their box; give long names a wider `w` (about 0.25 units per character).
+- Apostrophes inside a `'…'` string need `\'`; or write the string with double quotes.
+
 ## Callouts
 
 ```mdx
@@ -473,7 +536,7 @@ Before you finish a lesson, check:
 
 - 7-10 `##` steps, each with one `<StepMeta short="..." kind="..." />`: `short` is 1-3 words and `kind` is a valid kind. Use string literals only; expressions like `kind={"x"}` are ignored.
 - The `learn` list has 4-6 items, each pointing at the step that first teaches it.
-- Every step has its own `<Scene>`.
+- Every step has its own `<Scene>` (Backend Design Patterns: its own `<Flow>`).
 - `Stat` ids start with `stat-`, and one id keeps one meaning (label and unit) across all steps.
 - Piece ids are never reused for a different person or kind.
 - `Tag` text is 1-3 words; put details in the `Note`.

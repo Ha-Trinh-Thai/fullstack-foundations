@@ -3,7 +3,7 @@ import {
   ChevronRight, Circle, CircleCheck,
   Clock, Code, Cog, Cpu, Database, DoorOpen, Folder, FolderOpen, Gauge, Globe, HardDrive, Info,
   Laptop, Layers, Lightbulb, List, ListOrdered, Lock, Network, PanelLeftClose, PanelLeftOpen, Pause, Play, RotateCcw, Server,
-  Smartphone, Sparkles, Terminal, Timer, User, Zap,
+  SkipForward, Smartphone, Sparkles, Terminal, Timer, User, Zap,
   type LucideIcon,
 } from 'lucide-react';
 
@@ -19,6 +19,7 @@ const icons = {
   'rotate-ccw': RotateCcw,
   pause: Pause,
   play: Play,
+  'skip-forward': SkipForward,
   'arrow-right': ArrowRight,
   'arrow-left': ArrowLeft,
   folder: Folder,

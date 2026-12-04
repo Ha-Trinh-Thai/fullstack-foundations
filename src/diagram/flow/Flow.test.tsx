@@ -1,0 +1,121 @@
+import { act, cleanup, fireEvent, render } from '@testing-library/react';
+import { afterAll, afterEach, beforeAll, describe, expect, it, vi } from 'vitest';
+import { Flow, type FlowHop, type FlowNode, DWELL, HOLD, TRAVEL } from './Flow';
+import { ReaderContext, type SceneControls } from '../../lesson/StepContext';
+
+const media = { reduce: false, listeners: new Set<() => void>() };
+beforeAll(() => {
+  vi.stubGlobal('matchMedia', (query: string) => ({
+    get matches() {
+      return query.includes('reduced-motion') && media.reduce;
+    },
+    media: query,
+    addEventListener: (_: string, l: () => void) => media.listeners.add(l),
+    removeEventListener: (_: string, l: () => void) => media.listeners.delete(l),
+  }));
+});
+afterAll(() => vi.unstubAllGlobals());
+afterEach(() => {
+  cleanup();
+  if (vi.isFakeTimers()) vi.advanceTimersByTime(100);
+  media.reduce = false;
+  media.listeners.forEach((l) => l());
+  vi.useRealTimers();
+});
+
+const nodes: FlowNode[] = [
+  { id: 'c', label: 'Client', x: 1, y: 4, kind: 'client' },
+  { id: 's', label: 'Service', x: 9, y: 4, kind: 'server' },
+  { id: 'd', label: 'Database', x: 17, y: 4, kind: 'db' },
+];
+const hops: FlowHop[] = [
+  { from: 'c', to: 's', label: 'POST', note: 'The request arrives' },
+  { at: 's', note: 'The service validates it', tag: { s: 'ok' } },
+  { from: 's', to: 'd', label: 'INSERT', kind: 'data', note: 'It saves the row', set: { d: 'good' } },
+  { from: 's', to: 'c', label: '201', kind: 'response', note: 'The client gets 201' },
+];
+const note = (c: HTMLElement) => c.querySelector('[data-flow-note]')!.textContent;
+const frames = (ms: number) => act(() => void vi.advanceTimersByTime(ms));
+
+describe('Flow', () => {
+  it('draws every node, an arrow per joined pair and one pip per hop', () => {
+    const { container, getAllByRole } = render(<Flow label="f" nodes={nodes} hops={hops} />);
+    expect(container.querySelectorAll('[data-node]')).toHaveLength(3);
+    // c–s is used both ways but drawn once.
+    expect(container.querySelectorAll('[data-line]')).toHaveLength(2);
+    expect(getAllByRole('button', { name: /^Hop / })).toHaveLength(4);
+    expect(note(container)).toBe('The request arrives');
+  });
+
+  it('plays the hops in order and applies tags and tones once a message arrives', () => {
+    vi.useFakeTimers();
+    const { container } = render(<Flow nodes={nodes} hops={hops} />);
+    const msg = () => container.querySelector('[data-message]');
+    frames(TRAVEL / 2);
+    expect(msg()).not.toBeNull();
+    frames(TRAVEL / 2 + DWELL + 50);
+    expect(note(container)).toBe('The service validates it');
+    expect(container.querySelector('[data-node="s"]')!.textContent).toContain('ok');
+    frames(1500 + TRAVEL / 2);
+    expect(note(container)).toBe('It saves the row');
+    expect(container.querySelector('[data-node="d"]')!.getAttribute('data-tone')).toBe('normal');
+    frames(TRAVEL / 2 + 50);
+    expect(container.querySelector('[data-node="d"]')!.getAttribute('data-tone')).toBe('good');
+  });
+
+  it('loops back to the first hop and clears tones after the hold', () => {
+    vi.useFakeTimers();
+    const { container } = render(<Flow nodes={nodes} hops={hops} />);
+    frames(3 * (TRAVEL + DWELL) + 1500 + HOLD + 200);
+    expect(note(container)).toBe('The request arrives');
+    expect(container.querySelector('[data-node="d"]')!.getAttribute('data-tone')).toBe('normal');
+  });
+
+  it('Step plays one hop and pauses; a pip jumps to its hop', () => {
+    vi.useFakeTimers();
+    const { container, getByRole } = render(<Flow nodes={nodes} hops={hops} />);
+    fireEvent.click(getByRole('button', { name: 'Step' }));
+    frames(TRAVEL + 100);
+    expect(getByRole('button', { name: 'Play' })).toBeInTheDocument();
+    fireEvent.click(getByRole('button', { name: 'Step' }));
+    frames(500);
+    expect(note(container)).toBe('The service validates it');
+    frames(5000);
+    expect(note(container)).toBe('The service validates it');
+    fireEvent.click(getByRole('button', { name: /^Hop 4/ }));
+    expect(note(container)).toBe('The client gets 201');
+    expect(getByRole('button', { name: /^Hop 4/ })).toHaveAttribute('aria-current', 'step');
+  });
+
+  it('starts paused with reduced motion and Step moves one hop at a time', () => {
+    media.reduce = true;
+    media.listeners.forEach((l) => l());
+    const { container, getByRole } = render(<Flow nodes={nodes} hops={hops} />);
+    expect(getByRole('button', { name: 'Play' })).toBeDisabled();
+    fireEvent.click(getByRole('button', { name: 'Step' }));
+    expect(note(container)).toBe('The service validates it');
+  });
+
+  it('registers Replay and Pause with the reader', () => {
+    vi.useFakeTimers();
+    let controls: SceneControls | null = null;
+    const { container, getByRole } = render(
+      <ReaderContext.Provider value={{ current: 1, setDiagram: () => {}, setSceneControls: (c) => (controls = c) }}>
+        <Flow nodes={nodes} hops={hops} />
+      </ReaderContext.Provider>,
+    );
+    frames(TRAVEL + DWELL + 100);
+    expect(note(container)).toBe('The service validates it');
+    act(() => controls!.replay());
+    expect(note(container)).toBe('The request arrives');
+    act(() => controls!.togglePause());
+    expect(getByRole('button', { name: 'Play' })).toBeInTheDocument();
+  });
+
+  it('warns once about an unknown node id', () => {
+    const warn = vi.spyOn(console, 'warn').mockImplementation(() => {});
+    render(<Flow nodes={nodes} hops={[{ from: 'c', to: 'nope', note: 'x' }]} />);
+    expect(warn).toHaveBeenCalledWith('<Flow>: unknown node id "nope"');
+    warn.mockRestore();
+  });
+});
