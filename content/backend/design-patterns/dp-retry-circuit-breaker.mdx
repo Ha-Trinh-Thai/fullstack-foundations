@@ -3,22 +3,22 @@ title: "Retry & Circuit Breaker"
 order: 1
 group: "Reliability Patterns"
 summary: "Surviving a flaky dependency without making the outage worse."
-minutes: 18
+minutes: 21
 level: intermediate
 status: ready
 learn:
   - text: Why every network call needs a timeout before it needs a retry
     step: 2
-  - text: Which errors are worth retrying, and which ones a retry only makes worse
+  - text: Which errors are worth retrying, and how exponential backoff with jitter spreads retries out
     step: 3
-  - text: How exponential backoff with jitter spreads retries out instead of sending them in waves
-    step: 4
-  - text: How retries multiply across layers into a retry storm, and how a retry budget caps them
+  - text: How retries multiply into a retry storm, and why a retried charge needs an idempotency key
     step: 5
-  - text: Why a retried charge needs an idempotency key
-    step: 6
   - text: How a circuit breaker moves between CLOSED, OPEN and HALF-OPEN, and what a fallback and a bulkhead add
     step: 7
+  - text: How to tune a breaker so it trips on real outages and not on night-time noise
+    step: 9
+  - text: How to watch a breaker in production and test it with a fake clock
+    step: 10
 ---
 
 The classic patterns shaped objects, and the architecture patterns shaped the service. This last
@@ -360,6 +360,72 @@ You rarely write these by hand. `opossum` gives you a breaker with fallbacks and
 retries. Service meshes like Envoy can do the same outside your code. Whatever you use, the order
 of wrapping matters: **timeout inside retry inside breaker**.
 
+## Tuning the breaker
+<StepMeta short="Tuning" kind="technique" />
+
+<Flow
+  label="The same three night-time calls trip a breaker with no minimum volume but not one with a volume threshold; later a half-open breaker admits one probe and gives the other request a fallback"
+  w={24}
+  h={10}
+  nodes={[
+    { id: 'co', label: 'checkout', x: 0.5, y: 3.8, w: 4.5, h: 2, kind: 'server' },
+    { id: 'naive', label: 'breaker A', sub: 'no minimum volume', x: 9, y: 0.5, w: 6, h: 2.2, kind: 'pattern' },
+    { id: 'tuned', label: 'breaker B', sub: 'volumeThreshold 10', x: 9, y: 6.9, w: 6, h: 2.2, kind: 'pattern' },
+    { id: 'pay', label: 'payments API', x: 18, y: 3.8, w: 5.5, h: 2, kind: 'external' },
+  ]}
+  hops={[
+    { from: 'co', to: ['naive', 'tuned'], label: 'call ×3', note: 'It is 3 a.m. and only three customers check out in the whole minute. Both breakers see the same traffic.' },
+    { at: ['naive', 'tuned'], note: 'Two of the three calls hit a one-second blip and time out. That is 67% failures, above the 50% limit, from just two data points.', tag: { naive: 'OPEN 2/3', tuned: 'CLOSED 2/3' }, set: { naive: 'down', tuned: 'good' } },
+    { from: 'naive', to: 'co', label: 'fail fast', kind: 'error', note: 'Breaker A tripped on noise. For the next 30 s every customer gets the fallback, though payments is already fine.' },
+    { at: 'tuned', note: 'Breaker B needs at least 10 calls in its window before it judges anything. Three calls are too few to tell a blip from an outage, so it keeps calling.', tag: { tuned: 'CLOSED, 3 calls' } },
+    { at: 'tuned', note: 'Hours later, a real outage opened B. The 30 s cool-down ended, and it is now HALF-OPEN: it lets exactly one probe through.', tag: { tuned: 'HALF-OPEN', naive: '' }, set: { tuned: 'hot', naive: 'normal', pay: 'hot' } },
+    { from: 'tuned', to: 'pay', label: 'probe ×1', note: 'Two requests arrive together. The first becomes the probe and goes to payments. A whole crowd of probes would hit a server that is only just recovering.' },
+    { from: 'tuned', to: 'co', label: 'other: fallback', kind: 'response', note: 'The second request arrives while the probe is in flight. It does not wait and does not probe: it fails fast to the fallback.' },
+    { from: 'pay', to: 'tuned', label: '200', kind: 'response', note: 'The probe succeeds, so B closes and counts from zero. Had it failed, B would reopen for another full cool-down.', tag: { tuned: 'CLOSED 0/10' }, set: { tuned: 'good', pay: 'good' } },
+  ]}
+/>
+
+The defaults of a library are a guess. Five settings decide whether a breaker helps or hurts.
+
+- **Rate or count.** A count of consecutive failures is simple, but a single success resets it, so a dependency failing 60% of the time never trips it. A **failure rate** over a window (`errorThresholdPercentage`) catches that. Rate is the better default.
+- **Window size.** The rolling window (10 s is typical) sets how much history counts. Too short and the breaker flaps; too long and it reacts after the damage.
+- **Minimum volume.** `volumeThreshold` says how many calls the window needs before the rate means anything. Without it, 2 failures out of 3 calls at night trip the breaker. Pick it from your real quiet-hour traffic.
+- **Cool-down.** `resetTimeout` should match how fast the dependency usually recovers. If payments restarts in 20 s, a 5 minute cool-down turns a blip into a long outage; 1 s just hammers it. Start near the typical recovery time.
+- **Probes.** Half-open lets one call, or a few, through. Everything else arriving meanwhile fails fast. One success closes the breaker, one failure reopens it.
+
+Finally, keep **one breaker per dependency**, and per host when a dependency has several. If one of three inventory hosts is sick, a shared breaker would cut off the two healthy ones.
+
+## Watching and testing it
+<StepMeta short="Watch + test" kind="technique" />
+
+<Flow
+  label="A breaker emits open and close events that fan out to logs, metrics and an alert, while a test drives it through the states with a stub dependency and a fake clock"
+  w={24}
+  h={10}
+  nodes={[
+    { id: 'test', label: 'test runner', sub: 'stub + fake clock', x: 0.5, y: 3.8, w: 5.5, h: 2.2, kind: 'client' },
+    { id: 'br', label: 'payments breaker', x: 9, y: 3.8, w: 5.5, h: 2.2, kind: 'pattern' },
+    { id: 'logs', label: 'logs', x: 18.5, y: 0.5, w: 5, h: 1.8, kind: 'plain' },
+    { id: 'metrics', label: 'metrics', sub: 'state per dependency', x: 18.5, y: 3.9, w: 5, h: 2, kind: 'db' },
+    { id: 'alert', label: 'alert', sub: 'OPEN for 5 min', x: 18.5, y: 7.7, w: 5, h: 1.8, kind: 'external' },
+  ]}
+  hops={[
+    { from: 'br', to: ['logs', 'metrics', 'alert'], label: 'open', kind: 'event', note: 'Every state change is an event. The open handler writes a log line, sets a state gauge for payments, and feeds the alert rule.', tag: { br: 'OPEN', logs: 'WARN line', metrics: 'state 2' }, set: { br: 'down' } },
+    { at: ['metrics', 'alert'], note: 'The dashboard shows one state per dependency. A breaker that flips OPEN and back in seconds is normal; one that stays OPEN past 5 minutes pages someone.', set: { alert: 'hot' } },
+    { from: 'br', to: ['logs', 'metrics', 'alert'], label: 'halfOpen, close', kind: 'event', note: 'The halfOpen and close events follow the same path. The close resolves the alert, and the log lines show exactly when and for how long it was open.', tag: { br: 'CLOSED', metrics: 'state 0', logs: 'INFO line' }, set: { br: 'good', alert: 'good' } },
+    { from: 'test', to: 'br', label: 'fail ×10', note: 'In a test, the stub dependency is rigged to fail 10 times. No real payments API, no sleeping.', tag: { test: 'fake clock', br: '' }, set: { br: 'normal' } },
+    { at: 'br', note: 'The test asserts the state is OPEN and that the next call fails fast without touching the stub.', tag: { br: 'OPEN' }, set: { br: 'down' } },
+    { at: 'test', note: 'Fake timers advance the clock 30 s in one line, past resetTimeout. The test would otherwise wait half a minute.', tag: { test: '+30 s' } },
+    { from: 'test', to: 'br', label: 'stub ok', note: 'The next call becomes the probe: the test asserts HALF-OPEN, lets the stub succeed, then asserts CLOSED.', tag: { br: 'CLOSED', test: 'passed' }, set: { br: 'good', test: 'good' } },
+  ]}
+/>
+
+A breaker nobody can see is a breaker nobody trusts. Hook the `open`, `halfOpen` and `close` events of `opossum` to a log line and a metric on every change, labelled with the dependency name. Graph the state per dependency next to its error rate and latency, and alert when a breaker stays OPEN longer than a few cool-downs, because that means a real outage or a threshold set too tight.
+
+Test the logic **deterministically**. Replace the dependency with a stub that fails a set number of times, fire enough calls to pass the minimum volume, and assert the state is OPEN and that further calls fail fast. Then advance a fake clock past `resetTimeout` (fake timers in Vitest or Jest do this instantly), assert HALF-OPEN, let the stub succeed and assert CLOSED. No test should sleep for 30 real seconds. In staging, add **fault injection**: make payments slow or return 503s on purpose and watch the breaker, the fallback and the alert fire the way you designed.
+
+The breaker can live **inside the app** (a library like `opossum`) or **outside it**, in a proxy or service mesh (Envoy outlier detection, Istio). The library knows your business: it can run a fallback, treat a declined card as not a failure, and queue the charge. The proxy sees every service the same way, needs no code change, and ejects a bad host from the pool for all callers at once. It cannot invent a fallback, so many teams use both.
+
 <Callout kind="rule">Add a timeout to every call, retry only what is transient and idempotent, in one layer, with jitter, and put a breaker around anything that can go down.</Callout>
 
 In short:
@@ -369,6 +435,8 @@ In short:
 - Retrying a write needs an idempotency key, or one charge becomes two.
 - A circuit breaker fails fast while a dependency is down (CLOSED, OPEN, HALF-OPEN), and a fallback
   and a bulkhead keep the rest of the service working.
+- Tune it with a failure rate, a minimum volume and a cool-down matched to real recovery; watch every
+  state change and test it with a fake clock.
 
 The next lesson tackles a failure no retry can fix: saving an order and publishing its event, when
 the process can die between the two. That is the Transactional Outbox.
