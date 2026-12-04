@@ -11,6 +11,8 @@ export const CODE_TRACKS = new Set(['frontend', 'backend', 'frameworks']);
 export const MAX_DEMOS = 2;
 export const MAX_DEMO_SOURCE_LINES = 20;
 export const MAX_DEMO_KNOBS = 3;
+/** Lessons whose every step shows an animated <Flow>: the whole Frameworks track and both Design Patterns modules. */
+export const needsFlowOnEveryStep = (name: string) => /^frameworks[\\/]|[\\/]design-patterns[\\/]/.test(name);
 
 const FENCE = /^[ \t]*```[^\n]*\n[\s\S]*?^[ \t]*```[ \t]*$/gm;
 
@@ -78,6 +80,16 @@ export function lessonLimitProblems(name: string, text: string): string[] {
       const lines = p[2].replace(/^\n|\n\s*$/g, '').split('\n').length;
       if (lines > MAX_DEMO_SOURCE_LINES) problems.push(`${name}: <Demo> ${p[1]} is ${lines} lines (max ${MAX_DEMO_SOURCE_LINES})`);
     }
+  }
+
+  if (needsFlowOnEveryStep(name)) {
+    const noFences = body.replace(FENCE, '');
+    noFences
+      .split(/^## /m)
+      .slice(1)
+      .forEach((step, i) => {
+        if (!/<Flow\b/.test(step)) problems.push(`${name}: step ${i + 1} "${step.split('\n')[0].trim()}" has no <Flow>`);
+      });
   }
 
   let rest = body;

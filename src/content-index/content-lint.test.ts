@@ -93,7 +93,7 @@ describe('lesson sources', () => {
 });
 
 const fence = (lines: number, lang = 'css') => ['```' + lang, ...Array.from({ length: lines }, (_, i) => `line ${i}`), '```'].join('\n');
-const lesson = (body: string) => `---\ntitle: T\norder: 1\n---\n\n## Step\n\n${body}\n`;
+const lesson = (body: string) => `---\ntitle: T\norder: 1\n---\n\n## Step\n\n<Flow label="f" nodes={[]} hops={[]} />\n\n${body}\n`;
 const demo = (htmlLines = 1) =>
   `<Demo\n  height={120}\n  html={\`${Array.from({ length: htmlLines }, (_, i) => `<p>${i}</p>`).join('\n')}\`}\n  css={\`p { color: red; }\`}\n/>`;
 
@@ -168,6 +168,17 @@ describe('lessonLimitProblems', () => {
       `<Demo height={80} html={\`<p>x</p>\`} css={\`p {}\`} knobs={[${Array.from({ length: n }, (_, i) => `{ selector: 'p', property: 'p${i}', values: ['a', 'b'] }`).join(', ')}]} />`;
     expect(lessonLimitProblems('frontend/css/grid.mdx', lesson(k(3)))).toEqual([]);
     expect(lessonLimitProblems('frontend/css/grid.mdx', lesson(k(4))).join('\n')).toMatch(/4 knobs/);
+  });
+
+  it('needs a <Flow> on every step of a Frameworks or Design Patterns lesson', () => {
+    const flow = '<Flow label="f" nodes={[]} hops={[]} />';
+    const two = (a: string, b: string) => `---\ntitle: T\norder: 1\n---\n\n## One\n\n${a}\n\n## Use state\n\n${b}\n`;
+    expect(lessonLimitProblems('frameworks/react/x.mdx', two(flow, flow))).toEqual([]);
+    expect(lessonLimitProblems('frameworks/vue/x.mdx', two(flow, demo().replace('<Demo', '<Demo stage'))).join('\n')).toMatch(
+      /step 2 "Use state" has no <Flow>/,
+    );
+    expect(lessonLimitProblems('backend/design-patterns/x.mdx', two(flow, '<Scene />')).join('\n')).toMatch(/step 2/);
+    expect(lessonLimitProblems('frontend/css/x.mdx', two('<Scene />', '<Scene />'))).toEqual([]);
   });
 
   it('flags a Demo html/css/js string longer than 20 lines', () => {
