@@ -1,0 +1,352 @@
+---
+title: "Design a File Upload Service"
+order: 7
+group: "Method & Case Studies"
+summary: "Let sellers upload product photos and videos up to 5 GB, resume after a dropped connection, and keep malicious files away from shoppers."
+minutes: 13
+level: advanced
+status: ready
+learn:
+  - text: Why big uploads must not flow through the app servers
+    step: 1
+  - text: How the create, part-URL, complete and abort calls form one upload API
+    step: 3
+  - text: How 8 MB parts, checksums and a parts query make an upload resumable
+    step: 4
+  - text: How a quarantine bucket and server-made keys keep untrusted bytes apart
+    step: 5
+  - text: Why the file name, extension and Content-Type are never trusted
+    step: 7
+  - text: How a separate domain and signed URLs serve user content safely
+    step: 9
+---
+
+A seller adds a product video: 3 GB of footage from a phone. Somewhere in the middle of the upload the
+train goes into a tunnel. What should happen next, and what should the shop do with a file it did not
+make?
+
+[Files & Media](#/system-design/files) covers where the bytes live: object storage, direct upload, a
+CDN. This lesson does not repeat that. It designs the **upload protocol** and the **security** around
+it, with the method from [HLD & LLD](#/system-design/hld-lld). The cast is the shop's 50,000 sellers.
+
+## Through the API server
+<StepMeta short="Through the API" kind="problem" />
+
+<Flow
+  label="A seller streams a 5 GB video through the shop API to the bucket; the API is tied up for the whole transfer and the connection drops near the end, so the upload restarts from zero"
+  w={24}
+  h={9}
+  nodes={[
+    { id: 'se', label: 'seller', x: 0.5, y: 3.5, w: 4, h: 2, kind: 'client' },
+    { id: 'api', label: 'shop API', x: 10, y: 3.5, w: 4.5, h: 2, kind: 'server' },
+    { id: 'bk', label: 'bucket', sub: 'object storage', x: 19, y: 3.5, w: 4.5, h: 2, kind: 'db' },
+  ]}
+  hops={[
+    { from: 'se', to: 'api', label: 'PUT 5 GB', note: 'The simplest design sends the file to the API, which forwards it. The request now holds one API worker for as long as the seller\'s upload link takes.', set: { api: 'hot' }, tag: { api: 'worker busy' } },
+    { from: 'api', to: 'bk', label: 'copy bytes', kind: 'data', note: 'The API reads every byte and writes it again. It adds no value, but spends memory, bandwidth and a connection.' },
+    { at: 'api', note: 'On a 20 Mbit/s home connection 5 GB takes about 35 minutes. A few hundred sellers at once would pin hundreds of workers, while shoppers wait for product pages.', tag: { api: '35 min' } },
+    { from: 'se', to: 'api', label: 'connection lost', kind: 'error', note: 'At 4.9 GB the link drops. Nothing was committed, so the seller starts again from byte zero.', set: { se: 'down' } },
+    { at: 'se', note: 'Two problems: the app servers carry the bytes, and one drop costs the whole file. The fix is to upload in parts, straight to storage.', tag: { se: 'restart' } },
+  ]}
+/>
+
+The first version is easy to build: the seller posts the file to the shop API, and the API stores it.
+It fails in two ways. It **ties up app servers**: a 5 GB upload on a 20 Mbit/s link holds a worker for
+about 35 minutes, and the 40 API instances also serve product pages. And it is **all or nothing**: a
+drop at 4.9 GB means sending 4.9 GB again.
+
+We want the API to hand out permission and let the seller send bytes to the object store in pieces.
+
+## Requirements and estimate
+<StepMeta short="Estimate" kind="technique" />
+
+<Flow
+  label="Sellers send uploads to the upload service, which writes to a bucket; the numbers shown are 200 thousand uploads a day, 1 terabyte a day, and videos up to 5 gigabytes"
+  w={24}
+  h={9}
+  nodes={[
+    { id: 'se', label: 'sellers', sub: '50,000', x: 0.5, y: 3.5, w: 4, h: 2, kind: 'client' },
+    { id: 'up', label: 'upload service', x: 10, y: 0.5, w: 5, h: 2, kind: 'server' },
+    { id: 'bk', label: 'bucket', x: 19, y: 3.5, w: 4.5, h: 2, kind: 'db' },
+  ]}
+  hops={[
+    { from: 'se', to: 'up', label: 'start upload', note: 'Functional: upload product photos and videos, resume after a drop, keep some files private (seller invoices).', tag: { up: '200k/day' } },
+    { at: 'up', note: '200,000 uploads a day over 100,000 seconds is about 2 a second on average. Most are 5 MB photos, so the rate is small. Videos are the rare big ones.', set: { up: 'active' } },
+    { from: 'se', to: 'bk', label: 'bytes', kind: 'data', note: '200,000 × 5 MB is about 1 TB a day, roughly 365 TB a year before copies. Storage is cheap; moving it is the cost.', tag: { bk: '1 TB/day' } },
+    { at: 'bk', note: 'Non-functional: one video up to 5 GB, an upload that survives a dropped connection, and no file that can harm a shopper. Exact: no lost accepted file, no unscanned file served.', set: { bk: 'good' }, tag: { bk: 'max 5 GB' } },
+  ]}
+/>
+
+**Functional:** sellers upload product photos and videos, resume after a failure, and can see a
+status per file. Invoices and tax documents are **private**.
+
+**Estimate:** 50,000 sellers send **200,000 uploads a day**, mostly photos near **5 MB**. That is
+200,000 × 5 MB = **1 TB a day** and only about 2 uploads a second on average. Videos reach **5 GB**.
+The load is not the request rate. It is a few huge transfers and a lot of untrusted bytes.
+
+<Callout kind="rule">
+  Say what must be exact: an accepted file is never lost, and no file is shown to shoppers before it
+  has been checked.
+</Callout>
+
+## The upload API
+<StepMeta short="Upload API" kind="technique" />
+
+<Flow
+  label="The seller creates an upload and gets an upload id and part size, requests presigned part URLs, sends parts straight to the bucket, then completes the upload with the list of parts"
+  w={24}
+  h={10}
+  nodes={[
+    { id: 'se', label: 'seller', x: 0.5, y: 3.75, w: 3.5, h: 2, kind: 'client' },
+    { id: 'up', label: 'upload service', x: 9, y: 0.5, w: 5, h: 2, kind: 'server' },
+    { id: 'bk', label: 'bucket', x: 19.5, y: 3.75, w: 4, h: 2, kind: 'db' },
+  ]}
+  hops={[
+    { from: 'se', to: 'up', label: 'create', note: 'The seller sends file name, size, type and a checksum. The service decides whether this is allowed, then replies with an upload id and a part size.' },
+    { from: 'up', to: 'bk', label: 'start multipart', kind: 'data', note: 'The service opens a multipart upload in the bucket and keeps the id with the seller and file in its own row.', tag: { up: 'row: uploading' } },
+    { from: 'up', to: 'se', label: 'id + part URLs', kind: 'response', note: 'Presigned URLs are handed out per part, so the seller can ask for more as the upload goes on.' },
+    { from: 'se', to: 'bk', label: 'PUT part 1..n', kind: 'data', note: 'Bytes go straight to the bucket. The upload service never sees them.', set: { bk: 'hot' } },
+    { from: 'se', to: 'up', label: 'complete [parts]', note: 'Complete sends the list of part numbers with their ETags. The service forwards it, and the bucket joins the parts into one object.', set: { bk: 'good' } },
+    { at: 'up', note: 'Two more calls finish the API: abort (free the parts of an upload nobody wants) and status (uploading, scanning, ready, rejected).', tag: { up: 'abort, status' } },
+  ]}
+/>
+
+Five calls make the whole protocol:
+
+- **Create** takes name, size, type and checksum, and returns an upload id and a part size.
+- **Part URLs** returns presigned URLs for the parts the client asks for.
+- **Complete** takes the part list (number plus ETag) and joins the parts.
+- **Abort** discards the parts.
+- **Status** shows `uploading`, `scanning`, `ready` or `rejected`.
+
+The service holds only small requests. Its answer to create is the load-bearing piece:
+
+```json
+{
+  "uploadId": "up_8f3a",
+  "key": "q/7c1e9d02",
+  "partSize": 8388608,
+  "parts": 640,
+  "expiresIn": 900
+}
+```
+
+## Chunks and resume
+<StepMeta short="Chunks, resume" kind="solution" />
+
+<Flow
+  label="A 5 gigabyte file is cut into 640 parts of 8 megabytes sent four at a time; the connection drops after part 212, and on retry the client asks the bucket which parts exist and sends only the rest"
+  w={24}
+  h={10}
+  nodes={[
+    { id: 'se', label: 'seller', sub: '5 GB file', x: 0.5, y: 3.75, w: 4, h: 2, kind: 'client' },
+    { id: 'up', label: 'upload service', x: 9, y: 0.5, w: 5, h: 2, kind: 'server' },
+    { id: 'bk', label: 'bucket', x: 19, y: 3.75, w: 4.5, h: 2, kind: 'db' },
+  ]}
+  hops={[
+    { from: 'se', to: 'bk', label: '4 parts at once', kind: 'data', note: '5 GB ÷ 8 MB is 640 parts. Four in parallel use the seller\'s link better than one stream, and each part carries its own checksum so the bucket rejects a damaged one.', tag: { se: '640 parts' } },
+    { from: 'se', to: 'bk', label: 'part 212 ok', kind: 'data', note: 'A failed part is retried alone: at most 8 MB is resent, never the file.', set: { bk: 'good' }, tag: { bk: '212 stored' } },
+    { from: 'se', to: 'bk', label: 'part 213', kind: 'error', note: 'The train enters the tunnel. Parts in flight are lost, but the 212 stored parts stay in the bucket.', set: { se: 'down' } },
+    { from: 'se', to: 'up', label: 'resume?', note: 'Hours later the app reopens. It asks the service for the upload by id, so the seller does not need the device state.', set: { se: 'normal' } },
+    { from: 'up', to: 'bk', label: 'list parts', kind: 'data', note: 'The service asks the bucket which parts it holds. The bucket is the source of truth, not the client\'s memory.' },
+    { from: 'up', to: 'se', label: 'have 1-212', kind: 'response', note: 'The client sends parts 213 to 640 only. A presigned URL that expired is simply requested again.', tag: { se: '428 left' } },
+  ]}
+/>
+
+The part size is a trade. A 5 GB file in **8 MB parts** is 640 parts: small enough that a failed part
+costs a few seconds, large enough that the 640 requests are cheap. The client sends **4 parts in
+parallel** and attaches a checksum to each, so a damaged part is caught at once.
+
+**Resume** never trusts the client. After a drop the service asks the bucket which parts it has and
+the client sends only the missing ones. If the upload id is gone or aborted, the client starts a new
+upload. Storage rules limit the part count, so the part size grows for very large files.
+
+## Where files land
+<StepMeta short="Where files land" kind="technique" />
+
+<Flow
+  label="A finished upload lands in a private quarantine bucket under a server-made key, a metadata row records its state, and a lifecycle rule aborts uploads that never finished after seven days"
+  w={24}
+  h={9}
+  nodes={[
+    { id: 'se', label: 'seller', x: 0.5, y: 3.5, w: 3.5, h: 2, kind: 'client' },
+    { id: 'qb', label: 'quarantine', sub: 'private bucket', x: 9, y: 3.5, w: 5, h: 2, kind: 'db' },
+    { id: 'md', label: 'metadata', sub: 'Postgres row', x: 19, y: 3.5, w: 4.5, h: 2, kind: 'db' },
+  ]}
+  hops={[
+    { from: 'se', to: 'qb', label: 'part bytes', kind: 'data', note: 'Every upload lands in a private bucket. Nobody can read it from outside, so an unchecked file is never reachable by shoppers.', tag: { qb: 'private' } },
+    { at: 'qb', note: 'The key is made by the server, like q/7c1e9d02. The seller\'s file name is stored as data only, because a name such as ../../x or one with a script tag in it is an attack.', tag: { qb: 'q/7c1e9d02' } },
+    { from: 'qb', to: 'md', label: 'row: scanning', kind: 'data', note: 'One row per file: key, seller, size, declared type, and a state: uploading, scanning, ready or rejected. Readers use the state, not the bucket listing.', set: { md: 'good' }, tag: { md: 'scanning' } },
+    { at: 'qb', note: 'A lifecycle rule aborts multipart uploads that were never completed after 7 days. Abandoned parts cost storage but never show up in a listing.', set: { qb: 'hot' }, tag: { qb: 'abort at 7d' } },
+  ]}
+/>
+
+Files land in a **private quarantine bucket**, and their keys are **made by the server**: a random id,
+never the seller's file name. The name goes into the metadata row as plain data, and is encoded when
+shown. This kills path tricks and name collisions in one move.
+
+The metadata row has a **state**: `uploading`, `scanning`, `ready`, `rejected`. Only `ready` files are
+served. A **lifecycle rule** aborts incomplete multipart uploads after **7 days**; without one,
+abandoned parts keep costing money forever.
+
+## Who may upload what
+<StepMeta short="Who may upload" kind="technique" />
+
+<Flow
+  label="The seller asks to create an upload; the service checks login, quota and size, then hands out presigned URLs for one key that expire in 15 minutes; complete re-checks the real size"
+  w={24}
+  h={10}
+  nodes={[
+    { id: 'se', label: 'seller', x: 0.5, y: 3.75, w: 3.5, h: 2, kind: 'client' },
+    { id: 'up', label: 'upload service', x: 9, y: 0.5, w: 5, h: 2, kind: 'server' },
+    { id: 'bk', label: 'bucket', x: 19.5, y: 3.75, w: 4, h: 2, kind: 'db' },
+  ]}
+  hops={[
+    { from: 'se', to: 'up', label: 'create 3 GB', note: 'Authorization happens here, at create, not in the bucket. The service checks who the seller is and what this seller may do.' },
+    { at: 'up', note: 'It checks the declared size against the limits and the seller\'s quota, for example 50 GB per day for a new seller. A bad request is refused before any byte moves.', set: { up: 'active' }, tag: { up: 'quota ok' } },
+    { from: 'up', to: 'se', label: 'URLs, 15 min', kind: 'response', note: 'A presigned URL is good for one key, one part and 15 minutes. A leaked one cannot overwrite another seller\'s file.', tag: { se: 'expires 15 min' } },
+    { from: 'se', to: 'bk', label: 'PUT parts', kind: 'data', note: 'The bucket checks the signature. It knows nothing about sellers or quotas, which is why the signing step carries all the rules.' },
+    { from: 'se', to: 'up', label: 'complete', note: 'The declared size cannot be trusted: the client could lie at create. The service asks the bucket for the real object size.' },
+    { at: 'up', note: 'If the real size is over the declared size or the quota, the object is deleted and the row marked rejected. Quotas count real bytes.', set: { up: 'good' }, tag: { up: 'size verified' } },
+  ]}
+/>
+
+A presigned URL is a **bearer ticket**: whoever holds it can use it. So the rules are in the service
+that signs it. Check the login, the seller's quota and the declared size at **create**. Sign URLs for
+**one key** that expire in **15 minutes**; the client asks for fresh ones as it goes.
+
+The declared size is a claim. At **complete** the service reads the real size from the bucket, and
+deletes and rejects an object that is larger than declared or over quota. **Per-seller quotas** keep one
+account from filling the bucket.
+
+## What is inside
+<StepMeta short="What is inside" kind="solution" />
+
+<Flow
+  label="A scanner worker reads the file from quarantine, checks magic bytes against the claimed type, scans for malware, re-encodes an image, and marks the row ready or rejected"
+  w={24}
+  h={10}
+  nodes={[
+    { id: 'qb', label: 'quarantine', x: 0.5, y: 3.75, w: 4, h: 2, kind: 'db' },
+    { id: 'sc', label: 'scan worker', x: 9.5, y: 3.75, w: 4.5, h: 2, kind: 'worker' },
+    { id: 'md', label: 'metadata', x: 19.5, y: 0.5, w: 4, h: 2, kind: 'db' },
+    { id: 'pb', label: 'public bucket', x: 19.5, y: 7, w: 4, h: 2, kind: 'db' },
+  ]}
+  hops={[
+    { from: 'qb', to: 'sc', label: 'read file', kind: 'data', note: 'The worker reads the object in quarantine. The seller said it was a JPEG, but that is only a claim.' },
+    { at: 'sc', note: 'Magic bytes show the real type: a JPEG starts with FF D8 FF. A file named photo.jpg that starts with MZ is a program, so it is rejected whatever the extension or Content-Type says.', set: { sc: 'active' }, tag: { sc: 'magic bytes' } },
+    { at: 'sc', note: 'A malware scan runs next. It catches known bad files, not new ones, so it is one layer and not the whole defence.', tag: { sc: 'malware scan' } },
+    { at: 'sc', note: 'Images are decoded and re-encoded into a fresh file. That strips location data (GPS), and breaks polyglot files, which are valid as an image and as a script at once.', tag: { sc: 're-encode' } },
+    { from: 'sc', to: 'pb', label: 'clean copy', kind: 'data', note: 'Only the re-encoded copy reaches the public bucket. The original stays in quarantine and is never served.', set: { pb: 'good' } },
+    { from: 'sc', to: 'md', label: 'ready / rejected', kind: 'event', note: 'The row changes state. A failed check sets rejected with a reason and notifies the seller.', set: { md: 'good' }, tag: { md: 'ready' } },
+  ]}
+/>
+
+Never trust the **file name, extension or Content-Type**: the client chose all three. Read the first
+bytes (the **magic bytes**) and compare with the claimed type. Run a **malware scan**, and treat it as
+one layer, since it only knows known threats.
+
+For images, **re-encode**. Decode the pixels and write a new file. Location data is dropped, hidden
+payloads inside metadata go away, and a **polyglot** file that is a valid image and a valid script
+at once stops being one. A failed check marks the row `rejected`. Never "fix it and serve it anyway".
+
+## Processing pipeline
+<StepMeta short="Pipeline" kind="technique" />
+
+<Flow
+  label="Complete publishes an upload-complete event to a queue; scan, thumbnail and transcode workers take it, copy the result to the public bucket and mark the file ready; a duplicate event is skipped by upload id"
+  w={24}
+  h={11}
+  nodes={[
+    { id: 'up', label: 'upload service', x: 0.3, y: 4.5, w: 4.5, h: 2, kind: 'server' },
+    { id: 'q', label: 'process queue', x: 8, y: 4.5, w: 4.5, h: 2, kind: 'queue' },
+    { id: 'w1', label: 'scan worker', x: 15.5, y: 0.8, w: 4.5, h: 2, kind: 'worker' },
+    { id: 'w2', label: 'media worker', sub: 'thumbs, transcode', x: 15.5, y: 8, w: 5, h: 2, kind: 'worker' },
+    { id: 'md', label: 'metadata', x: 21, y: 4.5, w: 2.8, h: 2, kind: 'db' },
+  ]}
+  hops={[
+    { from: 'up', to: 'q', label: 'upload.complete', kind: 'event', note: 'Complete publishes one event with the upload id. The seller gets an answer at once; the heavy work is off the request path, as in the Files lesson.' },
+    { from: 'q', to: 'w1', label: 'upload id', kind: 'event', note: 'The scan worker takes the job first. Thumbnails and transcodes of an unchecked file would be wasted work.', set: { w1: 'active' } },
+    { from: 'w1', to: 'q', label: 'scanned', kind: 'event', note: 'A clean result goes back as the next step in the queue, so each step can be scaled and retried on its own.' },
+    { from: 'q', to: 'w2', label: 'upload id', kind: 'event', note: 'The media worker makes three thumbnails, or transcodes a video into a few sizes, and copies them to the public bucket.', set: { w2: 'active' } },
+    { from: 'w2', to: 'md', label: 'ready', kind: 'data', note: 'The last step sets the state to ready, with a conditional update, so replays are harmless.', set: { md: 'good' }, tag: { md: 'ready' } },
+    { at: 'q', note: 'A queue delivers at least once, so every step is keyed by upload id. A second event finds the state already ready, or the output key already written, and skips the work. See Message Queues.', tag: { q: 'by upload id' } },
+  ]}
+/>
+
+Completing an upload publishes an **upload-complete event** to a [queue](#/system-design/queues).
+Workers run in order: **scan**, then **thumbnails or transcode**, then **copy to the public bucket**, then
+**mark ready**. Each step can fail and retry alone, and each can scale on its own, because video
+transcodes are minutes of work and thumbnails are milliseconds.
+
+The queue may deliver an event twice, so make each step **idempotent by upload id**: write outputs to
+keys built from the id and set the state with a conditional update. A repeat does the same work and ends
+in the same place.
+
+## Serving safely
+<StepMeta short="Serving safely" kind="case" />
+
+<Flow
+  label="A shopper's browser loads an image from a separate user-content domain through a CDN with our own Content-Type; a seller's invoice is fetched through a short-lived signed URL from the API"
+  w={24}
+  h={10}
+  nodes={[
+    { id: 'sh', label: 'shopper', x: 0.5, y: 3.75, w: 3.5, h: 2, kind: 'client' },
+    { id: 'cdn', label: 'CDN', sub: 'usercontent domain', x: 8.5, y: 0.5, w: 5, h: 2, kind: 'cache' },
+    { id: 'pb', label: 'public bucket', x: 19, y: 0.5, w: 4.5, h: 2, kind: 'db' },
+    { id: 'api', label: 'shop API', x: 8.5, y: 7, w: 4.5, h: 2, kind: 'server' },
+    { id: 'pv', label: 'private bucket', sub: 'invoices', x: 19, y: 7, w: 4.5, h: 2, kind: 'db' },
+  ]}
+  hops={[
+    { from: 'sh', to: 'cdn', label: 'GET photo', note: 'Product images load from a separate domain, for example a user-content domain. A script that slips through runs there, with no cookies or login of the main shop.' },
+    { from: 'cdn', to: 'pb', label: 'miss', kind: 'data', note: 'On a miss the CDN reads the clean copy from the public bucket.' },
+    { from: 'cdn', to: 'sh', label: 'image + headers', kind: 'response', note: 'We set our own Content-Type from the checked type, and X-Content-Type-Options nosniff, so the browser never guesses. Files that should download get Content-Disposition attachment.', set: { cdn: 'good' }, tag: { cdn: 'nosniff' } },
+    { from: 'sh', to: 'api', label: 'open invoice', note: 'An invoice is private. There is no public URL for it, only a request that the API authorizes as this seller.' },
+    { from: 'api', to: 'pv', label: 'sign GET', kind: 'data', note: 'After the check the API signs a URL for that one key. It lives a few minutes, so a forwarded link soon stops working.', tag: { api: 'signed, 5 min' } },
+    { from: 'api', to: 'sh', label: 'signed URL', kind: 'response', note: 'The browser downloads straight from the private bucket, so the API never carries the bytes in this direction either.', set: { pv: 'good' } },
+  ]}
+/>
+
+Serving is the last place to go wrong. User content lives on a **separate domain**, so a script
+hidden in a file cannot read the main shop's cookies. We send our **own `Content-Type`**, taken from
+the checked type, plus `nosniff`, so the browser does not guess a file is HTML. Anything that should
+download gets `Content-Disposition: attachment`. The CDN caches clean public files.
+
+**Private files** (invoices) have no public URL. The API checks that the seller owns the invoice and
+returns a **signed GET URL** valid for a few minutes. The bytes still go straight from the bucket.
+
+## The design in one line
+<StepMeta short="Recap" kind="recap" />
+
+<Flow
+  label="The whole design: the seller creates an upload, sends parts straight to the quarantine bucket, the pipeline scans and processes the file, and shoppers get it from a CDN"
+  w={24}
+  h={10}
+  nodes={[
+    { id: 'se', label: 'seller', x: 0.3, y: 3.75, w: 3.5, h: 2, kind: 'client' },
+    { id: 'up', label: 'upload service', x: 7.5, y: 0.5, w: 4.5, h: 2, kind: 'server' },
+    { id: 'qb', label: 'quarantine', x: 7.5, y: 7, w: 4.5, h: 2, kind: 'db' },
+    { id: 'sc', label: 'scan worker', x: 14.5, y: 7, w: 4.5, h: 2, kind: 'worker' },
+    { id: 'cdn', label: 'CDN', x: 20.2, y: 3.75, w: 3.5, h: 2, kind: 'cache' },
+  ]}
+  hops={[
+    { from: 'se', to: 'up', label: 'create', note: 'Authorize once, at create: login, quota, size.' },
+    { from: 'se', to: 'qb', label: 'parts', kind: 'data', note: 'Parts of 8 MB go straight to a private bucket, 4 at a time, and resume by asking the bucket which parts it has.' },
+    { from: 'qb', to: 'sc', label: 'complete', kind: 'event', note: 'Complete queues the work. Never trust name, extension or Content-Type: check bytes, scan, re-encode.', set: { sc: 'active' } },
+    { from: 'sc', to: 'cdn', label: 'clean copy', kind: 'data', note: 'Only the clean copy is published. It is served from a separate domain with our own headers.', set: { cdn: 'good' } },
+    { from: 'cdn', to: 'se', label: 'ready', kind: 'event', note: 'The state becomes ready and the seller sees the product page.' },
+  ]}
+/>
+
+**Upload** by parts, directly to a private bucket. **Resume** by asking the bucket. **Authorize** where
+the URLs are signed. **Check** the real bytes, not the claim. **Serve** from a separate domain with
+our own headers, and keep invoices behind short-lived signed links.
+
+The costs are explicit: a state machine per file, a delay between upload and visible (scan and
+transcode time), a lifecycle rule to keep tidy, and a scan that only catches known threats. For the
+queue behind it, see [Order Processing with a Queue](#/system-design/queue-order-processing).
+
+<Callout kind="remember">
+  A file upload service is two problems: move big files without tying up servers, and never trust
+  what a stranger sent. Parts for the first, a quarantine and a re-encode for the second.
+</Callout>

@@ -1,0 +1,344 @@
+---
+title: "Design a Logging Platform"
+order: 9
+group: "Method & Case Studies"
+summary: "Collect logs from every shop service at a million lines a second, find any line in seconds, and keep a year of them without paying for a year of fast disks."
+minutes: 13
+level: advanced
+status: ready
+learn:
+  - text: Why per-host logs fail once there are thousands of containers
+    step: 1
+  - text: How napkin math turns 300 thousand lines a second into terabytes
+    step: 2
+  - text: How agents and a Kafka buffer keep logs flowing through bursts and outages
+    step: 4
+  - text: How full-text indexing and label-only indexing trade search speed for cost
+    step: 5
+  - text: How hot, warm and cold tiers keep a year of logs affordable
+    step: 7
+  - text: How drop rules and per-team quotas protect the platform from a noisy service
+    step: 9
+---
+
+It is 2 a.m. after a release. Checkout errors are up, and the engineer on call needs the one request that
+failed, across six services, in seconds. The shop runs 2,000 containers, and any of them could hold the
+line.
+
+How to write good log lines is in [Observability](#/system-design/observability) and
+[Logging](#/backend/logging). This lesson designs the platform that **receives, stores and searches**
+them, using the method from [HLD & LLD](#/system-design/hld-lld).
+
+## Logs on each box
+<StepMeta short="Logs on boxes" kind="problem" />
+
+<Flow
+  label="An engineer searches for a failed checkout by connecting to containers one by one; one container has been replaced and its logs are gone"
+  w={24}
+  h={9}
+  nodes={[
+    { id: 'en', label: 'engineer', x: 0.5, y: 3.5, w: 3.5, h: 2, kind: 'client' },
+    { id: 'c1', label: 'container 1', sub: 'shop API', x: 11, y: 0.5, w: 4.5, h: 2, kind: 'server' },
+    { id: 'c2', label: 'container 2', sub: 'shop API', x: 11, y: 3.5, w: 4.5, h: 2, kind: 'server' },
+    { id: 'c3', label: 'container 3', sub: 'replaced', x: 11, y: 6.5, w: 4.5, h: 2, kind: 'server' },
+  ]}
+  hops={[
+    { from: 'en', to: 'c1', label: 'ssh + grep', note: 'Logs are files on the box. The engineer connects and greps. There are 2,000 containers, and the request could have gone through any of them.', tag: { en: '2,000 boxes' } },
+    { from: 'en', to: 'c2', label: 'ssh + grep', note: 'Each try costs a minute, and a request that crossed four services needs four searches, with the order rebuilt by hand.' },
+    { from: 'en', to: 'c3', label: 'ssh + grep', kind: 'error', note: 'This container was replaced by an autoscaler an hour ago. Its disk, and every line on it, went with it.', set: { c3: 'down' }, tag: { c3: 'logs lost' } },
+    { at: 'en', note: 'Per-host logs do not scale in search (too many boxes), in time (nothing joins lines across services) and in safety (a dead host takes its evidence with it). Logs must leave the box at once.', set: { en: 'hot' } },
+  ]}
+/>
+
+Reading logs on the machine that wrote them works for one server. With **2,000 containers** it fails
+three ways: you cannot search that many boxes, nothing joins one request across services, and a
+container that dies or is replaced **takes its logs with it**, usually just when you need them.
+
+The platform's first job is to move every line off the host within seconds, to one place that can be
+searched.
+
+## Requirements and estimate
+<StepMeta short="Estimate" kind="technique" />
+
+<Flow
+  label="Services write log lines into the platform and the numbers are shown: 300 thousand lines a second on average, 1 million at peak, 500 bytes each, 13 terabytes a day raw, 1.3 compressed"
+  w={24}
+  h={9}
+  nodes={[
+    { id: 'sv', label: 'services', sub: '2,000 containers', x: 0.5, y: 3.5, w: 5, h: 2, kind: 'server' },
+    { id: 'pl', label: 'logging platform', x: 10, y: 3.5, w: 5.5, h: 2, kind: 'pattern' },
+    { id: 'st', label: 'storage', x: 19.5, y: 3.5, w: 4, h: 2, kind: 'db' },
+  ]}
+  hops={[
+    { from: 'sv', to: 'pl', label: 'lines', note: 'Assume 300,000 lines a second on average and 1 million at peak (a sale day, or an incident when everything logs errors).', tag: { pl: '1M lines/s peak' } },
+    { at: 'pl', note: 'At 500 bytes a line: 300,000 × 500 B is 150 MB/s. The peak is 500 MB/s, so the pipe must be sized for 500, not 150.', set: { pl: 'hot' }, tag: { pl: '150 MB/s' } },
+    { from: 'pl', to: 'st', label: '13 TB a day', kind: 'data', note: '150 MB/s × 86,400 s is about 13 TB a day raw. Logs are repetitive text and compress about 10 to 1, so 1.3 TB a day.', tag: { st: '1.3 TB/day' } },
+    { at: 'st', note: 'Requirements: search the last 7 days in seconds, keep 1 year (1.3 TB × 365 is about 475 TB compressed), and never lose errors or audit lines. A year on fast disks would be very costly.', set: { st: 'good' }, tag: { st: '475 TB/yr' } },
+  ]}
+/>
+
+**Estimate:** about **300,000 lines a second** on average, **1 million at peak**, 500 bytes each. That
+is 150 MB/s on average and 500 MB/s at peak, so about **13 TB a day** raw. Compressed about 10 to 1, it is
+**1.3 TB a day** and **475 TB a year**.
+
+**Requirements:** search the last 7 days in **seconds**; keep **1 year** for audit; never drop errors
+or audit lines; survive a burst of 3 times the average. Loose: a line may appear 5 seconds late, and a
+debug line may be dropped under pressure.
+
+## Shipping
+<StepMeta short="Shipping" kind="solution" />
+
+<Flow
+  label="An agent on each host reads container stdout, batches and compresses lines, sends them to the platform, and keeps them in a disk buffer when the network is down"
+  w={24}
+  h={11}
+  nodes={[
+    { id: 'ap', label: 'shop API', sub: 'writes stdout', x: 0.3, y: 3.75, w: 4.5, h: 2, kind: 'server' },
+    { id: 'ag', label: 'agent', sub: 'one per host', x: 8, y: 3.75, w: 4.5, h: 2, kind: 'worker' },
+    { id: 'bu', label: 'disk buffer', x: 8, y: 8.5, w: 4.5, h: 2, kind: 'db' },
+    { id: 'pl', label: 'platform', sub: 'ingest', x: 18.5, y: 3.75, w: 5, h: 2, kind: 'pattern' },
+  ]}
+  hops={[
+    { from: 'ap', to: 'ag', label: 'JSON line', note: 'The service writes one JSON line to stdout and does nothing more. It never calls the logging system over the network, so a logging outage cannot break checkout.', tag: { ag: 'tails stdout' } },
+    { at: 'ag', note: 'The agent adds host and pod labels, batches lines (about 1 MB or 1 second) and compresses them. Batching turns 150 lines a second per container into a few requests.', set: { ag: 'active' }, tag: { ag: 'batch + gzip' } },
+    { from: 'ag', to: 'pl', label: 'batch', kind: 'data', note: 'Each line is structured: timestamp, service, level, message and a trace id. The trace id is what joins one request across services.' },
+    { from: 'ag', to: 'bu', label: 'spill', kind: 'error', note: 'The network to the platform is down for 3 minutes. The agent writes batches to local disk instead of dropping them.', set: { pl: 'down' }, tag: { bu: 'buffering' } },
+    { from: 'bu', to: 'pl', label: 'replay', kind: 'data', note: 'When the link returns the buffer is sent, oldest first. The agent resumes from a saved position, so a restart loses nothing but may repeat a few lines.', set: { pl: 'good', bu: 'good' }, tag: { bu: 'empty' } },
+  ]}
+/>
+
+An **agent on each host** tails the container's stdout. Services only print; they do not call the
+platform. The agent **adds labels** (host, pod), **batches** (about 1 MB or 1 second) and **compresses**,
+so 150 lines a second per container become a few requests. Lines are **structured JSON** with service,
+level and **trace id**.
+
+When the network drops, the agent **buffers on local disk** and replays, remembering how far it has
+read. A short outage then costs delay, not data. A line written just before a host dies can still
+be lost, which is the price of shipping asynchronously.
+
+```json
+{
+  "ts": "2026-12-04T02:03:11.482Z",
+  "service": "checkout",
+  "level": "error",
+  "trace_id": "9f2c1a7e",
+  "msg": "payment provider timeout",
+  "order_id": 481920
+}
+```
+
+## A buffer in front
+<StepMeta short="A buffer" kind="technique" />
+
+<Flow
+  label="Agents write to a Kafka topic partitioned by service; indexers read from it at their own pace; when the indexers are down for an hour the topic holds the lines and they catch up afterwards"
+  w={24}
+  h={10}
+  nodes={[
+    { id: 'ag', label: 'agents', sub: '2,000 hosts', x: 0.3, y: 3.75, w: 4.2, h: 2, kind: 'worker' },
+    { id: 'kf', label: 'logs topic', sub: 'Kafka, by service', x: 9, y: 3.75, w: 5, h: 2, kind: 'queue' },
+    { id: 'ix', label: 'indexers', x: 19, y: 3.75, w: 4.5, h: 2, kind: 'worker' },
+  ]}
+  hops={[
+    { from: 'ag', to: 'kf', label: '500 MB/s burst', kind: 'data', note: 'A peak is 3 times the average. Writing to a log is cheap and sequential, so Kafka takes the burst and the indexers see a steady flow.', tag: { kf: 'absorbs bursts' } },
+    { from: 'kf', to: 'ix', label: 'read at 200 MB/s', kind: 'data', note: 'Indexers pull at the speed they can sustain. Pulling means a slow indexer lags; it does not collapse under a push.' },
+    { at: 'ix', note: 'An indexer upgrade goes wrong and they are down for an hour. Producers do not notice.', set: { ix: 'down' }, tag: { ix: 'down 1 h' } },
+    { at: 'kf', note: 'The topic keeps 24 hours as a replay buffer: about 1.3 TB of compressed lines a day, times 3 replicas, near 4 TB. The agents keep sending.', set: { kf: 'hot' }, tag: { kf: '24 h retention' } },
+    { from: 'kf', to: 'ix', label: 'catch up', kind: 'data', note: 'The indexers return and drain the backlog faster than real time, then reach the head. No line was lost; after an agent restart a few may repeat.', set: { ix: 'good', kf: 'good' } },
+  ]}
+/>
+
+Put **Kafka** between the agents and the indexers. The topic is partitioned by **service**, so one
+service's lines keep their order, and a hot service can be spread over more partitions. The log
+**absorbs bursts**: agents write fast, and indexers read at the pace they can keep up.
+
+It also absorbs **indexer outages**. With **24 hours of retention** as a replay buffer, an hour of
+downtime is a backlog to drain, not a hole in the data. Brokers, partitions and lag are covered in
+[Event Streaming with Kafka](#/system-design/kafka-event-streaming).
+
+## What to index
+<StepMeta short="What to index" kind="idea" />
+
+<Flow
+  label="Two designs for the same lines: a full-text index on every word gives fast search but an index as big as the data; labels-only indexing keeps a tiny index and scans compressed chunks, so ingest is cheap and search is slower"
+  w={24}
+  h={11}
+  nodes={[
+    { id: 'in', label: 'indexers', x: 0.5, y: 4.5, w: 4, h: 2, kind: 'worker' },
+    { id: 'fx', label: 'full-text index', sub: 'every word', x: 10, y: 0.8, w: 5.5, h: 2, kind: 'db' },
+    { id: 'lx', label: 'label index', sub: 'service, level', x: 10, y: 8.2, w: 5.5, h: 2, kind: 'db' },
+    { id: 'qu', label: 'search', x: 19.5, y: 4.5, w: 4, h: 2, kind: 'server' },
+  ]}
+  hops={[
+    { from: 'in', to: 'fx', label: 'index words', kind: 'data', note: 'Option 1: an inverted index on every word. The index is about as big as the compressed data, and indexing costs CPU on every line.', set: { fx: 'hot' }, tag: { fx: 'big index' } },
+    { from: 'in', to: 'lx', label: 'chunks + labels', kind: 'data', note: 'Option 2: index only labels such as service and level, and store lines in compressed chunks. The index is tiny and ingest is cheap.', set: { lx: 'good' }, tag: { lx: 'tiny index' } },
+    { from: 'qu', to: 'fx', label: 'word lookup', note: 'Full-text answers any word in a second or less, even a rare id or phrase that appears in one line out of a billion.', set: { fx: 'good' } },
+    { from: 'qu', to: 'lx', label: 'labels + scan', note: 'Label search finds the chunks for service checkout, level error, last hour, then scans them. Fast for narrow labels, slower for a word across everything.', set: { lx: 'good' }, tag: { lx: 'scan chunks' } },
+    { at: 'qu', note: 'Pick per need. Error investigation by service and time fits label-only and costs far less. Free-text hunting across everything fits full-text, so index only the 7-day hot tier that way.', set: { qu: 'active' } },
+  ]}
+/>
+
+Searching 13 TB a day for a word needs an **index**, but what you index decides the bill. A
+**full-text index** (every word) answers almost any query in seconds and is expensive: the index grows
+to about the size of the data and every line costs CPU to index. **Labels-only indexing** keeps a tiny
+index over service, level and time, stores lines in **compressed chunks**, and **scans** the chunks
+that match. Ingest is cheap and search is slower.
+
+Neither wins everywhere. Most investigations start from a service, a time and a level, which labels
+serve well. Use the full index only where the hunt is truly free-text, and keep it to the hot tier.
+
+## Hot storage and queries
+<StepMeta short="Hot storage" kind="technique" />
+
+<Flow
+  label="Indexers write one partition per day; a search for the last two hours touches only today's partition; a trace id lookup finds every line of one request across services"
+  w={24}
+  h={10}
+  nodes={[
+    { id: 'en', label: 'engineer', x: 0.5, y: 3.75, w: 3.5, h: 2, kind: 'client' },
+    { id: 'qu', label: 'query service', x: 8, y: 3.75, w: 5, h: 2, kind: 'server' },
+    { id: 'd1', label: 'day 12-03', x: 18.5, y: 0.5, w: 5, h: 2, kind: 'db' },
+    { id: 'd2', label: 'day 12-04', sub: 'today', x: 18.5, y: 7, w: 5, h: 2, kind: 'db' },
+  ]}
+  hops={[
+    { from: 'en', to: 'qu', label: 'checkout, error, 2 h', note: 'The query names a service, a level and a time range. The range is the most useful filter, because logs are always searched by time.', tag: { qu: 'last 2 h' } },
+    { from: 'qu', to: 'd2', label: 'search today', kind: 'data', note: 'One partition per day. A 2-hour range touches only today\'s partition and skips the 6 days before it, a small fraction of the 9 TB hot tier.', set: { d2: 'good' } },
+    { from: 'd2', to: 'qu', label: '412 lines', kind: 'response', note: 'Results come back newest first, with a limit. Nobody reads a million lines, so cap the result and ask the engineer to narrow it.' },
+    { from: 'en', to: 'qu', label: 'trace 9f2c1a7e', note: 'The best query is a trace id. It is the join key across services: one request, every line, even in different containers.' },
+    { from: 'qu', to: 'd1', label: 'trace in 7 days', kind: 'data', note: 'A trace id lookup has no service or level to narrow it, so it fans out to the partitions in range. Keep the id as an indexed field, in both designs, for this reason.', set: { d1: 'active', d2: 'active' }, tag: { d1: 'by trace id' } },
+  ]}
+/>
+
+Each **partition covers one day**, so a query over the last two hours reads one partition, not
+the whole 9 TB hot tier (7 days × 1.3 TB). Time is the filter that is on almost every query, and it is
+free when storage is organized by it.
+
+The most useful lookup is by **trace id**: one id, every line of the request from every service. It is
+an indexed field in both designs, so the engineer from the start can answer "what happened to this
+order" in one query instead of six `ssh` sessions.
+
+## Retention tiers
+<StepMeta short="Retention tiers" kind="technique" />
+
+<Flow
+  label="Lines start in a hot tier on fast disks for 7 days, move to a warm tier on cheaper disks until day 30, then to cold object storage until a year; deleting the oldest day drops one whole partition"
+  w={24}
+  h={10}
+  nodes={[
+    { id: 'ho', label: 'hot', sub: '7 days, 9 TB', x: 0.3, y: 3.75, w: 4.5, h: 2, kind: 'db' },
+    { id: 'wa', label: 'warm', sub: 'days 8-30, 30 TB', x: 8, y: 3.75, w: 5.2, h: 2, kind: 'db' },
+    { id: 'co', label: 'cold', sub: 'object storage, 435 TB', x: 16.5, y: 3.75, w: 6.8, h: 2, kind: 'db' },
+  ]}
+  hops={[
+    { from: 'ho', to: 'wa', label: 'day 8', kind: 'data', note: 'After 7 days a partition moves off fast disks. 7 × 1.3 TB is 9 TB hot, and nearly all searches look here.', set: { ho: 'good' }, tag: { ho: '9 TB' } },
+    { from: 'wa', to: 'co', label: 'day 31', kind: 'data', note: 'Days 8 to 30 are 23 × 1.3 TB, about 30 TB on cheaper disks. Slower, but still searchable in a minute. After day 30 a partition moves to object storage.', tag: { wa: '30 TB' } },
+    { at: 'co', note: 'Cold holds the rest of the year, about 435 TB compressed, so about 475 TB in total. Object storage costs a fraction of disks, and an audit query may take minutes, which is fine.', set: { co: 'good' }, tag: { co: '435 TB' } },
+    { at: 'co', note: 'Retention ends by dropping a whole day at day 366. It costs one metadata change, where deleting lines one by one costs a rewrite of terabytes.', set: { co: 'hot' }, tag: { co: 'drop day 366' } },
+    { at: 'ho', note: 'The tiers match how logs are used: almost every search is about the last hours, a few about last month, and the rest are audits.', set: { co: 'good' } },
+  ]}
+/>
+
+Value falls with age, so cost should fall with it. **Hot:** 7 days on fast disks with the full
+index, 9 TB, where nearly all searches go. **Warm:** days 8 to 30, 30 TB on cheaper disks. **Cold:**
+object storage for the rest of the year, about 435 TB, searched slowly for audits.
+
+The total is about **475 TB** a year compressed. Retention is **delete by dropping whole days**, which
+is a cheap metadata change, so a rule like "keep 365 days" is a daily job and not a rewrite. If the
+law asks for deletion of one user's lines, plan for it separately: avoid personal data in logs.
+
+## Overload
+<StepMeta short="Overload" kind="technique" />
+
+<Flow
+  label="The agent applies drop rules under pressure: debug lines first, a share of info lines sampled, errors and audit lines never dropped; each team has a quota of lines per second"
+  w={24}
+  h={10}
+  nodes={[
+    { id: 'sv', label: 'service', sub: 'logs 4 levels', x: 0.3, y: 3.75, w: 4.2, h: 2, kind: 'server' },
+    { id: 'ag', label: 'agent', sub: 'drop rules', x: 8.5, y: 3.75, w: 4.5, h: 2, kind: 'pattern' },
+    { id: 'kf', label: 'logs topic', x: 18.5, y: 3.75, w: 5, h: 2, kind: 'queue' },
+  ]}
+  hops={[
+    { from: 'sv', to: 'ag', label: 'debug, info, error', note: 'Not all lines are equal. A debug line is for a developer, an error is a failed request, and an audit line is a legal record.', tag: { ag: 'pressure: high' } },
+    { at: 'ag', note: 'When the platform is under pressure the agent drops debug first. Debug is usually off in production anyway, and costs the most lines.', set: { ag: 'hot' }, tag: { ag: 'drop debug' } },
+    { at: 'ag', note: 'Next, it samples info: keep 1 in 10, but always keep the lines of a trace that already contains an error. Sampling saves volume and keeps the story of failures.', tag: { ag: 'sample info' } },
+    { from: 'ag', to: 'kf', label: 'errors, audit', kind: 'data', note: 'Errors and audit lines are never dropped here. If the platform cannot take even these, the agent spills to disk as in the shipping step.', set: { kf: 'good' } },
+    { at: 'ag', note: 'Each team also has a quota, for example 20,000 lines a second. Quotas are the fairness rule: one team cannot use the whole platform. A team over quota is sampled harder, not cut off.', set: { ag: 'active' }, tag: { ag: 'quota 20k/s' } },
+  ]}
+/>
+
+When volume exceeds capacity, choose what to lose before the system chooses for you. **Drop debug
+first**, then **sample info** (keep 1 in 10, but keep every line of a trace that has an error), and
+**never drop errors or audit lines**. An evidence log that loses errors under stress is useless exactly
+when stress happens.
+
+Add **per-team quotas**, for example 20,000 lines a second each. A quota is a fairness rule, so
+one service's mistake does not become everyone's outage. Over quota means sampled harder, with the
+team told, not silence.
+
+## A noisy deploy
+<StepMeta short="Noisy deploy" kind="case" />
+
+<Flow
+  label="A release makes the checkout service log ten times more; its quota trips, the agent samples it, Kafka absorbs the rest, other services are unaffected, and its team gets an alert"
+  w={24}
+  h={11}
+  nodes={[
+    { id: 'ck', label: 'checkout', sub: '10x after release', x: 0.3, y: 1, w: 4.5, h: 2, kind: 'server' },
+    { id: 'ot', label: 'other services', x: 0.3, y: 7.5, w: 4.5, h: 2, kind: 'server' },
+    { id: 'ag', label: 'agent', sub: 'quota 20k/s', x: 8.5, y: 4.25, w: 4.5, h: 2, kind: 'pattern' },
+    { id: 'kf', label: 'logs topic', x: 17, y: 4.25, w: 4.5, h: 2, kind: 'queue' },
+    { id: 'al', label: 'alert', sub: 'team channel', x: 17, y: 8.5, w: 4.5, h: 2, kind: 'external' },
+  ]}
+  hops={[
+    { from: 'ck', to: 'ag', label: '200k lines/s', kind: 'error', note: 'A release leaves a debug flag on in checkout. Its 20,000 lines a second jump tenfold to 200,000, two thirds of the whole platform\'s 300,000 lines a second average.', set: { ck: 'hot' }, tag: { ck: '10x' } },
+    { from: 'ot', to: 'ag', label: 'normal', note: 'The other services keep sending as normal.' },
+    { at: 'ag', note: 'The checkout quota trips at 20,000 lines a second. The agent samples checkout\'s info lines and drops its debug lines. Errors still pass.', set: { ag: 'hot' }, tag: { ag: 'quota hit' } },
+    { from: 'ag', to: 'kf', label: 'about 60k/s', kind: 'data', note: 'What gets through is still more than usual, and the topic absorbs it. Indexers lag a little, then recover, so searches are a few seconds late, not broken.', set: { kf: 'good' }, tag: { kf: 'lag 20 s' } },
+    { from: 'ag', to: 'al', label: 'over quota', kind: 'event', note: 'The checkout team gets an alert: over quota since 14:02, 10x its baseline, started at the 14:00 release. That points straight at the cause.', set: { al: 'good' } },
+    { at: 'ck', note: 'They roll back the flag. Volume returns to 20,000 and the quota clears. Nobody else even noticed.', set: { ck: 'good' }, tag: { ck: 'rolled back' } },
+  ]}
+/>
+
+At 14:00 a release leaves a debug flag on and **checkout logs 10 times more**. In a platform with no
+limits this would fill the pipe and slow search for every team during the incident. Here the quota
+trips, the agent samples checkout's lines, the **Kafka buffer absorbs** what still arrives, and the
+other services barely notice.
+
+The **alert** goes to the checkout team, not to the platform team, and names the release time. The
+platform kept working, and the team that made the noise fixes it.
+
+## The design in one line
+<StepMeta short="Recap" kind="recap" />
+
+<Flow
+  label="The design: services print to stdout, agents ship to a Kafka buffer, indexers write partitions by day into hot, warm and cold tiers, and the query service searches them"
+  w={24}
+  h={10}
+  nodes={[
+    { id: 'sv', label: 'services', x: 0.5, y: 0.8, w: 4.5, h: 2, kind: 'server' },
+    { id: 'ag', label: 'agents', x: 9, y: 0.8, w: 4.5, h: 2, kind: 'worker' },
+    { id: 'kf', label: 'Kafka', x: 18, y: 0.8, w: 5, h: 2, kind: 'queue' },
+    { id: 'ix', label: 'indexers', x: 18, y: 7.2, w: 5, h: 2, kind: 'worker' },
+    { id: 'st', label: 'hot, warm, cold', x: 9, y: 7.2, w: 4.5, h: 2, kind: 'db' },
+  ]}
+  hops={[
+    { from: 'sv', to: 'ag', label: 'JSON stdout', note: 'Structured lines with a trace id; services never call the platform.' },
+    { from: 'ag', to: 'kf', label: 'batches', kind: 'data', note: 'Agents batch, compress and buffer on disk; drop rules protect the platform.' },
+    { from: 'kf', to: 'ix', label: 'read', kind: 'data', note: 'A 24-hour buffer absorbs bursts and indexer outages.' },
+    { from: 'ix', to: 'st', label: 'by day', kind: 'data', note: 'Index what the question needs, and partition by day: hot 7 days, warm 30, cold a year.', set: { st: 'good' } },
+    { from: 'st', to: 'sv', label: 'find a line', kind: 'response', note: 'Seconds on the hot tier, minutes on the cold one, with quotas so one service cannot starve the rest.', set: { sv: 'good' } },
+  ]}
+/>
+
+**Ship** off the host at once, **buffer** in a log, **index** what the questions need, **tier** by
+age with whole-day deletes, and **protect** the platform with drop rules and quotas.
+
+The costs are explicit: a few seconds of delay, slower search on cold data, a choice between index cost
+and search speed, and sampling that makes info lines incomplete. In return a year of logs costs a
+fraction of the disks that would hold it hot.
+
+<Callout kind="remember">
+  A logging platform is a pipeline with a buffer in the middle. Get lines off the host, absorb bursts in
+  a log, spend index money only where searches need it, and decide in advance what to drop.
+</Callout>

@@ -1,0 +1,369 @@
+---
+title: "Design a Notification System"
+order: 5
+group: "Method & Case Studies"
+summary: "Send order updates, password resets and sale campaigns over push, email and SMS: a queue per channel, retries with backoff, and at-least-once delivery that the user sees once."
+minutes: 13
+level: advanced
+status: ready
+learn:
+  - text: Why sending inline lets one slow provider stall checkout
+    step: 1
+  - text: How to size a campaign against a provider rate limit
+    step: 3
+  - text: How a dedupe key makes a notification request safe to repeat
+    step: 4
+  - text: How retries, backoff and a dead-letter queue treat each error differently
+    step: 6
+  - text: How a status row and a provider id shrink duplicate sends to a tiny gap
+    step: 7
+  - text: How priority queues, a token bucket and a second provider keep resets flowing
+    step: 8
+---
+
+A shopper resets a password and waits for the email. Another gets "your order shipped" on her phone.
+A third gets the sale campaign, three hours after it started, and nobody minds. Same system, three
+very different promises.
+
+This lesson designs the shop's notification service with the method from
+[HLD & LLD](#/system-design/hld-lld). It leans on [Message Queues](#/system-design/queues),
+[Pub/Sub](#/system-design/pubsub) and [Timeouts & Retries](#/system-design/timeouts-retries), so it
+spends its time on the decisions that are specific to messages that leave the building.
+
+## Sending inline
+<StepMeta short="Inline sends" kind="problem" />
+
+<Flow
+  label="Checkout calls the email provider inside the request; the provider is slow, so the shopper waits, and a ten million email campaign would block password resets too"
+  w={24}
+  h={9}
+  nodes={[
+    { id: 'sh', label: 'shoppers', x: 0.5, y: 3.5, w: 4, h: 2, kind: 'client' },
+    { id: 'api', label: 'shop API', x: 10, y: 3.5, w: 4.5, h: 2, kind: 'server' },
+    { id: 'em', label: 'email provider', x: 19, y: 3.5, w: 4.5, h: 2, kind: 'external' },
+  ]}
+  hops={[
+    { from: 'sh', to: 'api', label: 'POST /checkout', note: 'A shopper pays. The code sends the confirmation email before it answers.' },
+    { from: 'api', to: 'em', label: 'send email', note: 'The call happens inside the request, so the request is only as fast as the provider.' },
+    { at: 'em', note: 'The provider has a bad minute and answers in 4 seconds instead of 80 ms.', set: { em: 'hot' }, tag: { em: '4 s' } },
+    { from: 'em', to: 'api', label: '200 (late)', kind: 'response', note: 'Every checkout now holds a thread for 4 seconds. If it times out, the order is paid but the shopper sees an error.', set: { api: 'hot' } },
+    { from: 'api', to: 'sh', label: '201 after 4 s', kind: 'response', note: 'The shopper waited for something that is not part of buying.' },
+    { at: 'em', note: 'Worse: marketing sends 10 million emails through the same call. Password resets queue behind them and arrive hours late.', set: { em: 'down' }, tag: { em: '10M queued' } },
+  ]}
+/>
+
+The first version of notifications is one line in the checkout code: `sendEmail(order)`. It works until
+the provider is slow. Then **every request waits on a vendor** that we do not control, and a failed
+call has to decide between failing a paid order and losing the email.
+
+The second problem is mixing kinds of mail. A password reset must arrive in seconds. A campaign to
+10 million shoppers can be late. When both go through the same call, the campaign wins by sheer
+volume. We want **a service that accepts the request in milliseconds and sends later**, with the
+urgent mail never waiting behind the bulk.
+
+## Requirements
+<StepMeta short="Requirements" kind="technique" />
+
+<Flow
+  label="The shop API asks the notification service to notify a shopper; the service checks preferences and delivers over push, email or SMS"
+  w={24}
+  h={9}
+  nodes={[
+    { id: 'api', label: 'shop API', x: 0.5, y: 3.5, w: 4, h: 2, kind: 'server' },
+    { id: 'ns', label: 'notification service', x: 9, y: 3.5, w: 6, h: 2, kind: 'pattern' },
+    { id: 'sh', label: 'shoppers', x: 19.5, y: 3.5, w: 4, h: 2, kind: 'client' },
+  ]}
+  hops={[
+    { from: 'api', to: 'ns', label: 'order shipped', note: 'Functional: any service asks for a message by template. Callers never talk to providers.' },
+    { at: 'ns', note: 'Preferences come first: opt-outs, the channels a shopper allows, and quiet hours for marketing.', tag: { ns: 'check prefs' } },
+    { from: 'ns', to: 'sh', label: 'push + email', kind: 'event', note: 'Delivery goes over push, email and SMS, whichever the shopper allows and the message needs.' },
+    { at: 'ns', note: 'Transactional (reset, receipt) versus marketing (campaign). A reset must never be lost and never visibly sent twice.', set: { ns: 'hot' }, tag: { ns: 'exact' } },
+    { at: 'ns', note: 'Marketing may be hours late. Saying so out loud is what lets us throttle it later.', set: { ns: 'good' }, tag: { ns: 'sloppy' } },
+  ]}
+/>
+
+**Functional:** three channels (push, email, SMS); two classes of message, **transactional** (order
+updates, password resets) and **marketing** (sale campaigns); per-user preferences, opt-out and
+quiet hours; templates so callers send data, not HTML.
+
+**Non-functional:** a reset arrives within seconds, is never lost and is never *visibly* sent
+twice. A campaign may finish hours after it starts. The caller gets an answer in milliseconds
+whatever the providers are doing.
+
+<Callout kind="rule">
+  Split the traffic by what late costs. If a message may be late, it can be throttled. If it may not,
+  it gets its own lane.
+</Callout>
+
+## Estimate the numbers
+<StepMeta short="Estimate" kind="technique" />
+
+<Flow
+  label="Orders produce 600 thousand notices a day, but a ten million campaign at the full rate would need 2,800 sends a second while the provider plan allows 1,000"
+  w={24}
+  h={9}
+  nodes={[
+    { id: 'api', label: 'shop API', x: 0.5, y: 3.5, w: 4, h: 2, kind: 'server' },
+    { id: 'ns', label: 'notification service', x: 9, y: 3.5, w: 6, h: 2, kind: 'pattern' },
+    { id: 'em', label: 'email provider', sub: 'plan 1,000/s', x: 19, y: 3.5, w: 4.5, h: 2, kind: 'external' },
+  ]}
+  hops={[
+    { from: 'api', to: 'ns', label: '200k orders', note: '200,000 orders a day, about 3 notices each (placed, shipped, delivered): 600,000 a day, about 7 a second. That is nothing.', tag: { ns: '600k/day' } },
+    { at: 'ns', note: 'The campaign is the real load. 10 million emails in 1 hour is 10M ÷ 3,600 s, about 2,800 a second.', set: { ns: 'hot' }, tag: { ns: '2,800/s' } },
+    { from: 'ns', to: 'em', label: '1,000/s max', kind: 'data', note: 'The provider plan allows 1,000 a second. Anything above it is rejected with 429.', tag: { em: '1,000/s' } },
+    { at: 'em', note: '10M ÷ 1,000 per second is 10,000 s: about 3 hours. So the campaign is throttled on purpose, and must not use the whole 1,000.', set: { em: 'good' }, tag: { em: '3 h' } },
+  ]}
+/>
+
+Orders alone are small: 200,000 orders × 3 notices is **600,000 a day**, about 7 a second. The
+**campaign** is what sizes the system. Ten million emails in one hour is **about 2,800 a second**,
+and the provider plan allows **1,000**.
+
+That gives the first design rule: 10M ÷ 1,000 per second is 10,000 seconds, so the campaign takes
+**about 3 hours**, and it must leave room for resets while it runs. Throttling is not a failure
+mode here. It is the plan.
+
+## API and data model
+<StepMeta short="API + data" kind="technique" />
+
+<Flow
+  label="The shop API posts a notification with a dedupe key; the service inserts a row with a unique dedupe key and answers 202; a repeated request returns the same row"
+  w={24}
+  h={9}
+  nodes={[
+    { id: 'api', label: 'shop API', x: 0.5, y: 3.5, w: 4, h: 2, kind: 'server' },
+    { id: 'ns', label: 'notification service', x: 9, y: 3.5, w: 6, h: 2, kind: 'pattern' },
+    { id: 'db', label: 'notify db', sub: 'Postgres', x: 19, y: 3.5, w: 4.5, h: 2, kind: 'db' },
+  ]}
+  hops={[
+    { from: 'api', to: 'ns', label: 'POST /notifications', note: 'The body names the user, a template, its data and a dedupe key such as order-1042-shipped.' },
+    { from: 'ns', to: 'db', label: 'INSERT', kind: 'data', note: 'The notification table has a unique dedupe key and a status. The row is the record that the request was accepted.', tag: { db: 'queued' } },
+    { from: 'ns', to: 'api', label: '202 Accepted', kind: 'response', note: 'The caller is free in a few milliseconds. 202 means accepted, not delivered.' },
+    { from: 'api', to: 'ns', label: 'same dedupe key', note: 'The API retries after a timeout and sends the same request again.', set: { api: 'hot' } },
+    { from: 'ns', to: 'db', label: 'INSERT (conflict)', kind: 'data', note: 'The unique key rejects the second row. The service reads the first one instead of creating a second notification.', tag: { db: '1 row' } },
+    { from: 'ns', to: 'api', label: '202 same id', kind: 'response', note: 'Callers can retry freely, which is the first half of one visible send.', set: { api: 'good' } },
+  ]}
+/>
+
+Callers use one endpoint: `POST /notifications` with the user, the template name, the template data
+and a **dedupe key** the caller builds from what happened, such as `order-1042-shipped`. The service
+answers **202 Accepted** with the notification id.
+
+Three tables hold the state. `notification` has the user, template, channel, a status
+(`queued`, `sent`, `failed`) and a **unique** dedupe key. `preferences` has the channels, opt-outs
+and quiet hours per user. `templates` has the text per channel and language.
+
+```json
+{
+  "user_id": "u_8841",
+  "template": "order_shipped",
+  "data": { "order_id": 1042, "carrier": "DHL" },
+  "kind": "transactional",
+  "dedupe_key": "order-1042-shipped"
+}
+```
+
+## High-level design
+<StepMeta short="Design" kind="solution" />
+
+<Flow
+  label="The shop API calls the notification service, which writes the row and puts the message on a queue for each channel; channel workers pick them up and call the providers"
+  w={24}
+  h={12}
+  nodes={[
+    { id: 'api', label: 'shop API', x: 0.3, y: 4.5, w: 3.5, h: 2, kind: 'server' },
+    { id: 'ns', label: 'notification service', x: 6.3, y: 4.5, w: 4, h: 2, kind: 'pattern' },
+    { id: 'qe', label: 'email queue', x: 13, y: 0.8, w: 3.7, h: 2, kind: 'queue' },
+    { id: 'qp', label: 'push queue', x: 13, y: 4.5, w: 3.7, h: 2, kind: 'queue' },
+    { id: 'qs', label: 'sms queue', x: 13, y: 8.2, w: 3.7, h: 2, kind: 'queue' },
+    { id: 'wk', label: 'channel workers', x: 19.7, y: 4.5, w: 4, h: 2, kind: 'worker' },
+  ]}
+  hops={[
+    { from: 'api', to: 'ns', label: 'POST /notifications', note: 'One call from any service. It returns as soon as the row is saved.' },
+    { at: 'ns', note: 'The service loads preferences, drops channels the user opted out of, and renders the template for each remaining channel.', tag: { ns: 'prefs + render' } },
+    { from: 'ns', to: ['qe', 'qp'], label: 'message', kind: 'event', note: 'This shopper wants email and push, so one message goes to each queue. SMS is skipped.', tag: { qe: 'order-1042', qp: 'order-1042' } },
+    { from: 'qe', to: 'wk', label: 'email job', note: 'A queue per channel means each one scales on its own and a slow SMS vendor cannot hold up push.' },
+    { from: 'qp', to: 'wk', label: 'push job', note: 'Workers are the only code that knows a provider API, so changing vendor touches one place.' },
+    { at: 'wk', note: 'The worker calls the provider and marks the row sent. Slow vendors only slow their own workers, never checkout.', set: { wk: 'good' } },
+  ]}
+/>
+
+The flow has five parts. The **service** checks preferences, renders the template and writes the
+row. It then puts one message per channel on that channel's queue, as in
+[Message Queues](#/system-design/queues). **Channel workers** read their queue and call the
+provider. The caller got its 202 long before any of this.
+
+A queue per channel is the key choice. Push, email and SMS have different providers, rate limits
+and failure modes. Separate queues turn "the SMS vendor is down" into "SMS is backing up" instead
+of "notifications are down".
+
+## Retries and backoff
+<StepMeta short="Retries" kind="technique" />
+
+<Flow
+  label="A push worker gets a 429 from the provider and retries with backoff and jitter; a bad device token is a permanent 4xx, so it stops and cleans up; too many attempts go to a dead-letter queue"
+  w={24}
+  h={11}
+  nodes={[
+    { id: 'q', label: 'push queue', x: 0.5, y: 2.5, w: 4.5, h: 2, kind: 'queue' },
+    { id: 'wk', label: 'push worker', x: 9.5, y: 2.5, w: 4.5, h: 2, kind: 'worker' },
+    { id: 'pv', label: 'push provider', x: 19, y: 2.5, w: 4.5, h: 2, kind: 'external' },
+    { id: 'dl', label: 'dead-letter queue', x: 9.5, y: 7.5, w: 4.5, h: 2, kind: 'queue' },
+  ]}
+  hops={[
+    { from: 'q', to: 'wk', label: 'push job', note: 'A job arrives with an attempt counter at 1.' },
+    { from: 'wk', to: 'pv', label: 'send', note: 'The worker calls the provider with a timeout.' },
+    { from: 'pv', to: 'wk', label: '429', kind: 'error', note: 'Too many requests. This is temporary: retry, but not at once, or every worker retries together.', set: { wk: 'hot' }, tag: { wk: 'attempt 2' } },
+    { at: 'wk', note: 'Backoff doubles the wait (1 s, 2 s, 4 s, capped at 1 hour) and jitter adds a random share, so retries spread out. Doubling reaches the cap after about 1 hour and 12 tries; then one try an hour fills 24 hours, about 35 tries in all.' },
+    { from: 'pv', to: 'wk', label: '410 bad token', kind: 'error', note: 'A different kind of error: this device token is dead. Retrying cannot help.', tag: { wk: 'permanent' } },
+    { at: 'wk', note: 'A 4xx like this stops at once: delete the token and mark the row failed. A retry would waste a slot of our 1,000 a second.', set: { wk: 'normal' } },
+    { from: 'wk', to: 'dl', label: 'after ~35 tries', kind: 'error', note: 'A transient error that never clears ends here, so a person can look. An alert fires when this queue is not empty.', set: { dl: 'hot' }, tag: { dl: 'alert' } },
+  ]}
+/>
+
+Errors fall in two groups, and treating them alike is the common mistake. **429 and 5xx** are
+temporary: retry with exponential **backoff and jitter**, as in
+[Timeouts & Retries](#/system-design/timeouts-retries). **Other 4xx** are permanent: a dead device
+token, an invalid address, an unsubscribed number. Stop at once, clean up (remove the token, add the
+address to a suppression list) and mark the row `failed`.
+
+Each message has a retry budget. **Marketing** gets a few tries over an hour and is then dropped,
+because a late campaign is worse than none. **Transactional** retries for **24 hours**: waits double from 1 s up to a 1 hour cap, which is about 35 tries. After the
+last attempt a message goes to the **dead-letter queue**, which should normally be empty.
+
+## The delivery guarantee
+<StepMeta short="Guarantee" kind="idea" />
+
+<Flow
+  label="A worker sends an email, the provider accepts it, the worker crashes before marking the row; the queue redelivers, the worker sends again with the same id and the provider drops the duplicate"
+  w={24}
+  h={11}
+  nodes={[
+    { id: 'q', label: 'email queue', x: 0.5, y: 2.5, w: 4.5, h: 2, kind: 'queue' },
+    { id: 'wk', label: 'email worker', x: 9.5, y: 2.5, w: 4.5, h: 2, kind: 'worker' },
+    { id: 'em', label: 'email provider', x: 19, y: 2.5, w: 4.5, h: 2, kind: 'external' },
+    { id: 'db', label: 'notify db', x: 9.5, y: 7.5, w: 4.5, h: 2, kind: 'db' },
+  ]}
+  hops={[
+    { from: 'q', to: 'wk', label: 'order-1042', note: 'The queue delivers at least once: it keeps the message until the worker acknowledges it.' },
+    { from: 'wk', to: 'em', label: 'send, ref 1042', note: 'The worker passes our notification id as an idempotency key or reference, where the provider supports one.' },
+    { from: 'em', to: 'wk', label: 'accepted', kind: 'response', note: 'The provider took it. Now the worker only has to record that.' },
+    { at: 'wk', note: 'The worker crashes here, before it updates the row and before it acknowledges the queue. This is the gap.', set: { wk: 'down' }, tag: { wk: 'crash' } },
+    { from: 'q', to: 'wk', label: 'order-1042 again', kind: 'event', note: 'The visibility timeout ends and the queue redelivers to a healthy worker.', set: { wk: 'normal' }, tag: { wk: '' } },
+    { from: 'wk', to: 'em', label: 'send, ref 1042', note: 'Same key as before. A provider with idempotency support drops the duplicate and still answers accepted; one without it sends again.' },
+    { from: 'wk', to: 'db', label: 'UPDATE sent', kind: 'data', note: 'Now the row says sent. A worker that sees sent before sending simply acknowledges and stops.', set: { db: 'good' }, tag: { db: 'sent' } },
+  ]}
+/>
+
+The queue promises **at least once**, so a message can arrive twice. Two checks make that
+invisible. The **status row** stops a second send when the first is already recorded. The **provider
+idempotency key** (our notification id) stops a second send when the crash came before the row was
+updated, where the provider supports one. Many email and SMS providers do not.
+
+What is left is a small gap. If the worker dies after the provider accepted and the provider does not
+dedupe, one shopper gets two emails. That needs a crash inside a window of a few milliseconds. At 600,000
+sends a day, even one crash per 100,000 sends gives about 6 repeats a day. We accept that for
+email and state it. For a reset, the user can only be annoyed, not harmed.
+
+## Priorities and rate limits
+<StepMeta short="Priorities" kind="technique" />
+
+<Flow
+  label="Critical, transactional and marketing queues share one token bucket sized to the provider plan; resets and receipts go first and the campaign drips with what is left"
+  w={24}
+  h={12}
+  nodes={[
+    { id: 'qc', label: 'critical queue', sub: 'resets, codes', x: 0.5, y: 0.8, w: 4.5, h: 2, kind: 'queue' },
+    { id: 'qt', label: 'transactional queue', x: 0.5, y: 4.9, w: 4.5, h: 2, kind: 'queue' },
+    { id: 'qm', label: 'marketing queue', x: 0.5, y: 9, w: 4.5, h: 2, kind: 'queue' },
+    { id: 'tb', label: 'token bucket', sub: '1,000 tokens/s', x: 9.5, y: 4.9, w: 5, h: 2, kind: 'pattern' },
+    { id: 'em', label: 'email provider', x: 19.2, y: 4.9, w: 4.4, h: 2, kind: 'external' },
+  ]}
+  hops={[
+    { from: 'qc', to: 'tb', label: 'reset', note: 'The critical queue is drained first and is never blocked by bulk mail.', tag: { qc: 'first' } },
+    { from: 'qt', to: 'tb', label: 'receipt', note: 'Transactional mail is next. Together these two use about 30 a second in the busy hour, and about 300 a second on a sale day.' },
+    { at: 'tb', note: 'One bucket refills at 1,000 tokens a second, the provider plan. A send takes a token, and when there are none the worker waits instead of getting a 429.', set: { tb: 'active' } },
+    { from: 'qm', to: 'tb', label: 'campaign drip', note: 'Marketing only gets tokens that the first two left over, about 700 a second. Ten million emails take about 4 hours instead of 3. That is the price of safe resets.', tag: { qm: '10M waiting' } },
+    { from: 'tb', to: 'em', label: '1,000/s', kind: 'data', note: 'The provider never sees more than its plan, so it never rejects us.', set: { em: 'good' } },
+    { at: 'qm', note: 'Quiet hours become delays: a campaign message due at 02:00 in the shopper\'s time zone is held until 08:00 instead of being sent.', set: { qm: 'hot' }, tag: { qm: 'held to 8:00' } },
+  ]}
+/>
+
+Three queues, not one. **Critical** (resets, login codes) and **transactional** (receipts, shipping)
+are drained first. **Marketing** takes only what they leave. Separate queues are the only way to give
+urgent mail a guarantee, since a single queue is first in, first out.
+
+A **token bucket** per provider enforces the plan. It refills at 1,000 tokens a second, so workers
+slow down on their own instead of being rejected. With resets and receipts using about 300 a second on a sale day,
+the campaign gets about 700, so 10M ÷ 700 is about 4 hours. **Quiet hours** need no new machinery: a
+message that is not allowed yet is sent back to its queue with a delay.
+
+## Tracking and failover
+<StepMeta short="Tracking" kind="case" />
+
+<Flow
+  label="An SMS worker calls a breaker, the first provider times out, the breaker opens and routes to a second provider; delivery callbacks update the status and a bounce goes onto a suppression list"
+  w={24}
+  h={11}
+  nodes={[
+    { id: 'wk', label: 'sms worker', x: 0.3, y: 3.5, w: 4, h: 2, kind: 'worker' },
+    { id: 'br', label: 'provider breaker', x: 7.3, y: 3.5, w: 4.5, h: 2, kind: 'pattern' },
+    { id: 'pa', label: 'SMS provider A', x: 18.5, y: 0.8, w: 5, h: 2, kind: 'external' },
+    { id: 'pb', label: 'SMS provider B', x: 18.5, y: 6.2, w: 5, h: 2, kind: 'external' },
+    { id: 'db', label: 'notify db', x: 7.3, y: 8.2, w: 4.5, h: 2, kind: 'db' },
+  ]}
+  hops={[
+    { from: 'wk', to: 'br', label: 'send SMS', note: 'Every SMS goes through a breaker for its provider.' },
+    { from: 'br', to: 'pa', label: 'send', note: 'Provider A is the cheaper default.' },
+    { from: 'pa', to: 'br', label: 'timeout x10', kind: 'error', note: 'Provider A has an outage. Ten calls in a row time out.', set: { pa: 'down', br: 'hot' }, tag: { br: 'OPEN' } },
+    { from: 'br', to: 'pb', label: 'send via B', note: 'With the breaker open, calls stop going to A and go to provider B at once. A reset still reaches the phone.', set: { pb: 'good' } },
+    { from: 'pb', to: 'db', label: 'callback: delivered', kind: 'event', note: 'Providers report back by webhook. A delivered callback moves the row from sent to delivered.', set: { db: 'good' }, tag: { db: 'delivered' } },
+    { from: 'pb', to: 'db', label: 'callback: bounced', kind: 'event', note: 'A bounce means the address or number is bad. The row is failed and the address goes on a bounce list, so we stop sending to it.', set: { db: 'hot' }, tag: { db: 'bounce list' } },
+  ]}
+/>
+
+A send ending in "accepted" is not the same as the user having the message. Providers send
+**callbacks**: delivered, bounced, complained. A small endpoint receives them and updates the
+status row, so support can answer "did my reset go out?". A **bounce list** keeps us from mailing
+dead addresses, which protects the sender's reputation.
+
+When a provider has an outage, a **circuit breaker** (see
+[Circuit Breaker: Surviving a Dead Provider](#/system-design/circuit-breaker-in-practice)) stops the
+calls and the worker uses a second provider. Email and SMS usually have a backup contract for this.
+Marketing can wait for provider A to recover. A reset cannot.
+
+## Recap
+<StepMeta short="Recap" kind="recap" />
+
+<Flow
+  label="The design in one path: the shop API calls the notification service, which checks preferences and queues by priority; channel workers throttle, retry and deliver to the provider"
+  w={24}
+  h={9}
+  nodes={[
+    { id: 'api', label: 'shop API', x: 0.4, y: 3.5, w: 3.6, h: 2, kind: 'server' },
+    { id: 'ns', label: 'notification service', x: 7, y: 3.5, w: 4.2, h: 2, kind: 'pattern' },
+    { id: 'q', label: 'channel queues', x: 14.2, y: 3.5, w: 3.6, h: 2, kind: 'queue' },
+    { id: 'wk', label: 'channel workers', x: 20.4, y: 3.5, w: 3.4, h: 2, kind: 'worker' },
+  ]}
+  hops={[
+    { from: 'api', to: 'ns', label: 'dedupe key', note: 'Accept in milliseconds, with a dedupe key so a retry makes no second row.' },
+    { at: 'ns', note: 'Check preferences, render, write the row.', tag: { ns: 'row saved' } },
+    { from: 'ns', to: 'q', label: 'by priority', kind: 'event', note: 'Separate queues per channel and priority, so urgent mail never waits behind a campaign.' },
+    { from: 'q', to: 'wk', label: 'job', note: 'Workers take tokens from a bucket sized to the provider plan.' },
+    { at: 'wk', note: 'Retry temporary errors with backoff, stop on permanent ones, dead-letter the rest. A status row and a provider id make a repeat nearly invisible.', set: { wk: 'good' }, tag: { wk: 'at-least-once' } },
+  ]}
+/>
+
+Accept fast with a **dedupe key**. **Queue** per channel and priority. **Throttle** to the provider
+plan so a 10M campaign takes hours and resets still take seconds. **Retry** temporary errors,
+**stop** on permanent ones. Use a **status row and a provider id** so at-least-once looks like
+once. **Fail over** to a second provider.
+
+The costs: campaigns are slower on purpose, a rare duplicate is possible and stated, and every
+provider needs callbacks, a bounce list and a backup. Quiet hours and preferences add a lookup to
+every send.
+
+<Callout kind="remember">
+  A notification system is a set of promises by class. Say which messages may be late, which may never
+  be lost, and give each its own lane.
+</Callout>

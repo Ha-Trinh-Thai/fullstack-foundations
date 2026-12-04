@@ -1,0 +1,344 @@
+---
+title: "Design an Analytics Dashboard"
+order: 8
+group: "Method & Case Studies"
+summary: "Give every seller a live dashboard of views, orders and revenue: ingest millions of events, pre-aggregate them, and draw each chart from a small table."
+minutes: 13
+level: advanced
+status: ready
+learn:
+  - text: Why counting raw rows in the orders database fails
+    step: 1
+  - text: How napkin math turns 50 million events a day into storage and rates
+    step: 2
+  - text: How a collector and a keyed topic take events without blocking the page
+    step: 3
+  - text: Why event ids and event time make at-least-once counting safe
+    step: 4
+  - text: How rollup tiers and idempotent upserts keep charts fast
+    step: 6
+  - text: How raw events let you fix a counting bug after the fact
+    step: 9
+---
+
+Every seller on the shop wants one page: how many people looked at my mug, how many added it to a cart,
+how many bought, and how much did I make today. It should be live to within a minute, and it should
+not slow down checkout for anyone.
+
+This lesson designs it with the method from [HLD & LLD](#/system-design/hld-lld). The stream ideas
+(windows, event time, watermarks) come from [Batch & Stream](#/system-design/batch-stream), and the
+event log from [Pub/Sub](#/system-design/pubsub). Here we put them to work for 50,000 sellers.
+
+## Counting raw rows
+<StepMeta short="Raw rows" kind="problem" />
+
+<Flow
+  label="A seller opens the dashboard; the shop API runs a count over millions of rows in the orders database, which slows checkout for shoppers too"
+  w={24}
+  h={9}
+  nodes={[
+    { id: 'se', label: 'seller', x: 0.5, y: 0.8, w: 3.5, h: 2, kind: 'client' },
+    { id: 'sh', label: 'shoppers', x: 0.5, y: 6.2, w: 3.5, h: 2, kind: 'client' },
+    { id: 'api', label: 'shop API', x: 10, y: 3.5, w: 4.5, h: 2, kind: 'server' },
+    { id: 'db', label: 'orders db', sub: 'Postgres', x: 19, y: 3.5, w: 4.5, h: 2, kind: 'db' },
+  ]}
+  hops={[
+    { from: 'se', to: 'api', label: 'GET dashboard', note: 'The simplest dashboard runs SELECT count and sum over the seller\'s rows each time the page opens.' },
+    { from: 'api', to: 'db', label: 'count(*) 90 days', kind: 'data', note: 'A busy seller has millions of rows in 90 days. The query scans them all, for every chart, for every open tab.', set: { db: 'hot' }, tag: { db: 'big scan' } },
+    { from: 'sh', to: 'api', label: 'checkout', note: 'Meanwhile shoppers place orders on the same database.' },
+    { from: 'api', to: 'db', label: 'INSERT order', kind: 'data', note: 'The insert waits behind long scans for disk and CPU. Checkout, the thing that makes money, gets slower because sellers look at charts.', set: { db: 'down' } },
+    { from: 'api', to: 'sh', label: 'slow 5xx', kind: 'error', note: 'Views and add-to-cart events do not even exist in this database. The fix is a separate path that pre-computes the numbers.', set: { sh: 'hot' } },
+  ]}
+/>
+
+The tempting design is to ask the orders database. It breaks for two reasons. Counting millions of rows
+**for every chart** is slow, and it shares disks and CPU with **checkout**. Also, views and add-to-cart
+clicks are not in the orders database at all.
+
+The shape of the fix: write events to a separate path, add them up **as they arrive**, and let each
+chart read a small pre-computed table.
+
+## Requirements and estimate
+<StepMeta short="Estimate" kind="technique" />
+
+<Flow
+  label="Browsers and services send events to the pipeline; the numbers shown are 50 million events a day, 5 thousand a second at peak, 300 bytes each, 15 gigabytes a day"
+  w={24}
+  h={9}
+  nodes={[
+    { id: 'br', label: 'storefront', sub: 'browsers, services', x: 0.5, y: 3.5, w: 5, h: 2, kind: 'client' },
+    { id: 'pi', label: 'pipeline', x: 10, y: 3.5, w: 4.5, h: 2, kind: 'server' },
+    { id: 'st', label: 'storage', x: 19, y: 3.5, w: 4.5, h: 2, kind: 'db' },
+  ]}
+  hops={[
+    { from: 'br', to: 'pi', label: 'events', note: 'Events are views, add-to-cart, orders and refunds. 50 million a day, about 500 a second on average and 5,000 a second at peak.', tag: { pi: '5,000/s peak' } },
+    { at: 'pi', note: 'Requirements: 50,000 sellers, freshness of 1 minute, ranges from 1 hour to 1 year, and metrics: views, add-to-cart, orders, revenue, conversion, unique visitors.', set: { pi: 'active' } },
+    { from: 'pi', to: 'st', label: 'raw 300 B', kind: 'data', note: '50M × 300 B is 15 GB a day, about 5.5 TB a year raw. That is small. Keeping raw events is cheap.', tag: { st: '15 GB/day' } },
+    { at: 'st', note: 'The hard part is not the bytes. It is answering a year-long chart in milliseconds, for 50,000 sellers, from data that never stops arriving.', set: { st: 'good' } },
+  ]}
+/>
+
+The storefront emits **50 million events a day**. Over 100,000 seconds that is about 500 a second,
+and we plan for **5,000 a second at peak** (a sale). At about 300 bytes each, **15 GB a day**, or
+about 5.5 TB a year raw.
+
+**Requirements:** a freshness of about **1 minute**, ranges from 1 hour to 1 year, and six metrics
+(views, add-to-cart, orders, revenue, conversion, unique visitors). Exact: each event counted once.
+Loose: a chart that is a minute late, or a unique-visitor count that is off by 1%.
+
+## Ingestion
+<StepMeta short="Ingestion" kind="solution" />
+
+<Flow
+  label="Browsers and services post events to a collector, which batches, validates and drops bots, then writes to a Kafka topic keyed by seller id and replies 202 Accepted"
+  w={24}
+  h={10}
+  nodes={[
+    { id: 'br', label: 'storefront', x: 0.3, y: 3.75, w: 4, h: 2, kind: 'client' },
+    { id: 'co', label: 'collector', x: 8, y: 3.75, w: 4.5, h: 2, kind: 'pattern' },
+    { id: 'kf', label: 'events topic', sub: 'Kafka, by seller', x: 16.5, y: 3.75, w: 5, h: 2, kind: 'queue' },
+  ]}
+  hops={[
+    { from: 'br', to: 'co', label: 'POST events', note: 'The page sends a batch of events, not one request per click. The page never waits on analytics.', tag: { br: 'batch of 20' } },
+    { at: 'co', note: 'The collector checks each event against the schema, drops known bots, and stamps the time it arrived. A bad event is counted and dropped, not passed on.', set: { co: 'active' }, tag: { co: 'validate' } },
+    { from: 'co', to: 'kf', label: 'append', kind: 'data', note: 'Events go to a Kafka topic keyed by seller id, so one seller\'s events stay in order in one partition.', set: { kf: 'good' }, tag: { kf: 'key = seller' } },
+    { from: 'co', to: 'br', label: '202', kind: 'response', note: '202 Accepted means it is queued, not counted. If analytics is down, the shop still sells, and the log holds events until the readers return.' },
+    { at: 'kf', note: 'A very large seller is a hot partition. If one seller is more than a partition can take, add a bucket number to the key and merge later.', set: { kf: 'hot' }, tag: { kf: 'hot seller?' } },
+  ]}
+/>
+
+The browser and the services send events to a **collector**. It does three cheap things: **batch**
+(one request carries 20 events), **validate** (schema check, drop bots), and **append** to a Kafka
+topic keyed by **seller id**. It answers **202 Accepted** at once, so the page never waits.
+
+Between the collector and the readers there is a log, as in [Pub/Sub](#/system-design/pubsub). If the
+aggregator is down for an hour, events wait in the log. For brokers and partitions in detail, see
+[Event Streaming with Kafka](#/system-design/kafka-event-streaming).
+
+## Event design
+<StepMeta short="Event design" kind="technique" />
+
+<Flow
+  label="An event with an id, event time, ingest time and schema version reaches the aggregator twice because the log is at least once; the second copy is dropped by its event id"
+  w={24}
+  h={9}
+  nodes={[
+    { id: 'kf', label: 'events topic', x: 0.5, y: 3.5, w: 4.5, h: 2, kind: 'queue' },
+    { id: 'ag', label: 'aggregator', x: 10, y: 3.5, w: 4.5, h: 2, kind: 'pattern' },
+    { id: 'seen', label: 'seen ids', sub: 'last 10 min', x: 19, y: 3.5, w: 4.5, h: 2, kind: 'cache' },
+  ]}
+  hops={[
+    { from: 'kf', to: 'ag', label: 'e-77 view', kind: 'event', note: 'Each event has an id, the time it happened (event time), the time the collector got it (ingest time), a schema version and the seller id.', tag: { ag: 'v2' } },
+    { from: 'ag', to: 'seen', label: 'seen e-77?', kind: 'data', note: 'The log delivers at least once: a crashed consumer re-reads events it had already counted.' },
+    { from: 'seen', to: 'ag', label: 'no', kind: 'response', note: 'Not seen, so count it and remember the id.', set: { seen: 'good' }, tag: { seen: 'e-77' } },
+    { from: 'kf', to: 'ag', label: 'e-77 view', kind: 'event', note: 'The same event arrives again after a restart.' },
+    { from: 'ag', to: 'seen', label: 'seen e-77?', kind: 'data', note: 'The aggregator asks again.' },
+    { from: 'seen', to: 'ag', label: 'yes, skip', kind: 'response', note: 'Drop the copy. Bucket by event time, so a phone that was offline files its click in the minute it happened, not the minute it arrived.', set: { ag: 'good' } },
+  ]}
+/>
+
+Every event carries an **event id**, an **event time** (when the click happened), an **ingest time**
+(when we got it) and a **schema version**. The version lets old and new events live in the same topic
+while the format changes.
+
+At-least-once delivery means the same event can arrive twice. Counting twice is a wrong number on a
+seller's screen, so the aggregator **dedupes by event id** within a window. And it buckets by **event
+time**: a phone that comes online late files its click under the minute it was clicked.
+
+## Aggregate as it arrives
+<StepMeta short="Aggregate" kind="solution" />
+
+<Flow
+  label="The stream job adds each event to a per-seller per-minute counter, holds the minute open for late events until a watermark passes, then writes the row as an idempotent upsert"
+  w={24}
+  h={10}
+  nodes={[
+    { id: 'kf', label: 'events topic', x: 0.3, y: 3.75, w: 4.5, h: 2, kind: 'queue' },
+    { id: 'jb', label: 'stream job', sub: 'per seller, per minute', x: 8.5, y: 3.75, w: 5.5, h: 2, kind: 'worker' },
+    { id: 'rt', label: 'rollups', sub: 'minute table', x: 18.5, y: 3.75, w: 5, h: 2, kind: 'db' },
+  ]}
+  hops={[
+    { from: 'kf', to: 'jb', label: 'events', kind: 'event', note: 'The job keeps one counter per seller per minute for each metric, in memory. 5,000 events a second become a handful of counters.', tag: { jb: 'counters' } },
+    { at: 'jb', note: 'Late events are normal. The job holds a minute open until a watermark, say 2 minutes past its end, then closes it. See Batch & Stream for windows and watermarks.', set: { jb: 'active' }, tag: { jb: 'watermark 2 min' } },
+    { from: 'jb', to: 'rt', label: 'upsert 10:07', kind: 'data', note: 'INSERT ... ON CONFLICT (seller, minute) DO UPDATE SET views = excluded.views. The row is written as a value, never as +1, so a replay writes the same number.', set: { rt: 'good' }, tag: { rt: 'seller 42' } },
+    { at: 'jb', note: 'The job crashes and restarts from its last checkpoint. It recounts the same minutes and upserts the same values. Nothing is counted twice.', set: { jb: 'hot' }, tag: { jb: 'restart' } },
+    { from: 'jb', to: 'rt', label: 'late: 10:07', kind: 'data', note: 'An event for a closed minute is rare. It can be added by an upsert that adds, with its event id kept for dedupe, or dropped and fixed by a later backfill.', set: { jb: 'good' } },
+  ]}
+/>
+
+A **stream job** reads the topic and keeps a counter per seller, per minute, per metric. When a minute
+has closed (the watermark has passed), it **upserts** the row. 5,000 events a second turn into at most
+50,000 sellers × 1,440 minutes = **72 million rows a day** in the worst case, and far fewer in
+practice, since most sellers are quiet most minutes.
+
+Write rows as an **idempotent upsert**, not a "+1". A restart then recounts the same minute and writes
+the same value. Idempotence is what makes the job safe to crash.
+
+## Rollup tiers and storage
+<StepMeta short="Rollup tiers" kind="technique" />
+
+<Flow
+  label="Minute rows are rolled up into hour rows and day rows; minute rows are kept 7 days, hour rows 90 days, day rows forever, and raw events stay in object storage for backfill"
+  w={24}
+  h={11}
+  nodes={[
+    { id: 'mi', label: 'minute rows', sub: '7 days', x: 0.5, y: 4.5, w: 4.5, h: 2, kind: 'db' },
+    { id: 'ro', label: 'rollup job', x: 8, y: 4.5, w: 4, h: 2, kind: 'worker' },
+    { id: 'ho', label: 'hour rows', sub: '90 days', x: 15.5, y: 0.8, w: 4.5, h: 2, kind: 'db' },
+    { id: 'da', label: 'day rows', sub: 'forever', x: 15.5, y: 8, w: 4.5, h: 2, kind: 'db' },
+    { id: 'ra', label: 'raw events', sub: 'object storage', x: 20.5, y: 4.5, w: 3.3, h: 2, kind: 'db' },
+  ]}
+  hops={[
+    { from: 'mi', to: 'ro', label: 'read hour', kind: 'data', note: 'Sixty minute rows are the input of one hour row. They are never read for a chart of 3 months.' },
+    { from: 'ro', to: 'ho', label: 'hour row', kind: 'data', note: 'Sellers see 90 days at hour detail: 50,000 × 24 × 90 is at most 108 million rows, small for a table.', set: { ho: 'good' } },
+    { from: 'ro', to: 'da', label: 'day row', kind: 'data', note: 'A year of day rows is 365 per seller, 18 million for all. Kept forever, they cost almost nothing.', set: { da: 'good' } },
+    { at: 'mi', note: 'Minute rows expire after 7 days. Dropping whole old partitions is cheap, while deleting rows one by one is not.', set: { mi: 'hot' }, tag: { mi: 'drop at 7d' } },
+    { from: 'ro', to: 'ra', label: 'archive', kind: 'data', note: 'Raw events are kept in cheap object storage, 15 GB a day, so any rollup can be rebuilt. Rollups are a cache of the log.', tag: { ra: 'source of truth' } },
+  ]}
+/>
+
+Detail costs more the longer you keep it, and nobody needs minute detail for last March. So there are
+**three tiers**: **minute** rows for 7 days, **hour** rows for 90 days, **day** rows forever. A job
+rolls minutes into hours and hours into days.
+
+A **columnar store** (ClickHouse and similar) is made for this: it scans a few columns of many rows
+fast and compresses well. **Plain Postgres** works up to a few hundred million rollup rows, partitioned
+by day, and is one less system to run. Raw events stay in **object storage**, because they can always
+rebuild the rollups.
+
+```sql
+CREATE TABLE rollup_minute (
+  seller_id bigint, minute timestamptz,
+  views int, carts int, orders int, revenue_cents bigint,
+  visitors_sketch bytea,
+  PRIMARY KEY (seller_id, minute)
+) PARTITION BY RANGE (minute);
+```
+
+## Unique visitors
+<StepMeta short="Unique visitors" kind="idea" />
+
+<Flow
+  label="Per-minute unique visitor counts of 40, 35 and 30 cannot be summed to an hour total because the same people repeat; HyperLogLog sketches are merged instead and give the hour total with about one percent error"
+  w={24}
+  h={10}
+  nodes={[
+    { id: 'm1', label: 'minute 1', sub: '40 unique', x: 0.5, y: 0.8, w: 4, h: 2, kind: 'db' },
+    { id: 'm2', label: 'minute 2', sub: '35 unique', x: 0.5, y: 3.9, w: 4, h: 2, kind: 'db' },
+    { id: 'm3', label: 'minute 3', sub: '30 unique', x: 0.5, y: 7, w: 4, h: 2, kind: 'db' },
+    { id: 'mg', label: 'merge', sub: 'HyperLogLog', x: 10, y: 3.9, w: 4.5, h: 2, kind: 'pattern' },
+    { id: 'ho', label: 'hour total', sub: 'about 72', x: 19.5, y: 3.9, w: 4, h: 2, kind: 'cache' },
+  ]}
+  hops={[
+    { from: 'm1', to: 'mg', label: '40', note: 'Views and orders add up across minutes. Unique visitors do not: the same shopper looks in minute 1 and again in minute 2.', tag: { mg: '40+35+30 = 105?' } },
+    { at: 'mg', note: '40 + 35 + 30 is 105, but only about 72 different people came. A sum counts repeaters again and again, and the error grows with the range.', set: { mg: 'hot' } },
+    { from: 'm2', to: 'mg', label: 'sketch', kind: 'data', note: 'Store a HyperLogLog sketch per row instead of a number. It is a few KB and estimates how many different ids it has seen.' },
+    { from: 'm3', to: 'mg', label: 'sketch', kind: 'data', note: 'Sketches merge: the union of two sketches is the sketch of the union. A repeat shopper changes nothing.', set: { mg: 'good' } },
+    { from: 'mg', to: 'ho', label: 'about 72', kind: 'response', note: 'About 1% error is fine for a "visitors" chart. For exact counts you would store every id, which is the cost of one entry per visitor.', set: { ho: 'good' }, tag: { ho: '±1%' } },
+  ]}
+/>
+
+Counts add. **Unique counts do not.** If 40 people came in minute 1, 35 in minute 2 and 30 in minute 3,
+the hour has fewer than 105 unique people, because many came back. So each rollup row stores a
+**HyperLogLog sketch**, which is a few KB and estimates how many distinct ids it has seen.
+
+Sketches **merge**: the sketch for an hour is the union of its 60 minute sketches, and a repeat visitor
+changes nothing. The price is an error of about 1%. That is fine for a chart, and the wrong tool
+for billing.
+
+## Query and charts
+<StepMeta short="Query, charts" kind="technique" />
+
+<Flow
+  label="The dashboard asks for a range; the query service picks the minute, hour or day tier so a chart has at most 500 points, checks a 60 second cache, and reads the rollup table in the seller's time zone"
+  w={24}
+  h={10}
+  nodes={[
+    { id: 'se', label: 'seller', x: 0.5, y: 3.75, w: 3.5, h: 2, kind: 'client' },
+    { id: 'qs', label: 'query service', x: 8, y: 3.75, w: 4.5, h: 2, kind: 'server' },
+    { id: 'ca', label: 'Redis', sub: 'TTL 60 s', x: 15.5, y: 0.5, w: 3.8, h: 2, kind: 'cache' },
+    { id: 'rt', label: 'rollups', sub: '3 tiers', x: 19.5, y: 7, w: 4, h: 2, kind: 'db' },
+  ]}
+  hops={[
+    { from: 'se', to: 'qs', label: 'last 30 days', note: 'The dashboard asks for views per chart for a range and a time zone, for example the last 30 days in Hanoi time.' },
+    { at: 'qs', note: 'Pick the finest tier that gives at most about 500 points. 30 days of minutes is 43,200 points, of hours is 720, of days is 30. So days it is, as 30 day rows for a UTC seller; a Hanoi seller gets 30 zone days summed from 720 hour rows. One hour uses minutes (60 points).', set: { qs: 'active' }, tag: { qs: 'day tier' } },
+    { from: 'qs', to: 'ca', label: 'cached?', kind: 'data', note: 'Charts are cached for 60 seconds, the freshness we promised anyway. 50,000 sellers refreshing in a loop do one query a minute each.' },
+    { from: 'ca', to: 'qs', label: 'miss', kind: 'response', note: 'Not cached yet.' },
+    { from: 'qs', to: 'rt', label: 'SELECT hour rows', kind: 'data', note: 'The query reads 720 small hour rows, not millions. A day starts at local midnight, which differs between Hanoi and Berlin, so the 30 days come from hour rows grouped in the seller\'s zone (720 rows), not from UTC day rows.', set: { rt: 'good' } },
+    { from: 'qs', to: 'se', label: '30 points', kind: 'response', note: 'The chart is drawn from a few hundred numbers at most. Hour rows are re-summed into zone days when the zone is not UTC, and sketches are merged, not added.', set: { se: 'good' } },
+  ]}
+/>
+
+A chart has at most **about 500 points**, so the query service picks the **finest tier that fits**: 1
+hour from minute rows (60 points), 20 days from hour rows (480), a year from day rows (365). A
+30-day chart reads **30 day rows** (or 720 hour rows in a non-UTC zone) instead of 43,200 minute rows.
+
+Charts are **cached for 60 seconds**. That matches the freshness promise, and 50,000 sellers hitting
+refresh turn into a trickle of queries. **Time zones** matter: a "day" starts at local midnight, so
+the service re-groups hour rows by the seller's zone, so a Hanoi seller's 30-day chart reads 720 hour rows; day rows serve only UTC sellers and long ranges.
+
+## Corrections and backfill
+<StepMeta short="Backfill" kind="case" />
+
+<Flow
+  label="A bug in the stream job counted bot views for 3 hours; the fix is deployed, a backfill job re-reads the raw events for that range and overwrites the rollup rows; a refund arrives as a negative event"
+  w={24}
+  h={11}
+  nodes={[
+    { id: 'ra', label: 'raw events', sub: 'object storage', x: 0.3, y: 4.5, w: 4.8, h: 2, kind: 'db' },
+    { id: 'bf', label: 'backfill job', x: 8.5, y: 4.5, w: 4.8, h: 2, kind: 'worker' },
+    { id: 'rt', label: 'rollups', x: 17.5, y: 0.8, w: 4.5, h: 2, kind: 'db' },
+    { id: 'kf', label: 'events topic', x: 17.5, y: 8.2, w: 4.5, h: 2, kind: 'queue' },
+  ]}
+  hops={[
+    { at: 'rt', note: 'A bug counted bot views for 3 hours, from 14:00 to 17:00. Sellers saw inflated numbers. The fix is deployed first so no new bad rows arrive.', set: { rt: 'down' }, tag: { rt: 'bad 14-17h' } },
+    { from: 'ra', to: 'bf', label: 'read 14:00-17:00', kind: 'data', note: 'The backfill job reads only the raw events of that range: 3 hours × 0.6 GB an hour is about 2 GB.' },
+    { from: 'bf', to: 'rt', label: 'overwrite rows', kind: 'data', note: 'It recomputes with the fixed code and upserts the values over the bad rows. Because rows are values, not +1, running it twice is harmless.', set: { rt: 'good' }, tag: { rt: 'fixed' } },
+    { from: 'bf', to: 'rt', label: 'redo hour + day', kind: 'data', note: 'The hour and day rows that cover the range are rebuilt from the corrected minutes. Cached charts catch up within 60 seconds.' },
+    { from: 'kf', to: 'rt', label: 'refund -1500', kind: 'event', note: 'A refund is not an edit of an old row. It arrives now as a new event with a negative amount, so history stays append-only and revenue stays correct.', tag: { kf: 'negative event' } },
+  ]}
+/>
+
+Sooner or later a counting bug ships. Because **raw events are kept**, the fix is a routine: deploy the
+fix, **recompute the affected range** from raw events, and **overwrite** the rollup rows. Overwrite,
+since each row is a value. Then rebuild the hour and day rows that cover the range.
+
+**Corrections to business facts** work the other way. A **refund** is a new event with a negative
+amount, not an edit of last week's row. The log stays append-only, and the totals still add up.
+
+## The design in one line
+<StepMeta short="Recap" kind="recap" />
+
+<Flow
+  label="The design: events flow to a collector, a keyed log, a stream job that makes rollups, and a query service with a cache, with raw events kept for backfill"
+  w={24}
+  h={10}
+  nodes={[
+    { id: 'br', label: 'storefront', x: 0.5, y: 0.8, w: 4.5, h: 2, kind: 'client' },
+    { id: 'co', label: 'collector', x: 9, y: 0.8, w: 4.5, h: 2, kind: 'pattern' },
+    { id: 'kf', label: 'events topic', x: 18, y: 0.8, w: 5, h: 2, kind: 'queue' },
+    { id: 'jb', label: 'stream job', x: 18, y: 7.2, w: 5, h: 2, kind: 'worker' },
+    { id: 'rt', label: 'rollups', x: 9, y: 7.2, w: 4.5, h: 2, kind: 'db' },
+    { id: 'qs', label: 'query service', x: 0.5, y: 7.2, w: 4.5, h: 2, kind: 'server' },
+  ]}
+  hops={[
+    { from: 'br', to: 'co', label: 'events', note: 'Ingest: batched, validated, 202 at once.' },
+    { from: 'co', to: 'kf', label: 'append', kind: 'data', note: 'A log keyed by seller id, with event id and event time on every event.' },
+    { from: 'kf', to: 'jb', label: 'events', kind: 'event', note: 'Aggregate as it arrives, with a watermark for late events.' },
+    { from: 'jb', to: 'rt', label: 'upsert', kind: 'data', note: 'Idempotent upserts into minute, hour and day tiers.', set: { rt: 'good' } },
+    { from: 'rt', to: 'qs', label: '30 rows', kind: 'response', note: 'Query the tier that gives about 500 points, cached for 60 seconds.' },
+    { from: 'qs', to: 'br', label: 'chart', kind: 'response', note: 'The seller sees a chart that is under a minute old.', set: { qs: 'good' } },
+  ]}
+/>
+
+**Ingest** without blocking, **dedupe** by event id, **aggregate** per minute with idempotent upserts,
+**tier** the rows by age, **sketch** the unique counts, **query** the tier that fits, and **keep raw
+events** to fix mistakes.
+
+The costs are explicit: numbers up to a minute late, a unique count that is 1% off, a pipeline to run
+and monitor, and a separate store. In return, the checkout database never sees a chart query.
+
+<Callout kind="remember">
+  A dashboard is a read problem solved on the write path: count while events arrive, so that each chart
+  reads a few hundred numbers instead of a few million rows.
+</Callout>

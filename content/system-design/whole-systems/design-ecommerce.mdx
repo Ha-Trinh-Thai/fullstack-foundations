@@ -1,0 +1,357 @@
+---
+title: "Design an E-commerce Order System"
+order: 6
+group: "Method & Case Studies"
+summary: "Take orders at sale-day peaks without overselling stock or charging anyone twice: an order state machine, stock reservations, payment through a provider, and events out."
+minutes: 14
+level: advanced
+status: ready
+learn:
+  - text: Why a read-then-write on stock oversells and a double click double charges
+    step: 1
+  - text: How sale-day numbers size writes, reads and storage
+    step: 3
+  - text: How an Idempotency-Key and unique rows make POST /orders safe to repeat
+    step: 4
+  - text: How an order state machine ignores late and repeated events
+    step: 6
+  - text: How a conditional update and a reservation TTL stop overselling
+    step: 7
+  - text: Why a payment timeout means unknown, and what to do about it
+    step: 8
+---
+
+Sale day. At 12:00 the discount goes live, and 300 orders a second hit the shop. Two shoppers click
+Buy on the very last Mug in the same instant. One of them also double-clicks. The system must
+sell the Mug once, charge once, and not lose a single order.
+
+This lesson designs that order system with the method from [HLD & LLD](#/system-design/hld-lld).
+The mechanisms already have lessons: [Sagas](#/system-design/sagas) for steps across services,
+[Transactions](#/system-design/transactions) for isolation. Here we put them together, and point at
+the building-block lessons for the depth.
+
+## The last mug
+<StepMeta short="Last mug" kind="problem" />
+
+<Flow
+  label="Two shoppers both read stock 1 and both decrement it, so the Mug is oversold; a double click makes the API charge the first shopper twice"
+  w={24}
+  h={11}
+  nodes={[
+    { id: 'a', label: 'shopper A', x: 0.5, y: 0.8, w: 4, h: 2, kind: 'client' },
+    { id: 'b', label: 'shopper B', x: 0.5, y: 7.2, w: 4, h: 2, kind: 'client' },
+    { id: 'api', label: 'shop API', x: 9.5, y: 4, w: 4.5, h: 2, kind: 'server' },
+    { id: 'db', label: 'orders db', sub: 'Mug: stock 1', x: 19, y: 4, w: 4.5, h: 2, kind: 'db' },
+  ]}
+  hops={[
+    { from: 'a', to: 'api', label: 'buy last Mug', note: 'Shopper A clicks Buy.' },
+    { from: 'b', to: 'api', label: 'buy last Mug', note: 'Shopper B clicks in the same moment, on another of the 40 instances.' },
+    { from: 'api', to: 'db', label: 'read stock: 1', kind: 'data', note: 'Both requests read stock before either has written. Both see 1 and decide there is enough.' },
+    { from: 'api', to: 'db', label: 'write stock: 0', kind: 'data', note: 'Both write 0. Two orders are accepted for one Mug, and the shop has to apologise to one of them.', set: { db: 'down' }, tag: { db: 'oversold' } },
+    { from: 'a', to: 'api', label: 'buy (double click)', note: 'Shopper A double-clicks. The API cannot tell a second click from a second purchase.' },
+    { at: 'api', note: 'Two payments are created for one intent. Fixing both needs a unique intent per order and a write that checks stock itself.', set: { api: 'hot' }, tag: { api: '2 charges' } },
+  ]}
+/>
+
+Both bugs have one cause: the code **checks, then acts** in two separate steps, and a second request
+slips between them. Reading stock and then writing it lets two requests both pass the check. A
+payment created on every click makes a double click a double charge.
+
+This is the problem [Transactions](#/system-design/transactions) calls a lost update, now with money
+attached. The design below makes the check and the write **one atomic step**, and gives every order
+an identity so repeats are recognised.
+
+## Requirements
+<StepMeta short="Requirements" kind="technique" />
+
+<Flow
+  label="A shopper places an order; the API reserves stock, takes payment, confirms, and later handles a cancel and refund"
+  w={24}
+  h={9}
+  nodes={[
+    { id: 'sh', label: 'shoppers', x: 0.5, y: 3.5, w: 4, h: 2, kind: 'client' },
+    { id: 'api', label: 'shop API', x: 9.5, y: 3.5, w: 4.5, h: 2, kind: 'server' },
+    { id: 'inv', label: 'inventory', x: 19, y: 0.8, w: 4.5, h: 2, kind: 'server' },
+    { id: 'pay', label: 'payments', x: 19, y: 6.2, w: 4.5, h: 2, kind: 'server' },
+  ]}
+  hops={[
+    { from: 'sh', to: 'api', label: 'place order', note: 'Functional: place, pay, reserve stock, confirm.' },
+    { from: 'api', to: 'inv', label: 'reserve', kind: 'data', note: 'Stock is held for this order the moment it is accepted.' },
+    { from: 'api', to: 'pay', label: 'pay', kind: 'data', note: 'Payment goes through a provider, never through our own card handling.' },
+    { from: 'api', to: 'sh', label: 'confirmed', kind: 'response', note: 'The shopper gets a clear answer: confirmed, or a reason.' },
+    { from: 'sh', to: 'api', label: 'cancel', note: 'Cancel and refund are first-class. They are the undo of the earlier steps.' },
+    { at: 'api', note: 'Never oversell, never double charge, never lose an order. The product-page stock count may be a few seconds stale; that is allowed.', set: { api: 'good' }, tag: { api: 'exact' } },
+  ]}
+/>
+
+**Functional:** place an order of several items, pay, reserve stock, confirm, ship, and cancel or
+refund before shipping.
+
+**Non-functional:** three rules are exact. **Never oversell**, **never charge twice**, **never lose
+an accepted order**. One is relaxed: the stock number on a product page may be seconds old, because
+that read is cached and a few seconds of drift costs nothing.
+
+<Callout kind="rule">
+  Money and stock are exact. Everything a shopper only looks at can be a little stale.
+</Callout>
+
+## Estimate the numbers
+<StepMeta short="Estimate" kind="technique" />
+
+<Flow
+  label="The shop takes 200 thousand orders a day, 300 a second at the start of a sale, with 5,000 page reads a second and about 400 megabytes of order rows a day"
+  w={24}
+  h={9}
+  nodes={[
+    { id: 'sh', label: 'shoppers', x: 0.5, y: 3.5, w: 4, h: 2, kind: 'client' },
+    { id: 'api', label: 'shop API', sub: '40 instances', x: 9.5, y: 3.5, w: 4.5, h: 2, kind: 'server' },
+    { id: 'db', label: 'orders db', x: 19, y: 3.5, w: 4.5, h: 2, kind: 'db' },
+  ]}
+  hops={[
+    { from: 'sh', to: 'api', label: '200k orders/day', note: '200,000 orders a day is about 2-3 a second on average and about 10 a second in the busy hour.', tag: { api: '10/s busy' } },
+    { from: 'sh', to: 'api', label: 'sale: 300/s', note: 'At 12:00 on sale day: 300 orders a second for 10 minutes, so 300 × 600 s = 180,000 orders, nearly a whole normal day in 10 minutes.', set: { api: 'hot' }, tag: { api: '300/s' } },
+    { from: 'api', to: 'db', label: 'writes', kind: 'data', note: 'Each order is several rows (the order, about 3 items, a payment) of about 2 KB: 200,000 × 2 KB is 400 MB a day. Storage is not the problem.', tag: { db: '400 MB/day' } },
+    { at: 'api', note: 'Product pages are the other load: 5,000 reads a second at peak, mostly the same 2,000 products. Reads outnumber orders about 17 to 1, so they must not touch the write path.', tag: { api: '5,000 reads/s' } },
+  ]}
+/>
+
+Orders: 200,000 a day, about **3 a second** on average and **10 in the busy hour**. A **sale** is
+the real peak: **300 orders a second for 10 minutes**, which is 180,000 orders, nearly a normal
+day in ten minutes. Pages: **5,000 reads a second**, mostly the same 2,000 products. Storage: about
+2 KB per order, **400 MB a day**.
+
+So the hard part is **contention**, not volume. Hundreds of orders a second are small for a
+database, until they all touch the same few stock rows.
+
+## API and data model
+<StepMeta short="API + data" kind="technique" />
+
+<Flow
+  label="The shopper posts an order with an idempotency key and gets the order id; the payment provider later calls a webhook to confirm payment"
+  w={24}
+  h={9}
+  nodes={[
+    { id: 'sh', label: 'shoppers', x: 0.5, y: 3.5, w: 4, h: 2, kind: 'client' },
+    { id: 'api', label: 'shop API', x: 9.5, y: 3.5, w: 4.5, h: 2, kind: 'server' },
+    { id: 'db', label: 'orders db', x: 19, y: 0.8, w: 4.5, h: 2, kind: 'db' },
+    { id: 'pp', label: 'payment provider', x: 19, y: 6.2, w: 4.5, h: 2, kind: 'external' },
+  ]}
+  hops={[
+    { from: 'sh', to: 'api', label: 'POST /orders', note: 'The request carries an Idempotency-Key the browser made for this checkout attempt.' },
+    { from: 'api', to: 'db', label: 'INSERT order', kind: 'data', note: 'The key is stored with a unique constraint. A repeated key finds the same order instead of making another.', tag: { db: 'PENDING' } },
+    { from: 'api', to: 'sh', label: '201 order 1042', kind: 'response', note: 'The shopper gets the order id and its state, PENDING.' },
+    { from: 'pp', to: 'api', label: 'webhook: paid', kind: 'event', note: 'The provider calls us when payment settles. This is the source of truth for payment, not the browser.' },
+    { from: 'sh', to: 'api', label: 'GET /orders/1042', note: 'The shopper polls for the state, or a push updates the page.' },
+    { from: 'api', to: 'sh', label: 'state: PAID', kind: 'response', note: 'GET reads the order row, which is the single source of the state.', set: { db: 'good' }, tag: { db: 'PAID' } },
+  ]}
+/>
+
+Three endpoints. `POST /orders` creates an order and takes an `Idempotency-Key` header.
+`GET /orders/:id` returns its state. A **payment webhook** receives the provider's events.
+
+Tables: `orders` (state, total, the idempotency key with a unique constraint), `order_items`,
+`inventory` (`available` and `reserved` per SKU), `reservations` (order, SKU, quantity,
+`expires_at`) and `payments` (provider reference, amount, state). The unique key, not application
+code, is what makes a repeated POST safe. The full chain is in
+[Idempotency: No Double Charges](#/system-design/idempotency-end-to-end).
+
+## High-level design
+<StepMeta short="Design" kind="solution" />
+
+<Flow
+  label="The shop API reads product pages from Redis and creates orders in the orders database, which calls inventory and payments; each of those services owns its own data"
+  w={24}
+  h={11}
+  nodes={[
+    { id: 'api', label: 'shop API', x: 0.5, y: 4.5, w: 4, h: 2, kind: 'server' },
+    { id: 'rd', label: 'Redis', sub: 'catalogue', x: 10, y: 0.8, w: 4.5, h: 2, kind: 'cache' },
+    { id: 'od', label: 'orders db', x: 10, y: 4.5, w: 4.5, h: 2, kind: 'db' },
+    { id: 'inv', label: 'inventory', sub: 'own db', x: 19.5, y: 0.8, w: 4, h: 2, kind: 'server' },
+    { id: 'pay', label: 'payments', sub: 'own db', x: 19.5, y: 8.2, w: 4, h: 2, kind: 'server' },
+  ]}
+  hops={[
+    { from: 'api', to: 'rd', label: 'GET product', note: 'The read path. 5,000 reads a second are served from Redis, so the order database never sees them.', set: { rd: 'good' }, tag: { rd: '95% hits' } },
+    { from: 'api', to: 'od', label: 'create order', kind: 'data', note: 'The write path starts here: one row, state PENDING.', tag: { od: 'PENDING' } },
+    { from: 'od', to: 'inv', label: 'reserve', kind: 'data', note: 'Inventory owns stock and nothing else touches it. One owner means one place for the atomic check.' },
+    { from: 'od', to: 'pay', label: 'authorize', kind: 'data', note: 'Payments owns provider calls and payment records, so a card bug cannot corrupt stock.' },
+    { at: 'od', note: 'Each service has its own database, so no transaction spans them. The order moves through a saga, and later steps are in the next ideas.', set: { od: 'active' } },
+  ]}
+/>
+
+The **read path and write path are separate**. Product pages come from Redis (a cache like the one in
+[Cache & Locks with Redis](#/system-design/redis-cache-and-locks)) and the database sees about
+5% of them. The **write path** creates an order and calls **inventory** and **payments**, which each
+own their data.
+
+That split means no single transaction covers an order, a reservation and a payment, which is the
+setup for a [saga](#/system-design/sagas). We trade one big atomic step for **small atomic steps with
+a recorded state**, which is why the next idea is the state machine.
+
+## The order state machine
+<StepMeta short="State machine" kind="idea" />
+
+<Flow
+  label="Events from inventory, payments and the warehouse move one order row from PENDING to RESERVED, PAID, CONFIRMED and SHIPPED; a repeated event updates zero rows and changes nothing"
+  w={24}
+  h={11}
+  nodes={[
+    { id: 'inv', label: 'inventory', x: 0.5, y: 0.8, w: 4, h: 2, kind: 'server' },
+    { id: 'pay', label: 'payments', x: 0.5, y: 7.2, w: 4, h: 2, kind: 'server' },
+    { id: 'od', label: 'orders db', x: 10, y: 4, w: 4.5, h: 2, kind: 'db' },
+    { id: 'wh', label: 'warehouse API', x: 19.2, y: 4, w: 4.5, h: 2, kind: 'external' },
+  ]}
+  hops={[
+    { from: 'inv', to: 'od', label: 'reserved', kind: 'event', note: 'Each transition is one conditional update: set RESERVED where the state is PENDING.', set: { od: 'active' }, tag: { od: 'RESERVED' } },
+    { from: 'pay', to: 'od', label: 'authorized', kind: 'event', note: 'Set PAID where the state is RESERVED. It cannot be PAID without a reservation.', tag: { od: 'PAID' } },
+    { at: 'od', note: 'The order service confirms the order: PAID to CONFIRMED. A confirmed order is the promise the shop now keeps.', tag: { od: 'CONFIRMED' } },
+    { from: 'od', to: 'wh', label: 'ship', kind: 'event', note: 'Only a CONFIRMED order is sent to the warehouse.' },
+    { from: 'wh', to: 'od', label: 'shipped', kind: 'event', note: 'Set SHIPPED where the state is CONFIRMED.', set: { od: 'good' }, tag: { od: 'SHIPPED' } },
+    { from: 'pay', to: 'od', label: 'authorized (again)', kind: 'error', note: 'The provider redelivers an old event. The update asks for state RESERVED, finds SHIPPED, and changes 0 rows.', set: { od: 'good' } },
+    { at: 'od', note: 'A late or repeated event can never move an order backwards. Cancelled is the other exit, allowed only before SHIPPED.', tag: { od: 'unchanged' } },
+  ]}
+/>
+
+An order is a **state machine**: PENDING → RESERVED → PAID → CONFIRMED → SHIPPED, or CANCELLED
+(allowed before SHIPPED). The rule is that **every transition is one conditional update** that names
+the state it expects: `SET state = PAID WHERE id = 1042 AND state = RESERVED`.
+
+Events arrive late, twice, or out of order, because queues and webhooks do that. With this rule none
+of it matters: an event that no longer fits updates zero rows and is ignored. The database is the
+referee, not the order messages arrive in.
+
+## Stock without overselling
+<StepMeta short="Stock" kind="solution" />
+
+<Flow
+  label="The inventory service reserves a Mug with one conditional update; the second shopper updates zero rows and gets sold out; a sweeper releases an expired reservation after 15 minutes"
+  w={24}
+  h={9}
+  nodes={[
+    { id: 'api', label: 'shop API', x: 0.5, y: 3.5, w: 4, h: 2, kind: 'server' },
+    { id: 'inv', label: 'inventory', sub: 'Mug: available 1', x: 9.5, y: 3.5, w: 5, h: 2, kind: 'server' },
+    { id: 'sw', label: 'sweeper', sub: 'every minute', x: 19, y: 3.5, w: 4.5, h: 2, kind: 'worker' },
+  ]}
+  hops={[
+    { from: 'api', to: 'inv', label: 'reserve A', note: 'Shopper A asks for the last Mug.' },
+    { at: 'inv', note: 'One statement checks and takes: decrement available where available is at least 1. One row changed means reserved.', set: { inv: 'good' }, tag: { inv: 'available 0' } },
+    { from: 'api', to: 'inv', label: 'reserve B', note: 'Shopper B asks a moment later, or at the same instant. The row lock makes the two updates run one after the other.' },
+    { from: 'inv', to: 'api', label: 'sold out (0 rows)', kind: 'error', note: 'The condition fails and zero rows change. B gets a clear sold out, not an oversold order.', set: { inv: 'hot' } },
+    { at: 'inv', note: 'A is slow to pay. The reservation row has a 15-minute expires_at, so stock is not held forever by an abandoned cart.', tag: { inv: 'reserved 1' } },
+    { from: 'sw', to: 'inv', label: 'release expired', kind: 'data', note: 'The sweeper returns expired reservations to available. The Mug is for sale again.', set: { inv: 'good' }, tag: { inv: 'available 1' } },
+  ]}
+/>
+
+The reservation is **one conditional update** rather than a read and a write, as in the "two
+checkouts, one Mug" example in the Backend track.
+
+```sql
+UPDATE inventory
+SET available = available - 1,
+    reserved  = reserved + 1
+WHERE sku = 'MUG-1'
+  AND available >= 1;
+-- 1 row changed: reserved. 0 rows: sold out.
+```
+
+The row lock serialises concurrent updates, and the `WHERE` makes the check part of the write. A
+reservation row with `expires_at` 15 minutes ahead covers the shopper who leaves, and a **sweeper**
+releases expired ones. On sale day one SKU can become a **hot row**; splitting it and setting
+timeouts is in [Transactions & Isolation at Checkout](#/system-design/db-transactions-in-practice).
+
+## Payment
+<StepMeta short="Payment" kind="solution" />
+
+<Flow
+  label="Payments authorizes with the provider using our own key; a timeout means unknown, so it queries by the same key before deciding; a webhook later confirms"
+  w={24}
+  h={9}
+  nodes={[
+    { id: 'api', label: 'shop API', x: 0.5, y: 3.5, w: 4, h: 2, kind: 'server' },
+    { id: 'pay', label: 'payments', x: 9.5, y: 3.5, w: 4.5, h: 2, kind: 'server' },
+    { id: 'pp', label: 'payment provider', x: 19, y: 3.5, w: 4.5, h: 2, kind: 'external' },
+  ]}
+  hops={[
+    { from: 'api', to: 'pay', label: 'authorize', note: 'After stock is reserved, payments authorizes the card. Capture happens at shipping, so a cancelled order costs nothing to undo.' },
+    { from: 'pay', to: 'pp', label: 'auth key ord-1042', kind: 'data', note: 'Our idempotency key goes to the provider too, so a repeat of this call cannot create a second charge.' },
+    { from: 'pp', to: 'pay', label: 'timeout', kind: 'error', note: 'Nothing came back. The charge may or may not have happened.', set: { pay: 'hot' }, tag: { pay: 'unknown' } },
+    { from: 'pay', to: 'pp', label: 'lookup ord-1042', note: 'A timeout is not a failure. Ask the provider what it has under our key before doing anything else.' },
+    { from: 'pp', to: 'pay', label: 'authorized', kind: 'response', note: 'The answer is yes. Retrying blindly with a new key would have charged twice.', set: { pay: 'good' }, tag: { pay: 'authorized' } },
+    { from: 'pp', to: 'pay', label: 'webhook: paid', kind: 'event', note: 'The webhook is the confirmation we trust. The state machine moves the order to PAID once, however often it arrives.' },
+  ]}
+/>
+
+Payment is where a retry hurts most. Two rules. **Authorize at checkout and capture at shipping**,
+so cancelling before shipment just lets the authorization expire. And **pass our own key to the
+provider**, so the provider can recognise a repeat.
+
+A **timeout** is neither success nor failure, it is **unknown**. The safe move is to query the
+provider by our key and only then decide. The end-to-end chain of keys is in
+[Idempotency: No Double Charges](#/system-design/idempotency-end-to-end), and compensating when
+a later step fails is in [Saga: Checkout Across Services](#/system-design/saga-in-practice).
+
+## Events out
+<StepMeta short="Events out" kind="technique" />
+
+<Flow
+  label="The order and an outbox row commit together; a relay publishes order placed to the email, warehouse and analytics queues"
+  w={24}
+  h={10}
+  nodes={[
+    { id: 'od', label: 'orders db', sub: 'order + outbox', x: 0.5, y: 4, w: 4.5, h: 2, kind: 'db' },
+    { id: 'rl', label: 'outbox relay', x: 8.5, y: 4, w: 4.5, h: 2, kind: 'pattern' },
+    { id: 'qe', label: 'email queue', x: 17.5, y: 0.8, w: 4.5, h: 2, kind: 'queue' },
+    { id: 'qw', label: 'warehouse queue', x: 17.5, y: 4, w: 4.5, h: 2, kind: 'queue' },
+    { id: 'qa', label: 'analytics queue', x: 17.5, y: 7.2, w: 4.5, h: 2, kind: 'queue' },
+  ]}
+  hops={[
+    { at: 'od', note: 'One transaction writes the order and an outbox row. Either both exist or neither does, so an event cannot be lost.', set: { od: 'good' }, tag: { od: 'order + event' } },
+    { from: 'rl', to: 'od', label: 'poll outbox', kind: 'data', note: 'The relay reads unsent rows, in batches.' },
+    { from: 'rl', to: ['qe', 'qw', 'qa'], label: 'order.placed', kind: 'event', note: 'One event, three readers. The order service does not know who they are, so adding a fourth needs no change to it.' },
+    { at: 'rl', note: 'The relay marks the row sent. A crash before that publishes it twice, so consumers must tolerate repeats.', tag: { rl: 'sent' } },
+    { at: 'qe', note: 'The email queue feeds the notification service (see [Notification System](#/system-design/design-notification-system)), which sends the confirmation.', set: { qe: 'good' } },
+  ]}
+/>
+
+When an order is confirmed, three other systems want to know: **email** (the confirmation),
+**warehouse** (pick and pack) and **analytics**. Calling them from the order code would bring
+back the inline problem and a dual write. Instead the order transaction also writes an **outbox row**,
+and a relay publishes `order.placed`, as in the
+[Outbox lesson](#/system-design/outbox-in-practice).
+
+The email goes to the [notification system](#/system-design/design-notification-system). Warehouse
+and analytics each read the same event at their own pace. The order service never waits for them.
+
+## Trade-offs and recap
+<StepMeta short="Recap" kind="recap" />
+
+<Flow
+  label="The design in one path: an idempotent order is created, stock reserved with a conditional update, payment authorized with our key, and events go out through an outbox"
+  w={24}
+  h={9}
+  nodes={[
+    { id: 'sh', label: 'shoppers', x: 0.4, y: 3.5, w: 3.6, h: 2, kind: 'client' },
+    { id: 'api', label: 'shop API', x: 7, y: 3.5, w: 3.8, h: 2, kind: 'server' },
+    { id: 'od', label: 'orders db', x: 13.8, y: 3.5, w: 3.8, h: 2, kind: 'db' },
+    { id: 'pp', label: 'payment provider', x: 20.2, y: 3.5, w: 3.6, h: 2, kind: 'external' },
+  ]}
+  hops={[
+    { from: 'sh', to: 'api', label: 'POST + key', note: 'An Idempotency-Key makes a double click one order.' },
+    { from: 'api', to: 'od', label: 'reserve + state', kind: 'data', note: 'A conditional update reserves stock, and a state machine guards every transition.', set: { od: 'good' }, tag: { od: 'RESERVED' } },
+    { from: 'od', to: 'pp', label: 'authorize', kind: 'data', note: 'Payment uses our key and treats a timeout as unknown.' },
+    { from: 'pp', to: 'od', label: 'webhook', kind: 'event', note: 'The webhook confirms once, however many times it arrives.', tag: { od: 'PAID' } },
+    { at: 'od', note: 'Events leave through an outbox, so the order and its event are one fact.', set: { od: 'active' }, tag: { od: 'outbox' } },
+  ]}
+/>
+
+**Idempotent create** for repeats. A **state machine** with conditional updates for late events.
+**Conditional stock update** with a 15-minute reservation for overselling. **Authorize, then capture**
+with our key, and **query before retry** on a timeout. An **outbox** for the events out.
+
+The costs: a sale-day hot SKU is a queue unless you split it, stock on the page is a few seconds
+stale, reservations hold stock from shoppers who never pay, and a saga means the order sits in
+intermediate states that the UI must explain.
+
+<Callout kind="remember">
+  Never check then act. Make the check part of the write, name the expected state in every update, and
+  give every order and payment a key that survives a retry.
+</Callout>
