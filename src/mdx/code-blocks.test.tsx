@@ -49,6 +49,21 @@ test('vue fences (single-file components) are highlighted for the Vue module', a
   expect(pre!.querySelectorAll('span[style]').length).toBeGreaterThan(5);
 });
 
+test('angular-ts and angular-html fences are highlighted for the Angular module', async () => {
+  const { default: Angular } = await import('./__fixtures__/angular-lang.mdx');
+  const { container } = render(<Angular components={mdxComponents} />);
+  for (const lang of ['angular-ts', 'angular-html']) {
+    const pre = container.querySelector(`pre.shiki[data-lang="${lang}"]`);
+    expect(pre, lang).not.toBeNull();
+    expect(pre!.querySelectorAll('span[style]').length, lang).toBeGreaterThan(5);
+  }
+  // The inline template inside the TypeScript string is highlighted as Angular template syntax too.
+  const ts = container.querySelector('pre.shiki[data-lang="angular-ts"]')!;
+  const styled = [...ts.querySelectorAll('span[style]')].map((s) => s.textContent?.trim());
+  expect(styled).toContain('@if');
+  expect(styled).toContain('track');
+});
+
 test('Markdown tables render as real tables', async () => {
   const { default: Table } = await import('./__fixtures__/table.mdx');
   const { container } = render(<Table components={mdxComponents} />);
