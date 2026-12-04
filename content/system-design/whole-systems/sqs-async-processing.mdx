@@ -1,0 +1,340 @@
+---
+title: "Async Processing with SQS"
+order: 15
+group: "Building Blocks in Practice"
+summary: "Process payment webhooks and fulfilment on AWS with SQS: Standard or FIFO, visibility timeouts, batches, dead-letter redrive, and scaling on queue age."
+minutes: 14
+level: intermediate
+status: ready
+learn:
+  - text: Why a webhook handler must answer fast and push the real work to a queue
+    step: 1
+  - text: How the accept, enqueue, 200 pattern keeps handlers short
+    step: 2
+  - text: When Standard is enough and when FIFO with a message group is worth its limits
+    step: 3
+  - text: How to size the visibility timeout and use long polling
+    step: 4
+  - text: How to delete only the messages that succeeded in a batch
+    step: 5
+  - text: How to set a redrive policy, alarm on queue age and know SQS limits
+    step: 8
+---
+
+The payment provider tells the shop that a payment succeeded by calling a **webhook**. The shop must then
+confirm the order (stock was reserved at checkout), create the warehouse pick and send the email. On AWS the natural tool is **SQS**, a
+managed queue with no servers to run. The queue basics are in
+[Message Queues](#/system-design/queues). This lesson is about SQS's own knobs and the numbers that
+set them.
+
+## Webhooks that cannot wait
+<StepMeta short="Webhooks" kind="problem" />
+
+<Flow
+  label="The payment provider sends a webhook; the handler calls the orders service and the warehouse API and takes about two seconds; on sale day 600 requests are in flight, a slow service makes the answer late, and the provider retries"
+  w={24}
+  h={11}
+  nodes={[
+    { id: 'pp', label: 'payment provider', x: 0, y: 4, w: 4.5, h: 2, kind: 'external' },
+    { id: 'api', label: 'shop API', x: 8, y: 4, w: 4, h: 2, kind: 'server' },
+    { id: 'inv', label: 'orders', x: 16, y: 0.5, w: 4, h: 2, kind: 'server' },
+    { id: 'wh', label: 'warehouse API', x: 16, y: 7.5, w: 4.5, h: 2, kind: 'external' },
+  ]}
+  hops={[
+    { from: 'pp', to: 'api', label: 'payment.succeeded', note: 'The provider wants a 2xx within a few seconds. If it does not get one, it sends the webhook again.' },
+    { from: 'api', to: 'inv', label: 'mark paid', note: 'The handler does everything inline. First it moves the order on from RESERVED to PAID and confirms it. Stock was already reserved at checkout.' },
+    { from: 'api', to: 'wh', label: 'create pick', note: 'Then the warehouse API, then the email. Three calls make about 2 seconds.', tag: { api: 'slow calls' } },
+    { at: 'api', note: 'Sale day: 300 webhooks/s x 2 s = 600 requests held open at once, 15 per API instance. One slow service and they all wait.', tag: { api: '600 open' }, set: { api: 'hot' } },
+    { from: 'api', to: 'pp', label: 'too late', kind: 'error', note: 'The answer comes after the provider gave up. It retries, so a second webhook arrives for the same payment while the first still runs.', tag: { pp: 'retrying' } },
+  ]}
+/>
+
+A webhook is a call you cannot slow down. The provider wants a **2xx** quickly, and if it does not
+get one it sends the event again. So a slow handler produces more load, in the form of retries.
+
+The handler takes 2 s because it calls three services (orders, warehouse, email). On sale day that is **300 webhooks/s × 2 s = 600
+requests open at once**, about 15 on each of the 40 instances. One slow dependency and every one of them waits,
+the answers come late, the retries start, and the load doubles just when the shop is busiest.
+
+## Accept, enqueue, 200
+<StepMeta short="Accept, enqueue" kind="solution" />
+
+<Flow
+  label="The webhook handler verifies the signature, sends one message to the SQS queue and answers 200 in about ten milliseconds; a worker later does the two seconds of work"
+  w={24}
+  h={10}
+  nodes={[
+    { id: 'pp', label: 'payment provider', x: 0, y: 4, w: 4, h: 2, kind: 'external' },
+    { id: 'api', label: 'shop API', x: 6.5, y: 4, w: 4, h: 2, kind: 'server' },
+    { id: 'q', label: 'webhooks queue', sub: 'SQS', x: 13, y: 4, w: 4.5, h: 2, kind: 'queue' },
+    { id: 'wk', label: 'webhook worker', x: 20, y: 4, w: 3.8, h: 2, kind: 'worker' },
+  ]}
+  hops={[
+    { from: 'pp', to: 'api', label: 'payment.succeeded', note: 'The webhook arrives.' },
+    { at: 'api', note: 'First verify the signature, with a few milliseconds of HMAC. Anything unsigned is rejected here, before it can reach the queue.', tag: { api: 'signed' } },
+    { from: 'api', to: 'q', label: 'SendMessage', kind: 'event', note: 'One message with the event id and the body goes to SQS.', tag: { q: '1 message' } },
+    { from: 'api', to: 'pp', label: '200', kind: 'response', note: 'The handler answers in about 10 ms. 300 x 10 ms = 3 requests open at once, not 600.', tag: { api: '10 ms' }, set: { api: 'good' } },
+    { from: 'q', to: 'wk', label: 'message', kind: 'event', note: 'The worker does the slow part at its own pace, outside the provider\'s clock.' },
+    { at: 'wk', note: 'If the queue send fails, the handler answers 500 and the provider retries. That is the one case where we want the retry.' },
+  ]}
+/>
+
+The handler does three things: **verify the signature, send to SQS, answer 200**. It takes about 10 ms,
+so the same 300 webhooks/s keep only **3 requests open** instead of 600. The 2 seconds of work moves to
+workers, away from the provider's timer.
+
+If the `SendMessage` call itself fails, answer a 5xx and let the provider retry. That is the only path
+where we want one. Retries from the provider can still arrive for events we did accept, so the worker
+dedupes by the provider's event id (see [Idempotency](#/system-design/idempotency-end-to-end)).
+
+## Standard or FIFO
+<StepMeta short="Standard or FIFO" kind="technique" />
+
+<Flow
+  label="Independent jobs go to a Standard queue that can deliver out of order or twice; fulfilment events go to a FIFO queue with the order id as the message group, so one order is processed in order while different orders run in parallel"
+  w={24}
+  h={11}
+  nodes={[
+    { id: 'api', label: 'shop API', x: 0, y: 4, w: 4, h: 2, kind: 'server' },
+    { id: 'std', label: 'email queue', sub: 'Standard', x: 9, y: 0.5, w: 5, h: 2, kind: 'queue' },
+    { id: 'fifo', label: 'fulfilment queue', sub: 'FIFO', x: 9, y: 7.5, w: 5, h: 2, kind: 'queue' },
+    { id: 'wk', label: 'worker', x: 19.5, y: 4, w: 4, h: 2, kind: 'worker' },
+  ]}
+  hops={[
+    { from: 'api', to: 'std', label: 'send email', kind: 'event', note: 'An email job is independent of every other one. Standard queues give very high throughput, and best-effort order is fine.', tag: { std: 'any order' } },
+    { from: 'api', to: 'fifo', label: 'paid, order 1042', kind: 'event', note: 'Fulfilment events for an order must keep their order: paid, then packed, then shipped. The message group id is the order id.', tag: { fifo: 'group = order' } },
+    { at: 'fifo', note: 'FIFO delivers one order\'s messages in order and keeps one in flight per group. Across 300 orders/s there are thousands of groups, so work still runs in parallel.', set: { fifo: 'active' } },
+    { from: 'std', to: 'wk', label: 'email job', kind: 'event', note: 'Standard is at-least-once, so the odd duplicate is possible. The consumer must cope.' },
+    { from: 'fifo', to: 'wk', label: 'order 1042', kind: 'event', note: 'FIFO dedupes within a 5-minute window using a deduplication id. That window covers publisher retries, not a replay an hour later.', tag: { fifo: '5 min dedupe' } },
+    { at: 'wk', note: 'FIFO has lower throughput limits than Standard, so use it for the streams where order matters, not for everything.', set: { wk: 'good' } },
+  ]}
+/>
+
+SQS comes in two kinds. **Standard** gives very high throughput, at-least-once delivery and
+best-effort order. It suits independent jobs such as emails. **FIFO** keeps order **per message group**
+and deduplicates within a **5-minute window**, but it has lower throughput limits.
+
+The trick is the **`MessageGroupId`**. Use the **order id**. Messages of one order stay in order, and
+only one is in flight per group, but 300 orders/s means thousands of groups, so processing is still
+parallel. A single group id for everything would turn the queue into one lane.
+
+## Visibility timeout and long polling
+<StepMeta short="Visibility" kind="technique" />
+
+<Flow
+  label="A worker long-polls the queue for up to 20 seconds, receives a message that is hidden for 30 seconds, needs 45 seconds for a big order, extends the visibility timeout before it expires and finally deletes the message"
+  w={24}
+  h={9}
+  nodes={[
+    { id: 'q', label: 'webhooks queue', sub: 'visibility 30 s', x: 2, y: 3.5, w: 5.5, h: 2, kind: 'queue' },
+    { id: 'wk', label: 'webhook worker', x: 16.5, y: 3.5, w: 5, h: 2, kind: 'worker' },
+  ]}
+  hops={[
+    { from: 'wk', to: 'q', label: 'Receive, wait 20 s', note: 'Long polling: the call waits up to 20 s for a message. 20 workers on short polling make about 200 empty calls a second when idle; with long polling it is about 1.', tag: { wk: 'long poll' } },
+    { from: 'q', to: 'wk', label: 'message', kind: 'event', note: 'It arrives and becomes invisible for 30 s. The default is 30 s; p99 work here is 6 s, so that has room.', tag: { q: 'hidden 30 s' } },
+    { at: 'wk', note: 'This order is big and needs 45 s. It would reappear at 30 s and a second worker would start it too.', tag: { wk: '45 s job' }, set: { wk: 'hot' } },
+    { from: 'wk', to: 'q', label: 'ChangeVisibility', note: 'At 20 s the worker asks for 30 more seconds with ChangeMessageVisibility. It can ask again while it works.', tag: { q: 'hidden +30 s' } },
+    { from: 'wk', to: 'q', label: 'DeleteMessage', note: 'Done at 45 s: only now does the worker delete the message. A crashed worker never deletes, so the message returns.', set: { wk: 'good' } },
+  ]}
+/>
+
+The **visibility timeout** is how long a received message is hidden from other workers. The default is
+30 s. Size it from the p99 work time with room to spare. With Lambda as the consumer, AWS advises at
+least **6 × the function timeout**: a 30 s function means 180 s.
+
+For a rare long job do not raise the timeout for everyone. Receive with the normal one and **extend** it
+with `ChangeMessageVisibility` while the worker is alive. Also use **long polling**: a receive can wait up
+to **20 s**. Idle workers then make about 1 call per 20 s instead of a stream of empty ones.
+
+## Batches and partial failures
+<StepMeta short="Batches" kind="technique" />
+
+<Flow
+  label="A worker receives a batch of ten messages, nine succeed and one fails; it deletes the nine and leaves the failed one to return after the visibility timeout, instead of leaving all ten to be processed again"
+  w={24}
+  h={10}
+  nodes={[
+    { id: 'q', label: 'webhooks queue', x: 0, y: 4, w: 4.5, h: 2, kind: 'queue' },
+    { id: 'wk', label: 'webhook worker', x: 9.5, y: 4, w: 4.5, h: 2, kind: 'worker' },
+    { id: 'db', label: 'orders db', x: 19, y: 4, w: 4.5, h: 2, kind: 'db' },
+  ]}
+  hops={[
+    { from: 'q', to: 'wk', label: 'batch of 10', kind: 'event', note: 'One receive call returns up to 10 messages. 10 per call cuts the receive calls by a factor of ten.', tag: { wk: '10 in hand' } },
+    { from: 'wk', to: 'db', label: 'update 10 orders', kind: 'data', note: 'The worker processes each message.' },
+    { at: 'wk', note: 'Message 7 fails. The other nine succeeded.', tag: { wk: '1 failed' }, set: { wk: 'hot' } },
+    { from: 'wk', to: 'q', label: 'delete 9', kind: 'response', note: 'The worker deletes only the nine that worked. If it deleted none, all ten would return and nine would be done twice.', tag: { q: '1 returns later' } },
+    { at: 'q', note: 'Message 7 returns after the visibility timeout and counts one receive toward the redrive limit.', set: { q: 'active' } },
+    { at: 'wk', note: 'With Lambda, return the failed id in batchItemFailures (enable ReportBatchItemFailures), and Lambda retries only that one.', set: { wk: 'good' } },
+  ]}
+/>
+
+A receive returns up to **10 messages**. Batches cut the number of calls by 10 and the cost of each
+round trip. They also create a trap. If one message fails and the worker simply throws, **all 10** come
+back, and the nine good ones are processed twice.
+
+Delete **only the successes**. With a plain worker, call `DeleteMessageBatch` with the ids that
+worked. With Lambda, turn on partial batch responses and list the failed ids in `batchItemFailures`.
+Duplicates still happen (a crash after the work, before the delete), so keep the consumer idempotent.
+
+## DLQ and redrive
+<StepMeta short="DLQ, redrive" kind="solution" />
+
+<Flow
+  label="A message fails on each of five receives, SQS moves it to the dead-letter queue, an alarm fires, the cause is fixed, and a redrive moves the message back to the source queue"
+  w={24}
+  h={11}
+  nodes={[
+    { id: 'q', label: 'webhooks queue', sub: 'retention 4 days', x: 0, y: 1, w: 5, h: 2, kind: 'queue' },
+    { id: 'wk', label: 'webhook worker', x: 10, y: 1, w: 4.5, h: 2, kind: 'worker' },
+    { id: 'dlq', label: 'webhooks DLQ', sub: 'retention 14 days', x: 10, y: 7.5, w: 5, h: 2, kind: 'queue' },
+    { id: 'al', label: 'age alarm', x: 19, y: 7.5, w: 4.5, h: 2, kind: 'pattern' },
+  ]}
+  hops={[
+    { from: 'q', to: 'wk', label: 'receive 1', kind: 'event', note: 'The first of up to five receives.' },
+    { from: 'wk', to: 'q', label: 'fails, no delete', kind: 'error', note: 'The worker fails and does not delete. After the visibility timeout the message returns, and SQS counts the receive.', tag: { q: 'ReceiveCount 5' } },
+    { from: 'q', to: 'dlq', label: 'maxReceiveCount', kind: 'event', note: 'When the count passes maxReceiveCount (5), SQS moves the message to the DLQ itself. No code of ours does it.', tag: { dlq: '1 message' }, set: { dlq: 'hot' } },
+    { from: 'dlq', to: 'al', label: 'not empty', kind: 'data', note: 'An alarm on the DLQ depth tells someone. The DLQ keeps messages 14 days, longer than the 4 days of the source.', tag: { al: 'fires' } },
+    { from: 'dlq', to: 'q', label: 'start redrive', kind: 'event', note: 'The fix is deployed. A redrive moves the messages back to the source queue to be processed again.', set: { dlq: 'good' } },
+  ]}
+/>
+
+SQS can dead-letter for you. Set a **redrive policy** on the source queue with the DLQ's ARN and a
+`maxReceiveCount` of **5**:
+
+```json
+{
+  "deadLetterTargetArn": "arn:aws:sqs:eu-west-1:123456789012:webhooks-dlq",
+  "maxReceiveCount": 5
+}
+```
+
+Give the DLQ a **longer retention than the source**. A message's age counts from when it was first sent,
+so a DLQ with 4 days (the default) would delete a message 4 days after it first arrived, which may be hours after it
+landed. Source 4 days, DLQ 14 days. Alarm on a non-empty DLQ. After the fix, **redrive** moves messages
+back to the source queue in one action.
+
+## Fan-out with SNS
+<StepMeta short="SNS fan-out" kind="idea" />
+
+<Flow
+  label="The shop API publishes one order-paid event to an SNS topic, which copies it into three SQS queues, one for fulfilment, one for email and one for analytics, each read by its own consumer and each with its own dead-letter queue"
+  w={24}
+  h={12}
+  nodes={[
+    { id: 'api', label: 'shop API', x: 0, y: 4.5, w: 4, h: 2, kind: 'server' },
+    { id: 'sns', label: 'order-paid topic', sub: 'SNS', x: 7.5, y: 4.5, w: 5, h: 2, kind: 'pattern' },
+    { id: 'f', label: 'fulfilment queue', x: 18, y: 0.5, w: 5.5, h: 2, kind: 'queue' },
+    { id: 'm', label: 'email queue', x: 18, y: 4.5, w: 5.5, h: 2, kind: 'queue' },
+    { id: 'a', label: 'analytics queue', x: 18, y: 8.5, w: 5.5, h: 2, kind: 'queue' },
+  ]}
+  hops={[
+    { from: 'api', to: 'sns', label: 'order.paid', kind: 'event', note: 'The API publishes the fact once. It does not know who listens.' },
+    { from: 'sns', to: ['f', 'm', 'a'], label: 'copy', kind: 'event', note: 'SNS copies the event into every subscribed queue. Each consumer gets all events at its own pace.', tag: { sns: '3 copies' } },
+    { at: 'f', note: 'Fulfilment is strict and fast: its own DLQ, an alarm at 2 minutes of age.', tag: { f: 'own DLQ' }, set: { f: 'active' } },
+    { at: 'm', note: 'Email has a looser alarm and its own retry settings. A slow email provider cannot delay fulfilment.', tag: { m: 'own DLQ' } },
+    { at: 'a', note: 'Analytics can fall behind for an hour without harm. Adding a fourth consumer is a new subscription, not a change to the API.', tag: { a: 'own DLQ' } },
+  ]}
+/>
+
+When several services need the same event, do not put them all on one queue (they would compete for
+messages). Publish to an **SNS topic** and give each service its own **SQS queue**, subscribed to it.
+That is **fan-out**: one publish, one copy per queue.
+
+Each queue then has its own DLQ, alarm and scaling. A slow email provider fills the email queue only.
+Adding a consumer is a new subscription and not a deploy of the publisher. The order-paid events
+here also feed the pipeline of [Order Processing with a Queue](#/system-design/queue-order-processing).
+
+## Scale and alarm on age
+<StepMeta short="Scale on age" kind="technique" />
+
+<Flow
+  label="The age of the oldest message passes the alarm threshold, so the worker pool scales on backlog per worker up to a cap of 400 that the orders database can take, and the backlog drains after the sale"
+  w={24}
+  h={11}
+  nodes={[
+    { id: 'q', label: 'webhooks queue', x: 0, y: 4, w: 4.5, h: 2, kind: 'queue' },
+    { id: 'al', label: 'age alarm', sub: '60 s', x: 7, y: 0.5, w: 4, h: 2, kind: 'pattern' },
+    { id: 'wk', label: 'webhook workers', sub: 'up to 400', x: 10.5, y: 7.5, w: 5, h: 2, kind: 'worker' },
+    { id: 'db', label: 'orders db', x: 19, y: 4, w: 4.5, h: 2, kind: 'db' },
+  ]}
+  hops={[
+    { at: 'q', note: 'Sale day: 300 messages/s arrive, and each takes 2 s. Hundreds of workers are needed.', tag: { q: '300/s in' } },
+    { from: 'q', to: 'al', label: 'oldest age', kind: 'data', note: 'The alarm watches ApproximateAgeOfOldestMessage. When it passes 60 s, the workers are behind.', tag: { al: '60 s' }, set: { al: 'hot' } },
+    { from: 'al', to: 'wk', label: 'scale out', kind: 'event', note: 'Scale on backlog per worker: with a 30 s target and 2 s per job, one worker should hold at most 15 messages.', tag: { wk: '15 per worker' } },
+    { from: 'wk', to: 'db', label: 'writes', kind: 'data', note: 'The orders database allows 400 concurrent handlers through its pooler. So the pool is capped at 400, not left to grow with the backlog.', tag: { db: 'cap 400' }, set: { db: 'active' } },
+    { at: 'q', note: '400 workers / 2 s = 200/s out against 300/s in: the backlog grows by 100/s for 600 s, 60,000 messages. It drains after the sale in about 5 minutes.', tag: { q: '60,000 waiting' }, set: { q: 'good' } },
+  ]}
+/>
+
+Alarm on **`ApproximateAgeOfOldestMessage`**: it is the delay a customer would feel. When the alarm fires,
+scale the workers on **backlog per worker**. With a 30 s age target and 2 s of work per message, one
+worker should hold no more than 15 messages.
+
+Then add a **cap**. Scaling on backlog alone would grow the pool until it knocked over the orders
+database. The cap is 400 workers: 400 ÷ 2 s = 200/s, against 300/s arriving. The backlog grows by 100/s for
+10 minutes (**60,000 messages**) and drains in about 5 minutes after the sale. That delay is the price of
+protecting the database.
+
+## Limits and when not SQS
+<StepMeta short="Limits" kind="idea" />
+
+<Flow
+  label="A large invoice is stored in S3 and the SQS message carries only a pointer; the worker reads the PDF from S3; once a message is deleted it cannot be replayed"
+  w={24}
+  h={10}
+  nodes={[
+    { id: 'api', label: 'shop API', x: 0, y: 4, w: 4, h: 2, kind: 'server' },
+    { id: 's3', label: 'S3 bucket', sub: 'invoice PDFs', x: 6.5, y: 0.5, w: 4.5, h: 2, kind: 'db' },
+    { id: 'q', label: 'invoice queue', x: 9.5, y: 7, w: 4.5, h: 2, kind: 'queue' },
+    { id: 'wk', label: 'invoice worker', x: 19, y: 4, w: 4.5, h: 2, kind: 'worker' },
+  ]}
+  hops={[
+    { from: 'api', to: 's3', label: 'put PDF', kind: 'data', note: 'Large bodies do not belong in a queue message. Store the PDF in S3 first.' },
+    { from: 'api', to: 'q', label: 's3 pointer', kind: 'event', note: 'The message carries a pointer, the bucket and key, only a few hundred bytes.', tag: { q: 'pointer' } },
+    { from: 'q', to: 'wk', label: 'message', kind: 'event', note: 'The worker receives the pointer.' },
+    { from: 'wk', to: 's3', label: 'get PDF', kind: 'data', note: 'It fetches the document from S3 and sends the email.' },
+    { at: 'q', note: 'After the delete the message is gone: no replay. Delay is at most 15 minutes and retention at most 14 days, so SQS is no scheduler and no history.', tag: { q: 'no replay' }, set: { q: 'hot' } },
+  ]}
+/>
+
+SQS is simple, and the simplicity has edges:
+
+- **No replay.** A deleted message is gone. A new service wanting last week's events needs a log.
+- **Large payloads** go to S3, and the message holds a pointer.
+- **Delay up to 15 minutes**, **retention 4 days by default and 14 at most**: not a scheduler for next week.
+- **Order and exactly-once** only inside FIFO's rules.
+
+If the shop is on AWS and wants no servers, SQS is the default. If many services need replay of the same
+stream, look at [Event Streaming with Kafka](#/system-design/kafka-event-streaming), whose step 9 compares
+all three brokers.
+
+## Recap
+<StepMeta short="Recap" kind="recap" />
+
+<Flow
+  label="The webhook path on SQS: the provider calls the shop API, which verifies and enqueues, a worker processes batches, failures go to the dead-letter queue and an orders database takes the writes"
+  w={24}
+  h={11}
+  nodes={[
+    { id: 'pp', label: 'payment provider', x: 0, y: 4, w: 4.5, h: 2, kind: 'external' },
+    { id: 'api', label: 'shop API', x: 7, y: 4, w: 4, h: 2, kind: 'server' },
+    { id: 'q', label: 'webhooks queue', x: 13.5, y: 0.5, w: 4.5, h: 2, kind: 'queue' },
+    { id: 'wk', label: 'webhook worker', x: 20, y: 4, w: 3.8, h: 2, kind: 'worker' },
+    { id: 'dlq', label: 'webhooks DLQ', x: 13.5, y: 8.5, w: 4.5, h: 2, kind: 'queue' },
+    { id: 'db', label: 'orders db', x: 20, y: 8.5, w: 3.8, h: 2, kind: 'db' },
+  ]}
+  hops={[
+    { from: 'pp', to: 'api', label: 'webhook', note: 'Answer fast: verify the signature, enqueue, 200 in about 10 ms.' },
+    { from: 'api', to: 'q', label: 'SendMessage', kind: 'event', note: 'Standard for independent jobs. FIFO with the order id as group when order matters.' },
+    { from: 'q', to: 'wk', label: 'batch of 10', kind: 'event', note: 'Long polling, a visibility timeout from the p99 work time, extended for long jobs.' },
+    { from: 'wk', to: 'db', label: 'writes', kind: 'data', note: 'Delete only the successes. Cap the workers at what the database takes: 400.', set: { wk: 'good' } },
+    { from: 'q', to: 'dlq', label: 'after 5 receives', kind: 'error', note: 'maxReceiveCount 5, a DLQ with longer retention, an alarm, and redrive after the fix.', tag: { dlq: 'alarm' }, set: { dlq: 'hot' } },
+    { at: 'q', note: 'Alarm on the age of the oldest message. SQS has no replay, so history needs another tool.', tag: { q: 'under 60 s' } },
+  ]}
+/>
+
+- The webhook handler **verifies, enqueues, answers**: 10 ms instead of 2 s, so 3 requests open instead of 600.
+- **Standard** for independent jobs; **FIFO** with the order id as the message group when order matters.
+- Visibility timeout from the p99 work time (6 × the function timeout with Lambda), extended for long jobs; **long polling** at 20 s.
+- Delete only **successes** in a batch; **maxReceiveCount** 5, a DLQ with longer retention, redrive after the fix.
+- Alarm and scale on the **age** of the oldest message, with a cap that protects the database. No replay: see Kafka.

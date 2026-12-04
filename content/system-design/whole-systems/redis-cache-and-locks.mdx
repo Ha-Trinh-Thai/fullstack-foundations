@@ -1,0 +1,342 @@
+---
+title: "Cache & Locks with Redis"
+order: 11
+group: "Building Blocks in Practice"
+summary: "Put a shared Redis in front of the product catalogue, survive hot keys and stampedes, and use it as a lock only where a lock is enough."
+minutes: 14
+level: intermediate
+status: ready
+learn:
+  - text: How to size a cache and work out the database reads that remain
+    step: 2
+  - text: Why invalidation happens after the commit, and what the TTL is for
+    step: 3
+  - text: How to stop a stampede and a hot key from hurting Redis or Postgres
+    step: 4
+  - text: How to make Redis optional so its outage is not yours
+    step: 6
+  - text: How to take a lock with NX, PX and a token
+    step: 7
+  - text: When a Redis lock is enough and when a database constraint must decide
+    step: 9
+---
+
+The feature: the **product catalogue** read path of the shop, and the one job that must run on a single
+instance. The idea of a cache is in [Caching](#/system-design/caching), and the in-process version is in
+[Caching in an app](#/backend/app-caching). Here the cache is shared by all 40 API instances, so its
+size, its failures and its locks become design decisions.
+
+## 5,000 reads a second
+<StepMeta short="5,000 reads/s" kind="problem" />
+
+<Flow
+  label="On sale day shoppers send 5,000 product page reads a second through the shop API to the orders db, which climbs to 70 percent load although only 2,000 distinct products are being read"
+  w={24}
+  h={10}
+  nodes={[
+    { id: 'u', label: 'shoppers', x: 0, y: 4, w: 3.5, h: 2, kind: 'client' },
+    { id: 'api', label: 'shop API', sub: 'x 40', x: 8, y: 4, w: 4.5, h: 2, kind: 'server' },
+    { id: 'db', label: 'orders db', x: 17.5, y: 4, w: 5, h: 2, kind: 'db' },
+  ]}
+  hops={[
+    { from: 'u', to: 'api', label: '5,000 reads/s', note: 'Sale day: product pages peak at 5,000 reads a second.', tag: { u: '5,000/s' } },
+    { from: 'api', to: 'db', label: 'SELECT product', kind: 'data', note: 'Each page runs the same query again, though a product changes a few times a week.' },
+    { at: 'db', note: 'Postgres sits at 70% from reads alone, and the 300 orders a second still need to write. Little headroom is left.', tag: { db: '70% busy' }, set: { db: 'hot' } },
+    { at: 'db', note: 'Most reads hit the same 2,000 products. Each one is read about 2.5 times a second, and the answer is the same every time.', tag: { db: '2,000 products' } },
+    { from: 'db', to: 'api', label: 'rows', kind: 'response', note: 'The load is almost entirely repeated work. That is exactly what a cache removes.' },
+  ]}
+/>
+
+Product pages are the textbook cache case: **read-heavy, rarely changing, and concentrated**. 5,000 reads
+a second land on the primary, and Postgres is already busy writing orders. The hot set is tiny: 2,000
+products of about 4 KB is only 8 MB.
+
+## Cache-aside, sized
+<StepMeta short="Cache-aside" kind="solution" />
+
+<Flow
+  label="The shop API asks Redis for a versioned product key, misses, reads the orders db, then stores the value with a jittered five minute TTL; later reads hit Redis"
+  w={24}
+  h={10}
+  nodes={[
+    { id: 'api', label: 'shop API', x: 0.5, y: 4, w: 4.5, h: 2, kind: 'server' },
+    { id: 'r', label: 'Redis', sub: '400 MB', x: 10.5, y: 1, w: 4.5, h: 2, kind: 'cache' },
+    { id: 'db', label: 'orders db', x: 10.5, y: 7, w: 4.5, h: 2, kind: 'db' },
+  ]}
+  hops={[
+    { from: 'api', to: 'r', label: 'GET product:v3:42', note: 'The key carries a format version (v3). When the cached shape changes, bump to v4 and old entries are simply never read again.' },
+    { from: 'r', to: 'api', label: 'miss', kind: 'response', note: 'First read, or the entry expired.' },
+    { from: 'api', to: 'db', label: 'SELECT product 42', kind: 'data', note: 'Load from the source of truth.' },
+    { from: 'api', to: 'r', label: 'SET ... EX 300+', kind: 'data', note: 'Store with a TTL of 5 minutes plus up to 60 s of random jitter, so entries loaded together do not all expire together.', tag: { r: '5 min TTL' }, set: { r: 'good' } },
+    { at: 'r', note: 'Size: 100,000 products x 4 KB = 400 MB. The whole catalogue fits in memory with room to spare.', tag: { r: '400 MB' } },
+    { at: 'db', note: 'At a 95% hit rate only 5% of 5,000 reads go to Postgres: 250 reads a second, down from 5,000.', tag: { db: '250 reads/s' }, set: { db: 'good' } },
+  ]}
+/>
+
+The pattern is the one from the concept lesson: look in Redis, on a miss read Postgres and write the
+answer back. The decisions are numbers:
+
+- **Key**: `product:v3:42`. The version in the key is the cheap way to change the cached shape.
+- **Value**: about 4 KB. 100,000 products is **400 MB**, a small instance.
+- **TTL**: 5 minutes plus up to 60 s of jitter. Without jitter, a warm-up fills the cache in one second and
+  everything expires in one second.
+- **Hit rate**: 95% leaves 5% x 5,000 = **250 database reads a second**. A 90% rate would leave 500.
+
+## Invalidate after commit
+<StepMeta short="Invalidate" kind="technique" />
+
+<Flow
+  label="A seller changes a price, the orders db commits, a price changed event goes through a queue, and a worker deletes the Redis key so the next read loads the new price"
+  w={24}
+  h={11}
+  nodes={[
+    { id: 'api', label: 'shop API', x: 0.5, y: 4.5, w: 4, h: 2, kind: 'server' },
+    { id: 'db', label: 'orders db', x: 9.5, y: 1, w: 4.5, h: 2, kind: 'db' },
+    { id: 'q', label: 'price queue', x: 9.5, y: 8, w: 4.5, h: 2, kind: 'queue' },
+    { id: 'w', label: 'price worker', x: 18, y: 8, w: 4.5, h: 2, kind: 'worker' },
+    { id: 'r', label: 'Redis', x: 18, y: 1, w: 4.5, h: 2, kind: 'cache' },
+  ]}
+  hops={[
+    { from: 'api', to: 'db', label: 'UPDATE price', kind: 'data', note: 'The seller saves the new price. The database is the truth, so it is written first.' },
+    { from: 'api', to: 'q', label: 'price.changed', kind: 'event', note: 'Only after COMMIT is the event published. Deleting the key before the commit lets a reader refill the old price in the gap.' },
+    { from: 'q', to: 'w', label: 'price.changed', kind: 'event', note: 'A worker handles it, so the seller\'s request does not wait for Redis.' },
+    { from: 'w', to: 'r', label: 'DEL product:v3:42', note: 'The key is deleted, not updated. The next reader loads fresh data, and two racing writers cannot leave an old value behind.', tag: { r: 'key gone' } },
+    { at: 'api', note: 'If the process dies between COMMIT and publish, the key stays stale. The 5-minute TTL is the safety net, and an outbox closes the gap fully.', tag: { api: 'TTL net' }, set: { r: 'good' } },
+  ]}
+/>
+
+Invalidation has an order rule: **database commit, then delete the key**. Delete first, and a concurrent
+reader can load the old row and write it back after your delete.
+
+Delete rather than overwrite the key: a delete is idempotent and cannot lose a race. Publishing the
+event is a second write that can fail, so treat the TTL as part of the design. It bounds staleness at
+the hard TTL (10 minutes with serve-stale), whatever goes wrong. A price you cannot afford to show stale is read from Postgres.
+
+## Stampede on one key
+<StepMeta short="Stampede" kind="solution" />
+
+<Flow
+  label="A hot product key expires and 500 requests miss at once, all running the same query against the orders db; a single flight refresh lets one request reload while the others wait or get a stale copy"
+  w={24}
+  h={10}
+  nodes={[
+    { id: 'u', label: 'shoppers', x: 0, y: 4, w: 3.5, h: 2, kind: 'client' },
+    { id: 'api', label: 'shop API', sub: 'x 40', x: 7, y: 4, w: 4.5, h: 2, kind: 'server' },
+    { id: 'r', label: 'Redis', x: 15.5, y: 1, w: 4.5, h: 2, kind: 'cache' },
+    { id: 'db', label: 'orders db', x: 15.5, y: 7, w: 4.5, h: 2, kind: 'db' },
+  ]}
+  hops={[
+    { from: 'u', to: 'api', label: '500 requests', note: 'The hero product is read 500 times in the second after its key expires.', tag: { u: '500' } },
+    { from: 'api', to: 'r', label: 'GET (expired)', note: 'Every request finds the key gone.', set: { r: 'hot' } },
+    { from: 'api', to: 'db', label: '500 x SELECT', kind: 'error', note: 'All 500 run the same query at once. That is a stampede: one expiry becomes 500 database reads.', set: { db: 'hot', r: 'normal' } },
+    { at: 'api', note: 'Single-flight: within one instance, requests for a key share one in-flight load. 40 instances means at most 40 reads, not 500.', tag: { api: 'single-flight' }, set: { api: 'active' } },
+    { from: 'api', to: 'r', label: 'SET lock NX PX 5000', note: 'Add a short Redis lock for the refresh and only one of the 40 instances reads Postgres: 500 reads become 1.', tag: { db: '1 read' }, set: { db: 'good' } },
+    { at: 'r', note: 'Better still, keep a stale copy past its soft expiry (soft 5 min, hard 10 min). Everyone else serves it while one request refreshes.', tag: { r: 'serve stale' }, set: { r: 'good' } },
+  ]}
+/>
+
+The stampede from [Caching in an app](#/backend/app-caching) gets worse with a shared cache, because 40
+instances all miss at once. Two layers fix it:
+
+1. **Single-flight per instance**: concurrent misses for one key share one promise. 500 requests become at
+   most 40.
+2. **One refresher across instances**: a short lock (`SET ... NX PX 5000`) so only the winner reads Postgres.
+
+Losers either wait about 20 ms and read Redis again, or, better, **serve the stale copy**: store the value
+with a soft expiry of 5 minutes and a hard TTL of 10, and refresh in the background after the soft one.
+
+## A hot key
+<StepMeta short="Hot key" kind="technique" />
+
+<Flow
+  label="One product is read 3,000 times a second and all those reads land on the single Redis node that holds its key; a one second in process cache in each of 40 instances cuts that to 40 reads a second"
+  w={24}
+  h={10}
+  nodes={[
+    { id: 'u', label: 'shoppers', x: 0, y: 4, w: 3.5, h: 2, kind: 'client' },
+    { id: 'api', label: 'shop API', sub: 'x 40', x: 7, y: 4, w: 4.5, h: 2, kind: 'server' },
+    { id: 'r', label: 'Redis', sub: 'one node owns it', x: 15.5, y: 1, w: 5.5, h: 2, kind: 'cache' },
+    { id: 'rep', label: 'Redis replica', x: 15.5, y: 7, w: 5.5, h: 2, kind: 'cache' },
+  ]}
+  hops={[
+    { from: 'u', to: 'api', label: '3,000 reads/s', note: 'One flash-sale product takes 3,000 of the 5,000 reads a second.', tag: { u: '3,000/s' } },
+    { from: 'api', to: 'r', label: 'GET product:v3:7', note: 'A key lives on exactly one Redis node. Adding nodes does not help: that node takes every one of the 3,000 reads while the others idle.', set: { r: 'hot' } },
+    { at: 'api', note: 'A 1-second in-process cache for this key: each of 40 instances asks Redis once a second, so 3,000 reads become 40.', tag: { api: '1 s local' }, set: { api: 'good', r: 'normal' } },
+    { from: 'api', to: 'rep', label: 'GET (replica)', note: 'For keys that stay hot, send reads to replicas and accept that they lag by milliseconds.', tag: { rep: 'reads' }, set: { rep: 'good' } },
+    { at: 'r', note: 'The cost: a price can be 1 s stale in the page. That is fine for a catalogue, never for the stock check at checkout.', tag: { r: '1 s stale' } },
+  ]}
+/>
+
+Caching moves a hot spot instead of removing it. A single key still lives on one Redis node, so one hot
+product can saturate it. Two moves, in order of cost:
+
+- A **1-second in-process cache** in front: 3,000 reads a second become 40 (one per instance).
+- **Read replicas** for keys that stay hot.
+
+The price is up to 1 s of staleness, accepted for product pages. Detect hot keys by measuring: a top-keys
+report from the Redis client library, or sampling the keys of the reads.
+
+## Redis is down
+<StepMeta short="Redis down" kind="case" />
+
+<Flow
+  label="Redis stops answering; the shop API gives up after 50 milliseconds, a breaker opens after repeated failures, and the fallback reads the orders db under a cap of 20 concurrent reads so the database is not overwhelmed"
+  w={24}
+  h={11}
+  nodes={[
+    { id: 'api', label: 'shop API', sub: 'cap 20', x: 0.5, y: 4.5, w: 4.5, h: 2, kind: 'server' },
+    { id: 'br', label: 'breaker', x: 9, y: 1, w: 4, h: 2, kind: 'pattern' },
+    { id: 'r', label: 'Redis', x: 18, y: 1, w: 4.5, h: 2, kind: 'cache' },
+    { id: 'db', label: 'orders db', x: 9, y: 8, w: 4.5, h: 2, kind: 'db' },
+  ]}
+  hops={[
+    { from: 'api', to: 'br', label: 'GET product', note: 'Reads go through a breaker that guards Redis.' },
+    { from: 'br', to: 'r', label: 'GET', note: 'Redis has stopped answering. Without a timeout each request would wait 30 s, and 5,000 a second would exhaust every thread.', set: { r: 'down' } },
+    { from: 'r', to: 'br', label: 'timeout 50 ms', kind: 'error', note: 'The timeout is 50 ms, generous against a normal 1 ms reply.', tag: { br: 'OPEN' }, set: { br: 'down' } },
+    { from: 'api', to: 'db', label: 'fallback SELECT', kind: 'data', note: 'With the breaker open, reads go straight to Postgres, skipping the 50 ms wait.' },
+    { at: 'api', note: 'Cap the fallback: budget 2,000 reads a second at 10 ms each is 20 concurrent. Over the cap, serve the 1-second local copy or a short 503, never an unbounded queue.', tag: { api: '20 at once' }, set: { db: 'good' } },
+    { at: 'br', note: 'After 30 s the breaker lets a few trial calls through. When Redis answers again, the cache refills gradually (jittered TTLs).', tag: { br: 'half-open' }, set: { r: 'active' } },
+  ]}
+/>
+
+A cache that can take the shop down is not a cache, it is a dependency. Make it optional:
+
+- **Timeout 50 ms**, not the client default.
+- A **breaker** so the 50 ms is not paid on every request ([the pattern](#/backend/dp-retry-circuit-breaker) is in Backend).
+- A **concurrency cap on the fallback**: 5,000 reads a second cannot all hit Postgres. 2,000 a second at 10 ms
+  each is 20 in flight; the rest get a local copy or a clear error.
+
+Test it by killing Redis in staging during a load test and watching Postgres, not Redis.
+
+## A lock for one job
+<StepMeta short="Lock one job" kind="idea" />
+
+<Flow
+  label="Two API instances both try to start the expired reservation sweeper; the first sets a Redis lock key with NX and a 30 second expiry and runs, the second is refused and skips the run"
+  w={24}
+  h={11}
+  nodes={[
+    { id: 'a1', label: 'API 1', x: 0.5, y: 1, w: 4, h: 2, kind: 'server' },
+    { id: 'a2', label: 'API 2', x: 0.5, y: 8, w: 4, h: 2, kind: 'server' },
+    { id: 'r', label: 'Redis', x: 10, y: 4.5, w: 4.5, h: 2, kind: 'cache' },
+    { id: 'db', label: 'orders db', x: 19, y: 1, w: 4.5, h: 2, kind: 'db' },
+  ]}
+  hops={[
+    { from: 'a1', to: 'r', label: 'SET NX PX 30000', note: 'Every minute each of the 40 instances wants to run the sweeper that releases expired stock reservations. The job must run once. The lock key is set only if absent (NX), expires after 30 s (PX), and holds a random token.' },
+    { from: 'r', to: 'a1', label: 'OK', kind: 'response', note: 'API 1 got the lock.', tag: { a1: 'holder' }, set: { a1: 'good' } },
+    { from: 'a2', to: 'r', label: 'SET NX PX 30000', note: 'API 2 asks a moment later.' },
+    { from: 'r', to: 'a2', label: 'nil', kind: 'response', note: 'The key exists, so API 2 skips this run. The 30 s expiry means a crashed holder cannot block the job forever.', tag: { a2: 'skipped' } },
+    { from: 'a1', to: 'db', label: 'release expired', kind: 'data', note: 'API 1 runs the sweeper: expired reservations return their units to available.' },
+    { from: 'a1', to: 'r', label: 'compare and delete', note: 'Release only if the key still holds our token. A plain DEL could remove a lock another instance took after ours expired.', tag: { a1: '' } },
+  ]}
+/>
+
+The sweeper from the e-commerce design must run on one instance at a time, though all 40 run the same
+code. A Redis lock is the shortest way:
+
+```ts
+const token = crypto.randomUUID();
+const ok = await redis.set('lock:sweeper', token, { NX: true, PX: 30000 });
+if (!ok) return;
+try {
+  await sweepExpiredReservations();
+} finally {
+  await redis.eval(
+    "if redis.call('get',KEYS[1])==ARGV[1] then return redis.call('del',KEYS[1]) end",
+    { keys: ['lock:sweeper'], arguments: [token] },
+  );
+}
+```
+
+The token is what makes the release safe. The expiry is what makes the lock survive a crash.
+
+## The lease runs out
+<StepMeta short="Lease runs out" kind="problem" />
+
+<Flow
+  label="API 1 holds a 30 second lock but pauses for 40 seconds, the lock expires and API 2 takes it; when API 1 wakes up and writes, the orders db rejects its older fencing token"
+  w={24}
+  h={11}
+  nodes={[
+    { id: 'a1', label: 'API 1', x: 0.5, y: 1, w: 4, h: 2, kind: 'server' },
+    { id: 'a2', label: 'API 2', x: 0.5, y: 8, w: 4, h: 2, kind: 'server' },
+    { id: 'r', label: 'Redis', x: 9.5, y: 8, w: 4.5, h: 2, kind: 'cache' },
+    { id: 'db', label: 'orders db', x: 18.5, y: 1, w: 5, h: 2, kind: 'db' },
+  ]}
+  hops={[
+    { from: 'a1', to: 'r', label: 'lock, token 41', note: 'API 1 takes the 30 s lease. Each acquire also takes the next number from a counter (INCR), here 41: the fencing token.', tag: { a1: 'token 41' } },
+    { at: 'a1', note: 'A 40 s pause (garbage collection, a stalled VM, a slow network call) outlives the 30 s lease. API 1 does not know it has lost the lock.', tag: { a1: 'paused 40 s' }, set: { a1: 'down' } },
+    { from: 'a2', to: 'r', label: 'lock, token 42', note: 'The lease expired, so API 2 gets it with token 42. Two instances now believe they hold the lock.', tag: { a2: 'token 42' }, set: { a2: 'good' } },
+    { from: 'a2', to: 'db', label: 'write, token 42', kind: 'data', note: 'API 2 writes with its token. The database remembers the highest token it has seen: 42.', tag: { db: 'max 42' } },
+    { from: 'a1', to: 'db', label: 'write, token 41', kind: 'error', note: 'API 1 wakes up and writes with 41. The database sees 41 below 42 and refuses. Fencing makes the lock safe even when the lease is wrong.', set: { a1: 'hot' } },
+    { at: 'a1', note: 'Cheaper alternatives: set the lease to far more than the job takes (30 s for a 2 s job), and renew it every 10 s while working.', tag: { a1: 'renews' } },
+  ]}
+/>
+
+A lock with an expiry has a hole: **the holder can outlive its lease**. A 40-second pause, a long garbage
+collection or a stuck network call, and two instances both think they hold the lock.
+
+The safe fix is a **fencing token**: every acquire gets a number that only goes up, every write carries
+it, and **the database rejects a token lower than one it has seen**. The cheaper fixes shrink the
+window: a lease at least 10 times the job's normal duration, and renewing it while working. Renewing
+lowers the chance of the problem, but it never makes it impossible.
+
+## Lock or constraint
+<StepMeta short="Lock or constraint" kind="technique" />
+
+<Flow
+  label="Redis locks guard cheap duplicate work such as the sweeper, while stock and money are protected by a database constraint; the cache Redis and the lock Redis are separate instances with different eviction settings"
+  w={24}
+  h={11}
+  nodes={[
+    { id: 'api', label: 'shop API', x: 0.5, y: 4.5, w: 4, h: 2, kind: 'server' },
+    { id: 'rc', label: 'Redis cache', sub: 'allkeys-lru', x: 10, y: 1, w: 5, h: 2, kind: 'cache' },
+    { id: 'rl', label: 'Redis locks', sub: 'noeviction', x: 10, y: 8, w: 5, h: 2, kind: 'cache' },
+    { id: 'db', label: 'orders db', x: 19, y: 4.5, w: 4.5, h: 2, kind: 'db' },
+  ]}
+  hops={[
+    { from: 'api', to: 'rc', label: 'GET product', note: 'The cache may evict any key when memory is full (allkeys-lru). That is its job: losing an entry only costs a database read.', tag: { rc: 'may evict' } },
+    { from: 'api', to: 'rl', label: 'SET lock NX PX', note: 'A lock key must never be evicted early, or two holders appear. This instance uses noeviction and holds a few small keys.', tag: { rl: 'no eviction' } },
+    { at: 'rl', note: 'Use a Redis lock for efficiency: if two instances ever run the sweeper, the cost is wasted work and nothing else.', tag: { rl: 'efficiency' }, set: { rl: 'good' } },
+    { from: 'api', to: 'db', label: 'UPDATE WHERE >= 1', kind: 'data', note: 'For correctness (stock, money) the database decides, with a conditional update or a unique constraint. A lock in front adds cost without making this safe.', tag: { db: 'constraint' }, set: { db: 'good' } },
+  ]}
+/>
+
+The test for a lock is: **what happens if two holders run at once?**
+
+- **Only wasted work** (the sweeper, a nightly rebuild): a Redis lock is enough.
+- **Wrong money or stock**: Redis cannot decide. Use a conditional `UPDATE`, a unique constraint or a
+  database lock, and optionally the Redis lock on top to cut contention.
+
+Run the lock keys on a **separate Redis instance** from the cache: caches evict under pressure, locks
+must not, and a flush of the cache should not release every lock.
+
+## Recap
+<StepMeta short="Recap" kind="recap" />
+
+<Flow
+  label="The recap: product reads go through Redis with sized, jittered entries and a fallback to the orders db, while locks live on a separate Redis and money stays in the database"
+  w={24}
+  h={11}
+  nodes={[
+    { id: 'u', label: 'shoppers', x: 0, y: 4, w: 3.5, h: 2, kind: 'client' },
+    { id: 'api', label: 'shop API', x: 6.5, y: 4, w: 4, h: 2, kind: 'server' },
+    { id: 'r', label: 'Redis', x: 14, y: 1, w: 4, h: 2, kind: 'cache' },
+    { id: 'db', label: 'orders db', x: 14, y: 7.5, w: 4, h: 2, kind: 'db' },
+    { id: 'rl', label: 'Redis locks', x: 20, y: 4, w: 3.8, h: 2, kind: 'cache' },
+  ]}
+  hops={[
+    { from: 'u', to: 'api', label: '5,000 reads/s', note: 'Only the hot catalogue is cached: 400 MB, TTL 5 min plus jitter.' },
+    { from: 'api', to: 'r', label: 'GET product:v3', note: 'A 95% hit rate leaves 250 reads a second for Postgres.', tag: { r: '95% hits' }, set: { r: 'good' } },
+    { from: 'api', to: 'db', label: 'miss or fallback', kind: 'data', note: 'Invalidate after the commit. Single-flight and stale copies stop stampedes. A 50 ms timeout, a breaker and a cap of 20 keep Redis optional.' },
+    { from: 'api', to: 'rl', label: 'NX PX 30000', note: 'Locks for efficiency, with a token and a lease longer than the job.', tag: { rl: 'lease 30 s' } },
+    { at: 'db', note: 'Money and stock are protected by constraints and fencing tokens, not by a Redis lock.', tag: { db: 'decides' }, set: { db: 'good' } },
+  ]}
+/>
+
+- **Size the cache**: 100,000 x 4 KB = 400 MB; a 95% hit rate turns 5,000 reads a second into 250.
+- **Invalidate after the commit** by deleting the key; the TTL (with jitter) is the safety net.
+- **Stampedes and hot keys**: single-flight, one refresher, stale copies, a 1-second local cache.
+- **Make Redis optional**: 50 ms timeout, a breaker, a cap on the database fallback.
+- **Locks**: `SET key token NX PX 30000`, release with compare-and-delete, fence writes when the lease can run out.
+- **Money and stock** are decided by the database; a Redis lock is only for work whose duplicate is cheap.

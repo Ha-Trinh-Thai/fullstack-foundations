@@ -1,0 +1,342 @@
+---
+title: "Circuit Breaker: Surviving a Dead Provider"
+order: 19
+group: "Building Blocks in Practice"
+summary: "Protect the shop when payments, shipping rates or recommendations fail: a breaker per dependency, a fallback for each, settings that fit real traffic, and a game day to prove it."
+minutes: 14
+level: intermediate
+status: ready
+learn:
+  - text: How one slow optional service can take down checkout on the same instances
+    step: 1
+  - text: How to rank dependencies as critical, important or optional
+    step: 2
+  - text: What fallback each dependency gets, and why a fake success is never one
+    step: 3
+  - text: How to choose window, minimum calls and thresholds from the traffic a dependency really sees
+    step: 4
+  - text: How retry, timeout, breaker and bulkhead fit together
+    step: 5
+  - text: How a game day proves the shop degrades instead of falling over
+    step: 9
+---
+
+Product pages show recommendations, checkout calls payments and shipping rates, and any of them can go
+slow. The mechanics of timeouts, retries and the breaker states are in
+[Timeouts & Retries](#/system-design/timeouts-retries) and the
+[Backend retry and breaker lesson](#/backend/dp-retry-circuit-breaker). This lesson looks at the whole
+shop: which dependency matters most, what each one falls back to, and how you prove it works.
+
+## Recommendations die
+<StepMeta short="Slow optional" kind="problem" />
+
+<Flow
+  label="Product pages wait two seconds on a dead recommendations service until the shop API threads are full, so a checkout request on the same instance gets an error"
+  w={24}
+  h={10}
+  nodes={[
+    { id: 'sh', label: 'shoppers', x: 0.5, y: 3.5, w: 4, h: 2, kind: 'client' },
+    { id: 'api', label: 'shop API', sub: '200 threads', x: 9.5, y: 3.5, w: 5, h: 2, kind: 'server' },
+    { id: 'rec', label: 'recommendations', x: 18.5, y: 0.5, w: 5, h: 2, kind: 'server' },
+    { id: 'pay', label: 'payments', x: 18.5, y: 7, w: 5, h: 2, kind: 'server' },
+  ]}
+  hops={[
+    { from: 'sh', to: 'api', label: 'GET /products/42', note: 'Peak is 5,000 product reads a second over 40 instances: about 125 a second on each.' },
+    { from: 'api', to: 'rec', label: 'recommend', kind: 'error', note: 'Recommendations is stuck. Every call now waits the full 2 second timeout before it gives up.', set: { rec: 'down' } },
+    { at: 'api', note: '125 pages a second each holding a thread for 2 s needs 250 threads. The instance has 200, so every thread is busy waiting.', set: { api: 'hot' }, tag: { api: '200 of 200' } },
+    { from: 'sh', to: 'api', label: 'POST /checkout', note: 'A shopper tries to pay. The checkout code is fine, but it needs a thread from the same pool.' },
+    { from: 'api', to: 'sh', label: '503 no thread', kind: 'error', note: 'Checkout fails because of a service that only draws a shelf of suggestions.', tag: { api: 'checkout down' } },
+  ]}
+/>
+
+On sale day a product page needs recommendations, which most shoppers never click. When that service
+hangs, each page request waits the full 2 seconds timeout. At about **125 page requests a second per
+instance**, that needs 125 × 2 = **250 threads** and the instance has 200. Every thread is waiting.
+
+Checkout runs on the same instances. It is healthy, but it now queues for a thread and fails. An
+optional feature has taken the money path down. This is the failure the rest of the lesson prevents.
+
+## Rank the dependencies
+<StepMeta short="Rank them" kind="technique" />
+
+<Flow
+  label="The shop API calls five dependencies, grouped by how much a failure hurts: payments and inventory are critical, shipping rates and tax are important, recommendations are optional"
+  w={24}
+  h={12}
+  nodes={[
+    { id: 'api', label: 'shop API', x: 0.5, y: 4.5, w: 4.5, h: 2, kind: 'server' },
+    { id: 'pay', label: 'payments', x: 18.5, y: 0.3, w: 5, h: 2, kind: 'server' },
+    { id: 'inv', label: 'inventory', x: 18.5, y: 2.6, w: 5, h: 2, kind: 'server' },
+    { id: 'rate', label: 'shipping rates', x: 18.5, y: 4.9, w: 5, h: 2, kind: 'external' },
+    { id: 'tax', label: 'tax service', x: 18.5, y: 7.2, w: 5, h: 2, kind: 'external' },
+    { id: 'rec', label: 'recommendations', x: 18.5, y: 9.5, w: 5, h: 2, kind: 'server' },
+  ]}
+  hops={[
+    { from: 'api', to: ['pay', 'inv'], label: 'must work', note: 'Critical: without them there is no order. These get the most care: a second provider, a clear error, an alert that pages.', tag: { pay: 'critical', inv: 'critical' } },
+    { from: 'api', to: ['rate', 'tax'], label: 'degrade', note: 'Important: checkout can continue with a safe default, such as a flat rate or the last known tax table.', tag: { rate: 'important', tax: 'important' } },
+    { from: 'api', to: 'rec', label: 'nice to have', note: 'Optional: the page works without it. If it is slow, drop it, do not wait.', tag: { rec: 'optional' }, set: { rec: 'hot' } },
+    { at: 'api', note: 'Write the ranking down once. It decides the timeout, the fallback and the alert for each call, so nobody argues about it during an incident.', set: { api: 'good' } },
+  ]}
+/>
+
+Write down every call the shop makes to another service and give it a grade:
+
+- **Critical**: payments, inventory. No order without them.
+- **Important**: shipping rates, tax. The order can go ahead with a safe default.
+- **Optional**: recommendations, reviews, the "recently viewed" shelf.
+
+The grade sets everything else. Optional calls get a short timeout and a hidden fallback. Critical calls
+get the best monitoring and a human on call.
+
+## A fallback for each
+<StepMeta short="Fallbacks" kind="solution" />
+
+<Flow
+  label="When recommendations, shipping rates and payments fail, the shop API hides the shelf, uses a flat shipping rate, and shows a clear try again message for payment, never a fake success"
+  w={24}
+  h={12}
+  nodes={[
+    { id: 'api', label: 'shop API', x: 0.5, y: 4.5, w: 4.5, h: 2, kind: 'server' },
+    { id: 'pay', label: 'payments', x: 18.5, y: 0.3, w: 5, h: 2, kind: 'server' },
+    { id: 'inv', label: 'inventory', x: 18.5, y: 2.6, w: 5, h: 2, kind: 'server' },
+    { id: 'rate', label: 'shipping rates', x: 18.5, y: 4.9, w: 5, h: 2, kind: 'external' },
+    { id: 'tax', label: 'tax service', x: 18.5, y: 7.2, w: 5, h: 2, kind: 'external' },
+    { id: 'rec', label: 'recommendations', x: 18.5, y: 9.5, w: 5, h: 2, kind: 'server' },
+  ]}
+  hops={[
+    { from: 'rec', to: 'api', label: 'timeout', kind: 'error', note: 'Fallback: hide the shelf. Reviews fall back to the last cached copy, a few minutes old. The shopper sees a slightly emptier page.', set: { rec: 'down' }, tag: { api: 'shelf hidden' } },
+    { from: 'rate', to: 'api', label: '5xx', kind: 'error', note: 'Fallback: a flat shipping rate, stated in the cart, and corrected before dispatch if needed. A wrong estimate is better than a lost sale.', set: { rate: 'down' }, tag: { api: 'flat rate' } },
+    { from: 'tax', to: 'api', label: 'timeout', kind: 'error', note: 'Fallback: the last known tax table from a cache, only where your finance team agrees it is safe to estimate.', set: { tax: 'down' } },
+    { from: 'pay', to: 'api', label: 'timeout', kind: 'error', note: 'No safe default exists for taking money. Tell the shopper to try again and keep their cart. Never report a payment that did not happen.', set: { pay: 'down' }, tag: { api: 'try again' } },
+    { at: 'api', note: 'Optional extra for payments: a second provider for new payments, if the business accepts the cost. It is the one fallback that keeps the order.', set: { api: 'active' } },
+  ]}
+/>
+
+Every dependency needs an answer to "what do we do when this is gone?". Optional ones hide, important
+ones use a safe default, and a critical one gets an honest error. The rule that matters most: **never a
+fake success**. If payments is down, the shopper must know that the order is not placed.
+
+A fallback that talks to a second service is also a dependency, so give it its own timeout and breaker.
+A fallback that has never run is a guess, which is why step 9 runs them.
+
+## Settings from traffic
+<StepMeta short="Settings" kind="technique" />
+
+<Flow
+  label="The shop API calls recommendations through a circuit breaker; slow calls pass the threshold, the breaker opens and returns the fallback, then after 30 seconds three trial calls close it again"
+  w={24}
+  h={10}
+  nodes={[
+    { id: 'api', label: 'shop API', x: 0.5, y: 3.5, w: 4.5, h: 2, kind: 'server' },
+    { id: 'br', label: 'breaker', sub: 'recommendations', x: 9.5, y: 3.5, w: 5, h: 2, kind: 'pattern' },
+    { id: 'rec', label: 'recommendations', x: 18.5, y: 3.5, w: 5, h: 2, kind: 'server' },
+  ]}
+  hops={[
+    { from: 'api', to: 'br', label: 'recommend', note: 'About 125 calls a second per instance, so a 10 second window sees about 1,250 calls, far above the minimum of 20.' },
+    { from: 'br', to: 'rec', label: 'call', note: 'Closed: calls pass through.' },
+    { from: 'rec', to: 'br', label: 'slow, 2 s', kind: 'error', note: 'Calls over 1 second count as failures. When half of the last 10 seconds of calls are bad, the breaker opens.', set: { rec: 'down', br: 'hot' }, tag: { br: 'OPEN' } },
+    { from: 'br', to: 'api', label: 'fallback', kind: 'response', note: 'Open: calls fail at once, with no wait. Threads come back, and the page shows no shelf.' },
+    { at: 'br', note: 'After 30 seconds the breaker lets 3 trial calls through. If they succeed it closes. If not, it waits another 30 seconds.', tag: { br: 'HALF-OPEN' } },
+    { from: 'br', to: 'rec', label: '3 trial calls', note: 'Few trial calls, so a recovering service is not flattened by the full load.', set: { rec: 'good', br: 'good' }, tag: { br: 'CLOSED' } },
+  ]}
+/>
+
+Thresholds only mean something if the dependency sees enough calls. Recommendations gets 125 calls a
+second per instance, so a time window of 10 seconds holds around 1,250 calls, and "at least 20 calls,
+open at 50% failures or slow calls over 1 second" is quick and stable.
+
+Shipping rates is the opposite. Checkout runs about 10 orders a second in the busy hour, across 40
+instances, which is 0.25 calls a second per instance. A 10 second window holds 2 or 3 calls and never
+reaches the minimum. Use a **count-based window** (the last 20 calls) for low-traffic dependencies.
+
+```yaml
+recommendations:
+  window: 10 s
+  minCalls: 20
+  openAt: 50% failed or slow
+  slowCall: 1 s
+  openFor: 30 s
+  trialCalls: 3
+shippingRates:
+  window: last 20 calls
+  openAt: 50% failed or slow
+  slowCall: 1 s
+  openFor: 30 s
+  trialCalls: 3
+```
+
+## Wrapper order
+<StepMeta short="Wrapper order" kind="technique" />
+
+<Flow
+  label="The shop API calls shipping rates through a breaker that wraps a retry that wraps a timeout; the first attempt times out, the retry succeeds, and the breaker records one success"
+  w={24}
+  h={10}
+  nodes={[
+    { id: 'api', label: 'shop API', x: 0.5, y: 3.5, w: 4, h: 2, kind: 'server' },
+    { id: 'br', label: 'breaker', x: 7.5, y: 3.5, w: 4, h: 2, kind: 'pattern' },
+    { id: 'rt', label: 'retry + timeout', x: 14.5, y: 3.5, w: 4.5, h: 2, kind: 'plain' },
+    { id: 'rate', label: 'shipping rates', x: 21, y: 6.5, w: 2.8, h: 2, kind: 'external' },
+  ]}
+  hops={[
+    { from: 'api', to: 'br', label: 'get rates', note: 'The breaker is the outer layer. If it is open it answers at once, before any retry or wait.' },
+    { from: 'br', to: 'rt', label: 'closed: pass', note: 'Inside, the retry decides how many attempts, and each attempt has its own timeout.' },
+    { from: 'rt', to: 'rate', label: 'try 1, 300 ms', kind: 'error', note: 'The first attempt hits its 300 ms timeout.', set: { rate: 'hot' } },
+    { from: 'rt', to: 'rate', label: 'try 2', note: 'One retry, allowed because retries are capped at 10% of calls: at 0.25 calls a second per instance that is one extra call every 40 seconds, not double the load.' },
+    { from: 'rate', to: 'rt', label: '200 OK', kind: 'response', note: 'The second attempt works.', set: { rate: 'good' } },
+    { from: 'rt', to: 'br', label: 'success', kind: 'response', note: 'The breaker sees one final outcome: a success. If it counted every attempt it would open too early and hide a dependency that is coping.', tag: { br: '1 success' } },
+  ]}
+/>
+
+Order matters: **timeout inside retry inside breaker**. The timeout bounds each attempt. The retry
+absorbs a blip. The breaker looks at the final result and cuts off the whole thing when it keeps failing.
+
+Cap retries with a **budget**, say 10% of calls. Without it a dependency that is slightly sick gets 2 or 3
+times the load and falls over. See [retry storms](#/backend/dp-retry-circuit-breaker) for the arithmetic.
+
+## Per instance or shared
+<StepMeta short="Per instance" kind="idea" />
+
+<Flow
+  label="Two shop API instances each keep their own breaker for recommendations and both open within a second; separately, one bad recommendations host is ejected so the healthy host keeps serving"
+  w={24}
+  h={10}
+  nodes={[
+    { id: 'a1', label: 'shop API 1', sub: 'own breaker', x: 0.5, y: 0.5, w: 5, h: 2, kind: 'server' },
+    { id: 'a2', label: 'shop API 2', sub: 'own breaker', x: 0.5, y: 7.5, w: 5, h: 2, kind: 'server' },
+    { id: 'ha', label: 'recs host A', x: 18.5, y: 0.5, w: 5, h: 2, kind: 'server' },
+    { id: 'hb', label: 'recs host B', x: 18.5, y: 7.5, w: 5, h: 2, kind: 'server' },
+  ]}
+  hops={[
+    { from: 'a1', to: 'ha', label: 'slow, 2 s', kind: 'error', note: 'Host A is sick. Instance 1 sees it on its own.', set: { ha: 'down' } },
+    { from: 'a2', to: 'ha', label: 'slow, 2 s', kind: 'error', note: 'So does instance 2. Each instance only trusts its own calls, so no shared state is needed.' },
+    { at: 'a1', note: 'At 125 calls a second, 20 calls take about 0.2 s. All 40 instances open within about a second without talking to each other.', set: { a1: 'hot', a2: 'hot' }, tag: { a1: 'OPEN', a2: 'OPEN' } },
+    { at: 'hb', note: 'But a breaker for recommendations as a whole now hides the healthy host B too. One bad host should not remove the whole service.', set: { hb: 'good' } },
+    { from: 'a1', to: 'hb', label: 'only host B', note: 'Track outcomes per host, or let a mesh or load balancer eject the host that fails (outlier detection). Host A is out, host B takes the traffic.', set: { ha: 'down' }, tag: { ha: 'ejected' } },
+  ]}
+/>
+
+Do not share breaker state between instances unless you have to. Each instance counts its own calls,
+and at 125 calls a second every one of the 40 opens within about a second of a real outage. A shared
+state in Redis adds a dependency to the thing that exists to remove dependencies.
+
+The exception is a low-traffic dependency such as shipping rates, where 0.25 calls a second per instance is too
+little data. And a service with several hosts needs **per-host** ejection, so one sick host does not
+open the breaker for all of them.
+
+## Bulkheads
+<StepMeta short="Bulkheads" kind="technique" />
+
+<Flow
+  label="A bulkhead caps recommendations calls at 20 in flight per instance; the 21st call is rejected at once, so the other 180 threads stay free for checkout"
+  w={24}
+  h={10}
+  nodes={[
+    { id: 'sh', label: 'shoppers', x: 0.5, y: 3.5, w: 4, h: 2, kind: 'client' },
+    { id: 'api', label: 'shop API', sub: '200 threads', x: 7.5, y: 3.5, w: 4.5, h: 2, kind: 'server' },
+    { id: 'bh', label: 'recs bulkhead', sub: 'max 20', x: 15.5, y: 0.5, w: 4.5, h: 2, kind: 'pattern' },
+    { id: 'rec', label: 'recommendations', x: 15.5, y: 7, w: 5, h: 2, kind: 'server' },
+    { id: 'pay', label: 'payments', x: 21, y: 3.5, w: 2.8, h: 2, kind: 'server' },
+  ]}
+  hops={[
+    { from: 'sh', to: 'api', label: 'GET /products/42', note: 'Another page request arrives while recommendations is slow.' },
+    { from: 'api', to: 'bh', label: 'recommend', note: 'Every recommendations call goes through a gate that allows 20 at a time.', set: { bh: 'hot' }, tag: { bh: '20 of 20' } },
+    { from: 'bh', to: 'api', label: 'full: rejected', kind: 'error', note: 'The 21st call is turned away in microseconds. No thread waits, and the page renders without the shelf.' },
+    { at: 'api', note: 'At most 20 of 200 threads can ever be stuck on recommendations. The other 180 are free, which is 10% for the optional feature and 90% for everything else.', tag: { api: '180 free' }, set: { api: 'good' } },
+    { from: 'api', to: 'pay', label: 'POST /checkout', note: 'Checkout gets its thread and proceeds.', set: { pay: 'good' } },
+  ]}
+/>
+
+A breaker reacts after the failure rate crosses a threshold. A **bulkhead** acts from the first
+slow call: it caps how many calls to one dependency can be in flight at once. Recommendations gets at
+most 20 of the 200 threads, so even in the seconds before the breaker opens, 180 stay free.
+
+Give every dependency its own cap, sized from normal use with some room: if payments normally has 5 calls in
+flight, a cap of 20 is plenty. The cap is a pool per dependency, so no slow one can take every thread.
+
+## Watch it
+<StepMeta short="Watch it" kind="technique" />
+
+<Flow
+  label="The payments and recommendations breakers send state changes and fallback rates to metrics; an open payments breaker pages the on-call engineer while an open recommendations breaker only opens a ticket"
+  w={24}
+  h={10}
+  nodes={[
+    { id: 'bp', label: 'payments breaker', x: 0.5, y: 0.5, w: 5.5, h: 2, kind: 'pattern' },
+    { id: 'br', label: 'recs breaker', x: 0.5, y: 7.5, w: 5.5, h: 2, kind: 'pattern' },
+    { id: 'me', label: 'metrics', x: 9.5, y: 4, w: 4.5, h: 2, kind: 'db' },
+    { id: 'oc', label: 'on-call', x: 18.5, y: 0.5, w: 5, h: 2, kind: 'client' },
+    { id: 'tk', label: 'ticket queue', x: 18.5, y: 7.5, w: 5, h: 2, kind: 'queue' },
+  ]}
+  hops={[
+    { from: 'bp', to: 'me', label: 'OPEN', kind: 'event', note: 'Every state change is emitted as a metric and a log line, with the dependency name.', set: { bp: 'down' } },
+    { from: 'br', to: 'me', label: 'OPEN', kind: 'event', note: 'The recommendations breaker also opens, a little later.', set: { br: 'hot' } },
+    { at: 'me', note: 'Two numbers per breaker: state changes, and fallback rate (calls answered by the fallback). A fallback rate of 40% means 40% of pages are degraded.', tag: { me: 'fallback 40%' } },
+    { from: 'me', to: 'oc', label: 'page: payments open', kind: 'error', note: 'Critical: money is not flowing, so a person is woken. Alert on the state, not on the error rate that follows.', set: { oc: 'hot' } },
+    { from: 'me', to: 'tk', label: 'ticket: recs open', kind: 'event', note: 'Optional: it can wait for working hours. Paging for it teaches people to ignore pages.' },
+  ]}
+/>
+
+A breaker that opens silently hides an outage. Emit every **state change** and the **fallback rate**
+per dependency. Page a human when a critical breaker opens (payments), file a ticket for an optional
+one (recommendations).
+
+The fallback rate is the number to watch on a dashboard. A breaker that flaps every minute, or a
+fallback rate that stays above zero for days, means the dependency or the threshold needs fixing.
+
+## Game day
+<StepMeta short="Game day" kind="case" />
+
+<Flow
+  label="In a game day the team makes recommendations fail and adds two seconds of latency to payments; product pages still load, checkout shows a clear error, and the breakers close after recovery"
+  w={24}
+  h={10}
+  nodes={[
+    { id: 'sh', label: 'shoppers', sub: 'test traffic', x: 0.5, y: 3.5, w: 4.5, h: 2, kind: 'client' },
+    { id: 'api', label: 'shop API', x: 9.5, y: 3.5, w: 4.5, h: 2, kind: 'server' },
+    { id: 'rec', label: 'recommendations', x: 18.5, y: 0.5, w: 5, h: 2, kind: 'server' },
+    { id: 'pay', label: 'payments', x: 18.5, y: 7, w: 5, h: 2, kind: 'server' },
+  ]}
+  hops={[
+    { at: 'rec', note: 'Staging, with test traffic at sale-day rates. Step one: make every recommendations call fail.', set: { rec: 'down' }, tag: { rec: 'killed' } },
+    { from: 'sh', to: 'api', label: 'GET /products/42', note: 'The page loads in about the usual time, with no shelf. Pass: product page p99 stays under 300 ms and no thread pool fills.', tag: { api: 'breaker open' } },
+    { at: 'pay', note: 'Step two: add 2 seconds of latency to payments, the dependency that must not fail silently.', set: { pay: 'hot' }, tag: { pay: '+2 s' } },
+    { from: 'sh', to: 'api', label: 'POST /checkout', note: 'Checkout waits for the payments timeout, not for 2 seconds.' },
+    { from: 'api', to: 'sh', label: 'try again', kind: 'error', note: 'Pass: a clear message, the cart kept, no order created and no fake success. The on-call page fires within a minute.', tag: { sh: 'clear error' } },
+    { at: 'api', note: 'Remove the faults. Pass: both breakers go half-open after 30 s, then closed, with no manual step, and the fallback rate goes back to zero.', set: { rec: 'good', pay: 'good', api: 'good' }, tag: { api: 'closed', rec: '', pay: '' } },
+  ]}
+/>
+
+A fallback that has never run is a hope. Once a quarter, break the dependencies on purpose, in staging
+under realistic load, and write down what you expect before you start.
+
+Two experiments cover most of the risk. **Kill the optional one**: pages must still load, with no
+thread pool filling. **Slow the critical one**: checkout must fail clearly and quickly, and the page must
+fire. Then remove the fault and check that the breakers close without anyone touching them.
+
+## Recap
+<StepMeta short="Recap" kind="recap" />
+
+<Flow
+  label="Summary: the shop API wraps each dependency in a bulkhead, timeout, retry and breaker, with a fallback for each, and watches the state"
+  w={24}
+  h={10}
+  nodes={[
+    { id: 'api', label: 'shop API', x: 0.5, y: 4, w: 4.5, h: 2, kind: 'server' },
+    { id: 'br', label: 'breaker', sub: 'per dependency', x: 9.5, y: 4, w: 5, h: 2, kind: 'pattern' },
+    { id: 'dep', label: 'dependencies', x: 19, y: 4, w: 4.5, h: 2, kind: 'external' },
+  ]}
+  hops={[
+    { from: 'api', to: 'br', label: 'call', note: 'Rank the dependency first: critical, important or optional.', tag: { api: 'ranked' } },
+    { from: 'br', to: 'dep', label: 'bulkhead + retry', note: 'A cap on in-flight calls, a timeout per attempt, a retry budget of 10%, and the breaker outside all of it.' },
+    { from: 'dep', to: 'br', label: 'slow, failing', kind: 'error', note: 'Counts come from real traffic: a time window where calls are many, a count window where they are few.', set: { dep: 'down', br: 'hot' }, tag: { br: 'OPEN' } },
+    { from: 'br', to: 'api', label: 'fallback', kind: 'response', note: 'Hide, default or an honest error. Never a fake success. Page for critical, ticket for optional.', set: { api: 'good' } },
+    { at: 'br', note: 'Prove it with a game day: kill the optional one, slow the critical one, then check that the breakers close by themselves.', tag: { br: 'tested' } },
+  ]}
+/>
+
+- Rank every dependency and give each a fallback; critical ones get an honest error.
+- One slow optional service can fill the threads and fail checkout, so cap it with a bulkhead.
+- Pick window and minimum calls from the traffic each dependency sees.
+- Timeout inside retry inside breaker, retries on a budget.
+- Alert on critical breakers, and run a game day to prove the fallbacks.

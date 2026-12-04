@@ -1,0 +1,351 @@
+---
+title: "Transactions & Isolation at Checkout"
+order: 10
+group: "Building Blocks in Practice"
+summary: "Pick an isolation level per operation, stop a sale-day hot row from turning into a queue, and set the timeouts and pool sizes that keep Postgres alive."
+minutes: 14
+level: advanced
+status: ready
+learn:
+  - text: How one hot row caps throughput at 1 / lock time
+    step: 1
+  - text: Which isolation level fits which shop operation
+    step: 2
+  - text: How to shorten the lock and split a row that is still too hot
+    step: 3
+  - text: Which timeouts turn a pile-up into a fast failure
+    step: 5
+  - text: How to size connection pools against max_connections
+    step: 7
+  - text: Why replicas and long transactions need rules of their own
+    step: 8
+---
+
+The feature: **stock handling at checkout** in the shop API. The concepts (anomalies, isolation levels,
+`BEGIN` and `COMMIT`) are in [Transactions](#/system-design/transactions) and
+[Transactions in Postgres](#/backend/transactions). This lesson makes the choices for one table on sale
+day: which level, how long a lock, which timeout, how many connections.
+
+## One hot row
+<StepMeta short="Hot row" kind="problem" />
+
+<Flow
+  label="Shoppers send 300 orders a second through the shop API, and every order updates the same stock row in the orders db; the row lock lets only 200 updates through per second, so waiters pile up"
+  w={24}
+  h={10}
+  nodes={[
+    { id: 'u', label: 'shoppers', x: 0, y: 4, w: 3.5, h: 2, kind: 'client' },
+    { id: 'api', label: 'shop API', sub: 'x 40', x: 8, y: 4, w: 4.5, h: 2, kind: 'server' },
+    { id: 'db', label: 'orders db', sub: 'one SKU row', x: 17.5, y: 4, w: 5, h: 2, kind: 'db' },
+  ]}
+  hops={[
+    { from: 'u', to: 'api', label: '300 orders/s', note: 'Sale day: 300 orders a second for the first 10 minutes, and the hero mug is in most of them.', tag: { u: '300/s' } },
+    { from: 'api', to: 'db', label: 'UPDATE stock', kind: 'data', note: 'Every order updates the same row. Postgres lets one transaction hold a row at a time, so the others wait for the lock.' },
+    { at: 'db', note: 'Each transaction holds the lock for about 5 ms. 1 s / 5 ms = 200 updates a second, the most this row can ever take.', tag: { db: '200/s max' }, set: { db: 'hot' } },
+    { at: 'db', note: '300 arrive, 200 leave: 100 a second join the line. After 10 s, 1,000 transactions wait, each holding a connection.', tag: { db: '1,000 waiting' } },
+    { from: 'db', to: 'api', label: 'slow, then 504', kind: 'error', note: 'Waiters hold pooled connections, so even requests that touch other rows queue up. One row has slowed the whole API.', tag: { api: 'pool full' }, set: { api: 'down' } },
+  ]}
+/>
+
+Postgres has plenty of power for 300 orders a second **across many rows**. The trouble is **one row**. An
+`UPDATE` locks the row until `COMMIT`, so updates to that row run strictly one after another.
+
+The ceiling is simple: **throughput = 1 / lock time**. At 5 ms of lock time that is 200 a second. At 300
+arrivals, the backlog grows by 100 a second, and every waiter holds a connection. The next steps lower
+the lock time, split the row, and bound the damage when neither is enough.
+
+## Isolation per operation
+<StepMeta short="Level per operation" kind="technique" />
+
+<Flow
+  label="Four shop operations use four different isolation levels: stock reservation on read committed, coupons on a unique constraint, reports on a repeatable read snapshot of a replica, and account transfers on serializable"
+  w={24}
+  h={11}
+  nodes={[
+    { id: 'api', label: 'shop API', x: 0.5, y: 4.5, w: 4, h: 2, kind: 'server' },
+    { id: 'db', label: 'orders db', sub: 'primary', x: 10, y: 1, w: 5, h: 2, kind: 'db' },
+    { id: 'rep', label: 'replica', x: 10, y: 8, w: 5, h: 2, kind: 'db' },
+    { id: 'rep-job', label: 'report job', x: 19.5, y: 8, w: 4, h: 2, kind: 'worker' },
+  ]}
+  hops={[
+    { from: 'api', to: 'db', label: 'reserve stock', note: 'Reserve stock: Read Committed plus a conditional update. The WHERE clause is the guard, so a stronger level adds cost and nothing else.', tag: { db: 'read committed' } },
+    { from: 'api', to: 'db', label: 'use coupon', note: 'A single-use coupon: a unique constraint on (coupon, user). The second insert fails, whatever the isolation level.' },
+    { from: 'rep-job', to: 'rep', label: 'daily report', note: 'A report reads many tables and must see one moment: Repeatable Read, a snapshot. It runs on a replica so it never blocks checkout.', tag: { rep: 'repeatable read' }, set: { rep: 'active' } },
+    { from: 'api', to: 'db', label: 'move credit', note: 'A rule across several rows ("balances never go negative") is where Serializable earns its cost. Postgres aborts one transaction with 40001.', tag: { db: 'serializable' }, set: { db: 'hot' } },
+    { from: 'db', to: 'api', label: '40001, retry', kind: 'error', note: 'Serializable always comes with a retry loop (step 6). Use it for the rare operation, not for every request.' },
+  ]}
+/>
+
+Postgres defaults to Read Committed, and that is right for most of checkout. Choose a stronger level
+for **one operation at a time**, not for the whole app:
+
+- **Reserve stock**: Read Committed with a conditional `UPDATE ... WHERE available >= 1`. The condition
+  is the protection.
+- **Single-use coupon**: a unique constraint. No level beats a constraint for "once".
+- **Reports**: Repeatable Read on a replica, so every number comes from one snapshot.
+- **Multi-row rules** (store credit, seller balances): Serializable plus a retry loop.
+
+Higher levels cost more aborts and more bookkeeping, so each one needs a reason you can name.
+
+## Shorten the lock
+<StepMeta short="Shorten the lock" kind="solution" />
+
+<Flow
+  label="The old checkout calls the payment provider while holding the stock row lock for 300 milliseconds, allowing 3 orders a second; the new one authorizes first and holds the lock for 1 millisecond, allowing 1,000 a second"
+  w={24}
+  h={10}
+  nodes={[
+    { id: 'pp', label: 'payment provider', x: 0.5, y: 4, w: 5, h: 2, kind: 'external' },
+    { id: 'api', label: 'shop API', x: 10, y: 4, w: 4, h: 2, kind: 'server' },
+    { id: 'db', label: 'orders db', x: 18.5, y: 4, w: 4.5, h: 2, kind: 'db' },
+  ]}
+  hops={[
+    { from: 'api', to: 'db', label: 'BEGIN + UPDATE', kind: 'data', note: 'The slow version: lock the stock row first...', set: { db: 'hot' } },
+    { from: 'api', to: 'pp', label: 'authorize', note: '...then call the provider inside the transaction. It takes 300 ms, and the row stays locked all that time.', tag: { db: 'lock 300 ms' } },
+    { at: 'db', note: '1 s / 300 ms is 3 orders a second on this row. A network call inside a transaction ties the row to someone else\'s speed.', tag: { db: '3/s max' } },
+    { from: 'pp', to: 'api', label: 'authorized', kind: 'response', note: 'The fix starts here: authorize first, with no transaction open. A slow provider now costs a connection, not a lock.', set: { db: 'normal' }, tag: { db: '' } },
+    { from: 'api', to: 'db', label: 'UPDATE RETURNING', kind: 'data', note: 'One statement, one row, conditional: reserve and read back in a single round trip.' },
+    { at: 'db', note: 'Lock time falls to about 1 ms, so the row allows 1 s / 1 ms = 1,000 updates a second. 300 a second now uses 30% of that.', tag: { db: '1,000/s max' }, set: { db: 'good' } },
+  ]}
+/>
+
+The cheapest fix is a shorter lock. Two rules:
+
+1. **No network call inside a transaction.** Payment, email and warehouse calls stay outside, so the
+   lock never waits on someone else.
+2. **One conditional `UPDATE ... RETURNING`** instead of a read, a check in the app and a write. It
+   removes two round trips from the locked section.
+
+At about 1 ms of lock time the row takes 1,000 updates a second. If the payment fails afterwards, a
+compensating release gives the stock back. That trade is worth it, and [Design an E-commerce Order System](#/system-design/design-ecommerce) shows the release path.
+
+## Split the hot row
+<StepMeta short="Bucket rows" kind="technique" />
+
+<Flow
+  label="The stock of one hero SKU is split across ten bucket rows inside the orders db; the shop API takes one unit from a random bucket and tries another if that bucket is empty"
+  w={24}
+  h={10}
+  zones={[
+    { x: 8, y: 0.5, w: 15.5, h: 9, title: 'orders db: stock for one SKU in 10 bucket rows' },
+  ]}
+  nodes={[
+    { id: 'api', label: 'shop API', x: 0.5, y: 4, w: 4.5, h: 2, kind: 'server' },
+    { id: 'b3', label: 'bucket 3', sub: '100 units', x: 10, y: 2, w: 4.5, h: 2, kind: 'db' },
+    { id: 'b8', label: 'bucket 8', sub: '0 units', x: 10, y: 6.5, w: 4.5, h: 2, kind: 'db' },
+    { id: 'sum', label: 'stock page', sub: 'sum of 10', x: 18.5, y: 4.5, w: 4.5, h: 2, kind: 'server' },
+  ]}
+  hops={[
+    { at: 'api', note: 'Say a launch is 3 times bigger: 900 orders a second on one SKU. At 1 ms of lock that is 90% of one row\'s ceiling, with no headroom.', tag: { api: '900/s' } },
+    { from: 'api', to: 'b3', label: 'take 1', kind: 'data', note: 'Stock lives in 10 rows of 100 units. The API picks a random bucket, so on average each row sees 90 updates a second, about 9% of its ceiling.', tag: { b3: '90/s' }, set: { b3: 'good' } },
+    { from: 'api', to: 'b8', label: 'take 1', kind: 'data', note: 'Bucket 8 is empty: the conditional update touches no row.', tag: { b8: 'empty' }, set: { b8: 'hot' } },
+    { from: 'b8', to: 'api', label: '0 rows', kind: 'error', note: 'The API tries another bucket. Only when all 10 return 0 rows is the SKU truly sold out.' },
+    { from: 'b3', to: 'sum', label: 'SUM(available)', kind: 'data', note: 'The product page shows the sum of the buckets. It is read-only, may be a second stale, and can come from a replica or Redis.', tag: { sum: '420 left' } },
+  ]}
+/>
+
+Shortening the lock has a floor. When one SKU is truly that popular, **split it**: ten bucket rows
+share the units, each order takes one from a random bucket, and a miss tries the next. Ten rows divide
+the contention by ten.
+
+The costs are real: "is it sold out?" now means looking at all ten, the last units are scattered, and
+rebalancing needs a background job. Use it only for the few SKUs that need it, and keep ordinary products
+on one row.
+
+## Timeouts as guardrails
+<StepMeta short="Timeouts" kind="technique" />
+
+<Flow
+  label="The shop API sets a 200 millisecond lock timeout and a 2 second statement timeout inside the transaction; when the row is busy Postgres fails the request fast instead of letting it queue"
+  w={24}
+  h={10}
+  nodes={[
+    { id: 'u', label: 'shoppers', x: 0, y: 4, w: 3.5, h: 2, kind: 'client' },
+    { id: 'api', label: 'shop API', x: 8, y: 4, w: 4.5, h: 2, kind: 'server' },
+    { id: 'db', label: 'orders db', x: 17.5, y: 4, w: 5, h: 2, kind: 'db' },
+  ]}
+  hops={[
+    { from: 'api', to: 'db', label: 'SET LOCAL timeouts', kind: 'data', note: 'Set per transaction with SET LOCAL, so the values vanish at COMMIT and cannot leak to the next user of a pooled connection.' },
+    { from: 'api', to: 'db', label: 'UPDATE stock', kind: 'data', note: 'The row is busy. Without a limit this waits as long as the lock holder takes.', set: { db: 'hot' } },
+    { at: 'db', note: 'lock_timeout 200 ms: a statement that waits for a lock longer than that fails. statement_timeout 2 s caps any single statement.', tag: { db: '200 ms' } },
+    { from: 'db', to: 'api', label: 'lock not available', kind: 'error', note: 'Failing in 200 ms frees the connection. A request that waits 30 s helps nobody: the shopper has already left.' },
+    { from: 'api', to: 'u', label: '503 Retry-After', kind: 'error', note: 'The shopper sees "busy, try again" at once. Fast failure keeps the pool healthy for the other 299 orders.', tag: { api: 'pool ok' }, set: { api: 'good', db: 'normal' } },
+  ]}
+/>
+
+Waiting is the default, and on sale day waiting is how outages start. Three settings turn it into fast
+failure:
+
+- `lock_timeout`: how long to wait for a lock. 200 ms at checkout.
+- `statement_timeout`: how long one statement may run. 2 s for the order path, longer for reports.
+- `idle_in_transaction_session_timeout`: kills a session that opened a transaction and went quiet, for
+  example a request that crashed between `BEGIN` and `COMMIT`. 10 s, set on the role.
+
+```sql
+ALTER ROLE shop_api SET idle_in_transaction_session_timeout = '10s';
+
+BEGIN;
+SET LOCAL lock_timeout = '200ms';
+SET LOCAL statement_timeout = '2s';
+UPDATE inventory
+   SET available = available - 1, reserved = reserved + 1
+ WHERE sku = $1 AND available >= 1
+RETURNING available;
+COMMIT;
+```
+
+## Retries and deadlocks
+<StepMeta short="Retry and order" kind="case" />
+
+<Flow
+  label="Two checkouts lock two SKUs in opposite order and deadlock; Postgres aborts one with code 40P01 and the aborted checkout retries after a short random delay"
+  w={24}
+  h={11}
+  nodes={[
+    { id: 'a', label: 'checkout A', x: 0.5, y: 1.5, w: 4.5, h: 2, kind: 'server' },
+    { id: 'b', label: 'checkout B', x: 0.5, y: 7, w: 4.5, h: 2, kind: 'server' },
+    { id: 'db', label: 'orders db', x: 14, y: 4.25, w: 5, h: 2, kind: 'db' },
+  ]}
+  hops={[
+    { from: 'a', to: 'db', label: 'lock SKU 7', kind: 'data', note: 'Checkout A has the mug (SKU 7) and the lamp (SKU 9) in its cart, in that order.', tag: { a: 'holds 7' } },
+    { from: 'b', to: 'db', label: 'lock SKU 9', kind: 'data', note: 'Checkout B has the same two items but its cart lists them the other way round.', tag: { b: 'holds 9' } },
+    { from: 'a', to: 'db', label: 'wants SKU 9', kind: 'data', note: 'A waits for B, and...' },
+    { from: 'b', to: 'db', label: 'wants SKU 7', kind: 'data', note: '...B waits for A. Neither can move.', set: { db: 'hot' } },
+    { from: 'db', to: 'b', label: '40P01 deadlock', kind: 'error', note: 'After deadlock_timeout (1 s by default) Postgres picks a victim and aborts it. A continues.', set: { b: 'down' }, tag: { b: '' } },
+    { at: 'b', note: 'The app retries 40P01 and 40001 up to 3 times, waiting 20-40 ms, then 40-80 ms, with random jitter. Sorting SKUs before locking (7, then 9) stops the deadlock from forming at all.', tag: { b: 'retry x3' }, set: { b: 'good', db: 'normal' } },
+  ]}
+/>
+
+Two errors are worth retrying, and only these two: **`40001`** (serialization failure) and **`40P01`**
+(deadlock). The rule: retry the **whole transaction**, up to 3 times, with exponential delay and
+**jitter**, so that two victims do not collide again at the same instant. After 3, return an error.
+
+Retrying fixes the symptom. The cure for deadlocks is **a fixed lock order**: sort the SKUs in an order
+(by id) before updating them. Then A and B both lock 7 then 9, and one simply waits for the other.
+
+## Pool math
+<StepMeta short="Pool math" kind="technique" />
+
+<Flow
+  label="Forty API instances with twenty connections each ask for 800 connections against a Postgres max_connections of 200; a pooler in transaction mode funnels them into about forty server connections"
+  w={24}
+  h={11}
+  nodes={[
+    { id: 'api', label: 'shop API', sub: '40 x 20 = 800', x: 0.5, y: 4, w: 5, h: 2, kind: 'server' },
+    { id: 'pool', label: 'pooler', sub: 'transaction mode', x: 9.5, y: 7.5, w: 5, h: 2, kind: 'pattern' },
+    { id: 'db', label: 'orders db', sub: 'max_connections 200', x: 18, y: 4, w: 5.5, h: 2, kind: 'db' },
+  ]}
+  hops={[
+    { from: 'api', to: 'db', label: '800 connections', kind: 'error', note: 'Direct: 40 instances x 20 pooled connections = 800, against max_connections of 200. Postgres refuses the rest, and a deploy that restarts all 40 makes it worse.', tag: { db: 'too many' }, set: { db: 'down' } },
+    { from: 'api', to: 'pool', label: '800 client conns', note: 'Put a pooler between them. The app keeps its 800 cheap connections to the pooler.', set: { db: 'normal' }, tag: { db: '' } },
+    { at: 'pool', note: 'In transaction mode a server connection is lent only for one transaction, then returned. A transaction lasting 5 ms means one connection serves about 200 per second.', tag: { pool: 'lend per txn' }, set: { pool: 'active' } },
+    { from: 'pool', to: 'db', label: '40 connections', kind: 'data', note: 'Size the server side to the cores: a 16-core primary does best with roughly 2 to 3 busy connections per core, so 40 here. More only adds context switching.', tag: { db: '40 busy' }, set: { db: 'good' } },
+    { at: 'pool', note: 'The catch: session state does not survive between transactions. Plain SET, session advisory locks and some prepared statements break, which is another reason to use SET LOCAL.', tag: { pool: 'no session state' } },
+  ]}
+/>
+
+Each Postgres connection is a process with its own memory, and throughput peaks long before 800 of them.
+Count first: **40 instances x 20 connections = 800**, four times `max_connections` (200).
+
+A **pooler** in transaction mode fixes the arithmetic. The app opens many cheap connections to the
+pooler, and the pooler lends one of about **40** real connections (sized to the primary's cores) per
+transaction. Check the limits of transaction mode before you adopt it: no session-level `SET`, no session
+advisory locks, and prepared statements need support from the pooler.
+
+## Replicas and read-your-writes
+<StepMeta short="Read your writes" kind="idea" />
+
+<Flow
+  label="The shop API writes an order to the primary, the replica receives it a moment later; a read from the replica right after checkout finds nothing, so the confirmation page reads the primary instead"
+  w={24}
+  h={11}
+  nodes={[
+    { id: 'api', label: 'shop API', x: 0.5, y: 4.5, w: 4, h: 2, kind: 'server' },
+    { id: 'db', label: 'orders db', sub: 'primary', x: 10, y: 1, w: 5, h: 2, kind: 'db' },
+    { id: 'rep', label: 'replica', x: 10, y: 8, w: 5, h: 2, kind: 'db' },
+    { id: 'rep-job', label: 'report job', x: 19.5, y: 8, w: 4, h: 2, kind: 'worker' },
+  ]}
+  hops={[
+    { from: 'api', to: 'db', label: 'INSERT order 1042', kind: 'data', note: 'Checkout commits on the primary.' },
+    { from: 'db', to: 'rep', label: 'WAL', kind: 'data', note: 'The replica follows the primary\'s log. Lag is a few milliseconds when idle and seconds under load.', tag: { rep: 'lag 40 ms' } },
+    { from: 'api', to: 'rep', label: 'GET order 1042', note: 'The confirmation page reads a replica at once, and the order is not there yet.', tag: { api: 'order not found' }, set: { rep: 'hot' } },
+    { from: 'rep', to: 'api', label: 'not found', kind: 'error', note: 'The shopper just paid and sees "no such order". Read-your-writes is broken.' },
+    { from: 'api', to: 'db', label: 'GET order 1042', note: 'Fix: for a few seconds after a write, read that user\'s data from the primary. A cookie holding the commit time is enough.', set: { rep: 'normal' }, tag: { api: 'primary' } },
+    { from: 'rep-job', to: 'rep', label: 'reports', note: 'Everything that tolerates staleness goes to replicas: reports, search, order history older than a minute.', tag: { rep: 'reports here' }, set: { rep: 'good' } },
+  ]}
+/>
+
+With a primary and 2 replicas, most reads can leave the primary, but **replicas are behind**. The rule
+has two halves:
+
+- **After a write, read the primary**: the confirmation page and "my orders" for the next few
+  seconds.
+- **Everything else that can be a second stale reads a replica**: reports, dashboards, old order history.
+
+The alternative, waiting for the replica to catch up before answering, makes checkout as slow as the
+slowest replica. Read-your-writes only for the user who just wrote is cheaper.
+
+## The long transaction
+<StepMeta short="Long transaction" kind="case" />
+
+<Flow
+  label="A report job keeps one transaction open for two hours on the primary, so vacuum cannot remove dead rows and tables bloat; moved to a replica with an alert on the oldest transaction age the problem goes away"
+  w={24}
+  h={11}
+  nodes={[
+    { id: 'job', label: 'report job', x: 0.5, y: 4.5, w: 4.5, h: 2, kind: 'worker' },
+    { id: 'db', label: 'orders db', sub: 'primary', x: 10, y: 1, w: 5, h: 2, kind: 'db' },
+    { id: 'vac', label: 'vacuum', x: 19.5, y: 1, w: 4, h: 2, kind: 'plain' },
+    { id: 'rep', label: 'replica', x: 10, y: 8, w: 5, h: 2, kind: 'db' },
+  ]}
+  hops={[
+    { from: 'job', to: 'db', label: 'BEGIN; SELECT...', note: 'The monthly report opens a transaction on the primary and runs for 2 hours.', tag: { job: 'open 2 h' } },
+    { from: 'vac', to: 'db', label: 'cleanup', kind: 'error', note: 'Vacuum may only remove old row versions that no open transaction can still see. This snapshot can see all of them, so it removes none.', set: { vac: 'down' } },
+    { at: 'db', note: 'At 200,000 orders a day, updates keep creating dead rows. Tables and indexes grow, queries slow down, and the damage outlasts the report.', tag: { db: 'bloat' }, set: { db: 'hot' } },
+    { from: 'job', to: 'rep', label: 'same report', note: 'The fix: run reports on a dedicated reporting replica with hot_standby_feedback off and a raised max_standby_streaming_delay. The primary can clean up again; the cost is that the replica may lag. Set a statement_timeout there too.', set: { db: 'normal', vac: 'good', rep: 'good' }, tag: { db: '', job: 'on replica' } },
+    { at: 'db', note: 'The guardrail: alert when the oldest transaction on the primary is older than 5 minutes (age of xact_start in pg_stat_activity).', tag: { db: 'alert 5 min' } },
+  ]}
+/>
+
+Some damage comes from **time**, not contention. A transaction that stays open holds a snapshot, and
+vacuum cannot remove any row version that snapshot might still need. One 2-hour report on a busy primary
+leaves two hours of dead rows behind, and the table stays fat until vacuum catches up.
+
+Two defences. Run long reads on a **dedicated reporting replica** (set a `statement_timeout` there as well), and **alert on the
+age of the oldest transaction** on the primary at 5 minutes. A replica is not free: with `hot_standby_feedback = on` it still holds back vacuum on the primary, and with it off
+the query is cancelled once it conflicts for longer than `max_standby_streaming_delay` (30 s by default). For a
+reporting replica, turn feedback off and raise the delay, since lagging is fine there. The `idle_in_transaction_session_timeout`
+from step 5 covers the sessions that went quiet.
+
+## Recap
+<StepMeta short="Recap" kind="recap" />
+
+<Flow
+  label="The recap path: shoppers reach the shop API, a pooler lends connections to the orders db primary with short conditional transactions, and reports and old reads go to a replica"
+  w={24}
+  h={11}
+  nodes={[
+    { id: 'u', label: 'shoppers', x: 0, y: 4, w: 3.5, h: 2, kind: 'client' },
+    { id: 'api', label: 'shop API', x: 6.5, y: 4, w: 4, h: 2, kind: 'server' },
+    { id: 'pool', label: 'pooler', x: 13.5, y: 1.5, w: 3.5, h: 2, kind: 'pattern' },
+    { id: 'db', label: 'orders db', x: 20, y: 1.5, w: 3.5, h: 2, kind: 'db' },
+    { id: 'rep', label: 'replica', x: 20, y: 7, w: 3.5, h: 2, kind: 'db' },
+  ]}
+  hops={[
+    { from: 'u', to: 'api', label: '300 orders/s', note: 'Throughput on one row is 1 / lock time, so measure the lock, not the average.' },
+    { from: 'api', to: 'pool', label: '800 conns', note: 'Pool math: 40 x 20 = 800 against max_connections 200, so a pooler lends about 40.' },
+    { from: 'pool', to: 'db', label: 'UPDATE RETURNING', kind: 'data', note: 'Short conditional transactions with lock_timeout 200 ms; retry 40001 and 40P01 up to 3 times; sort locks.', tag: { db: '1 ms lock' }, set: { db: 'good' } },
+    { at: 'db', note: 'Still too hot? Split the SKU into 10 bucket rows.', tag: { db: '10 buckets' } },
+    { from: 'api', to: 'rep', label: 'reports, history', note: 'Replicas for reads that can be stale; the primary for read-your-writes. Alert on the oldest transaction.', set: { rep: 'good' } },
+  ]}
+/>
+
+- **Throughput on a hot row is 1 / lock time.** Shorten the lock (no network call inside, one conditional
+  `UPDATE`), then split the SKU into bucket rows if it still burns.
+- **Choose the isolation level per operation**: Read Committed plus a condition for stock, a unique
+  constraint for coupons, Repeatable Read on a replica for reports, Serializable plus retries for multi-row rules.
+- **Timeouts are guardrails**: `lock_timeout`, `statement_timeout` and `idle_in_transaction_session_timeout` turn a
+  queue into a fast, visible failure.
+- **Retry 40001 and 40P01 up to 3 times** with jitter, and lock rows in a fixed order.
+- **Count connections**: 40 x 20 = 800 against 200 means a transaction-mode pooler sized to the cores.
+- **Replicas are behind**: read your own writes from the primary, and keep long transactions off it.

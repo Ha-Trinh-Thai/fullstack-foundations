@@ -1,0 +1,373 @@
+---
+title: "Event Streaming with Kafka"
+order: 16
+group: "Building Blocks in Practice"
+summary: "Stream the shop's order and click events to analytics, fraud and search: keys and partitions, durable producer settings, consumer lag, retention, and when Kafka is the wrong tool."
+minutes: 15
+level: advanced
+status: ready
+learn:
+  - text: How a key picks a partition, and why a hot key makes a hot partition
+    step: 2
+  - text: How to size partitions from the event rate and the speed of one consumer
+    step: 3
+  - text: Which producer and broker settings keep an acknowledged event alive
+    step: 4
+  - text: Why consumer lag in seconds is the health signal, and how to act on it
+    step: 6
+  - text: How to size retention from rate, size and replicas, and what compaction keeps
+    step: 8
+  - text: Which questions decide between Kafka, RabbitMQ and SQS
+    step: 9
+---
+
+The shop now has one stream of events (orders, cart adds, clicks) and four teams that want it:
+analytics, fraud, search and recommendations. This lesson builds that stream on Kafka. The ideas
+behind it, a replayable log and order within a partition, are in
+[Pub/Sub and Event Streams](#/system-design/pubsub). Here we choose the numbers and the settings.
+
+## One event, many readers
+<StepMeta short="Many readers" kind="problem" />
+
+<Flow
+  label="The shop API sends each event once to an events topic, and analytics, fraud and search each read every event at their own pace"
+  w={24}
+  h={10}
+  nodes={[
+    { id: 'api', label: 'shop API', x: 0.5, y: 3.5, w: 4.5, h: 2, kind: 'server' },
+    { id: 't', label: 'events topic', sub: 'Kafka', x: 9.5, y: 3.5, w: 5, h: 2, kind: 'queue' },
+    { id: 'an', label: 'analytics worker', x: 18, y: 0.5, w: 5.5, h: 2, kind: 'worker' },
+    { id: 'fr', label: 'fraud worker', x: 18, y: 3.5, w: 5.5, h: 2, kind: 'worker' },
+    { id: 'se', label: 'search worker', x: 18, y: 6.5, w: 5.5, h: 2, kind: 'worker' },
+  ]}
+  hops={[
+    { from: 'api', to: 't', label: 'event', kind: 'event', note: 'Peak is 5,000 events a second: orders, add-to-cart and clicks. The API writes each one once and does not know who reads it.', tag: { t: '5,000/s' } },
+    { from: 't', to: ['an', 'fr', 'se'], label: 'every event', kind: 'event', note: 'Each team reads the whole stream. A queue would hand an event to one worker only, so three queues would mean three copies written.' },
+    { at: 'fr', note: 'Fraud must see an order within seconds. It never skips an event.', tag: { fr: 'live' } },
+    { at: 'se', note: 'Search rebuilt its index last night and needs the last 7 days again. A deleted-on-ack queue cannot give that back.', tag: { se: 'replay 7 days' }, set: { se: 'active' } },
+    { at: 'an', note: 'Analytics is allowed to be 5 minutes behind. Slow readers must not slow fast ones, so each keeps its own position.', tag: { an: 'own pace' } },
+  ]}
+/>
+
+On sale day the shop emits about **5,000 events a second** at peak. Fraud wants each order within
+seconds. Search must be able to replay the last 7 days after a bad deploy. Analytics is happy to
+be minutes behind.
+
+Three queues would work, but the API would publish three copies, and a new team means a new copy
+and a code change. The shop wants one write and many readers, and readers that can rewind. That is a
+**log**, and Kafka is a log with partitions. If you only need to hand a job to one worker, you do
+not need it (step 9).
+
+## Topics and keys
+<StepMeta short="Keys" kind="technique" />
+
+<Flow
+  label="Order events are keyed by order id and always land on the same partition, so one order stays in order; a single very busy key would overload one partition"
+  w={24}
+  h={10}
+  nodes={[
+    { id: 'api', label: 'shop API', x: 0.5, y: 3.5, w: 4.5, h: 2, kind: 'server' },
+    { id: 'k', label: 'hash of key', sub: 'partitioner', x: 8, y: 3.5, w: 5, h: 2, kind: 'pattern' },
+    { id: 'p0', label: 'partition 0', x: 18, y: 0.5, w: 5, h: 2, kind: 'queue' },
+    { id: 'p1', label: 'partition 1', x: 18, y: 3.5, w: 5, h: 2, kind: 'queue' },
+    { id: 'p2', label: 'partition 2', x: 18, y: 6.5, w: 5, h: 2, kind: 'queue' },
+  ]}
+  hops={[
+    { from: 'api', to: 'k', label: 'orders, key 1042', kind: 'event', note: 'The orders topic is keyed by order id. The clicks topic is keyed by session id, so one visit stays in order.' },
+    { from: 'k', to: 'p1', label: 'key 1042', kind: 'event', note: 'The same key always hashes to the same partition, so placed, paid and shipped for order 1042 are read in that order.', tag: { p1: 'order 1042' } },
+    { from: 'api', to: 'k', label: 'orders, key 1042', kind: 'event', note: 'The paid event for the same order is sent later.' },
+    { from: 'k', to: 'p1', label: 'key 1042', kind: 'event', note: 'It lands behind the first event on partition 1. Order across different orders is not promised, and nobody needs it.' },
+    { from: 'api', to: 'k', label: 'key: seller 77', kind: 'event', note: 'Now a bad key choice: keyed by seller id, one seller running a flash sale sends 180 of the 300 orders a second.' },
+    { from: 'k', to: 'p2', label: '180/s', kind: 'event', note: 'All of it hashes to one partition. That partition, and the one consumer that reads it, is overloaded while the others idle. A hot key is a hot partition.', set: { p2: 'hot' }, tag: { p2: 'hot key' } },
+  ]}
+/>
+
+A **topic** is split into partitions, and the **key** of an event picks the partition. The shop
+uses two topics:
+
+- `orders`, keyed by **order id**. All events of one order are read in order. Different orders are
+  spread evenly: 200,000 orders a day is a lot of distinct keys.
+- `clicks`, keyed by **session id**. One visit stays in order, and there are millions of sessions.
+
+The test for a key is: do events that must stay in order share it, and are there many distinct
+values? Keying by seller id fails the second test. With 50,000 sellers the average is fine, but
+the busiest seller can carry most of the load. If you need one key's load spread, add a suffix such
+as the day or a bucket number and give up strict order for that key.
+
+## How many partitions
+<StepMeta short="Partition count" kind="technique" />
+
+<Flow
+  label="Ten consumers of 30 events a second each cover the 300 orders a second, so the topic gets 24 partitions to leave room to grow and to scale consumers"
+  w={24}
+  h={10}
+  nodes={[
+    { id: 'api', label: 'shop API', x: 0.5, y: 3.5, w: 4.5, h: 2, kind: 'server' },
+    { id: 't', label: 'orders topic', sub: '24 partitions', x: 9.5, y: 3.5, w: 5, h: 2, kind: 'queue' },
+    { id: 'g', label: 'search workers', sub: 'one group', x: 18.5, y: 3.5, w: 5, h: 2, kind: 'worker' },
+  ]}
+  hops={[
+    { from: 'api', to: 't', label: '300/s', kind: 'event', note: 'Peak is 300 orders a second. Clicks go to their own topic, sized separately.', tag: { api: '300/s' } },
+    { at: 'g', note: 'Search indexing handles about 30 orders a second per consumer (it enriches each one). 300 / 30 = 10 consumers, so 10 partitions is the floor.', tag: { g: '30/s each' } },
+    { at: 't', note: 'Round up for growth and headroom: 24 partitions. Traffic can more than double and we can still add consumers, up to 24.', tag: { t: '24' }, set: { t: 'good' } },
+    { from: 't', to: 'g', label: '24 partitions', kind: 'event', note: 'In one group, one partition goes to at most one consumer. A 25th consumer would sit idle, so partitions cap the parallelism.' },
+    { at: 't', note: 'Do not pick 1,000 to be safe. Every partition costs open files, replication traffic and a longer recovery after a broker fails.', tag: { t: 'not 1,000' } },
+    { at: 't', note: 'Adding partitions later changes which partition a key hashes to. New events for an old key can land elsewhere, so order breaks for a moment. Choose the number once.', set: { t: 'hot' }, tag: { t: 'moves keys' } },
+  ]}
+/>
+
+Work backwards from the slowest reader. Search indexes about 30 orders a second per consumer. At
+300 orders a second that needs 300 ÷ 30 = **10 consumers**, so at least 10 partitions. We
+take **24**: it is divisible by many group sizes, and it leaves room for more than a doubling.
+
+Two limits shape the choice. A group cannot use more consumers than partitions, so the count caps
+how far you can scale a slow reader. And changing it later is not free: the hash of a key is taken
+modulo the partition count, so after an increase the same key can map to a new partition, and
+events for one order can be read out of order around the change. Plan for next year's peak now.
+
+## Don't lose an acked event
+<StepMeta short="Durability" kind="technique" />
+
+<Flow
+  label="The producer writes to a leader broker that copies to two followers; with replication factor 3, acks all and min in sync replicas 2, a write is acknowledged once every in-sync replica has it, and refused below two"
+  w={24}
+  h={10}
+  nodes={[
+    { id: 'api', label: 'shop API', sub: 'producer', x: 0.5, y: 3.5, w: 4.5, h: 2, kind: 'server' },
+    { id: 'b1', label: 'broker 1', sub: 'leader', x: 10, y: 0.5, w: 5, h: 2, kind: 'queue' },
+    { id: 'b2', label: 'broker 2', sub: 'follower', x: 10, y: 6.5, w: 5, h: 2, kind: 'queue' },
+    { id: 'b3', label: 'broker 3', sub: 'follower', x: 19, y: 3.5, w: 4.5, h: 2, kind: 'queue' },
+  ]}
+  hops={[
+    { from: 'api', to: 'b1', label: 'order.placed', kind: 'event', note: 'The producer sends with acks=all and the idempotent producer on, so its own retries cannot duplicate an event.' },
+    { from: 'b1', to: ['b2', 'b3'], label: 'replicate', kind: 'data', note: 'The leader copies the event to its two followers. Replication factor 3 means three copies in all.' },
+    { from: 'b2', to: 'b1', label: 'in sync', kind: 'response', note: 'With acks=all the leader waits for every replica in the in-sync set, both followers when healthy. min.insync.replicas=2 is only the floor: if fewer than 2 replicas are in sync, writes are refused.', tag: { b1: 'ack after 2' } },
+    { from: 'b1', to: 'api', label: 'ack', kind: 'response', note: 'Only now does the producer see success. The ack means the event survives losing any one broker.', set: { b1: 'good' } },
+    { at: 'b1', note: 'Broker 1 dies. A follower that was in sync becomes the leader. Nothing acknowledged is lost, and writes continue with 2 brokers.', set: { b1: 'down' }, tag: { b1: 'down' } },
+    { at: 'b3', note: 'Broker 3 dies too, leaving 1 in sync copy. Below min.insync.replicas the write is refused, not silently kept on one disk.', set: { b3: 'down' }, tag: { b3: 'down' } },
+    { from: 'b2', to: 'api', label: 'NotEnoughReplicas', kind: 'error', note: 'The API gets an error it can see and handle (the outbox in the next lessons keeps the event). Refusing is better than a lost order.' },
+  ]}
+/>
+
+An acknowledged event must survive a broker failure. Four settings do that together:
+
+- **Replication factor 3**: three copies on three brokers.
+- **`acks=all`** on the producer: the leader answers only after every replica in the in-sync set (ISR) has it.
+- **`min.insync.replicas=2`**: the floor: if fewer than 2 copies (leader included) are in sync, writes are refused.
+- **Idempotent producer**: a retry after a lost ack does not write the event twice.
+
+With these, one broker can die with no loss and no pause in writes. Lose a second and the topic
+stops accepting writes instead of pretending. The trade-off is latency: waiting for a follower adds
+a few milliseconds, which is cheap for orders. Clicks can use `acks=1`, since losing a few clicks
+in a crash is acceptable. Create the topic with these values:
+
+```bash
+kafka-topics.sh --create --topic orders \
+  --partitions 24 --replication-factor 3 \
+  --config min.insync.replicas=2 \
+  --config retention.ms=604800000 \
+  --bootstrap-server broker1:9092
+```
+
+## Consumer groups and offsets
+<StepMeta short="Groups, offsets" kind="idea" />
+
+<Flow
+  label="Fraud and search each form their own consumer group, read every event and keep their own offset; a consumer commits its offset only after the work is done, so a crash replays a few events"
+  w={24}
+  h={10}
+  nodes={[
+    { id: 't', label: 'orders topic', x: 0.5, y: 3.5, w: 5, h: 2, kind: 'queue' },
+    { id: 'fr', label: 'fraud group', sub: 'offset 9,120', x: 10, y: 0.5, w: 5, h: 2, kind: 'worker' },
+    { id: 'se', label: 'search group', sub: 'offset 8,400', x: 10, y: 6.5, w: 5, h: 2, kind: 'worker' },
+    { id: 'db', label: 'search index', x: 19, y: 6.5, w: 4.5, h: 2, kind: 'db' },
+  ]}
+  hops={[
+    { from: 't', to: ['fr', 'se'], label: 'event 9,121', kind: 'event', note: 'One group per service. Each group gets every event and has its own offset, a bookmark kept in Kafka.' },
+    { from: 'se', to: 'db', label: 'index order', kind: 'data', note: 'The consumer does the work first: it writes the order to the search index.' },
+    { at: 'se', note: 'Then it commits offset 9,121. Commit first and a crash would skip the event for good: at-most-once.', tag: { se: 'commit 9,121' } },
+    { at: 'se', note: 'Crash after the index write but before the commit: on restart it resumes from 9,120 and indexes the event again. That is at-least-once.', set: { se: 'down' }, tag: { se: 'crashed' } },
+    { from: 't', to: 'se', label: 'event 9,121 again', kind: 'event', note: 'The duplicate arrives. Writing the same order id into the index twice must be harmless.', set: { se: 'good' } },
+  ]}
+/>
+
+Each service uses its **own consumer group**. Within a group the partitions are shared out, so
+the 10 search consumers split the 24 partitions between them. Across groups every group reads
+everything. Each group's position is its **offset** per partition.
+
+Commit the offset after the work. The crash window then causes a repeat, never a loss, so
+consumers must be idempotent: key the index write by order id, and see
+[Idempotency: No Double Charges](#/system-design/idempotency-end-to-end) for the keys at each hop.
+Auto-commit on a timer is convenient, but it commits events you may not have finished, so turn it
+off for anything that matters.
+
+## Lag is the health signal
+<StepMeta short="Consumer lag" kind="technique" />
+
+<Flow
+  label="The search workers fall behind at 200 events a second against 300 arriving; lag grows by 100 a second until an alert fires at 60 seconds, and scaling to 24 consumers drains it"
+  w={24}
+  h={10}
+  nodes={[
+    { id: 't', label: 'orders topic', x: 0.5, y: 3.5, w: 5, h: 2, kind: 'queue' },
+    { id: 'w', label: 'search workers', sub: '10 consumers', x: 10, y: 3.5, w: 5.5, h: 2, kind: 'worker' },
+    { id: 'm', label: 'lag alert', sub: 'above 60 s', x: 19, y: 3.5, w: 4.5, h: 2, kind: 'pattern' },
+  ]}
+  hops={[
+    { from: 't', to: 'w', label: '200/s', kind: 'event', note: 'A slow index makes each consumer 20 orders a second, not 30: 10 consumers read 200/s while 300/s arrive.', tag: { w: '20/s each' } },
+    { at: 't', note: 'The backlog grows by 300 - 200 = 100 events a second. After 180 s that is 18,000 events behind.', set: { t: 'hot' }, tag: { t: '+100/s' } },
+    { from: 'w', to: 'm', label: 'lag 60 s', kind: 'event', note: 'Lag in seconds is lag in events divided by the arrival rate: 18,000 / 300 = 60 s. That is the number users feel, so we alert on it.', set: { m: 'hot' }, tag: { m: '60 s' } },
+    { at: 'w', note: 'Scale to 24 consumers, the partition count: 24 x 20 = 480 events a second. A 25th would do nothing.', set: { w: 'good' }, tag: { w: '24 consumers' } },
+    { at: 't', note: 'Spare capacity is 480 - 300 = 180 a second, so 18,000 / 180 = 100 s. The backlog is gone in under 2 minutes.', set: { t: 'good', m: 'normal' }, tag: { t: 'drained', m: '' } },
+  ]}
+/>
+
+For a queue you watch length. For Kafka you watch **consumer lag**: how many events a group is
+behind the end of each partition. Raw event counts mislead, because 18,000 events is nothing for
+a busy topic and huge on a quiet one. Convert to seconds: lag divided by the arrival
+rate.
+
+For the shop: page when search lag passes **60 seconds** for a few minutes, and fraud lag past 10
+seconds. Scale consumers when lag grows, up to the partition count. Also watch the lag per
+partition. One stuck partition among 24 hides in a group average, and it is the sign of a hot key
+or a poison event (next step).
+
+## Rebalances and poison events
+<StepMeta short="Rebalance, poison" kind="case" />
+
+<Flow
+  label="A consumer crashes and the group pauses to rebalance its partitions; later one malformed event fails three times and is moved to a retry topic and then a dead-letter topic so its partition keeps moving"
+  w={24}
+  h={10}
+  nodes={[
+    { id: 'p', label: 'partition 7', x: 0.5, y: 3.5, w: 4.5, h: 2, kind: 'queue' },
+    { id: 'w', label: 'fraud worker', x: 9.5, y: 3.5, w: 5, h: 2, kind: 'worker' },
+    { id: 'r', label: 'orders.retry', sub: 'topic', x: 19, y: 0.5, w: 4.5, h: 2, kind: 'queue' },
+    { id: 'd', label: 'orders.dlq', sub: 'topic', x: 19, y: 6.5, w: 4.5, h: 2, kind: 'queue' },
+  ]}
+  hops={[
+    { at: 'w', note: 'A worker crashes. A clean shutdown leaves the group at once. A crash is noticed only after the session timeout (45 s by default since Kafka 3.0), then the group pauses while partitions are reassigned.', set: { w: 'down' }, tag: { w: 'crashed' } },
+    { at: 'p', note: 'During the rebalance nobody reads partition 7, so lag rises for those seconds. Rolling deploys cause the same pause, so use static membership or cooperative rebalancing to shrink it.', tag: { p: 'paused' } },
+    { from: 'p', to: 'w', label: 'bad event', kind: 'event', note: 'Later a malformed event reaches the worker and throws every time. A queue would hide it and retry later. A partition cannot skip it.', set: { w: 'hot' } },
+    { from: 'w', to: 'r', label: 'after 3 tries', kind: 'error', note: 'Kafka has no built-in dead-letter queue. After 3 quick tries the app publishes the event to a retry topic and commits, so partition 7 moves on.', tag: { r: 'try later' } },
+    { from: 'r', to: 'd', label: 'still failing', kind: 'error', note: 'The retry topic is read again after a delay. If it still fails, it is parked in the dead-letter topic with the error and the original offset.', set: { d: 'hot' }, tag: { d: 'alert' } },
+    { at: 'd', note: 'Any event in the dead-letter topic pages someone. After a fix, they republish it. Without this, one bad event stalls every later order on its partition.', set: { w: 'good' } },
+  ]}
+/>
+
+Two things go wrong in a real consumer group.
+
+**Rebalances.** When a consumer joins, leaves or crashes, the group stops reading while it
+reassigns partitions. A few seconds of pause is normal, but repeated rebalances, say from a
+deploy that restarts all 24 workers one by one, can add up to minutes of lag. Cooperative
+rebalancing moves only the partitions that must move, and static membership lets a restarted worker
+keep its place.
+
+**Poison events.** In a queue one bad message is parked and the rest flow. In a log the
+partition is read in order, so a consumer that throws on event 9,121 blocks every event behind
+it. Kafka has no built-in dead-letter queue. The shop's consumers retry 3 times, publish
+the event to a retry topic and a dead-letter topic by hand, commit, and alert on the dead-letter
+topic.
+
+## Retention and compaction
+<StepMeta short="Retention" kind="technique" />
+
+<Flow
+  label="Orders are kept 7 days across three replicas for about 0.5 terabytes; a compacted products topic keeps only the latest record per product"
+  w={24}
+  h={10}
+  nodes={[
+    { id: 'o', label: 'orders topic', sub: '7 days', x: 0.5, y: 0.5, w: 5, h: 2, kind: 'queue' },
+    { id: 'disk', label: 'broker disks', sub: '0.5 TB', x: 10, y: 0.5, w: 5, h: 2, kind: 'db' },
+    { id: 'pr', label: 'products topic', sub: 'compacted', x: 0.5, y: 6.5, w: 5.5, h: 2, kind: 'queue' },
+    { id: 'se', label: 'search worker', sub: 'new index', x: 18.5, y: 6.5, w: 5, h: 2, kind: 'worker' },
+  ]}
+  hops={[
+    { from: 'o', to: 'disk', label: '0.3 MB/s x 3', kind: 'data', note: '300 orders/s x 1 KB = 0.3 MB a second, and every byte is stored on 3 brokers.', tag: { disk: '0.9 MB/s' } },
+    { at: 'disk', note: '0.3 MB/s x 86,400 s is about 26 GB a day, x 7 days is about 180 GB. With 3 replicas: about 0.5 TB. That is the disk to buy for a week of replay, and it is what time and size limits cap.', tag: { disk: '0.5 TB' }, set: { disk: 'active' } },
+    { at: 'o', note: 'Replay is bounded by retention. An event older than 7 days is gone, so a bug found on day 8 cannot be replayed.', tag: { o: 'gone at 7d' } },
+    { from: 'pr', to: 'se', label: 'latest per key', kind: 'data', note: 'The products topic is not a history, it is a table: key product id, value its current record. Compaction keeps the newest value per key.', set: { pr: 'active' } },
+    { at: 'pr', note: 'A new search indexer replays it and gets every product once, with no 7-day limit. A record with a null value (a tombstone) deletes the key.', tag: { pr: 'no expiry' } },
+  ]}
+/>
+
+Set retention for the question you want to answer. Orders are kept for **7 days**: long
+enough to fix a bad deploy and replay. The cost is plain arithmetic: 300 orders/s × 1 KB =
+0.3 MB/s, × 86,400 s = about 26 GB a day, × 7 days = about 180 GB, × 3 replicas = about **0.5 TB** across
+the cluster. Clicks are the bigger bill: 5,000/s × 300 B = 1.5 MB/s, about 2.7 TB for 7 days with 3 replicas, so give them a shorter window.
+
+For data that is state, not history, such as the current product record, use a **compacted**
+topic. Kafka keeps the latest value for each key and removes older ones, so a new consumer can
+rebuild the whole table without the topic growing forever. Anything the business must keep for
+years goes to a database or object storage, not a topic.
+
+## Kafka, RabbitMQ or SQS
+<StepMeta short="Which broker" kind="idea" />
+
+<Flow
+  label="A few questions send each shop workload to a broker: many readers or replay to Kafka, routing and delays to RabbitMQ, and zero operations on AWS to SQS"
+  w={24}
+  h={10}
+  nodes={[
+    { id: 'api', label: 'shop API', x: 0.5, y: 3.5, w: 4.5, h: 2, kind: 'server' },
+    { id: 'k', label: 'orders topic', sub: 'Kafka', x: 10, y: 0.5, w: 5, h: 2, kind: 'pattern' },
+    { id: 'r', label: 'jobs queue', sub: 'RabbitMQ', x: 10, y: 3.5, w: 5, h: 2, kind: 'queue' },
+    { id: 's', label: 'webhook queue', sub: 'SQS', x: 10, y: 6.5, w: 5, h: 2, kind: 'queue' },
+    { id: 'w', label: 'consumers', x: 19, y: 3.5, w: 4.5, h: 2, kind: 'worker' },
+  ]}
+  hops={[
+    { from: 'api', to: 'k', label: 'order events', kind: 'event', note: 'Many readers, or a reader that must replay, or a high-volume stream of facts: Kafka. That is the order and click stream of this lesson.' },
+    { from: 'api', to: 'r', label: 'emails, PDFs', kind: 'event', note: 'Tasks that need routing by type, priorities, delayed retries and an ack for each message: RabbitMQ. Gone after the ack, and that is fine.' },
+    { from: 'api', to: 's', label: 'payment hooks', kind: 'event', note: 'Spiky async work on AWS where nobody wants to run a broker: SQS. Managed, replicated, and it scales on its own.' },
+    { from: 'k', to: 'w', label: 'replayable', kind: 'event', note: 'Only the log can be read again after the fact. If no one will ever replay, that power is cost you pay in disks and operations.' },
+    { at: 'r', note: 'Wrong tool check: a few hundred jobs a second, one consumer team, no replay. A Kafka cluster here is a lot to run for a queue.', set: { k: 'hot' }, tag: { k: 'overkill?' } },
+  ]}
+/>
+
+Ask four questions, in this order:
+
+1. **Do several teams read the same events, or must a reader replay?** Yes: Kafka.
+2. **Do you need routing by type, priorities, delays or an ack per message?** Yes: RabbitMQ (see
+   [Background Jobs with RabbitMQ](#/system-design/rabbitmq-background-jobs)).
+3. **Are you on AWS, want zero operations, and have spiky async work?** Yes: SQS (see
+   [Async Processing with SQS](#/system-design/sqs-async-processing)).
+4. **None of the above?** The one you already run. A second system costs more than the small
+   gap between them.
+
+Kafka is the wrong tool for a plain task queue: classic consumer groups commit offsets, not per-message acks (Kafka 4.x share groups, KIP-932, add them), and it has no delay and no
+dead-letter queue, and a slow job blocks its partition. The shop uses all three, each for the job
+it fits. [Order Processing with a Queue](#/system-design/queue-order-processing) shows the
+task-queue side of the same checkout.
+
+## Recap
+<StepMeta short="Recap" kind="recap" />
+
+<Flow
+  label="Recap: key by order id, 24 partitions, replication factor 3 with acks all, commit after the work, alert on lag in seconds, and send poison events to a dead-letter topic"
+  w={24}
+  h={10}
+  nodes={[
+    { id: 'api', label: 'shop API', x: 0.5, y: 3.5, w: 4.5, h: 2, kind: 'server' },
+    { id: 't', label: 'orders topic', sub: '24 partitions', x: 9.5, y: 3.5, w: 5, h: 2, kind: 'pattern' },
+    { id: 'w', label: 'search worker', x: 18.5, y: 0.5, w: 5, h: 2, kind: 'worker' },
+    { id: 'd', label: 'orders.dlq', x: 18.5, y: 6.5, w: 5, h: 2, kind: 'queue' },
+  ]}
+  hops={[
+    { from: 'api', to: 't', label: 'key = order id', kind: 'event', note: 'Choose the key for order and spread: order id for orders, session id for clicks.' },
+    { at: 't', note: 'Partitions come from rate / consumer speed, then growth: 24. Replication factor 3, acks=all and min.insync.replicas=2 protect an acked event.', tag: { t: 'RF 3' } },
+    { from: 't', to: 'w', label: 'event', kind: 'event', note: 'Consumers commit after the work and are idempotent, so a crash repeats events and never loses them.' },
+    { at: 'w', note: 'Alert on lag in seconds, not events, and scale consumers up to the partition count.', tag: { w: 'lag 60 s' }, set: { w: 'good' } },
+    { from: 'w', to: 'd', label: 'poison event', kind: 'error', note: 'A bad event goes to a retry and dead-letter topic by hand so it cannot stall its partition. Retention is a disk bill: 7 days of orders is about 0.5 TB.' },
+  ]}
+/>
+
+- The key picks the partition: choose it for order and for an even spread.
+- Size partitions from the event rate and the slowest consumer, then add growth.
+- An acked event needs replication factor 3, `acks=all` and `min.insync.replicas=2`.
+- Commit offsets after the work, and make consumers idempotent.
+- Lag in seconds is the health signal; poison events need a dead-letter topic you build.
+- Retention is a disk bill: events per second × size × days × replicas.
+
+<Callout kind="remember">
+  Kafka is a log, not a task queue. Use it when many readers or a replay are the point.
+</Callout>

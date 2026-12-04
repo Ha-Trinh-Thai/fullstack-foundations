@@ -1,0 +1,348 @@
+---
+title: "Saga: Checkout Across Services"
+order: 18
+group: "Building Blocks in Practice"
+summary: "Run the shop's checkout saga for real: an orchestrator with durable state, timeouts that mean unknown, reservation TTLs as a safety net, and stuck sagas you can find and fix."
+minutes: 14
+level: advanced
+status: ready
+learn:
+  - text: Why four services with four databases leave half-finished checkouts on sale day
+    step: 1
+  - text: Which step of the checkout is the point of no return, and what undoes each step before it
+    step: 2
+  - text: How to keep saga state in a table so a crashed orchestrator picks up where it stopped
+    step: 3
+  - text: Why a payment timeout means unknown, and how to resolve it by asking the provider
+    step: 4
+  - text: How TTLs, retries and a parking queue keep failed compensations from leaking stock or money
+    step: 6
+  - text: How to find stuck sagas and roll out a new saga version while old ones are still running
+    step: 8
+---
+
+At checkout the shop must reserve stock, take payment, confirm the order and hand it to shipping.
+Each of those lives in a different service with its own database. The concept is in
+[Sagas](#/system-design/sagas) and the [Backend saga lesson](#/backend/dp-saga). This lesson runs the
+shop's checkout saga at 300 orders a second: where the state lives, what a timeout means, and how you
+find the sagas that got stuck.
+
+## Four services, one checkout
+<StepMeta short="Four services" kind="problem" />
+
+<Flow
+  label="The orders service calls inventory, payments and shipping, each with its own database; a failure in a later step leaves earlier steps done, with no shared transaction to roll back"
+  w={24}
+  h={10}
+  nodes={[
+    { id: 'o', label: 'orders', x: 9.5, y: 4, w: 5, h: 2, kind: 'server' },
+    { id: 'inv', label: 'inventory', x: 0.5, y: 0.5, w: 4.5, h: 2, kind: 'server' },
+    { id: 'pay', label: 'payments', x: 19, y: 0.5, w: 4.5, h: 2, kind: 'server' },
+    { id: 'ship', label: 'shipping', x: 19, y: 7.5, w: 4.5, h: 2, kind: 'server' },
+    { id: 'od', label: 'orders db', x: 0.5, y: 7.5, w: 4.5, h: 2, kind: 'db' },
+  ]}
+  hops={[
+    { from: 'o', to: 'inv', label: 'reserve 3 items', note: 'Inventory commits the reservation in its own database. That transaction is finished and cannot be undone by orders.', set: { inv: 'good' }, tag: { inv: 'reserved' } },
+    { from: 'o', to: 'pay', label: 'authorize card', note: 'Payments commits in its own database too. There is no BEGIN that spans two services.', set: { pay: 'good' }, tag: { pay: 'authorized' } },
+    { from: 'o', to: 'ship', label: 'create shipment', kind: 'error', note: 'Shipping is down for a minute. Stock is held and the card is authorized, for an order that will not ship.', set: { ship: 'down' } },
+    { at: 'o', note: 'If 1% of sale-day checkouts hit a failure in some step, that is 1,800 of the 180,000 orders left half-done in the first 10 minutes.', tag: { o: '1,800 half-done' }, set: { o: 'hot' } },
+    { from: 'o', to: 'od', label: 'save as failed', kind: 'data', note: 'Orders can mark its own row, but it cannot reach into inventory or payments. Something has to undo them: that is the saga.' },
+  ]}
+/>
+
+On sale day the shop takes 300 orders a second for 10 minutes, which is 180,000 orders. Every one
+touches four databases. A database transaction cannot span them, and a distributed one (two-phase
+commit) would hold locks in four places at once.
+
+If just **1% of checkouts** meet a failed step, 1,800 orders are left half-finished: stock held, a card
+authorized, nothing shipping. A saga gives each step an undo, and one owner that makes sure the
+undo runs.
+
+## The flow
+<StepMeta short="The flow" kind="solution" />
+
+<Flow
+  label="An orchestrator reserves stock, authorizes the card, confirms the order and creates the shipment; when a step fails it runs the undo of each completed step in reverse"
+  w={24}
+  h={10}
+  nodes={[
+    { id: 'orch', label: 'checkout saga', sub: 'orchestrator', x: 9.5, y: 4, w: 5, h: 2, kind: 'pattern' },
+    { id: 'inv', label: 'inventory', x: 0.5, y: 0.5, w: 4.5, h: 2, kind: 'server' },
+    { id: 'pay', label: 'payments', x: 19, y: 0.5, w: 4.5, h: 2, kind: 'server' },
+    { id: 'ship', label: 'shipping', x: 19, y: 7.5, w: 4.5, h: 2, kind: 'server' },
+    { id: 'od', label: 'orders db', x: 0.5, y: 7.5, w: 4.5, h: 2, kind: 'db' },
+  ]}
+  hops={[
+    { from: 'orch', to: 'inv', label: 'reserve', note: 'Step 1. Undo: release the reservation. Cheap and always possible.', set: { inv: 'good' } },
+    { from: 'orch', to: 'pay', label: 'authorize', note: 'Step 2. Undo: void the authorization. No money has moved yet, so this is the last easy undo.', set: { pay: 'good' } },
+    { from: 'orch', to: 'ship', label: 'check address', note: 'Step 3. Shipping validates the address and books nothing. Undo: none needed. It runs before the order is confirmed, so a bad address costs no email.', set: { ship: 'active' } },
+    { from: 'ship', to: 'orch', label: 'address invalid', kind: 'error', note: 'Before the confirm and the capture a failure still compensates. Here the address fails validation.', set: { ship: 'down' } },
+    { from: 'orch', to: ['pay', 'inv'], label: 'void, release', kind: 'event', note: 'The orchestrator runs the undos in reverse order and records each. Stock returns, the card is never charged, no email went out.', set: { pay: 'normal', inv: 'normal' } },
+    { at: 'orch', note: 'With a valid address the saga goes on: step 4 confirms the order (undo: cancel it), step 5 creates the shipment. Payments captures when the parcel leaves, and after capture the only undo is a refund.', tag: { orch: 'pivot: capture' } },
+  ]}
+/>
+
+The saga for one checkout has five steps, and each that changes something has an undo:
+
+1. **Reserve** stock in inventory. Undo: release it.
+2. **Authorize** the card in payments. Undo: void the authorization.
+3. **Check the address** with shipping. Nothing to undo, so it runs before anything the shopper sees.
+4. **Confirm** the order. Undo: mark it cancelled.
+5. **Create the shipment**. Payments **captures** the money when the parcel leaves.
+
+The capture is the **pivot**, the point of no return. Before it, every step can be compensated. After
+it, a failure means a refund, which is a new action with a fee and a delay, not an undo. So order the steps
+so that the hard-to-undo ones come last, and put all the checks that can fail, such as the address, before the confirmation and the pivot.
+
+## Durable state
+<StepMeta short="Saga state" kind="technique" />
+
+<Flow
+  label="The orchestrator saves the saga state and the next command in one transaction; if it crashes, a restarted instance reads the unfinished sagas from the table and a relay sends the saved commands"
+  w={24}
+  h={10}
+  nodes={[
+    { id: 'orch', label: 'checkout saga', sub: 'orchestrator', x: 0.5, y: 4, w: 5, h: 2, kind: 'pattern' },
+    { id: 'db', label: 'orders db', sub: 'saga + outbox', x: 10, y: 4, w: 4.5, h: 2, kind: 'db' },
+    { id: 'rl', label: 'outbox relay', x: 10, y: 8, w: 4.5, h: 2, kind: 'worker' },
+    { id: 'pay', label: 'payments', x: 19, y: 7.5, w: 4.5, h: 2, kind: 'server' },
+  ]}
+  hops={[
+    { from: 'orch', to: 'db', label: 'state AUTHORIZING', kind: 'data', note: 'One transaction writes the new state and an outbox row holding the authorize command. Either both exist or neither does.', set: { db: 'good' }, tag: { db: 'step 2' } },
+    { at: 'orch', note: 'The instance crashes before it sends anything. Nothing in memory mattered: all the state is in the table.', set: { orch: 'down' }, tag: { orch: 'crashed' } },
+    { from: 'rl', to: 'db', label: 'read outbox', note: 'The relay does not need the orchestrator. It finds the saved command and carries on.' },
+    { from: 'rl', to: 'pay', label: 'authorize card', kind: 'event', note: 'The command goes out anyway, keyed by saga id so payments can ignore a repeat.', set: { pay: 'good' } },
+    { from: 'orch', to: 'db', label: 'resume unfinished', note: 'A fresh instance asks for sagas whose state is not final and whose deadline is near, and handles the reply.', set: { orch: 'good' }, tag: { orch: 'resumed' } },
+  ]}
+/>
+
+Each checkout gets one row. It holds the state, the current step, the number of attempts and a
+deadline. Every move is one transaction: update the row and write the next command to the
+[outbox](#/system-design/outbox-in-practice).
+
+```sql
+CREATE TABLE saga (
+  order_id    bigint PRIMARY KEY,
+  version     int         NOT NULL,
+  state       text        NOT NULL,
+  step        int         NOT NULL,
+  attempts    int         NOT NULL DEFAULT 0,
+  deadline_at timestamptz NOT NULL,
+  updated_at  timestamptz NOT NULL DEFAULT now()
+);
+CREATE INDEX saga_open ON saga (deadline_at)
+  WHERE state NOT IN ('DONE', 'CANCELLED', 'PARKED');
+```
+
+At 300 orders a second and four state changes each, that is about 1,200 writes a second on the orders
+database. A table handles that. A workflow engine earns its place when you have many saga types,
+timers that last days or human steps; the choice is the team and the volume, not the pattern.
+
+## A timeout means unknown
+<StepMeta short="Timeout" kind="case" />
+
+<Flow
+  label="The orchestrator calls payments, which calls the provider; the provider times out, so the orchestrator asks for the payment by its key and learns it was authorized before deciding"
+  w={24}
+  h={8}
+  nodes={[
+    { id: 'orch', label: 'checkout saga', sub: 'orchestrator', x: 0.5, y: 3, w: 5, h: 2, kind: 'pattern' },
+    { id: 'pay', label: 'payments', x: 10, y: 3, w: 4.5, h: 2, kind: 'server' },
+    { id: 'pp', label: 'payment provider', x: 18.5, y: 3, w: 5, h: 2, kind: 'external' },
+  ]}
+  hops={[
+    { from: 'orch', to: 'pay', label: 'authorize, key 1042', note: 'The command carries a key made from the order id, so every repeat means the same payment.' },
+    { from: 'pay', to: 'pp', label: 'charge, key 1042', note: 'Payments passes the same key on to the provider.' },
+    { from: 'pp', to: 'pay', label: 'no answer in 3 s', kind: 'error', note: 'The call times out. The card may or may not have been authorized: the shop cannot tell.', set: { pp: 'hot' }, tag: { pay: 'unknown' } },
+    { from: 'pay', to: 'orch', label: 'timeout', kind: 'error', note: 'Voiding blindly could cancel a payment that is going through, and failing the order could leave the shopper authorized. Do neither yet.' },
+    { from: 'orch', to: 'pay', label: 'status of 1042?', note: 'Ask by the same key. Payments queries the provider, which is safe to repeat.' },
+    { from: 'pay', to: 'orch', label: 'authorized', kind: 'response', note: 'The provider did authorize. The saga moves on instead of failing a paid order.', set: { pp: 'good' }, tag: { pay: 'authorized' } },
+  ]}
+/>
+
+A timeout is not a failure, it is **unknown**. The step may have run, may be running, or may never
+have started. The orchestrator marks the saga as waiting, asks the provider for the payment by our own
+key, and only then picks a branch: continue if it was authorized, retry if the provider has never seen
+it, compensate if it was declined.
+
+If the provider cannot be reached at all, the saga stays in the waiting state and the deadline decides.
+That is why the saga row stores a deadline: unknown outcomes need a clock, not a guess.
+
+## Safety nets
+<StepMeta short="Safety nets" kind="technique" />
+
+<Flow
+  label="The orchestrator reserves stock and authorizes a card, then is lost; the reservation expires after 15 minutes and the authorization expires on its own, so nothing stays locked"
+  w={24}
+  h={10}
+  nodes={[
+    { id: 'orch', label: 'checkout saga', sub: 'orchestrator', x: 0.5, y: 4, w: 5, h: 2, kind: 'pattern' },
+    { id: 'inv', label: 'inventory', x: 10, y: 0.5, w: 4.5, h: 2, kind: 'server' },
+    { id: 'pay', label: 'payments', x: 10, y: 7.5, w: 4.5, h: 2, kind: 'server' },
+    { id: 'pp', label: 'payment provider', x: 18.5, y: 7.5, w: 5, h: 2, kind: 'external' },
+  ]}
+  hops={[
+    { from: 'orch', to: 'inv', label: 'reserve, TTL 15 min', note: 'Every reservation carries an expiry. Inventory releases it by itself if nobody confirms.', tag: { inv: 'TTL 15 min' } },
+    { from: 'orch', to: 'pay', label: 'authorize', note: 'The authorization is held at the provider.' },
+    { from: 'pay', to: 'pp', label: 'authorize', kind: 'data', note: 'Card authorizations lapse on their own after days (check your provider), so a forgotten one frees the shopper limit.', set: { pp: 'good' } },
+    { at: 'orch', note: 'A bug loses this saga: the row is gone or never resumed. Without a net, 0.1% of 180,000 orders is 180 sagas.', set: { orch: 'down' }, tag: { orch: 'lost' } },
+    { at: 'inv', note: 'The 180 lost orders hold about 540 units (3 each). After 15 minutes the reservations expire and the stock can be sold again.', set: { inv: 'good' }, tag: { inv: 'released' } },
+    { at: 'pp', note: 'The authorizations lapse later. The net is slower than a compensation, but it needs no code to run.', tag: { pp: 'expires' } },
+  ]}
+/>
+
+The compensation is the fast path. The net is for when the saga itself is lost. Give every reservation
+a **TTL of 15 minutes**, far above the normal 2 to 3 seconds a saga takes, so a slow but healthy saga is
+never cut off. Give every authorization the same, and rely on the provider letting it lapse.
+
+Without the net, 0.1% lost sagas on a 180,000-order sale strand 180 orders and about 540 units of stock
+until a person notices. With it they come back by themselves. The net is not a replacement for the
+undo: it is why a bug in the undo costs minutes of stock, not a lost sale.
+
+## Compensations fail too
+<StepMeta short="Failed undo" kind="case" />
+
+<Flow
+  label="The orchestrator tries to void an authorization, fails and retries with growing waits; after 6 hours it parks the saga in a queue for a person instead of dropping it"
+  w={24}
+  h={8}
+  nodes={[
+    { id: 'orch', label: 'checkout saga', sub: 'orchestrator', x: 0.5, y: 3, w: 5, h: 2, kind: 'pattern' },
+    { id: 'pay', label: 'payments', x: 10, y: 0.5, w: 4.5, h: 2, kind: 'server' },
+    { id: 'pq', label: 'parking queue', x: 19, y: 5.5, w: 4.5, h: 2, kind: 'queue' },
+  ]}
+  hops={[
+    { from: 'orch', to: 'pay', label: 'void, key 1042', kind: 'error', note: 'The undo fails: payments is deploying. The order is cancelled for the shopper, but the authorization is still there.', set: { pay: 'down' } },
+    { at: 'orch', note: 'The undo is retried with waits of 1 s, 5 s, 30 s, then every 5 minutes. The attempt count and the next time are saved in the saga row.', tag: { orch: 'retrying' } },
+    { from: 'orch', to: 'pay', label: 'void, key 1042', note: 'The same key each time, so a void that arrives twice voids once. An undo must be idempotent, like any other step.', set: { pay: 'good' } },
+    { from: 'orch', to: 'pq', label: 'park after 6 h', kind: 'event', note: 'If the undo has failed for 6 hours, stop retrying and park the saga. Dropping it would leak money; looping forever hides it.', set: { pq: 'hot' }, tag: { pq: '1 parked' } },
+    { at: 'pq', note: 'The queue is not empty, so an alert fires. A person fixes the cause or voids by hand, then replays the saga.', tag: { pq: 'page' } },
+  ]}
+/>
+
+Compensations are code, and code fails. Never drop a failed undo and never retry it without limit. Retry
+with growing waits for hours, since most outages are shorter, then **park** the saga: move it to a queue
+that a person watches, with the full row attached.
+
+The undo has to be safe to repeat, just like the forward steps (see
+[Idempotency: No Double Charges](#/system-design/idempotency-end-to-end)). A parked saga is
+a ticket, not an error log line, so the alert is "the parking queue is not empty".
+
+## Find stuck sagas
+<StepMeta short="Stuck sagas" kind="technique" />
+
+<Flow
+  label="A monitor counts sagas per state that are past their deadline in the orders database, and a nightly job compares orders with the payment provider and alerts on any mismatch"
+  w={24}
+  h={10}
+  nodes={[
+    { id: 'od', label: 'orders db', sub: 'saga table', x: 0.5, y: 4, w: 4.5, h: 2, kind: 'db' },
+    { id: 'mon', label: 'saga monitor', x: 9.5, y: 4, w: 5, h: 2, kind: 'worker' },
+    { id: 'pp', label: 'payment provider', x: 18.5, y: 0.5, w: 5, h: 2, kind: 'external' },
+    { id: 'al', label: 'on-call', x: 18.5, y: 7.5, w: 5, h: 2, kind: 'client' },
+  ]}
+  hops={[
+    { from: 'mon', to: 'od', label: 'late per state', note: 'Every minute: count sagas whose deadline_at is past and whose state is not final, grouped by state. The partial index keeps this cheap.' },
+    { from: 'od', to: 'mon', label: '3 in AUTHORIZING', kind: 'response', note: 'Normal is zero or close to it. A count that rises means a step is stuck, and the state name tells you which.', tag: { mon: '3 late' } },
+    { from: 'mon', to: 'al', label: 'late over 10', kind: 'event', note: 'Alert on the count and on the age of the oldest one, not on single sagas that a retry will fix.', set: { al: 'hot' } },
+    { from: 'mon', to: 'pp', label: 'yesterday payments', note: 'Once a night, list yesterday payments from the provider. Reconciliation catches what no state machine knows about.' },
+    { at: 'mon', note: 'Compare about 200,000 orders with the provider charges: a charge with no confirmed order, or the reverse, is a mismatch. The target is zero.', tag: { mon: '0 mismatch' }, set: { mon: 'good' } },
+  ]}
+/>
+
+A saga that has stopped moving looks like a healthy row. The partial index on `deadline_at` makes the
+query cheap: it covers only sagas that are not finished. Count them by state every minute. Zero is
+normal. A state with a growing count points at the step that is stuck.
+
+Add a **nightly reconciliation**: orders against the payments the provider shows. It finds the cases the
+saga never knew about, such as a charge that went through while the saga recorded a failure. Fix them and
+fix the cause.
+
+## Change it while it runs
+<StepMeta short="New version" kind="technique" />
+
+<Flow
+  label="After a deploy that adds a fraud check, new sagas run version 2 and include the check while sagas already in flight finish on version 1 without it"
+  w={24}
+  h={10}
+  nodes={[
+    { id: 'orch', label: 'checkout saga', sub: 'v1 and v2', x: 9.5, y: 4, w: 5, h: 2, kind: 'pattern' },
+    { id: 'od', label: 'orders db', sub: 'saga table', x: 0.5, y: 4, w: 4.5, h: 2, kind: 'db' },
+    { id: 'fr', label: 'fraud check', sub: 'new in v2', x: 19, y: 0.5, w: 4.5, h: 2, kind: 'server' },
+    { id: 'pay', label: 'payments', x: 19, y: 7.5, w: 4.5, h: 2, kind: 'server' },
+  ]}
+  hops={[
+    { from: 'orch', to: 'od', label: 'new saga, v2', kind: 'data', note: 'A saga created after the deploy stores version 2 in its row.', tag: { od: 'v2' } },
+    { from: 'orch', to: 'fr', label: 'v2: check fraud', note: 'Version 2 has one more step, placed before the authorization, because a risky order should never reach the card.', set: { fr: 'good' } },
+    { from: 'orch', to: 'pay', label: 'authorize', note: 'Then the usual steps follow.' },
+    { from: 'od', to: 'orch', label: 'resume saga, v1', kind: 'response', note: 'A saga from before the deploy wakes up. Its row says version 1.', tag: { od: 'v1 in flight' } },
+    { from: 'orch', to: 'pay', label: 'v1: authorize', note: 'It runs the old definition, with no fraud step. Changing its steps in the middle would point the saved step number at the wrong action.', set: { fr: 'normal' } },
+    { at: 'orch', note: 'Keep the v1 code until no v1 saga row, parked ones included, is open. Parked sagas count too, since a failed undo can retry for 6 hours before it parks.', tag: { orch: 'drop v1 later' } },
+  ]}
+/>
+
+Sagas are long-lived. When you deploy, some are in step 2. The saved row says `version`, and the code
+keeps both definitions. New sagas start on the new version. Old ones finish on the old version.
+
+Two rules keep it safe. **Add** steps rather than reorder them, because a saved step number must keep
+meaning the same action. And **remove** an old version only when the count of open sagas on it is zero,
+which you can read straight from the table.
+
+## What the shopper sees
+<StepMeta short="Shopper view" kind="idea" />
+
+<Flow
+  label="The shop API starts the saga and answers with a processing state; the shopper sees a confirmation email after the saga ends, and a cancel request mid-saga is read at the next step and triggers the undo"
+  w={24}
+  h={10}
+  nodes={[
+    { id: 'sh', label: 'shoppers', x: 0.5, y: 4, w: 4, h: 2, kind: 'client' },
+    { id: 'api', label: 'shop API', x: 9, y: 4, w: 4.5, h: 2, kind: 'server' },
+    { id: 'orch', label: 'checkout saga', x: 18.5, y: 0.5, w: 5, h: 2, kind: 'pattern' },
+    { id: 'em', label: 'email provider', x: 18.5, y: 7.5, w: 5, h: 2, kind: 'external' },
+  ]}
+  hops={[
+    { from: 'sh', to: 'api', label: 'POST /checkout', note: 'The shopper presses pay.' },
+    { from: 'api', to: 'orch', label: 'start saga', kind: 'event', note: 'The saga runs on its own. The request does not hold a thread for the whole thing.' },
+    { from: 'api', to: 'sh', label: '202 processing', kind: 'response', note: 'The page shows Processing. A saga takes about 2 to 3 seconds, so the page polls every 2 seconds or listens for a push.', tag: { sh: 'processing' } },
+    { from: 'sh', to: 'api', label: 'cancel order', note: 'The shopper changes their mind while the saga is at step 2.', tag: { api: 'cancel flag' } },
+    { at: 'orch', note: 'The saga reads the cancel flag before its next step and runs the undos. After the capture a cancel becomes a refund, and the page must say so.', set: { orch: 'active' } },
+    { from: 'orch', to: 'em', label: 'confirmation', kind: 'event', note: 'The email goes out after the order is confirmed, never before: a mail cannot be recalled.', set: { sh: 'good' }, tag: { sh: 'confirmed' } },
+  ]}
+/>
+
+Show **Processing**, not success, until the saga has passed the address check and confirmed the order. Send the confirmation
+email after that and not before, since an email cannot be undone. The saga is the only place that knows the
+true state, so the page reads from it.
+
+A cancel request during the saga sets a flag. The orchestrator reads it before each step and starts the
+undo path. Once the capture has happened, the same click starts a refund instead, and the page should
+say that.
+
+## Recap
+<StepMeta short="Recap" kind="recap" />
+
+<Flow
+  label="Summary of the checkout saga: steps with undos before the pivot, state in a table, timeouts resolved by asking, nets, parking, monitoring and versions"
+  w={24}
+  h={10}
+  nodes={[
+    { id: 'orch', label: 'checkout saga', sub: 'orchestrator', x: 9.5, y: 4, w: 5, h: 2, kind: 'pattern' },
+    { id: 'od', label: 'orders db', sub: 'saga table', x: 0.5, y: 4, w: 4.5, h: 2, kind: 'db' },
+    { id: 'inv', label: 'inventory', x: 19, y: 0.5, w: 4.5, h: 2, kind: 'server' },
+    { id: 'pay', label: 'payments', x: 19, y: 7.5, w: 4.5, h: 2, kind: 'server' },
+  ]}
+  hops={[
+    { from: 'orch', to: 'od', label: 'state + outbox', kind: 'data', note: 'One row per checkout, one transaction per move: a crash loses nothing.', tag: { od: 'durable' } },
+    { from: 'orch', to: 'inv', label: 'reserve, TTL', note: 'Every step has an undo and, where it can, an expiry as a net.', set: { inv: 'good' } },
+    { from: 'orch', to: 'pay', label: 'authorize', note: 'A timeout is unknown: ask by key before you decide. Every undo is idempotent.', set: { pay: 'good' } },
+    { at: 'orch', note: 'Failed undos retry for hours, then park for a person. A monitor counts late sagas and a nightly job reconciles with the provider.', tag: { orch: 'watched' } },
+    { at: 'od', note: 'Sagas carry a version, so a deploy never changes a saga in flight. The capture is the pivot: nothing after it can be undone, only refunded.', tag: { od: 'versioned' } },
+  ]}
+/>
+
+- Order the steps so the hardest to undo (the capture) comes last, and put every check before it.
+- Keep saga state in a table, one row per checkout, moved in the same transaction as its outbox row.
+- A timeout means unknown: query by your own key, then decide.
+- Reservations and authorizations expire on their own; failed undos retry, then park.
+- Count late sagas by state, reconcile nightly, and version the definition.

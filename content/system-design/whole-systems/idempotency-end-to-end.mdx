@@ -1,0 +1,333 @@
+---
+title: "Idempotency: No Double Charges"
+order: 12
+group: "Building Blocks in Practice"
+summary: "Follow one order through every hop that can repeat it, and put the right dedupe key at each one so a shopper is charged once."
+minutes: 13
+level: advanced
+status: ready
+learn:
+  - text: Which hops of a checkout can repeat a request, and who supplies the key at each
+    step: 2
+  - text: How one Idempotency-Key per checkout attempt protects the API edge
+    step: 3
+  - text: Where to keep keys, and how long, by comparing Postgres and Redis
+    step: 4
+  - text: How queue consumers and payment calls dedupe with ids that are already there
+    step: 5
+  - text: What to do with effects that cannot be deduped
+    step: 8
+  - text: How to prove in staging that duplicates are suppressed
+    step: 9
+---
+
+The feature: **a checkout that charges exactly once**, however many times something repeats. The header,
+the key table and the edge cases are built in [Idempotency](#/backend/idempotency). Queue duplicates are in
+[Message Queues](#/system-design/queues). This lesson follows one order through the whole shop and decides
+which key each hop needs.
+
+## Charged twice
+<StepMeta short="Charged twice" kind="problem" />
+
+<Flow
+  label="One order creates repeats at four hops: a double click, a gateway retry, a redelivered queue message and a replayed webhook, giving two charges at the payment provider and three emails"
+  w={24}
+  h={11}
+  nodes={[
+    { id: 'u', label: 'shoppers', x: 0, y: 4.5, w: 3.5, h: 2, kind: 'client' },
+    { id: 'api', label: 'shop API', x: 7.5, y: 4.5, w: 4, h: 2, kind: 'server' },
+    { id: 'pp', label: 'payment provider', x: 17, y: 1, w: 5.5, h: 2, kind: 'external' },
+    { id: 'em', label: 'email provider', x: 17, y: 8, w: 5.5, h: 2, kind: 'external' },
+  ]}
+  hops={[
+    { from: 'u', to: 'api', label: 'click Pay', note: 'The shopper clicks Pay and nothing seems to happen for a second.' },
+    { from: 'u', to: 'api', label: 'click Pay again', note: 'Repeat 1, a double click: a second POST /orders, identical to the first.' },
+    { from: 'api', to: 'pp', label: 'charge 49.00', note: 'Both requests reach the provider. The gateway also retried one after a 5 s timeout (repeat 2).' },
+    { from: 'api', to: 'pp', label: 'charge 49.00', note: 'A second charge for the same basket.', tag: { pp: '2 charges' }, set: { pp: 'hot' } },
+    { from: 'pp', to: 'api', label: 'payment.succeeded', kind: 'event', note: 'The provider sends a webhook, and sends it again when our 200 is slow (repeat 3).' },
+    { from: 'api', to: 'em', label: 'confirmation', kind: 'event', note: 'Each order.paid message, delivered twice by the queue (repeat 4) plus the replayed webhook, ends in a confirmation email.', tag: { em: '3 emails' }, set: { em: 'hot' } },
+  ]}
+/>
+
+Nothing here is a bug in one place. Every network hop in a checkout has a retry somewhere: a browser, a
+gateway, a queue, a payment provider. Each retry is correct for its hop, and together they charge a
+customer twice and send three emails.
+
+The cure is not "retry less". It is to give every hop that can repeat **a key it can recognise**, so a
+repeat is detected and answered with the earlier result.
+
+## Map the repeats
+<StepMeta short="Map the repeats" kind="technique" />
+
+<Flow
+  label="One order path with every hop that can repeat labelled with the key the previous hop supplies: the Idempotency-Key from the shopper, our payment key to the provider, a message id on queue messages, the provider event id on webhooks, and order id plus type for emails"
+  w={24}
+  h={11}
+  nodes={[
+    { id: 'u', label: 'shoppers', x: 0, y: 1, w: 3.5, h: 2, kind: 'client' },
+    { id: 'api', label: 'shop API', x: 7, y: 1, w: 4, h: 2, kind: 'server' },
+    { id: 'pp', label: 'payment provider', x: 14.5, y: 1, w: 5, h: 2, kind: 'external' },
+    { id: 'q', label: 'order queue', x: 0.5, y: 7, w: 4, h: 2, kind: 'queue' },
+    { id: 'w', label: 'order worker', x: 8.5, y: 7, w: 4, h: 2, kind: 'worker' },
+    { id: 'em', label: 'email provider', x: 16.5, y: 7, w: 5, h: 2, kind: 'external' },
+  ]}
+  hops={[
+    { from: 'u', to: 'api', label: 'Idempotency-Key', note: 'Hop 1, browser to API: the client makes one key per checkout attempt. The server cannot invent it, because it cannot tell a retry from a new order without it.' },
+    { from: 'api', to: 'pp', label: 'charge, key ord_1042', note: 'Hop 2, API to provider: we send our own key, built from the order id, so a retried call is recognised on their side.' },
+    { from: 'pp', to: 'api', label: 'webhook evt_77', kind: 'event', note: 'Hop 3, provider to API: the provider supplies the key, its event id. We must store it.' },
+    { from: 'api', to: 'q', label: 'order.paid 1042', kind: 'event', note: 'Hop 4, API to queue: the message carries a message id (for example msg_9001), stable across redeliveries.' },
+    { from: 'q', to: 'w', label: 'delivery 1 or 2', kind: 'event', note: 'Hop 5, queue to consumer: delivery is at-least-once, so the consumer dedupes by message id.' },
+    { from: 'w', to: 'em', label: 'key 1042:confirmed', kind: 'event', note: 'Hop 6, worker to email: a key of order id plus type, where the provider can use it.' },
+  ]}
+/>
+
+Draw the order path and mark **every arrow that can fire twice**. For each, write down who creates the
+key, because the rule is always the same: **the hop before supplies the key, and the hop after enforces it.**
+
+| Hop | Key | Made by |
+|---|---|---|
+| Browser to API | `Idempotency-Key` | the client, per attempt |
+| API to payment provider | `ord_1042` | us, from the order id |
+| Provider to API (webhook) | `evt_77` | the provider |
+| API to queue to worker | message id | us, stable in the message |
+| Worker to email provider | `1042:confirmed` | us, order id plus type |
+
+## Browser to API
+<StepMeta short="Browser to API" kind="solution" />
+
+<Flow
+  label="The browser sends a checkout with an Idempotency-Key, the API claims the key in the orders db and creates the order; a retry with the same key gets the stored reply, and the same key with a different body is rejected"
+  w={24}
+  h={10}
+  nodes={[
+    { id: 'u', label: 'shoppers', x: 0, y: 4, w: 3.5, h: 2, kind: 'client' },
+    { id: 'api', label: 'shop API', x: 9, y: 4, w: 4, h: 2, kind: 'server' },
+    { id: 'db', label: 'orders db', sub: 'idempotency keys', x: 17.5, y: 4, w: 6, h: 2, kind: 'db' },
+  ]}
+  hops={[
+    { from: 'u', to: 'api', label: 'POST key=k1', note: 'The page creates k1 when the checkout attempt starts, not on each click, so a double click carries the same key.', tag: { u: 'k1' } },
+    { from: 'api', to: 'db', label: 'claim k1 + order', kind: 'data', note: 'The key is claimed in the same transaction as the order. The key is scoped to user and endpoint, so another user cannot collide with it.' },
+    { from: 'api', to: 'u', label: '201 order 1042', kind: 'response', note: 'The reply is stored with the key.', tag: { db: 'k1 done' }, set: { db: 'good' } },
+    { from: 'u', to: 'api', label: 'retry key=k1', note: 'The reply was lost, so the shopper clicks again, or the gateway retries.' },
+    { from: 'api', to: 'u', label: 'same 201', kind: 'response', note: 'The key is found. The API returns the stored reply and creates nothing. One order, one charge.', tag: { api: 'replayed' } },
+    { from: 'u', to: 'api', label: 'k1, other cart', kind: 'error', note: 'The same key with a different body is a client bug. It gets 422, never a guess.', set: { api: 'hot' } },
+  ]}
+/>
+
+```http
+POST /orders HTTP/1.1
+Host: shop.example.com
+Authorization: Bearer <token>
+Idempotency-Key: 8f14e45f-ceea-4c1a-9f5e-2b7d1c0a93e4
+Content-Type: application/json
+
+{"cart_id": "c_5521", "payment_method": "pm_88"}
+```
+
+The key is created **once per checkout attempt**, when the page opens the payment step. A new attempt (a
+changed cart, a different card) is a new key. The server side, the key table and the in-flight twin are
+in the Backend lesson; here the point is only where the key comes from and what it covers.
+
+## Where keys live
+<StepMeta short="Key storage" kind="technique" />
+
+<Flow
+  label="Idempotency keys stored in Postgres in the order transaction are strongly consistent, while keys in Redis with a TTL are fast but can be lost on failover; 200,000 keys of 1 KB come to 200 MB a day"
+  w={24}
+  h={11}
+  nodes={[
+    { id: 'api', label: 'shop API', x: 0.5, y: 4.5, w: 4, h: 2, kind: 'server' },
+    { id: 'db', label: 'orders db', sub: 'keys + orders', x: 10.5, y: 1, w: 5.5, h: 2, kind: 'db' },
+    { id: 'r', label: 'Redis', sub: 'keys, TTL 24 h', x: 10.5, y: 8, w: 5.5, h: 2, kind: 'cache' },
+  ]}
+  hops={[
+    { from: 'api', to: 'db', label: 'INSERT key + order', kind: 'data', note: 'In Postgres the key and the order commit together. They exist together or not at all, and a unique constraint stops a twin.', tag: { db: 'strong' }, set: { db: 'good' } },
+    { from: 'api', to: 'r', label: 'SET key NX EX', kind: 'data', note: 'In Redis the claim is one fast command, with an expiry.', tag: { r: 'fast' } },
+    { at: 'r', note: 'But a failover can lose the last writes, and then the key is gone while the order exists. The retry creates a second order.', tag: { r: 'can lose keys' }, set: { r: 'hot' } },
+    { at: 'db', note: 'Size: 200,000 orders a day x 1 KB per key and stored reply = 200 MB a day. A week is 1.4 GB, cheap.', tag: { db: '200 MB/day' } },
+    { at: 'api', note: 'TTL: longer than the longest time a client or gateway will retry. 24 hours covers an app that retries overnight, and a daily purge job keeps the table small.', tag: { api: 'TTL 24 h' } },
+  ]}
+/>
+
+For money, put the key in **Postgres, in the order's transaction**. It cannot disagree with the order,
+and it costs one extra row. A Redis key is fast, but if a failover drops it the retry sails through, which
+is the failure you added the key to prevent.
+
+The numbers are small: 200,000 keys x 1 KB = **200 MB a day**. Set the TTL (24 hours) from the longest
+retry you must absorb, then delete expired rows in a nightly batch. Redis suits lower-stakes dedupe,
+such as page-view events.
+
+## Queue consumers
+<StepMeta short="Queue consumers" kind="solution" />
+
+<Flow
+  label="The order worker records the message id in a processed table in the same transaction as its effect; a redelivered message hits the unique constraint, does nothing and is acknowledged"
+  w={24}
+  h={10}
+  nodes={[
+    { id: 'q', label: 'order queue', x: 0.5, y: 4, w: 4.5, h: 2, kind: 'queue' },
+    { id: 'w', label: 'order worker', x: 9.5, y: 4, w: 4.5, h: 2, kind: 'worker' },
+    { id: 'db', label: 'orders db', sub: 'processed table', x: 18, y: 4, w: 5.5, h: 2, kind: 'db' },
+  ]}
+  hops={[
+    { from: 'q', to: 'w', label: 'order.paid msg_9001', kind: 'event', note: 'The first delivery of the message.' },
+    { from: 'w', to: 'db', label: 'effect + INSERT id', kind: 'data', note: 'One transaction: write the effect (mark the order picked) and insert msg_9001 into the processed table. Both commit or neither does.', tag: { db: 'msg_9001 done' }, set: { db: 'good' } },
+    { from: 'w', to: 'q', label: 'ack', kind: 'response', note: 'Ack only after the commit.' },
+    { from: 'q', to: 'w', label: 'order.paid msg_9001', kind: 'event', note: 'A redelivery after a lost ack. The same message id arrives again.' },
+    { from: 'w', to: 'db', label: 'INSERT id', kind: 'data', note: 'The unique constraint refuses it, nothing else is written, and the worker acks without redoing the effect.', tag: { w: 'suppressed' }, set: { w: 'active' } },
+    { at: 'db', note: 'Keep processed message ids for 30 days, longer than the 14-day maximum SQS retention or the replay window of the log. 200,000 x about 100 B a day is 20 MB, so 30 days is 600 MB.', tag: { db: 'keep 30 d' } },
+  ]}
+/>
+
+The message already has a stable id. Use the message id, not the order id: order.paid and order.shipped for one order are different messages and must not collide. **Insert the message id in the same transaction as the
+effect**, and the database's unique constraint does the deduping. The effect and the record cannot
+drift apart, which is the gap the queue lesson left open.
+
+Keep the ids **longer than anything can redeliver**: the queue's retention, any replay window, plus
+margin. 30 days costs about 600 MB. A processed table that expires too early lets an old redelivery through.
+
+## Calling the provider
+<StepMeta short="Provider call" kind="solution" />
+
+<Flow
+  label="The payments service calls the payment provider with its own key and times out; it retries with the same key and the provider returns the first authorization instead of charging again"
+  w={24}
+  h={10}
+  nodes={[
+    { id: 'pay', label: 'payments', x: 1.5, y: 4, w: 5, h: 2, kind: 'server' },
+    { id: 'pp', label: 'payment provider', x: 15.5, y: 4, w: 6, h: 2, kind: 'external' },
+  ]}
+  hops={[
+    { at: 'pay', note: 'Before the first call, payments stores the attempt with its key (ord_1042) so a retry can read it back later.', tag: { pay: 'key ord_1042' } },
+    { from: 'pay', to: 'pp', label: 'authorize ord_1042', note: 'The key goes in the provider\'s idempotency header. The provider authorizes 49.00 and remembers the key.' },
+    { from: 'pp', to: 'pay', label: 'no reply, 5 s', kind: 'error', note: 'The response is lost or late. We do not know whether the card was charged.', tag: { pay: 'unknown' }, set: { pay: 'hot' } },
+    { from: 'pay', to: 'pp', label: 'authorize ord_1042', note: 'Retry with the same key, never a new one. A new key would be a new charge, the one bug that matters.' },
+    { from: 'pp', to: 'pay', label: 'same auth id', kind: 'response', note: 'The provider found the key and returns the first result. One authorization, whatever the number of attempts.', tag: { pay: 'authorized' }, set: { pay: 'good' } },
+  ]}
+/>
+
+The same rule applies on the outbound side: **make our key and pass it on**. Build it from the order id
+(`ord_1042`), store it before the first call, and reuse it for every retry. A timeout means "unknown", so
+the retry must be safe to repeat. A fresh random key per attempt looks harmless and is the classic way to
+charge twice.
+
+## Webhooks
+<StepMeta short="Webhooks" kind="solution" />
+
+<Flow
+  label="The payment provider sends the same webhook event twice and one late older event; the shop API records each event id once and the order state machine ignores an event that would move the order backwards"
+  w={24}
+  h={10}
+  nodes={[
+    { id: 'pp', label: 'payment provider', x: 0.5, y: 4, w: 5.5, h: 2, kind: 'external' },
+    { id: 'api', label: 'shop API', x: 9.5, y: 4, w: 4.5, h: 2, kind: 'server' },
+    { id: 'db', label: 'orders db', sub: 'events + state', x: 17.5, y: 4, w: 6, h: 2, kind: 'db' },
+  ]}
+  hops={[
+    { from: 'pp', to: 'api', label: 'succeeded evt_77', kind: 'event', note: 'The provider reports the payment.' },
+    { from: 'api', to: 'db', label: 'INSERT evt_77, PAID', kind: 'data', note: 'One transaction records the event id and moves the order to PAID.', tag: { db: 'PAID' }, set: { db: 'good' } },
+    { from: 'pp', to: 'api', label: 'succeeded evt_77', kind: 'event', note: 'The provider did not see our 200 in time, so it sends the event again.' },
+    { from: 'api', to: 'db', label: 'INSERT evt_77', kind: 'error', note: 'The event id already exists, so this is a no-op. Answer 200 so the provider stops retrying.', tag: { api: 'duplicate' } },
+    { from: 'pp', to: 'api', label: 'authorized evt_75', kind: 'event', note: 'An older event arrives late. Providers do not promise order.', set: { api: 'hot' } },
+    { at: 'db', note: 'The state machine allows only forward moves, each from an expected state (RESERVED to PAID). A late authorized event for a PAID order expects RESERVED, changes 0 rows and is ignored, never applied.', tag: { db: 'still PAID' }, set: { api: 'good' } },
+  ]}
+/>
+
+For webhooks the provider supplies the key: its **event id**. Store every id you handle, and answer 200
+for ids you have seen. That stops the provider's retries without redoing the work.
+
+Dedupe alone does not fix **order**. Providers deliver events out of sequence, so an old event can arrive
+after a newer one. The order's state machine is the second guard: each transition is a conditional
+update (`WHERE state = 'AUTHORIZED'`), so an event that would move the order backwards changes nothing.
+
+## Effects you cannot dedupe
+<StepMeta short="Undedupable effects" kind="case" />
+
+<Flow
+  label="The order worker records an email in a send log before calling the email provider, passing a key of order id plus type; if the provider cannot dedupe and the worker crashes after sending, one rare duplicate is accepted"
+  w={24}
+  h={10}
+  nodes={[
+    { id: 'w', label: 'order worker', x: 0.5, y: 4, w: 4.5, h: 2, kind: 'worker' },
+    { id: 'db', label: 'orders db', sub: 'send log', x: 10, y: 7.5, w: 4.5, h: 2, kind: 'db' },
+    { id: 'em', label: 'email provider', x: 18, y: 4, w: 5.5, h: 2, kind: 'external' },
+  ]}
+  hops={[
+    { from: 'w', to: 'db', label: 'INSERT 1042:confirmed', kind: 'data', note: 'Claim the send first: a row keyed by order id plus type. A repeat of the same message loses the race and sends nothing.', tag: { db: 'claimed' } },
+    { from: 'w', to: 'em', label: 'send, key 1042:conf', kind: 'event', note: 'We pass the same key. If the provider honours it, a repeated call sends one email.' },
+    { at: 'w', note: 'The gap: the worker crashes after the provider accepted but before it marks the row as sent. On retry the row exists, so the worker must decide: resend or skip.', tag: { w: 'crash here' }, set: { w: 'down' } },
+    { from: 'w', to: 'em', label: 'resend', kind: 'error', note: 'For a confirmation email we resend: a duplicate is better than silence.', set: { em: 'hot' }, tag: { em: 'rare dup' } },
+    { at: 'em', note: 'If one send in 10,000 hits the gap, 200,000 confirmations a day produce about 20 duplicates. We state that, and count it, instead of pretending it is zero.', tag: { em: '~20/day' }, set: { w: 'good' } },
+  ]}
+/>
+
+Some effects have no key to pass: an SMS gateway, a printer, a partner that only takes an email address.
+Do three things:
+
+1. Give the effect a key of **order id plus type** (`1042:confirmed`) and claim it in your own table first.
+2. Decide the direction of the gap: **resend** (a rare duplicate) or **skip** (a rare loss). For a
+   confirmation, resend. For a charge, never guess: query the provider.
+3. **Write the rate down.** One in 10,000 on 200,000 sends is about 20 a day, and that figure belongs in the runbook.
+
+## Prove it
+<StepMeta short="Prove it" kind="technique" />
+
+<Flow
+  label="In staging a chaos proxy between the order queue and the worker delivers every message twice and drops some acks; the processed table suppresses the duplicates and a metric counts them"
+  w={24}
+  h={11}
+  nodes={[
+    { id: 'q', label: 'order queue', x: 0.5, y: 1, w: 4, h: 2, kind: 'queue' },
+    { id: 'cp', label: 'chaos proxy', sub: 'staging only', x: 8.5, y: 1, w: 5, h: 2, kind: 'pattern' },
+    { id: 'w', label: 'order worker', x: 18, y: 1, w: 5, h: 2, kind: 'worker' },
+    { id: 'db', label: 'orders db', x: 18, y: 8, w: 5, h: 2, kind: 'db' },
+  ]}
+  hops={[
+    { from: 'q', to: 'cp', label: 'order.paid', kind: 'event', note: 'Run a staging load test that places 10,000 orders.' },
+    { from: 'cp', to: 'w', label: 'delivery x2', kind: 'event', note: 'The proxy delivers every message twice and shuffles some, the way a real broker does after a crash.' },
+    { from: 'w', to: 'db', label: 'dedupe check', kind: 'data', note: 'Each second delivery hits the processed table.', tag: { w: 'suppressed' } },
+    { from: 'w', to: 'cp', label: 'ack dropped', kind: 'error', note: 'The proxy swallows some acks, so redeliveries also come later, which is the realistic case.', set: { cp: 'hot' } },
+    { at: 'db', note: 'Assert: 10,000 orders means exactly 10,000 charges and 10,000 emails, whatever the proxy did.', tag: { db: '10,000 = 10,000' }, set: { db: 'good' } },
+    { at: 'w', note: 'In production, graph a duplicates-suppressed counter per hop. A sudden jump means a gateway or broker is retrying more, and you hear it before a customer does.', tag: { w: 'metric' }, set: { w: 'good' } },
+  ]}
+/>
+
+Idempotency you have not tested is a hope. The test is simple and brutal: in staging, **deliver every
+message twice, drop some acks, replay each webhook**, then count. 10,000 orders must yield exactly 10,000
+charges and 10,000 emails.
+
+In production, add a **duplicates suppressed** counter per hop (API key hits, consumer skips, webhook
+repeats). It should be small and steady. A spike means a layer below is retrying more than usual, which
+is useful news even though no customer was hurt.
+
+## Recap
+<StepMeta short="Recap" kind="recap" />
+
+<Flow
+  label="The recap: every hop of the order path carries a key, from the shopper's Idempotency-Key through the orders db and queue to the payment provider, with the database enforcing each one"
+  w={24}
+  h={11}
+  nodes={[
+    { id: 'u', label: 'shoppers', x: 0, y: 1, w: 3.5, h: 2, kind: 'client' },
+    { id: 'api', label: 'shop API', x: 7, y: 1, w: 4, h: 2, kind: 'server' },
+    { id: 'pp', label: 'payment provider', x: 14.5, y: 1, w: 5, h: 2, kind: 'external' },
+    { id: 'q', label: 'order queue', x: 0.5, y: 7.5, w: 4, h: 2, kind: 'queue' },
+    { id: 'w', label: 'order worker', x: 8.5, y: 7.5, w: 4, h: 2, kind: 'worker' },
+    { id: 'db', label: 'orders db', x: 17, y: 7.5, w: 4.5, h: 2, kind: 'db' },
+  ]}
+  hops={[
+    { from: 'u', to: 'api', label: 'Idempotency-Key', note: 'One key per checkout attempt, claimed in the order transaction.' },
+    { from: 'api', to: 'pp', label: 'key ord_1042', note: 'Our own key to the provider, reused on every retry.' },
+    { from: 'pp', to: 'api', label: 'evt_77', kind: 'event', note: 'Webhooks are deduped by the provider event id, and the state machine refuses backward moves.' },
+    { from: 'api', to: 'q', label: 'order.paid', kind: 'event', note: 'Messages carry the order id.' },
+    { from: 'q', to: 'w', label: 'delivery', kind: 'event', note: 'The consumer records the id in the same transaction as the effect, for 30 days.' },
+    { from: 'w', to: 'db', label: 'id + effect', kind: 'data', note: 'Where no key can be passed, claim a row first and state the rare duplicate rate. Test with doubled messages.', tag: { db: 'once' }, set: { db: 'good' } },
+  ]}
+/>
+
+- **Map every hop that can repeat**; the hop before supplies the key and the hop after enforces it.
+- **Browser to API**: one `Idempotency-Key` per checkout attempt, kept in Postgres in the order's transaction (200 MB a day, TTL 24 hours).
+- **Consumers** insert the message id with the effect, and keep it for 30 days.
+- **Outbound calls** pass our own key and retry with the same one; **webhooks** dedupe by event id and refuse backward moves.
+- **Effects with no key** get a claim row, a chosen direction of failure and a stated rate.
+- **Prove it** by delivering everything twice in staging, and watch a duplicates-suppressed metric.

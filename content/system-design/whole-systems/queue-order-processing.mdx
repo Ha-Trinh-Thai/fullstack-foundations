@@ -1,0 +1,350 @@
+---
+title: "Order Processing with a Queue"
+order: 13
+group: "Building Blocks in Practice"
+summary: "Turn a paid order into warehouse picks, invoices and emails through queues sized with real numbers, with timeouts, retries and a dead-letter runbook."
+minutes: 13
+level: intermediate
+status: ready
+learn:
+  - text: Why one queue for every job type lets the slowest job block the rest
+    step: 1
+  - text: How to lay out one queue per job type, each with its own workers and alarms
+    step: 2
+  - text: What goes in the message, and why it carries ids and not whole orders
+    step: 3
+  - text: How to size workers from rate times time, then cap them to protect a downstream API
+    step: 4
+  - text: How to set the ack timeout, the retry schedule and the dead-letter runbook
+    step: 6
+  - text: Why the SLO is about the age of the oldest message, not queue length
+    step: 8
+---
+
+The shop has a paid order. Now the warehouse must pick it, a PDF invoice must be built, an email must go
+out and analytics must hear about it. This lesson builds that pipeline. The queue basics (acks, burst
+arithmetic, idempotent consumers, poison messages) are in [Message Queues](#/system-design/queues). Here
+we use them with the shop's numbers: **300 orders/s** on sale day, **40 API instances**, and a warehouse API
+that is the real limit.
+
+## Four jobs per order
+<StepMeta short="Four jobs" kind="problem" />
+
+<Flow
+  label="One shared jobs queue holds warehouse picks and slow invoice PDFs; the PDFs occupy all the workers so a pick waits behind them"
+  w={24}
+  h={10}
+  nodes={[
+    { id: 'api', label: 'shop API', x: 0, y: 4, w: 4, h: 2, kind: 'server' },
+    { id: 'q', label: 'jobs queue', x: 6.5, y: 4, w: 4, h: 2, kind: 'queue' },
+    { id: 'wk', label: 'job worker', sub: 'x 20', x: 13, y: 4, w: 4, h: 2, kind: 'worker' },
+    { id: 'wh', label: 'warehouse API', x: 19.5, y: 4, w: 4, h: 2, kind: 'external' },
+  ]}
+  hops={[
+    { from: 'api', to: 'q', label: '4 jobs per order', kind: 'event', note: 'A paid order puts four jobs on one queue: pick, invoice PDF, email, analytics. In the busy hour that is 10 orders/s, so 40 jobs/s.', tag: { q: '40 jobs/s' } },
+    { from: 'q', to: 'wk', label: 'invoice PDF', kind: 'event', note: 'Workers take jobs in arrival order. A PDF takes about 3 seconds, a pick 0.2 seconds.' },
+    { at: 'wk', note: '20 workers x 1 PDF per 3 s = about 6.7 PDFs/s. The invoices arrive at 10/s, so they fall behind and fill every worker.', tag: { wk: 'all busy' }, set: { wk: 'hot' } },
+    { at: 'q', note: 'Picks wait in the same line. A job that takes 0.2 s now waits minutes behind PDFs it has nothing to do with.', tag: { q: 'picks stuck' }, set: { q: 'hot' } },
+    { from: 'wk', to: 'wh', label: 'pick, late', kind: 'error', note: 'The warehouse sees the order late, and shoppers wait for a dispatch that is ready to start.', tag: { wh: 'idle' } },
+  ]}
+/>
+
+One queue is easy to build. It also ties every job to the speed of the slowest one. The PDF job runs
+for about 3 seconds, so 20 workers can finish only 20 ÷ 3 = **6.7 invoices a second**. At 10 orders/s
+(the busy hour) the PDFs arrive faster than that and take every worker.
+
+The pick job needs 0.2 seconds, but it sits in the same line. The warehouse, the one team that is
+waiting on a human with a trolley, gets its orders late because of PDFs. The fix is not more workers.
+It is to stop mixing jobs with different speeds and different owners.
+
+## A queue per job type
+<StepMeta short="Queue per job" kind="solution" />
+
+<Flow
+  label="The shop API publishes one message per job type to four separate queues: pick, invoice, email and analytics, each with its own depth and alarm"
+  w={24}
+  h={12}
+  nodes={[
+    { id: 'api', label: 'shop API', x: 0.5, y: 4.5, w: 4.5, h: 2, kind: 'server' },
+    { id: 'pick', label: 'pick queue', x: 12, y: 0.5, w: 5, h: 2, kind: 'queue' },
+    { id: 'inv', label: 'invoice queue', x: 12, y: 3.5, w: 5, h: 2, kind: 'queue' },
+    { id: 'mail', label: 'email queue', x: 12, y: 6.5, w: 5, h: 2, kind: 'queue' },
+    { id: 'ana', label: 'analytics queue', x: 12, y: 9.5, w: 5, h: 2, kind: 'queue' },
+  ]}
+  hops={[
+    { from: 'api', to: ['pick', 'inv', 'mail', 'ana'], label: 'order.paid', kind: 'event', note: 'One paid order, four messages, one per job type. Each queue has its own workers, so a slow job only slows its own queue.' },
+    { at: 'pick', note: 'Pick: 0.2 s per job, a high-priority queue. Alarm: oldest message older than 2 minutes.', tag: { pick: 'under 2 min' }, set: { pick: 'good' } },
+    { at: 'inv', note: 'Invoice: 3 s per job, scaled on its own. It may lag 10 minutes without anyone noticing.', tag: { inv: 'under 10 min' }, set: { inv: 'active' } },
+    { at: 'mail', note: 'Email: depends on the email provider, so it has its own concurrency cap and retry schedule.', tag: { mail: 'capped' } },
+    { at: 'ana', note: 'Analytics: lowest value. It is the first to be paused or shed if the broker is under pressure.', tag: { ana: 'sheddable' } },
+  ]}
+/>
+
+Make **one queue for each job type**. The pick queue is small and urgent. The invoice queue is slow and
+patient. Email talks to a provider with limits of its own. Analytics can wait or be shed.
+
+Each queue gets what suits its job: a worker count, a concurrency cap, a retry schedule and an alarm
+threshold. The cost is four things to run and watch instead of one. That is a good deal, because each
+one now has a clear owner and a number that means something.
+
+<Callout kind="rule">
+  Split queues by speed, owner and failure behaviour. If a slow job can block a fast one, they need
+  different queues.
+</Callout>
+
+## The message
+<StepMeta short="The message" kind="technique" />
+
+<Flow
+  label="The shop API puts a small envelope with ids on the pick queue; the worker uses the order id to read the current order from the orders db"
+  w={24}
+  h={10}
+  nodes={[
+    { id: 'api', label: 'shop API', x: 0, y: 4, w: 4, h: 2, kind: 'server' },
+    { id: 'q', label: 'pick queue', x: 6.5, y: 4, w: 4, h: 2, kind: 'queue' },
+    { id: 'wk', label: 'pick worker', x: 13, y: 4, w: 4, h: 2, kind: 'worker' },
+    { id: 'db', label: 'orders db', sub: 'Postgres', x: 19.5, y: 4, w: 4, h: 2, kind: 'db' },
+  ]}
+  hops={[
+    { from: 'api', to: 'q', label: 'envelope, 200 B', kind: 'event', note: 'The envelope is about 200 bytes: ids and a type. A whole order with 3 items is closer to 5 KB.', tag: { q: '200 B each' } },
+    { at: 'q', note: 'At 300 orders/s and 4 queues that is 1,200 messages/s. 1,200 x 200 B = 240 KB/s, against 6 MB/s if each message carried the whole order.' },
+    { from: 'q', to: 'wk', label: 'order.paid v1', kind: 'event', note: 'The worker reads the type and version. An unknown version goes to the dead-letter queue, not to a guess.' },
+    { from: 'wk', to: 'db', label: 'GET order 1042', kind: 'data', note: 'It reads the order by id. The data is current, not a copy that went stale while the message waited.' },
+    { from: 'db', to: 'wk', label: 'order 1042', kind: 'response', note: 'Now the worker has the address and the items. If the order was cancelled meanwhile, it sees that too.', set: { wk: 'good' } },
+  ]}
+/>
+
+Keep the message small and stable. It carries a **message id** (for dedupe), a **type** and **version**
+(so consumers can change safely), the **order id** and a **created at** time. It does not carry the
+address or the items. The worker reads those from the orders db when it runs.
+
+```json
+{
+  "messageId": "7f3c9a1e-4b2d-4e8a-9c11-0a5d2f6b8e47",
+  "type": "order.paid",
+  "version": 1,
+  "orderId": 1042,
+  "createdAt": "2026-11-27T09:00:03Z"
+}
+```
+
+Ids, not whole orders, for two reasons. The queue holds 25 times fewer bytes, and the data the worker
+reads is current. A message that waited 20 minutes still reads today's order, including a cancel.
+The `messageId` is what the consumer records for dedupe, as in the
+[queues lesson](#/system-design/queues).
+
+## Size the workers
+<StepMeta short="Size workers" kind="technique" />
+
+<Flow
+  label="Sale day: 300 pick jobs per second at 0.4 seconds each would need 150 workers, but the warehouse API accepts 100 requests per second, so the pick workers are capped at 40 and a backlog builds"
+  w={24}
+  h={10}
+  nodes={[
+    { id: 'api', label: 'shop API', x: 0, y: 4, w: 4, h: 2, kind: 'server' },
+    { id: 'q', label: 'pick queue', x: 6.5, y: 4, w: 4, h: 2, kind: 'queue' },
+    { id: 'wk', label: 'pick worker', sub: 'capped', x: 13, y: 4, w: 4, h: 2, kind: 'worker' },
+    { id: 'wh', label: 'warehouse API', sub: '100 req/s', x: 19.5, y: 4, w: 4, h: 2, kind: 'external' },
+  ]}
+  hops={[
+    { from: 'api', to: 'q', label: '300 picks/s', kind: 'event', note: 'Sale day: 300 orders/s for 10 minutes, one pick job each.', tag: { api: '300/s' } },
+    { at: 'wk', note: 'In flight = rate x time = 300 x 0.4 s = 120 jobs at once. With 25% headroom that is about 150 workers.', tag: { wk: '150 needed' } },
+    { from: 'wk', to: 'wh', label: 'create pick', note: 'But the warehouse API takes 100 req/s. At 0.4 s per call that is 100 x 0.4 = 40 workers. A 41st worker only gets rejected calls.', tag: { wh: 'limit 100/s' }, set: { wh: 'hot' } },
+    { at: 'wk', note: 'So we cap pick workers at 40. The limit comes from the downstream, not from the arithmetic of our own side.', tag: { wk: 'cap 40' }, set: { wk: 'active' } },
+    { at: 'q', note: 'Backlog grows by 300 - 100 = 200/s for 600 s: 120,000 jobs. After the sale arrivals are 3/s, so it drains at 97/s in about 21 minutes.', tag: { q: '120,000 waiting' }, set: { q: 'hot' } },
+  ]}
+/>
+
+The sizing rule is rate × time = jobs in flight. At 300 picks/s and 0.4 s each, that is **120 in
+flight**, so about **150 workers** with some headroom. The queue lesson did the same sum for emails.
+
+Then check the downstream. The warehouse API accepts **100 requests/s**. At 0.4 s a call, 100 × 0.4 =
+**40 workers** is the most it can use. More workers would only collect `429` errors and retries. So cap
+the pick workers at 40, and let the queue hold the rest: 200/s × 600 s = **120,000 jobs**, drained in
+about 21 minutes once arrivals fall to 3/s. Step 8 asks whether that is acceptable.
+
+## Ack timeout vs work time
+<StepMeta short="Ack timeout" kind="technique" />
+
+<Flow
+  label="An invoice job normally takes 3 seconds with a worst case of 8; the ack timeout is 16 seconds; a rare 60 second job extends its timeout so it is not delivered to a second worker"
+  w={24}
+  h={10}
+  nodes={[
+    { id: 'q', label: 'invoice queue', sub: 'ack timeout 16 s', x: 0, y: 4, w: 5, h: 2, kind: 'queue' },
+    { id: 'w1', label: 'invoice worker 1', x: 9.5, y: 1, w: 5, h: 2, kind: 'worker' },
+    { id: 'w2', label: 'invoice worker 2', x: 9.5, y: 7, w: 5, h: 2, kind: 'worker' },
+  ]}
+  hops={[
+    { from: 'q', to: 'w1', label: 'invoice 1042', kind: 'event', note: 'p99 work time is 8 s, so the timeout is 2 x 8 = 16 s. Enough room for the slow ones, short enough to notice a dead worker.', tag: { q: '16 s' } },
+    { at: 'w1', note: 'This order has 400 line items. The PDF will take 60 s, far past 16 s.', tag: { w1: '60 s job' }, set: { w1: 'hot' } },
+    { from: 'w1', to: 'q', label: 'extend +30 s', note: 'The worker asks for more time every 15 s while it is alive. A dead worker stops asking, and the job returns after at most 30 s.', tag: { q: 'extended' } },
+    { from: 'q', to: 'w2', label: 'no extension', kind: 'error', note: 'Without the extension the queue would hand the same job to worker 2 at 16 s: two workers, two PDFs, wasted work.' },
+    { at: 'q', note: 'Too short, say 5 s: every normal 8 s job is delivered twice. Too long, say 10 minutes: a crashed worker leaves its job stuck for 10 minutes.', tag: { q: 'timeout trade-off' } },
+  ]}
+/>
+
+When a worker takes a job, the queue hides it until the worker acks or a timeout passes. Set the
+timeout to about **2 × the p99 work time**. The invoice job runs 3 s typically and 8 s at p99, so the
+timeout is 16 s.
+
+Too short and normal jobs are delivered twice, so you do work twice. Too long and a crashed worker's
+job sits hidden for minutes. For the rare long job, keep the timeout short and let the worker **extend** it
+while it is still alive: a heartbeat every 15 s adds 30 s. A dead worker stops sending it, and the job
+comes back soon.
+
+## Retries and the DLQ
+<StepMeta short="Retries, DLQ" kind="solution" />
+
+<Flow
+  label="The warehouse API answers 503, a transient error, so the worker retries with growing delays; a 400 is permanent and goes to the dead-letter queue at once; after five failed attempts the job lands there too and an alarm fires"
+  w={24}
+  h={11}
+  nodes={[
+    { id: 'q', label: 'pick queue', x: 0, y: 1, w: 4, h: 2, kind: 'queue' },
+    { id: 'wk', label: 'pick worker', x: 9, y: 1, w: 4, h: 2, kind: 'worker' },
+    { id: 'wh', label: 'warehouse API', x: 19, y: 1, w: 4.5, h: 2, kind: 'external' },
+    { id: 'dlq', label: 'orders DLQ', x: 9, y: 7.5, w: 4, h: 2, kind: 'queue' },
+  ]}
+  hops={[
+    { from: 'q', to: 'wk', label: 'pick 1042', kind: 'event', note: 'Attempt 1.' },
+    { from: 'wk', to: 'wh', label: 'create pick', note: 'The worker calls the warehouse.' },
+    { from: 'wh', to: 'wk', label: '503', kind: 'error', note: 'A 503 is transient: try again later. The job returns with a growing delay: 10 s, 1 min, 5 min, 30 min.', tag: { wk: 'attempt 1' } },
+    { from: 'wk', to: 'dlq', label: '400 bad SKU', kind: 'error', note: 'A 400 will fail every time. Retrying it five times only wastes 36 minutes. Permanent errors go straight to the DLQ.', tag: { dlq: '1 parked' }, set: { dlq: 'hot' } },
+    { at: 'dlq', note: 'Alarm: the orders DLQ is not empty. The runbook has three steps: inspect the message, fix the cause, redrive.', tag: { dlq: 'alarm' } },
+    { from: 'dlq', to: 'q', label: 'redrive', kind: 'event', note: 'After the fix, the messages go back to the work queue. The consumer is idempotent, so a message that had half worked is safe.', set: { dlq: 'good' } },
+  ]}
+/>
+
+Not every failure deserves a retry. A **503** or a timeout is transient, so retry with backoff: 10 s, 1
+min, 5 min, 30 min, and park the job after the **fifth attempt**. A **400** (bad SKU, missing order) will
+fail every time, so send it to the dead-letter queue straight away.
+
+The DLQ is useful only with a **runbook**. When the orders DLQ is not empty, an alarm fires. Someone
+inspects a message, finds the cause (a bad SKU in the catalogue, say), fixes it, and
+**redrives** the messages to the work queue. Because the consumer is idempotent, a redrive is safe.
+
+## Order per order
+<StepMeta short="Order per order" kind="idea" />
+
+<Flow
+  label="A pick job for order 1042 fails and is retried later; meanwhile the order is cancelled; when the retry runs, the worker reads the order state from the orders db, sees cancelled and skips the pick"
+  w={24}
+  h={12}
+  nodes={[
+    { id: 'api', label: 'shop API', x: 0, y: 4, w: 4, h: 2, kind: 'server' },
+    { id: 'q', label: 'pick queue', x: 6.5, y: 4, w: 4, h: 2, kind: 'queue' },
+    { id: 'wk', label: 'pick worker', x: 13, y: 4, w: 4, h: 2, kind: 'worker' },
+    { id: 'db', label: 'orders db', x: 6.5, y: 8.5, w: 4, h: 2, kind: 'db' },
+  ]}
+  hops={[
+    { from: 'api', to: 'q', label: 'paid 1042', kind: 'event', note: 'The pick job for order 1042 goes on the queue.' },
+    { from: 'q', to: 'wk', label: 'try 1 fails', kind: 'error', note: 'The first try fails, and the retry is set for 10 s later.', tag: { wk: 'retry later' } },
+    { from: 'api', to: 'db', label: 'cancel 1042', kind: 'data', note: 'The shopper cancels in those 10 seconds. The API updates the order state to cancelled.', tag: { db: 'cancelled' }, set: { db: 'hot' } },
+    { from: 'q', to: 'wk', label: 'try 2', kind: 'event', note: 'The retry runs after the cancel. Queue order tells the worker nothing about this: the retry and the cancel never met in the queue.' },
+    { from: 'wk', to: 'db', label: 'state of 1042?', kind: 'data', note: 'The worker checks the order state before it acts. This is the guard, and it also protects against any other reorder.' },
+    { at: 'wk', note: 'The state is cancelled, so it acks the job and does nothing. No pick for an order that no longer exists.', tag: { wk: 'skipped' }, set: { wk: 'good' } },
+  ]}
+/>
+
+Queues keep messages in order only loosely, and retries break the order completely. A job that is
+retried 10 s later can run after a `cancelled` event for the same order. Partitions per key
+(from the queues lesson) help when you can use them. Often you cannot.
+
+The robust answer is for the consumer to **read the order's state before it acts**. The order status is
+the source of truth: a pick only runs for `paid`, an invoice for `paid` or `shipped`. The queue carries the
+hint, and the database decides.
+
+## Watch age, not length
+<StepMeta short="Watch age" kind="technique" />
+
+<Flow
+  label="The SLO says the warehouse sees every order within 2 minutes; an alarm watches the age of the oldest pick message; adding workers cannot help because the warehouse API is the limit, so the fix is batching 10 picks per call"
+  w={24}
+  h={10}
+  nodes={[
+    { id: 'q', label: 'pick queue', x: 0, y: 4, w: 4, h: 2, kind: 'queue' },
+    { id: 'al', label: 'age alarm', sub: '2 min', x: 6.5, y: 0.5, w: 4, h: 2, kind: 'pattern' },
+    { id: 'wk', label: 'pick worker', x: 9.5, y: 6.5, w: 4, h: 2, kind: 'worker' },
+    { id: 'wh', label: 'warehouse API', x: 19, y: 4, w: 4.5, h: 2, kind: 'external' },
+  ]}
+  hops={[
+    { at: 'q', note: 'SLO: the warehouse sees every order within 2 minutes. Queue length cannot say that. 5,000 waiting at 100/s is 50 s, fine; 5,000 waiting at 10/s is 500 s, not fine.', tag: { q: 'age, not length' } },
+    { from: 'q', to: 'al', label: 'oldest age', kind: 'data', note: 'The metric is the age of the oldest message. On sale day it passes 120 s when the backlog reaches 12,000, about a minute in.', tag: { al: '120 s' }, set: { al: 'hot' } },
+    { from: 'al', to: 'wk', label: 'scale out?', kind: 'error', note: 'Autoscaling on age would add workers, but the cap of 40 already matches the warehouse limit. More workers would only get 429s.' },
+    { from: 'wk', to: 'wh', label: 'batch of 10 picks', note: 'The real fix is a bulk endpoint: 10 orders per call. 300 orders/s becomes 30 calls/s, inside the 100/s limit, so the backlog does not form.', tag: { wh: '30 calls/s' }, set: { wh: 'good' } },
+    { at: 'q', note: 'If the warehouse cannot batch, state it honestly: the sale-day target is 30 minutes, the daily one 2 minutes. An SLO that cannot be met is just noise.', tag: { q: 'two targets' } },
+  ]}
+/>
+
+Queue length is a poor alarm. It means different things at different drain speeds. The number the
+warehouse cares about is **how long a job waits**, and that is the **age of the oldest message**.
+
+Set the SLO in those terms: "the warehouse sees every order within 2 minutes". Alarm on age. Then ask
+what the alarm can do. When the limit is our own worker count, scale on age. When the limit is the
+downstream, as here, scaling does nothing. Batch **10 picks per call**: 300/s becomes 30 calls/s, and
+the backlog never forms. If that is not possible, set a looser sale-day target and say so.
+
+## Which broker
+<StepMeta short="Which broker" kind="idea" />
+
+<Flow
+  label="The same order-paid message could go to a RabbitMQ queue, an SQS queue or a Kafka topic before the worker reads it; each has a short fit"
+  w={24}
+  h={11}
+  nodes={[
+    { id: 'api', label: 'shop API', x: 0, y: 4, w: 4, h: 2, kind: 'server' },
+    { id: 'rq', label: 'RabbitMQ queue', x: 9.5, y: 0.5, w: 5, h: 2, kind: 'queue' },
+    { id: 'sq', label: 'SQS queue', x: 9.5, y: 4, w: 5, h: 2, kind: 'queue' },
+    { id: 'kt', label: 'Kafka topic', x: 9.5, y: 7.5, w: 5, h: 2, kind: 'queue' },
+    { id: 'wk', label: 'pick worker', x: 19.5, y: 4, w: 4, h: 2, kind: 'worker' },
+  ]}
+  hops={[
+    { from: 'api', to: ['rq', 'sq', 'kt'], label: 'order.paid', kind: 'event', note: 'The pipeline in this lesson does not change with the broker. Only the settings do.' },
+    { from: 'rq', to: 'wk', label: 'job', kind: 'event', note: 'RabbitMQ: routing, priorities, delays and per-message acks. A good home for task queues.', tag: { rq: 'routing' } },
+    { from: 'sq', to: 'wk', label: 'job', kind: 'event', note: 'SQS: managed, no servers to run, and a dead-letter queue built in. A good fit if you are already on AWS.', tag: { sq: 'zero ops' } },
+    { from: 'kt', to: 'wk', label: 'event', kind: 'event', note: 'Kafka: a log that many services read and replay. It is more than a job queue needs, unless several teams want the same events.', tag: { kt: 'replay' } },
+    { at: 'wk', note: 'Whichever you pick, the lessons stay: size by rate x time, cap by the downstream, retry transient errors, watch age.', set: { wk: 'good' } },
+  ]}
+/>
+
+The jobs, queues and numbers above hold on any broker. What changes is the config and the ops work.
+
+- [RabbitMQ](#/system-design/rabbitmq-background-jobs): routing keys, priorities, delayed retries, per-message acks.
+- [SQS](#/system-design/sqs-async-processing): a managed queue, with a visibility timeout, a built-in DLQ and redrive.
+- [Kafka](#/system-design/kafka-event-streaming): a replayable log for many readers. Its step 9 holds the full
+  choice between all three.
+
+For a shop already on AWS that wants no servers, start with SQS. For a team with routing needs, RabbitMQ.
+Reach for Kafka only when several consumers need the same history.
+
+## Recap
+<StepMeta short="Recap" kind="recap" />
+
+<Flow
+  label="The order pipeline: the shop API publishes to separate pick and invoice queues, each with its own workers, and failed jobs end up in the orders dead-letter queue"
+  w={24}
+  h={11}
+  nodes={[
+    { id: 'api', label: 'shop API', x: 0, y: 4, w: 4, h: 2, kind: 'server' },
+    { id: 'pick', label: 'pick queue', x: 7, y: 0.5, w: 4, h: 2, kind: 'queue' },
+    { id: 'inv', label: 'invoice queue', x: 7, y: 7.5, w: 4, h: 2, kind: 'queue' },
+    { id: 'pw', label: 'pick worker', sub: 'cap 40', x: 14, y: 0.5, w: 4, h: 2, kind: 'worker' },
+    { id: 'iw', label: 'invoice worker', x: 14, y: 7.5, w: 4, h: 2, kind: 'worker' },
+    { id: 'dlq', label: 'orders DLQ', x: 19.5, y: 4, w: 4, h: 2, kind: 'queue' },
+  ]}
+  hops={[
+    { from: 'api', to: ['pick', 'inv'], label: 'order.paid', kind: 'event', note: 'One queue per job type, so a slow job never blocks a fast one. The message carries ids only.' },
+    { from: 'pick', to: 'pw', label: 'pick job', kind: 'event', note: 'Workers = rate x time, capped by what the warehouse API accepts.', tag: { pw: '40 max' } },
+    { from: 'inv', to: 'iw', label: 'invoice job', kind: 'event', note: 'Ack timeout is about 2 x the p99 work time, extended for long jobs.' },
+    { from: 'pw', to: 'dlq', label: 'after 5 tries', kind: 'error', note: 'Retry transient errors with backoff. Permanent ones, and the fifth failure, go to the DLQ with a runbook: inspect, fix, redrive.', tag: { dlq: 'alarm' }, set: { dlq: 'hot' } },
+    { at: 'pw', note: 'The consumer reads the order state before it acts, so a late retry never picks a cancelled order.', set: { pw: 'good' } },
+    { at: 'pick', note: 'The SLO is about the age of the oldest message. Alarm on age, and batch calls when the downstream is the limit.', tag: { pick: 'under 2 min' }, set: { pick: 'good' } },
+  ]}
+/>
+
+- Give each job type its own queue, split by **speed, owner and failure behaviour**.
+- Messages carry **ids**, a type and a version, and the worker reads the current order.
+- Workers = **rate × time**, then capped by the **downstream limit** (here 40 for a 100 req/s warehouse).
+- Ack timeout is about **2 × p99**; retry transient errors with backoff, send permanent ones to the **DLQ**, and keep a runbook.
+- The consumer checks the order state; the SLO is the **age of the oldest message**.

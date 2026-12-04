@@ -1,0 +1,350 @@
+---
+title: "Background Jobs with RabbitMQ"
+order: 14
+group: "Building Blocks in Practice"
+summary: "Run the shop's emails, PDFs and image resizes on RabbitMQ: exchanges and routing keys, prefetch, delayed retries, and what happens when a node dies."
+minutes: 14
+level: intermediate
+status: ready
+learn:
+  - text: When a Postgres jobs table stops being enough, and what a broker takes over
+    step: 1
+  - text: How exchanges, routing keys and bindings send each job type to its own queue
+    step: 2
+  - text: Which settings make a job survive a restart, and why publisher confirms matter
+    step: 3
+  - text: How to choose a prefetch per job type
+    step: 4
+  - text: How delayed retries and a delivery limit turn failures into a parking lot
+    step: 6
+  - text: What a node failure and a memory alarm do to a RabbitMQ shop
+    step: 8
+---
+
+The shop runs its emails, PDF invoices and seller image resizes in the background. They started in a
+Postgres table, as in [Background Jobs](#/backend/background-jobs), and that was right for a long
+time. This lesson moves them to **RabbitMQ** and sets it up for the failures that matter. The idea of a
+queue is in [Message Queues](#/system-design/queues).
+
+## Outgrowing the jobs table
+<StepMeta short="Outgrow the table" kind="problem" />
+
+<Flow
+  label="On sale day about 2000 jobs per second go through a Postgres jobs table on the primary, each costing three statements, so queue traffic competes with checkout for the same database"
+  w={24}
+  h={10}
+  nodes={[
+    { id: 'api', label: 'shop API', x: 0, y: 4, w: 4, h: 2, kind: 'server' },
+    { id: 'db', label: 'orders db', sub: 'jobs table', x: 9.5, y: 4, w: 5, h: 2, kind: 'db' },
+    { id: 'wk', label: 'job worker', sub: 'x 200', x: 19.5, y: 4, w: 4, h: 2, kind: 'worker' },
+  ]}
+  hops={[
+    { from: 'api', to: 'db', label: 'INSERT job', kind: 'data', note: 'Sale day: orders, emails, invoices and seller image resizes add up to about 2,000 jobs/s.', tag: { api: '2,000 jobs/s' } },
+    { from: 'wk', to: 'db', label: 'claim with SKIP LOCKED', kind: 'data', note: '200 workers poll the table. Each job costs three statements on the primary: claim, mark done, delete.', tag: { db: '6,000 stmts/s' }, set: { db: 'hot' } },
+    { at: 'db', note: '6,000 extra statements a second, on the same primary that takes checkout writes. Polling also keeps going when there is nothing to do.', set: { db: 'down' } },
+    { from: 'api', to: 'db', label: 'INSERT order', kind: 'error', note: 'Checkout slows down because of invoice jobs. The jobs table is now the thing putting the shop at risk.', tag: { api: 'slow' } },
+    { at: 'wk', note: 'A broker takes over what the table did badly: pushing jobs to workers, rather than workers polling for them.', set: { wk: 'good' } },
+  ]}
+/>
+
+The jobs table works until the load it creates is the problem. On sale day the shop makes about **2,000 jobs/s**.
+Each one costs three statements on the primary (claim, update, delete), so **6,000 statements/s** land
+next to checkout writes. Workers also keep polling when the table is empty.
+
+A broker **pushes** jobs to workers and keeps the load off Postgres. You pay in another system to run,
+and in a new failure mode: the order is saved but the job was never published. The fix for that is the
+[outbox](#/system-design/outbox-in-practice).
+
+## Exchanges, queues, bindings
+<StepMeta short="Exchanges" kind="idea" />
+
+<Flow
+  label="The shop API publishes to a topic exchange called jobs with a routing key; bindings send email keys to the email queue, pdf keys to the pdf queue and image keys to the image queue"
+  w={24}
+  h={12}
+  nodes={[
+    { id: 'api', label: 'shop API', x: 0, y: 4.5, w: 4, h: 2, kind: 'server' },
+    { id: 'ex', label: 'jobs exchange', sub: 'topic', x: 8, y: 4.5, w: 5, h: 2, kind: 'pattern' },
+    { id: 'em', label: 'email queue', x: 18.5, y: 0.5, w: 5, h: 2, kind: 'queue' },
+    { id: 'pdf', label: 'pdf queue', x: 18.5, y: 4.5, w: 5, h: 2, kind: 'queue' },
+    { id: 'img', label: 'image queue', x: 18.5, y: 8.5, w: 5, h: 2, kind: 'queue' },
+  ]}
+  hops={[
+    { from: 'api', to: 'ex', label: 'email.order-confirmed', kind: 'event', note: 'Producers never name a queue. They publish to an exchange with a routing key: type, then event.' },
+    { from: 'ex', to: 'em', label: 'matches email.*', kind: 'event', note: 'A binding says: keys that match email.* go to the email queue.', tag: { em: '1 job' } },
+    { from: 'api', to: 'ex', label: 'pdf.invoice', kind: 'event', note: 'A different key, the same exchange.' },
+    { from: 'ex', to: 'pdf', label: 'matches pdf.*', kind: 'event', note: 'The pdf binding catches it. Adding a new consumer later is a new binding, not a code change in the API.', tag: { pdf: '1 job' } },
+    { from: 'api', to: 'ex', label: 'image.resize', kind: 'event', note: 'Seller image resizes are the third type.' },
+    { from: 'ex', to: 'img', label: 'matches image.*', kind: 'event', note: 'Three queues, each with its own workers, as in the order pipeline. One publish point for all of them.', tag: { img: '1 job' } },
+  ]}
+/>
+
+RabbitMQ splits publishing from storing. A producer sends a message to an **exchange** with a **routing
+key**. The exchange routes it by **bindings** to one or more queues. The shop uses one `topic` exchange called
+`jobs`, with keys such as `email.order-confirmed`, `pdf.invoice` and `image.resize`. A binding of `email.*`
+sends the first to the email queue.
+
+Why bother with the middle step? The API knows only the key. A new consumer, say an audit queue bound to
+`#`, needs a binding and no change to the API. That is the routing most plain queues lack.
+
+## Durable by config
+<StepMeta short="Durable config" kind="technique" />
+
+<Flow
+  label="The API publishes a persistent message; the quorum queue writes it to a majority of its three nodes before the broker sends a publisher confirm back, so an acknowledged job survives a node loss"
+  w={24}
+  h={10}
+  nodes={[
+    { id: 'api', label: 'shop API', x: 0, y: 5.5, w: 4, h: 2, kind: 'server' },
+    { id: 'ex', label: 'jobs exchange', x: 8.5, y: 0.5, w: 4.5, h: 2, kind: 'pattern' },
+    { id: 'q', label: 'email queue', sub: 'quorum, 3 nodes', x: 17, y: 5.5, w: 5.5, h: 2, kind: 'queue' },
+  ]}
+  hops={[
+    { from: 'api', to: 'ex', label: 'publish, persistent', kind: 'event', note: 'The message is marked persistent, so it is written to disk and not kept only in memory.' },
+    { from: 'ex', to: 'q', label: 'route', kind: 'event', note: 'The exchange routes it to the email queue.' },
+    { at: 'q', note: 'A quorum queue keeps copies on 3 nodes with Raft. A write counts once 2 of 3 have it.', tag: { q: '2 of 3' }, set: { q: 'active' } },
+    { from: 'q', to: 'api', label: 'publisher confirm', kind: 'response', note: 'Only now does the broker confirm. Without confirms, a crash right after publish loses a job the API believes was saved.', set: { q: 'good' } },
+    { at: 'api', note: 'If no confirm arrives, the API retries the publish. A retry can duplicate a job, so workers must be idempotent.', tag: { api: 'retries' } },
+  ]}
+/>
+
+Durability is three settings used together. Declare the queue as a **quorum queue** (copies on 3 nodes,
+agreed by Raft). Publish **persistent** messages. Use **publisher confirms**, so the API learns that
+the job is safely written before it tells the shopper "order placed".
+
+```ts
+const ch = await conn.createConfirmChannel();
+await ch.assertExchange('jobs', 'topic', { durable: true });
+await ch.assertQueue('email', {
+  durable: true,
+  arguments: {
+    'x-queue-type': 'quorum',
+    'x-delivery-limit': 5,
+    'x-dead-letter-exchange': 'jobs.dlx',
+  },
+});
+await ch.bindQueue('email', 'jobs', 'email.*');
+
+ch.publish('jobs', 'email.order-confirmed', Buffer.from(body),
+  { persistent: true },
+  (err) => { if (err) republish(body); });
+```
+
+The callback on `publish` is the confirm. An error means the broker did not take the job. The
+`x-delivery-limit` is used in step 6.
+
+## Acks and prefetch
+<StepMeta short="Acks, prefetch" kind="technique" />
+
+<Flow
+  label="Email jobs of 50 milliseconds use a prefetch of 20 so the worker is never waiting for the next message, while 5 second PDF jobs use a prefetch of 1 so one worker does not hold jobs the others could do"
+  w={24}
+  h={11}
+  nodes={[
+    { id: 'eq', label: 'email queue', x: 0, y: 1, w: 4.5, h: 2, kind: 'queue' },
+    { id: 'ew', label: 'email worker', sub: 'prefetch 20', x: 10, y: 1, w: 5, h: 2, kind: 'worker' },
+    { id: 'pq', label: 'pdf queue', x: 0, y: 7.5, w: 4.5, h: 2, kind: 'queue' },
+    { id: 'pw', label: 'pdf worker', sub: 'prefetch 1', x: 10, y: 7.5, w: 5, h: 2, kind: 'worker' },
+  ]}
+  hops={[
+    { from: 'eq', to: 'ew', label: '20 jobs', kind: 'event', note: 'Email jobs take 50 ms. With a 5 ms round trip per message and prefetch 1, the worker would idle about 9% of the time. Prefetch 20 hides it.', tag: { ew: '20 in hand' } },
+    { at: 'ew', note: 'It acks each message after the email is sent, not on receipt. A crash before the ack returns the job to the queue.' },
+    { from: 'pq', to: 'pw', label: '1 job', kind: 'event', note: 'PDF jobs take 5 s. With prefetch 20, one worker would hold 20 x 5 = 100 s of work while its neighbours sit idle.', tag: { pw: '1 in hand' } },
+    { at: 'pw', note: 'With prefetch 1 a worker takes the next job only when it finishes. The load spreads over every worker, and the slowest job is the only one that waits.', set: { pw: 'good' } },
+    { from: 'pw', to: 'pq', label: 'ack', kind: 'response', note: 'The ack comes after the PDF is stored. Only then does RabbitMQ delete the message.' },
+  ]}
+/>
+
+Two settings per consumer. **Ack after the work**, never before: that is what makes a crash safe.
+**Prefetch** is how many unacked messages a worker may hold.
+
+Match it to the job. For fast jobs (50 ms), a high prefetch such as 20 keeps the worker busy. For slow
+ones (5 s), use **1**: a worker holding 20 PDFs would take 100 s to get through them while other workers
+sit idle. Too low a prefetch wastes time on round trips. Too high hoards work.
+
+## Delayed retries
+<StepMeta short="Delayed retries" kind="solution" />
+
+<Flow
+  label="A failed email job is sent to a retry queue with a five second timer; when the timer expires it dead-letters back to the email queue; a second failure goes to a one minute retry queue"
+  w={24}
+  h={11}
+  nodes={[
+    { id: 'q', label: 'email queue', x: 0, y: 1, w: 4.5, h: 2, kind: 'queue' },
+    { id: 'wk', label: 'email worker', x: 9.5, y: 1, w: 4.5, h: 2, kind: 'worker' },
+    { id: 'ep', label: 'email provider', x: 19, y: 1, w: 4.5, h: 2, kind: 'external' },
+    { id: 'rt', label: 'retry queue', sub: 'ttl 5 s', x: 9.5, y: 7.5, w: 4.5, h: 2, kind: 'queue' },
+  ]}
+  hops={[
+    { from: 'q', to: 'wk', label: 'attempt 1', kind: 'event', note: 'The first delivery.' },
+    { from: 'wk', to: 'ep', label: 'send', note: 'The worker calls the email provider.' },
+    { from: 'ep', to: 'wk', label: '503', kind: 'error', note: 'The provider is down for a moment. Requeueing at once would hammer it with the same job in a loop.' },
+    { from: 'wk', to: 'rt', label: 'publish, attempt 2', kind: 'event', note: 'The worker publishes the job to a retry queue with a TTL of 5 s and nobody consuming it. The attempt counter in a header goes up by one.', tag: { rt: 'waits 5 s' } },
+    { from: 'rt', to: 'q', label: 'expired', kind: 'event', note: 'When the TTL runs out, the message is dead-lettered back to the email queue. RabbitMQ has no per-message delay, so the queue timer does it.', tag: { rt: '60 s next' }, set: { rt: 'active' } },
+    { from: 'q', to: 'wk', label: 'attempt 2', kind: 'event', note: 'Attempt 2 happens 5 s later. If it fails, the next retry queue waits 60 s, then 10 minutes.' },
+  ]}
+/>
+
+A failure should not come straight back. Make a **retry queue per delay**: 5 s, 60 s and 10 min. Each
+has a message TTL, **no consumers**, and a dead-letter exchange that points back at the work queue. A
+failed job is published to the next retry queue, sits there until the TTL expires, and returns to be
+tried again.
+
+A counter in a header says which attempt this is, so the worker knows which queue comes next. The
+growing delays give the provider time to recover. Retrying right away would only add load to an
+already struggling system.
+
+## Poison messages
+<StepMeta short="Poison messages" kind="solution" />
+
+<Flow
+  label="A message that keeps failing is returned to the queue five times; the delivery limit then dead-letters it through the dead-letter exchange to a parking-lot queue where an alarm fires and a replay tool can send it back after a fix"
+  w={24}
+  h={11}
+  nodes={[
+    { id: 'q', label: 'email queue', sub: 'delivery-limit 5', x: 0, y: 1, w: 5, h: 2, kind: 'queue' },
+    { id: 'wk', label: 'email worker', x: 10, y: 1, w: 4.5, h: 2, kind: 'worker' },
+    { id: 'dlx', label: 'jobs.dlx', sub: 'dead-letter exchange', x: 10, y: 7.5, w: 5, h: 2, kind: 'pattern' },
+    { id: 'pl', label: 'parking lot', x: 19, y: 7.5, w: 4.5, h: 2, kind: 'queue' },
+  ]}
+  hops={[
+    { from: 'q', to: 'wk', label: 'bad job', kind: 'event', note: 'A job with a broken address will never succeed, however long it waits.' },
+    { from: 'wk', to: 'q', label: 'nack, requeue', kind: 'error', note: 'Each failure returns it to the queue. RabbitMQ counts the deliveries.', tag: { q: 'delivery 5' } },
+    { from: 'q', to: 'dlx', label: 'limit reached', kind: 'event', note: 'Once the message has been returned 5 times, the quorum queue dead-letters it instead of delivering again. It would otherwise loop forever.' },
+    { from: 'dlx', to: 'pl', label: 'route', kind: 'event', note: 'The dead-letter exchange routes it to a parking-lot queue that has no consumers.', tag: { pl: '1 parked' }, set: { pl: 'hot' } },
+    { at: 'pl', note: 'Alarm: the parking lot is not empty. A human looks at it, since a poison message is a bug or bad data, not a transient fault.' },
+    { from: 'pl', to: 'q', label: 'replay', kind: 'event', note: 'After the fix, a small replay tool moves the messages back to the work queue. Idempotent workers make that safe.', set: { pl: 'good' } },
+  ]}
+/>
+
+Some messages will never work. Without a limit they loop for ever. Set a **`delivery-limit` of 5** on the
+quorum queue (the `x-delivery-limit` in the code above). After the fifth return, the message is
+dead-lettered to the **jobs.dlx** exchange and lands in a **parking-lot queue**.
+
+The parking lot has no consumers. It has an **alarm** on "not empty" and a **replay tool**, a script
+that moves messages back after the cause is fixed. The retry queues of step 5 handle the temporary
+failures. The parking lot handles the ones that need a person.
+
+## A node dies
+<StepMeta short="A node dies" kind="case" />
+
+<Flow
+  label="The queue leader on node 1 dies; nodes 2 and 3 still form a majority, node 2 becomes leader, and the worker's unacked message is redelivered, so jobs can run twice"
+  w={24}
+  h={12}
+  nodes={[
+    { id: 'api', label: 'shop API', x: 0, y: 4.5, w: 4, h: 2, kind: 'server' },
+    { id: 'n1', label: 'node 1', sub: 'leader', x: 7.5, y: 4.5, w: 4.5, h: 2, kind: 'queue' },
+    { id: 'n2', label: 'node 2', x: 14.5, y: 0.5, w: 4.5, h: 2, kind: 'queue' },
+    { id: 'n3', label: 'node 3', x: 14.5, y: 8.5, w: 4.5, h: 2, kind: 'queue' },
+    { id: 'wk', label: 'email worker', x: 20, y: 4.5, w: 3.8, h: 2, kind: 'worker' },
+  ]}
+  hops={[
+    { from: 'api', to: 'n1', label: 'publish', kind: 'event', note: 'The leader takes the write.' },
+    { from: 'n1', to: ['n2', 'n3'], label: 'replicate', kind: 'data', note: 'It copies the message to both followers. The confirm goes back once 2 of 3 have it.' },
+    { from: 'n1', to: 'wk', label: 'job 1042', kind: 'event', note: 'The worker takes the job and begins the work.' },
+    { at: 'n1', note: 'Node 1 crashes before the worker acks.', tag: { n1: 'dead' }, set: { n1: 'down' } },
+    { at: 'n2', note: 'Nodes 2 and 3 are still 2 of 3, a majority. They elect a new leader, and the queue keeps accepting jobs.', tag: { n2: 'leader' }, set: { n2: 'good' } },
+    { from: 'n2', to: 'wk', label: 'job 1042 again', kind: 'event', note: 'The worker\'s connection to node 1 was lost, so the unacked job is redelivered. It may already have sent the email: at-least-once means a duplicate is possible.', tag: { wk: 'duplicate?' } },
+  ]}
+/>
+
+Quorum queues use **Raft**: while a majority of the 3 nodes is up (2 of 3), the queue works. Losing one
+node means a short election and then business as usual. Losing two means the queue stops accepting writes,
+by design, rather than losing data.
+
+The part that surprises people is the redelivery. A message that was delivered but not acked comes back,
+so the same job can run again after a failure. This is not a RabbitMQ fault. It is the cost of
+at-least-once delivery, and the reason every job needs a key that makes a repeat harmless (see
+[Idempotency](#/system-design/idempotency-end-to-end)).
+
+## Memory and disk alarms
+<StepMeta short="Alarms" kind="problem" />
+
+<Flow
+  label="Image workers fall behind, the image queue grows until the broker raises a memory alarm and blocks publishers, so the shop API stalls on its publish call and shoppers see timeouts; a length limit with reject-publish keeps the API alive"
+  w={24}
+  h={11}
+  nodes={[
+    { id: 'u', label: 'shoppers', x: 0, y: 4, w: 3.5, h: 2, kind: 'client' },
+    { id: 'api', label: 'shop API', x: 6.5, y: 4, w: 4, h: 2, kind: 'server' },
+    { id: 'q', label: 'image queue', sub: 'max 50,000', x: 13.5, y: 4, w: 4.5, h: 2, kind: 'queue' },
+    { id: 'wk', label: 'image worker', x: 20, y: 4, w: 3.8, h: 2, kind: 'worker' },
+  ]}
+  hops={[
+    { at: 'wk', note: 'A bad deploy stops the image workers. Nothing reads the queue.', tag: { wk: 'stopped' }, set: { wk: 'down' } },
+    { from: 'api', to: 'q', label: 'image.resize', kind: 'event', note: 'Sellers keep uploading, so jobs keep arriving and the queue grows.', tag: { q: 'growing' } },
+    { at: 'q', note: 'The broker hits its memory alarm. By design it then blocks every publishing connection in the cluster, for all queues.', tag: { q: 'alarm' }, set: { q: 'down' } },
+    { from: 'api', to: 'u', label: 'timeout', kind: 'error', note: 'The checkout publishes its email job through the same broker, so it blocks too, on any connection. One low-value queue has taken checkout down.', tag: { api: 'blocked' }, set: { api: 'hot' } },
+    { at: 'q', note: 'The fix: a max length of 50,000 with overflow set to reject-publish. At about 2 KB per message that is 100 MB, and it applies to this low-value queue only.', tag: { q: 'max 50,000' }, set: { q: 'active' } },
+    { at: 'api', note: 'The API gets a nack for image jobs when full and shows the thumbnail later. A publish timeout (or an outbox) keeps checkout from hanging. Also monitor: queue depth, consumer count, and the memory and disk alarms.', tag: { api: 'degrades' }, set: { api: 'good' } },
+  ]}
+/>
+
+A broker is a machine with memory and disk, and when it runs low it protects itself by **blocking
+publishers**. That is correct for the broker and dangerous for the shop. A memory or disk alarm blocks every
+publishing connection, so a stuck image queue can stall checkout.
+
+Bound the damage. Give **low-value queues a length limit** with `reject-publish`: 50,000 messages of
+about 2 KB is 100 MB, and the API gets a nack it can handle. A separate connection only escapes per-connection flow control, not alarms, so also give the API a publish timeout (or an outbox).
+Watch the signals: queue depth, consumer count, memory and disk alarms.
+
+## When it fits
+<StepMeta short="When it fits" kind="idea" />
+
+<Flow
+  label="RabbitMQ fits task queues that need routing, priorities, delays and per-message acks, but an acked message is gone, so there is no replay"
+  w={24}
+  h={10}
+  nodes={[
+    { id: 'api', label: 'shop API', x: 0, y: 4, w: 3.5, h: 2, kind: 'server' },
+    { id: 'ex', label: 'jobs exchange', x: 6, y: 4, w: 4.5, h: 2, kind: 'pattern' },
+    { id: 'q', label: 'email queue', x: 13, y: 4, w: 4.5, h: 2, kind: 'queue' },
+    { id: 'wk', label: 'email worker', x: 20, y: 4, w: 3.8, h: 2, kind: 'worker' },
+  ]}
+  hops={[
+    { from: 'api', to: 'ex', label: 'key + priority', kind: 'event', note: 'Fits: routing keys, priorities (password resets before marketing) and per-message TTLs.', tag: { ex: 'routing' } },
+    { from: 'ex', to: 'q', label: 'delayed', kind: 'event', note: 'Fits: delays and retries with queue timers, and one ack per message.' },
+    { from: 'q', to: 'wk', label: 'job', kind: 'event', note: 'Fits: a pool of workers sharing a queue, each job done once (plus the odd retry).' },
+    { from: 'wk', to: 'q', label: 'ack', kind: 'response', note: 'The ack deletes the message. That is the limit: it is gone, with no replay.', tag: { q: 'gone' } },
+    { at: 'q', note: 'A new service that wants last week\'s orders cannot get them from here. For many readers and replay, see step 9 of the Kafka lesson.', set: { q: 'hot' } },
+  ]}
+/>
+
+RabbitMQ is a **task queue with smart routing**: priorities, delays, per-message acks, many queues
+from one exchange. It suits the shop's jobs well.
+
+What it does not do is remember. Once a message is acked, it is gone. A new service that wants
+yesterday's orders needs a log, not a queue. The full choice between RabbitMQ, SQS and Kafka is step 9 of
+[Event Streaming with Kafka](#/system-design/kafka-event-streaming).
+
+## Recap
+<StepMeta short="Recap" kind="recap" />
+
+<Flow
+  label="The RabbitMQ job path: the API publishes to the jobs exchange, the email queue feeds workers with a prefetch, failures go through retry queues, and poison messages end in a parking lot"
+  w={24}
+  h={11}
+  nodes={[
+    { id: 'api', label: 'shop API', x: 0, y: 4, w: 4, h: 2, kind: 'server' },
+    { id: 'ex', label: 'jobs exchange', x: 6.5, y: 4, w: 4.5, h: 2, kind: 'pattern' },
+    { id: 'q', label: 'email queue', sub: 'quorum', x: 13, y: 0.5, w: 4.5, h: 2, kind: 'queue' },
+    { id: 'wk', label: 'email worker', x: 20, y: 0.5, w: 3.8, h: 2, kind: 'worker' },
+    { id: 'rt', label: 'retry queues', x: 13, y: 8.5, w: 4.5, h: 2, kind: 'queue' },
+    { id: 'pl', label: 'parking lot', x: 20, y: 8.5, w: 3.8, h: 2, kind: 'queue' },
+  ]}
+  hops={[
+    { from: 'api', to: 'ex', label: 'email.*', kind: 'event', note: 'Publish with a key and a confirm. Quorum queue, persistent messages.' },
+    { from: 'ex', to: 'q', label: 'route', kind: 'event', note: 'Bindings route each job type to its own queue.' },
+    { from: 'q', to: 'wk', label: 'job', kind: 'event', note: 'Prefetch 20 for 50 ms jobs, 1 for 5 s jobs. Ack after the work.' },
+    { from: 'wk', to: 'rt', label: 'failed', kind: 'error', note: 'Retry queues with TTLs of 5 s, 60 s and 10 min dead-letter back to the work queue.' },
+    { from: 'q', to: 'pl', label: 'limit 5', kind: 'error', note: 'After 5 deliveries the message is parked and an alarm fires. Replay after a fix.', tag: { pl: 'alarm' }, set: { pl: 'hot' } },
+    { at: 'q', note: 'A node loss redelivers unacked jobs, so jobs must be idempotent. Limit low-value queues so one cannot block publishers.', set: { q: 'good' } },
+  ]}
+/>
+
+- Move jobs off Postgres when polling costs the primary more than the jobs are worth: **2,000 jobs/s** was 6,000 statements/s.
+- **Exchange, routing key, binding, queue**: producers name a key, never a queue.
+- Durable means a **quorum queue**, **persistent** messages and **publisher confirms**.
+- **Prefetch** 20 for 50 ms jobs, 1 for 5 s jobs. **Retry queues** give delays, **`delivery-limit` 5** gives a parking lot.
+- Node loss redelivers unacked jobs, and a memory alarm blocks publishers, so make jobs idempotent and cap low-value queues.
