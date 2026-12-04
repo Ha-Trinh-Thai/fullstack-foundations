@@ -2,7 +2,7 @@ import {
   Activity, AlertTriangle, AppWindow, Archive, ArrowLeft, ArrowRight, BookOpen, Check, ChevronDown,
   ChevronRight, Circle, CircleCheck,
   Clock, Code, Cog, Cpu, Database, DoorOpen, Folder, FolderOpen, Gauge, Globe, HardDrive, Info,
-  Laptop, Layers, Lightbulb, List, ListOrdered, Lock, Network, PanelLeftClose, PanelLeftOpen, Pause, Play, RotateCcw, Server,
+  Laptop, Layers, Lightbulb, List, ListOrdered, Lock, FlaskConical, Network, PanelLeftClose, PanelLeftOpen, Pause, Play, RotateCcw, Server,
   SkipForward, Smartphone, Sparkles, Terminal, Timer, User, Zap,
   type LucideIcon,
 } from 'lucide-react';
@@ -45,6 +45,7 @@ const icons = {
   cpu: Cpu,
   network: Network,
   layers: Layers,
+  'flask-conical': FlaskConical,
   'book-open': BookOpen,
   code: Code,
   terminal: Terminal,

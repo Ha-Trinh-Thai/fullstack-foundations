@@ -103,8 +103,15 @@ function contrast(a: string, b: string) {
   return (hi + 0.05) / (lo + 0.05);
 }
 
+describe('testing track colour', () => {
+  it('exists in both themes', () => {
+    expect(light['--track-testing']).toBe('#b8457a');
+    expect(dark['--track-testing']).toBe('#e48ab3');
+  });
+});
+
 describe('track title colours', () => {
-  const tracks = ['generic-cs', 'frontend', 'backend', 'system-design'];
+  const tracks = ['generic-cs', 'frontend', 'backend', 'system-design', 'frameworks', 'testing'];
   it('reach 4.5:1 on the card in both themes', () => {
     for (const t of tracks) {
       for (const [theme, vars] of [['light', light], ['dark', dark]] as const) {

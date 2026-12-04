@@ -121,6 +121,11 @@ describe('lessonLimitProblems', () => {
     expect(lessonLimitProblems('frameworks/vue/x.mdx', lesson([fence(1), fence(1), fence(1), fence(1)].join('\n\n'))).join('\n')).toMatch(/4 code blocks/);
   });
 
+  it('gives Testing the Frontend limits: 3 fences of up to 15 lines', () => {
+    expect(lessonLimitProblems('testing/automation-testing/x.mdx', lesson([fence(15, 'ts'), fence(3, 'ts'), fence(1, 'ts')].join('\n\n')))).toEqual([]);
+    expect(lessonLimitProblems('testing/automation-testing/x.mdx', lesson([fence(1), fence(1), fence(1), fence(1)].join('\n\n'))).join('\n')).toMatch(/4 code blocks/);
+  });
+
   it('gives Backend the Frontend limits: 3 fences of up to 15 lines', () => {
     expect(lessonLimitProblems('backend/http/x.mdx', lesson([fence(15, 'sql'), fence(3, 'http'), fence(1, 'ts')].join('\n\n')))).toEqual([]);
     expect(lessonLimitProblems('backend/http/x.mdx', lesson([fence(1), fence(1), fence(1), fence(1)].join('\n\n'))).join('\n')).toMatch(/4 code blocks/);
@@ -179,6 +184,7 @@ describe('lessonLimitProblems', () => {
     );
     expect(lessonLimitProblems('backend/design-patterns/x.mdx', two(flow, '<Scene />')).join('\n')).toMatch(/step 2/);
     expect(lessonLimitProblems('system-design/data/x.mdx', two(flow, '<Scene />')).join('\n')).toMatch(/step 2/);
+    expect(lessonLimitProblems('testing/manual-testing/x.mdx', two(flow, '<Scene />')).join('\n')).toMatch(/step 2 "Use state" has no <Flow>/);
     expect(lessonLimitProblems('frontend/css/x.mdx', two('<Scene />', '<Scene />'))).toEqual([]);
   });
 

@@ -16,6 +16,10 @@ describe('Icon', () => {
     expect(svg.querySelector('title')?.textContent).toBe('Module');
     expect(svg.getAttribute('width')).toBe('20');
   });
+  it('renders flask-conical', () => {
+    const { container } = render(<Icon name="flask-conical" />);
+    expect(container.querySelector('svg')).not.toBeNull();
+  });
   it('applies className', () => {
     const { container } = render(<Icon name="check" className="x" />);
     expect(container.querySelector('svg')!.classList.contains('x')).toBe(true);

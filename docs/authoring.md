@@ -9,7 +9,7 @@ update by hand.
 content/<track>/<module>/<slug>.mdx
 ```
 
-- `<track>` is one of `generic-cs`, `frontend`, `backend`, `system-design`, `frameworks`.
+- `<track>` is one of `generic-cs`, `frontend`, `backend`, `system-design`, `frameworks`, `testing`.
 - `<module>` must be listed in `content/<track>/_track.yaml` (that file also sets the module order
   and titles). A module with no lessons shows as "coming soon".
 - `<slug>` is the file name. It becomes the URL (`#/<track>/<slug>`) and must be unique within the
@@ -374,6 +374,8 @@ the others slide one slot left.)
 
 ## Flows (animated 2D)
 
+The Testing track, like System Design and Frameworks & Libraries, uses a `<Flow>` on every step.
+
 A `<Flow>` is a flat 2D drawing that **animates by itself**: boxes for objects or services, arrows
 between them, and messages that travel the arrows one **hop** at a time while a note under the
 drawing says what is happening. It loops; **Replay**, **Pause** and **Step** sit beside the note,
@@ -503,7 +505,7 @@ renders as plain text.
 ```
 ````
 
-Limits (a test checks them): **Frontend, Backend and Frameworks lessons: at most 3 code blocks, each at most 15 lines.**
+Limits (a test checks them): **Frontend, Backend, Frameworks and Testing lessons: at most 3 code blocks, each at most 15 lines.**
 Every other track: at most 1 code block per lesson. Code inside `<Demo>` props does not count.
 
 ## MDX gotchas
@@ -536,7 +538,7 @@ Before you finish a lesson, check:
 
 - 7-10 `##` steps, each with one `<StepMeta short="..." kind="..." />`: `short` is 1-3 words and `kind` is a valid kind. Use string literals only; expressions like `kind={"x"}` are ignored.
 - The `learn` list has 4-6 items, each pointing at the step that first teaches it.
-- Every step has its own `<Scene>` (System Design, Frameworks & Libraries and both Design Patterns modules: its own `<Flow>`, checked by `content-lint.test.ts`).
+- Every step has its own `<Scene>` (System Design, Frameworks & Libraries, Testing and both Design Patterns modules: its own `<Flow>`, checked by `content-lint.test.ts`).
 - `Stat` ids start with `stat-`, and one id keeps one meaning (label and unit) across all steps.
 - Piece ids are never reused for a different person or kind.
 - `Tag` text is 1-3 words; put details in the `Note`.
@@ -544,5 +546,5 @@ Before you finish a lesson, check:
 - No double quotes inside attribute values.
 - Never write a set like `{A, B}` as bare text in the lesson body or in JSX children: MDX runs it as JavaScript (letters crash the page; numbers show only the last one). Use inline code or `{'{A, B}'}`. A test checks this.
 - Never put a `//` comment line directly above an `export` (MDX then reads the block as page text and the helper is undefined at runtime); use `{/* … */}` with a blank line after it. A test checks this.
-- Code blocks and demos stay within the limits above (Frontend, Backend, Frameworks: 3 code blocks of 15 lines, 2 demos; other tracks: 1 code block). A test checks this.
+- Code blocks and demos stay within the limits above (Frontend, Backend, Frameworks, Testing: 3 code blocks of 15 lines, 2 demos; other tracks: 1 code block). A test checks this.
 - Run `npm run build` after editing.

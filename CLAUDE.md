@@ -1,7 +1,7 @@
 # Foundations
 
 A course site for full-stack fundamentals: Vite + React 18 + TypeScript, lessons in MDX, tests with vitest.
-Five tracks (Generic CS, Frontend, Backend, System Design, Frameworks & Libraries). See `README.md` for the architecture and
+Six tracks (Generic CS, Frontend, Backend, System Design, Frameworks & Libraries, Testing). See `README.md` for the architecture and
 `docs/authoring.md` for every lesson rule.
 
 ## Commands
@@ -30,11 +30,11 @@ Node 22.12+ (`.nvmrc`). Parallel agents must not run `npm run build` (it writes 
 ## Rules
 
 - Lessons: 7-10 `##` steps, one `<StepMeta>` and one stage element (`Flow`, `Scene` or `Demo stage`) per step,
-  learn list of 4-6 items; Frontend/Backend/Frameworks at most 3 code blocks of 15 lines and 2 in-text demos. Design
-  Patterns modules (both tracks), System Design and Frameworks & Libraries use a `<Flow>` on every step.
+  learn list of 4-6 items; Frontend/Backend/Frameworks/Testing at most 3 code blocks of 15 lines and 2 in-text demos. Design
+  Patterns modules (both tracks), System Design, Frameworks & Libraries and Testing use a `<Flow>` on every step.
 - Components: CSS modules + design tokens, accessible names on every control, respect reduced motion, a test
   next to the code (`*.test.tsx`).
-- Content is original writing; the running examples are a shop (Frontend, Frameworks) and the Express + `pg` shop API (Backend).
+- Content is original writing; the running examples are a shop (Frontend, Frameworks) and the Express + `pg` shop API (Backend); Testing tests both.
 - Git: work on a branch, conventional messages (`feat(…)`, `content(…)`, `fix(…)`, `style(…)`), commit or push only
   when asked.
 

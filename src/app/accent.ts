@@ -17,4 +17,5 @@ export const TRACK_ICONS: Record<string, IconName> = {
   backend: 'server',
   'system-design': 'network',
   frameworks: 'layers',
+  testing: 'flask-conical',
 };
