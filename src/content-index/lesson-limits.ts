@@ -1,11 +1,13 @@
 /**
  * Per-track size limits on code in a lesson, checked by content-lint.test.ts.
- * Frontend and Backend lessons may show more code (they are about code); every other track keeps one block.
+ * Frontend, Backend and Frameworks lessons may show more code (they are about code); every other track keeps one block.
  */
 export const FENCE_LIMITS = {
   frontend: { count: 3, lines: 15 },
   other: { count: 1, lines: Infinity },
 } as const;
+/** Tracks that are about code and get the larger code-block limit. */
+export const CODE_TRACKS = new Set(['frontend', 'backend', 'frameworks']);
 export const MAX_DEMOS = 2;
 export const MAX_DEMO_SOURCE_LINES = 20;
 export const MAX_DEMO_KNOBS = 3;
@@ -60,8 +62,7 @@ export function demoElements(body: string): { start: number; end: number; source
 /** Problems with the lesson's code blocks and demos; `name` is the path under content/. */
 export function lessonLimitProblems(name: string, text: string): string[] {
   const track = name.split(/[\\/]/)[0];
-  // Frontend and Backend lessons are code-heavy; the other tracks keep one short block.
-  const limit = track === 'frontend' || track === 'backend' ? FENCE_LIMITS.frontend : FENCE_LIMITS.other;
+  const limit = CODE_TRACKS.has(track) ? FENCE_LIMITS.frontend : FENCE_LIMITS.other;
   const body = lessonBody(text);
   const demos = demoElements(body);
   const problems: string[] = [];

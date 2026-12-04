@@ -130,6 +130,11 @@ test('unknown lesson shows Not found', () => {
   expect(screen.getByRole('heading', { name: 'Not found' })).toBeInTheDocument();
 });
 
+test('a lesson link under its old track redirects to the track it moved to, keeping the step', () => {
+  const router = renderAt('/generic-cs/napkin-math/2');
+  expect(router.state.location.pathname).toBe('/system-design/napkin-math/2');
+});
+
 test('theme toggle flips data-theme', async () => {
   document.documentElement.dataset.theme = 'light';
   renderAt('/');

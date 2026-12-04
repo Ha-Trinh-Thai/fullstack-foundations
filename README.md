@@ -1,11 +1,12 @@
 # Foundations
 
-A personal course site for full-stack fundamentals, organized in four tracks:
+A personal course site for full-stack fundamentals, organized in five tracks:
 
 - **Generic CS**: data structures and algorithms
-- **Frontend**: browsers, CSS, the JavaScript runtime, components
+- **Frontend**: browsers, CSS, the JavaScript runtime, tooling, and frontend design patterns
 - **Backend**: HTTP, APIs, databases, auth, and the design patterns that shape one service
 - **System Design**: scaling, data, reliability, and whole systems
+- **Frameworks & Libraries**: React and Vue, building the same shop twice
 
 Each lesson is a short series of steps. A step pairs a little text with a diagram that animates
 from one step to the next, plus callout cards. Your progress and theme are saved in the browser.

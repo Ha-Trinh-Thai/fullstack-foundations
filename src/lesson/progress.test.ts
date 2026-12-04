@@ -1,5 +1,5 @@
 import { act, renderHook } from '@testing-library/react';
-import { lastVisited, loadProgress, PROGRESS_KEY, resetProgressCache, saveProgress, useProgress } from './progress';
+import { lastVisited, loadProgress, MOVED_LESSONS, PROGRESS_KEY, resetProgressCache, saveProgress, useProgress } from './progress';
 
 beforeEach(() => {
   resetProgressCache();
@@ -100,4 +100,24 @@ test('an old entry without maxStep loads, and markStep starts maxStep from its l
 test('a non-numeric maxStep is dropped on load', () => {
   localStorage.setItem(PROGRESS_KEY, JSON.stringify({ 't/p': { done: false, lastStep: 2, maxStep: 'x' } }));
   expect(loadProgress()['t/p']).toEqual({ done: false, lastStep: 2 });
+});
+
+test('progress of a lesson that moved to Frameworks is kept under its new key', () => {
+  expect(MOVED_LESSONS['frontend/effects']).toBe('frameworks/effects');
+  localStorage.setItem(
+    PROGRESS_KEY,
+    JSON.stringify({ 'frontend/effects': { done: true, lastStep: 4, at: 5 }, 'frontend/flexbox': { done: false, lastStep: 2 } }),
+  );
+  expect(loadProgress()).toEqual({
+    'frameworks/effects': { done: true, lastStep: 4, at: 5 },
+    'frontend/flexbox': { done: false, lastStep: 2 },
+  });
+});
+
+test('a newer entry under the new key wins over the moved one', () => {
+  localStorage.setItem(
+    PROGRESS_KEY,
+    JSON.stringify({ 'frontend/vue-pinia': { done: false, lastStep: 1 }, 'frameworks/vue-pinia': { done: true, lastStep: 6 } }),
+  );
+  expect(loadProgress()).toEqual({ 'frameworks/vue-pinia': { done: true, lastStep: 6 } });
 });

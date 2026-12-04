@@ -116,6 +116,11 @@ describe('lessonLimitProblems', () => {
     );
   });
 
+  it('gives Frameworks the Frontend limits: 3 fences of up to 15 lines', () => {
+    expect(lessonLimitProblems('frameworks/react/x.mdx', lesson([fence(15, 'tsx'), fence(3, 'ts'), fence(1, 'vue')].join('\n\n')))).toEqual([]);
+    expect(lessonLimitProblems('frameworks/vue/x.mdx', lesson([fence(1), fence(1), fence(1), fence(1)].join('\n\n'))).join('\n')).toMatch(/4 code blocks/);
+  });
+
   it('gives Backend the Frontend limits: 3 fences of up to 15 lines', () => {
     expect(lessonLimitProblems('backend/http/x.mdx', lesson([fence(15, 'sql'), fence(3, 'http'), fence(1, 'ts')].join('\n\n')))).toEqual([]);
     expect(lessonLimitProblems('backend/http/x.mdx', lesson([fence(1), fence(1), fence(1), fence(1)].join('\n\n'))).join('\n')).toMatch(/4 code blocks/);

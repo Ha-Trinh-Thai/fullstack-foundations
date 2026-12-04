@@ -9,7 +9,7 @@ update by hand.
 content/<track>/<module>/<slug>.mdx
 ```
 
-- `<track>` is one of `generic-cs`, `frontend`, `backend`, `system-design`.
+- `<track>` is one of `generic-cs`, `frontend`, `backend`, `system-design`, `frameworks`.
 - `<module>` must be listed in `content/<track>/_track.yaml` (that file also sets the module order
   and titles). A module with no lessons shows as "coming soon".
 - `<slug>` is the file name. It becomes the URL (`#/<track>/<slug>`) and must be unique within the
@@ -503,7 +503,7 @@ renders as plain text.
 ```
 ````
 
-Limits (a test checks them): **Frontend and Backend lessons: at most 3 code blocks, each at most 15 lines.**
+Limits (a test checks them): **Frontend, Backend and Frameworks lessons: at most 3 code blocks, each at most 15 lines.**
 Every other track: at most 1 code block per lesson. Code inside `<Demo>` props does not count.
 
 ## MDX gotchas
@@ -544,5 +544,5 @@ Before you finish a lesson, check:
 - No double quotes inside attribute values.
 - Never write a set like `{A, B}` as bare text in the lesson body or in JSX children: MDX runs it as JavaScript (letters crash the page; numbers show only the last one). Use inline code or `{'{A, B}'}`. A test checks this.
 - Never put a `//` comment line directly above an `export` (MDX then reads the block as page text and the helper is undefined at runtime); use `{/* … */}` with a blank line after it. A test checks this.
-- Code blocks and demos stay within the limits above (Frontend: 3 code blocks of 15 lines, 2 demos; other tracks: 1 code block). A test checks this.
+- Code blocks and demos stay within the limits above (Frontend, Backend, Frameworks: 3 code blocks of 15 lines, 2 demos; other tracks: 1 code block). A test checks this.
 - Run `npm run build` after editing.

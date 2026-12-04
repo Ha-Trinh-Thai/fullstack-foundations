@@ -20,6 +20,12 @@ export function nextReadableLesson(index: ContentIndex, lesson: LessonMeta): Les
   return list.slice(i + 1).find((l) => l.status !== 'stub') ?? null;
 }
 
+/** The one lesson with this slug in any track (for links to a lesson that moved track); undefined if none or several. */
+export function findLessonBySlug(index: ContentIndex, slug: string): LessonMeta | undefined {
+  const found = index.tracks.flatMap(allLessons).filter((l) => l.slug === slug);
+  return found.length === 1 ? found[0] : undefined;
+}
+
 export const progressKey = (lesson: Pick<LessonMeta, 'track' | 'slug'>) => `${lesson.track}/${lesson.slug}`;
 
 export const lessonLoaders = import.meta.glob<{ default: MDXContent }>('/content/**/*.mdx');

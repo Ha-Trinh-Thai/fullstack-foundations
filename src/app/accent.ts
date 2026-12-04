@@ -16,4 +16,5 @@ export const TRACK_ICONS: Record<string, IconName> = {
   frontend: 'app-window',
   backend: 'server',
   'system-design': 'network',
+  frameworks: 'layers',
 };

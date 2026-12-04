@@ -5,6 +5,7 @@ import { Navigate, useNavigate, useParams } from 'react-router-dom';
 import index from 'virtual:content-index';
 import {
   findLesson,
+  findLessonBySlug,
   findTrack,
   lessonLoaders,
   nextReadableLesson,
@@ -29,7 +30,12 @@ import s from './LessonPage.module.css';
 export function LessonPage() {
   const { track = '', lesson: slug = '', step } = useParams();
   const lesson = findLesson(index, track, slug);
-  if (!lesson) return <NotFound what="lesson" />;
+  if (!lesson) {
+    // Old links to a lesson that moved to another track (React and Vue left Frontend) still work.
+    const moved = findLessonBySlug(index, slug);
+    if (moved) return <Navigate to={`/${moved.track}/${moved.slug}${step ? `/${step}` : ''}`} replace />;
+    return <NotFound what="lesson" />;
+  }
   if (lesson.status === 'stub') return <StubPage lesson={lesson} />;
 
   const total = lesson.steps.length;

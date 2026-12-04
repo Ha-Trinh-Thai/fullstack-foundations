@@ -13,6 +13,43 @@ export interface LessonProgress {
 }
 export type Progress = Record<string, LessonProgress>;
 
+/** Lessons that moved from one track to another: old progress key → new key. */
+const MOVED_TO_FRAMEWORKS = [
+  'component-model',
+  'composition',
+  'data-fetching',
+  'effects',
+  'forms',
+  'hooks-rules',
+  'memoization',
+  'refs-dom',
+  'rendering',
+  'server-components',
+  'state-management',
+  'state-props',
+  'suspense-errors',
+  'testing-components',
+  'transitions',
+  'vue-async-suspense',
+  'vue-components',
+  'vue-composables',
+  'vue-data-fetching',
+  'vue-forms',
+  'vue-pinia',
+  'vue-provide-inject',
+  'vue-reactivity',
+  'vue-slots',
+  'vue-ssr-nuxt',
+  'vue-template-refs',
+  'vue-templates',
+  'vue-testing',
+  'vue-transitions',
+  'vue-watchers-lifecycle',
+];
+export const MOVED_LESSONS: Record<string, string> = Object.fromEntries(
+  MOVED_TO_FRAMEWORKS.map((slug) => [`frontend/${slug}`, `frameworks/${slug}`]),
+);
+
 export function loadProgress(): Progress {
   try {
     const raw = localStorage.getItem(PROGRESS_KEY);
@@ -20,7 +57,11 @@ export function loadProgress(): Progress {
     if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) return {};
     // Keep only well-formed entries; anything else (old formats, hand edits) is dropped.
     const out: Progress = {};
-    for (const [k, v] of Object.entries(parsed as Record<string, unknown>)) {
+    for (const [old, v] of Object.entries(parsed as Record<string, unknown>)) {
+      // A lesson that moved track keeps its progress under its new key; an entry already there wins.
+      const moved = MOVED_LESSONS[old];
+      if (moved && moved in parsed) continue;
+      const k = moved ?? old;
       const e = v as Partial<LessonProgress> | null;
       if (e && typeof e === 'object' && typeof e.done === 'boolean' && typeof e.lastStep === 'number')
         out[k] = {
