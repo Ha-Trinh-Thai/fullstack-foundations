@@ -31,7 +31,7 @@ Node 22.12+ (`.nvmrc`). Parallel agents must not run `npm run build` (it writes 
 
 - Lessons: 7-10 `##` steps, one `<StepMeta>` and one stage element (`Flow`, `Scene` or `Demo stage`) per step,
   learn list of 4-6 items; Frontend/Backend/Frameworks at most 3 code blocks of 15 lines and 2 in-text demos. Design
-  Patterns modules (both tracks) and the whole Frameworks & Libraries track use a `<Flow>` on every step.
+  Patterns modules (both tracks), System Design and Frameworks & Libraries use a `<Flow>` on every step.
 - Components: CSS modules + design tokens, accessible names on every control, respect reduced motion, a test
   next to the code (`*.test.tsx`).
 - Content is original writing; the running examples are a shop (Frontend, Frameworks) and the Express + `pg` shop API (Backend).

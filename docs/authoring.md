@@ -536,7 +536,7 @@ Before you finish a lesson, check:
 
 - 7-10 `##` steps, each with one `<StepMeta short="..." kind="..." />`: `short` is 1-3 words and `kind` is a valid kind. Use string literals only; expressions like `kind={"x"}` are ignored.
 - The `learn` list has 4-6 items, each pointing at the step that first teaches it.
-- Every step has its own `<Scene>` (Design Patterns modules and the whole Frameworks & Libraries track: its own `<Flow>`, checked by `content-lint.test.ts`).
+- Every step has its own `<Scene>` (System Design, Frameworks & Libraries and both Design Patterns modules: its own `<Flow>`, checked by `content-lint.test.ts`).
 - `Stat` ids start with `stat-`, and one id keeps one meaning (label and unit) across all steps.
 - Piece ids are never reused for a different person or kind.
 - `Tag` text is 1-3 words; put details in the `Note`.

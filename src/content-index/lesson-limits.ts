@@ -11,8 +11,8 @@ export const CODE_TRACKS = new Set(['frontend', 'backend', 'frameworks']);
 export const MAX_DEMOS = 2;
 export const MAX_DEMO_SOURCE_LINES = 20;
 export const MAX_DEMO_KNOBS = 3;
-/** Lessons whose every step shows an animated <Flow>: the whole Frameworks track and both Design Patterns modules. */
-export const needsFlowOnEveryStep = (name: string) => /^frameworks[\\/]|[\\/]design-patterns[\\/]/.test(name);
+/** Lessons whose every step shows an animated <Flow>: the Frameworks and System Design tracks and both Design Patterns modules. */
+export const needsFlowOnEveryStep = (name: string) => /^(frameworks|system-design)[\\/]|[\\/]design-patterns[\\/]/.test(name);
 
 const FENCE = /^[ \t]*```[^\n]*\n[\s\S]*?^[ \t]*```[ \t]*$/gm;
 

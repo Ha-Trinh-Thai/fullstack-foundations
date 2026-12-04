@@ -170,7 +170,7 @@ describe('lessonLimitProblems', () => {
     expect(lessonLimitProblems('frontend/css/grid.mdx', lesson(k(4))).join('\n')).toMatch(/4 knobs/);
   });
 
-  it('needs a <Flow> on every step of a Frameworks or Design Patterns lesson', () => {
+  it('needs a <Flow> on every step of a Frameworks, System Design or Design Patterns lesson', () => {
     const flow = '<Flow label="f" nodes={[]} hops={[]} />';
     const two = (a: string, b: string) => `---\ntitle: T\norder: 1\n---\n\n## One\n\n${a}\n\n## Use state\n\n${b}\n`;
     expect(lessonLimitProblems('frameworks/react/x.mdx', two(flow, flow))).toEqual([]);
@@ -178,6 +178,7 @@ describe('lessonLimitProblems', () => {
       /step 2 "Use state" has no <Flow>/,
     );
     expect(lessonLimitProblems('backend/design-patterns/x.mdx', two(flow, '<Scene />')).join('\n')).toMatch(/step 2/);
+    expect(lessonLimitProblems('system-design/data/x.mdx', two(flow, '<Scene />')).join('\n')).toMatch(/step 2/);
     expect(lessonLimitProblems('frontend/css/x.mdx', two('<Scene />', '<Scene />'))).toEqual([]);
   });
 
