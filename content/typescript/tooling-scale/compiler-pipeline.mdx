@@ -1,0 +1,290 @@
+---
+title: "Inside the Compiler"
+order: 1
+group: "The Compiler"
+summary: "Follow a file through tsc: scanner, parser, binder, checker and emitter, the language service in your editor, and why fast transpilers skip the checker."
+minutes: 14
+level: intermediate
+status: ready
+learn:
+  - text: Why the same file can build in Vite and fail in tsc
+    step: 1
+  - text: "What the scanner, parser and binder produce: tokens, an AST, symbols and flow nodes"
+    step: 3
+  - text: Why the checker is the slow phase, and why it works lazily and caches
+    step: 4
+  - text: What the emitter writes, and what target changes in the output
+    step: 5
+  - text: How the language service differs from a build, and why esbuild, SWC and Node skip the checker
+    step: 7
+  - text: What TypeScript 7.0, the Go compiler, changes, and what still needs 6.x
+    step: 8
+---
+
+You have used `tsc` for a while, so here is what it does between "file in" and "red squiggle out". The pipeline has five phases, and each one explains a behaviour that looks odd from the outside: why Vite never reports type errors, why the editor reacts as you type, why a big project is slow.
+
+The lesson builds on [How the Checker Thinks](#/typescript/how-ts-checks), which covered what the checker decides. Here we look at the machine around it. Each step has a Flow in which the file, or a piece of it, moves from phase to phase.
+
+## Vite builds, tsc fails
+<StepMeta short="Two verdicts" kind="problem" />
+
+<Flow
+  label='One source file goes to esbuild and to tsc, and only tsc reports the type error'
+  w={24}
+  h={10.5}
+  nodes={[
+    { id: 'src', label: 'cart.ts', sub: 'qty is a string', x: 0.5, y: 3.8, w: 5, h: 2, kind: 'plain' },
+    { id: 'esb', label: 'esbuild', sub: 'inside Vite', x: 10, y: 0.8, w: 5, h: 2, kind: 'worker' },
+    { id: 'tsc', label: 'tsc', sub: 'checker', x: 10, y: 7.4, w: 5, h: 2, kind: 'worker' },
+    { id: 'web', label: 'browser', x: 19.5, y: 0.8, w: 4, h: 2, kind: 'client' },
+  ]}
+  hops={[
+    { from: 'src', to: 'esb', label: 'same file', note: 'Vite hands the file to esbuild in dev. esbuild reads one file at a time.' },
+    { from: 'esb', to: 'web', label: 'cart.js', kind: 'response', note: 'The types are cut out and the JavaScript runs. The page loads without a word about qty.', set: { web: 'good' } },
+    { from: 'src', to: 'tsc', label: 'same file', note: 'The same file goes to tsc, which builds a whole program and asks the checker about it.' },
+    { from: 'tsc', to: 'src', label: 'type error', kind: 'error', note: 'tsc finds a string where the CartItem type wants a number, and says so.', set: { tsc: 'hot' }, tag: { src: 'red' } },
+    { at: 'web', note: 'Both tools did their job. They are two different jobs, and the page now runs code the checker rejected.' },
+  ]}
+/>
+
+In the shop, a developer passes `'2'` where a `CartItem` wants `qty: number`. `vite dev` serves the page and nothing complains. `tsc --noEmit` prints an error. Neither tool is broken.
+
+Vite uses a **transpiler** (esbuild), which deletes the type syntax and keeps the rest. `tsc` is a **compiler** with a **checker**. The two jobs are separate, and in most projects only one of them runs on every save. The rest of the lesson opens the box, so you can tell which tool does which job, and what to run in CI.
+
+## Scanner and parser
+<StepMeta short="Scan, parse" kind="idea" />
+
+<Flow
+  label='The source text becomes tokens in the scanner and then a syntax tree in the parser'
+  w={24}
+  h={10}
+  nodes={[
+    { id: 'text', label: 'cart.ts', sub: 'plain text', x: 0.5, y: 3.8, w: 5, h: 2, kind: 'plain' },
+    { id: 'scan', label: 'scanner', sub: 'tokens', x: 9, y: 3.8, w: 5, h: 2, kind: 'worker' },
+    { id: 'parse', label: 'parser', sub: 'syntax tree', x: 18.5, y: 3.8, w: 5, h: 2, kind: 'worker' },
+  ]}
+  hops={[
+    { from: 'text', to: 'scan', label: 'characters', note: 'The file is just a string of characters at this point. Types and values look alike.' },
+    { at: 'scan', note: 'The scanner groups characters into tokens: keywords, names, numbers, punctuation. It also skips white space.', tag: { scan: 'tokens' } },
+    { from: 'scan', to: 'parse', label: 'token stream', kind: 'data', note: 'The parser reads tokens in order and checks them against the grammar.' },
+    { at: 'parse', note: 'Out comes an AST, a tree of nodes: a function, its parameters, a type annotation, a return statement.', tag: { parse: 'AST' } },
+    { at: 'parse', note: 'Broken grammar, such as a missing bracket, is reported here. The parser recovers and carries on, so later phases still see most of the file.', set: { parse: 'hot' }, tag: { parse: 'syntax error' } },
+  ]}
+/>
+
+The **scanner** turns characters into tokens: `const`, `total`, `=`, `800`. The **parser** arranges the tokens into an **abstract syntax tree**, the AST. A function becomes a node with child nodes for its name, parameters, type annotations and body.
+
+Type annotations are parsed like any other node. They are part of the tree, but nothing yet knows what they mean. A syntax error is the only error this stage can report. Everything about `string` versus `number` comes later.
+
+The parser is also forgiving by design. It keeps going after an error so the editor can still show you completions in half-typed code.
+
+## Binder
+<StepMeta short="Binder" kind="idea" />
+
+<Flow
+  label='The binder links each name to a symbol and records flow nodes that narrowing uses later'
+  w={24}
+  h={11}
+  nodes={[
+    { id: 'ast', label: 'AST', sub: 'from the parser', x: 0.5, y: 4.2, w: 4.5, h: 2, kind: 'interface' },
+    { id: 'bind', label: 'binder', sub: 'one pass', x: 9.5, y: 4.2, w: 5, h: 2, kind: 'worker' },
+    { id: 'sym', label: 'symbols', sub: 'names in scopes', x: 19, y: 0.8, w: 4.5, h: 2, kind: 'interface' },
+    { id: 'flow', label: 'flow nodes', sub: 'branches, joins', x: 19, y: 7.6, w: 4.5, h: 2, kind: 'interface' },
+  ]}
+  hops={[
+    { from: 'ast', to: 'bind', label: 'tree', note: 'The binder walks the tree once. It does not look at types yet.' },
+    { from: 'bind', to: 'sym', label: 'a symbol per name', kind: 'data', note: 'Every declaration gets a symbol, and each use of the name is tied to the right one by scope. That is how two variables called total stay apart.', tag: { sym: 'scopes' } },
+    { from: 'bind', to: 'flow', label: 'if, else, return', kind: 'data', note: 'Each if, loop and return adds a flow node, so the program has a map of its possible paths.', tag: { flow: 'a graph' } },
+    { at: 'bind', note: 'Both outputs only record structure. They answer where a name lives and which paths exist, not what the type is.', tag: { bind: 'no types' } },
+    { from: 'flow', to: 'bind', label: 'ready for narrowing', kind: 'response', note: 'The checker will walk this graph backwards from a use to see what it learned along the way.', set: { flow: 'good' } },
+  ]}
+/>
+
+The **binder** creates two structures. **Symbols** connect each declaration to its uses through scopes, so `qty` in one function is not `qty` in another. **Flow nodes** record the branches and joins of the code: every `if`, `switch`, loop and early `return`.
+
+Flow nodes are what makes [narrowing](#/typescript/narrowing-control-flow) possible. When you write `if (order.status === 'paid')`, the binder only marks that a branch begins. The checker later walks back from a use of `order` through those nodes and works out what must be true there.
+
+Neither structure holds a type. That is the checker's job.
+
+## Checker
+<StepMeta short="Checker" kind="idea" />
+
+<Flow
+  label='The checker computes a type only when something asks for it, and caches the answer'
+  w={24}
+  h={11}
+  nodes={[
+    { id: 'ask', label: 'a use of cart', sub: 'something asks', x: 0.5, y: 4.2, w: 5, h: 2, kind: 'plain' },
+    { id: 'chk', label: 'checker', sub: 'lazy, cached', x: 10, y: 4.2, w: 5, h: 2, kind: 'worker' },
+    { id: 'prod', label: 'Product', sub: 'declared type', x: 19.5, y: 0.8, w: 4, h: 2, kind: 'interface' },
+    { id: 'cache', label: 'type cache', x: 19.5, y: 7.6, w: 4, h: 2, kind: 'cache' },
+  ]}
+  hops={[
+    { from: 'ask', to: 'chk', label: 'type of cart.items', note: 'Nothing is computed up front. The checker works a type out when a use needs it.' },
+    { from: 'chk', to: 'prod', label: 'resolve Product', kind: 'data', note: 'It follows the name through the symbol table to the declared type and builds it on first contact.', tag: { prod: 'built' } },
+    { from: 'chk', to: 'cache', label: 'save the answer', kind: 'data', note: 'The result is stored on the symbol. The next question about the same type costs a lookup.', set: { cache: 'good' } },
+    { from: 'ask', to: 'chk', label: 'again, elsewhere', note: 'Another file uses the same type. It reaches the checker as a new question.' },
+    { from: 'cache', to: 'chk', label: 'cached', kind: 'response', note: 'The answer comes from the cache. Slow projects are the ones where this cache keeps missing, as step 3 of the performance lesson shows.', tag: { chk: 'hit' } },
+  ]}
+/>
+
+The **checker** is the biggest phase, and in most runs the one that takes the most time. It resolves types, compares them for assignability, narrows, infers generics and reports diagnostics.
+
+Two properties explain how it behaves. It is **lazy**: it computes a type when some use asks for it, not for every declaration at the start. And it **caches**: once a type is built, or a relation such as "is `Product` assignable to `Product | null`" is decided, the answer is kept.
+
+That is why a plain type is nearly free to use again and again, and why an unusual one is expensive: a type made by a deep conditional or a huge union may have to be recomputed for each distinct input. [Scaling the Build](#/typescript/build-performance) covers measuring that.
+
+## Emitter
+<StepMeta short="Emitter" kind="technique" />
+
+<Flow
+  label='After checking, the emitter writes JavaScript, a declaration file and a source map from the tree'
+  w={24}
+  h={11}
+  nodes={[
+    { id: 'ast', label: 'checked AST', x: 0.5, y: 4.2, w: 5, h: 2, kind: 'interface' },
+    { id: 'emit', label: 'emitter', sub: 'target: es2019', x: 10, y: 4.2, w: 5, h: 2, kind: 'worker' },
+    { id: 'js', label: 'cart.js', sub: 'types erased', x: 19.5, y: 0.2, w: 4, h: 2, kind: 'plain' },
+    { id: 'dts', label: 'cart.d.ts', sub: 'types only', x: 19.5, y: 4.2, w: 4, h: 2, kind: 'plain' },
+    { id: 'map', label: 'cart.js.map', x: 19.5, y: 8.2, w: 4, h: 2, kind: 'plain' },
+  ]}
+  hops={[
+    { from: 'ast', to: 'emit', label: 'tree', note: 'The emitter walks the same tree the checker used. Errors do not stop it unless you set noEmitOnError.' },
+    { at: 'emit', note: 'The target option decides which syntax stays. With es2019, an optional chain such as order?.id is rewritten into older code.', tag: { emit: 'downlevel' } },
+    { from: 'emit', to: 'js', label: 'JavaScript', kind: 'data', note: 'Annotations, interfaces and type aliases are erased. Nothing about them exists at run time.', set: { js: 'good' } },
+    { from: 'emit', to: 'dts', label: 'declarations', kind: 'data', note: 'With declaration on, the emitter also writes the types alone, for people who import your code.' },
+    { from: 'emit', to: 'map', label: 'positions', kind: 'data', note: 'A source map ties each output position back to the original line, so a debugger shows your .ts file.' },
+  ]}
+/>
+
+The **emitter** produces up to three outputs per source file: the `.js` file, a `.d.ts` declaration file when `declaration` is on, and a `.map` source map when `sourceMap` is on.
+
+It also **downlevels**. The `target` option names the JavaScript version the output must run on, and newer syntax is rewritten to match. With `target: "ES2019"`, optional chaining (`?.`) becomes a conditional expression. With a modern target it passes through unchanged.
+
+Emit does not depend on type errors by default, so `tsc` can write output for a file that failed the check. `noEmitOnError` changes that. Because types are erased, the emitter never needs the checker for plain JavaScript. The `.d.ts` is the exception: it needs types, and [Publishing Types](#/typescript/declaration-emit) goes into that.
+
+## The language service
+<StepMeta short="Language service" kind="technique" />
+
+<Flow
+  label='The editor asks the language service for completions and quick fixes, which asks the checker about one position'
+  w={24}
+  h={11}
+  nodes={[
+    { id: 'ed', label: 'editor', sub: 'VS Code', x: 0.5, y: 4.2, w: 4.5, h: 2, kind: 'client' },
+    { id: 'ls', label: 'tsserver', sub: 'language service', x: 9.5, y: 4.2, w: 5.5, h: 2, kind: 'worker' },
+    { id: 'chk', label: 'checker', sub: 'kept warm', x: 19.5, y: 0.8, w: 4, h: 2, kind: 'worker' },
+    { id: 'disk', label: 'program', sub: 'files in memory', x: 19.5, y: 7.6, w: 4, h: 2, kind: 'cache' },
+  ]}
+  hops={[
+    { from: 'ed', to: 'ls', label: 'edit at line 12', note: 'Each keystroke sends the changed text. The service keeps the whole project in memory between edits.' },
+    { from: 'ls', to: 'disk', label: 'update one file', kind: 'data', note: 'Only the edited file is parsed and bound again. The rest of the program is reused.', tag: { disk: 'patched' } },
+    { from: 'ls', to: 'chk', label: 'type at cursor?', note: 'Completions and hover ask the checker about one position, not the whole project.' },
+    { from: 'chk', to: 'ls', label: 'qty: number', kind: 'data', note: 'The checker answers from its caches, and only the affected parts are worked out again.', tag: { chk: 'warm' } },
+    { from: 'ls', to: 'ed', label: 'hover, fixes', kind: 'response', note: 'The editor shows completions, hover text, quick fixes and squiggles. This is what you feel as speed.', set: { ed: 'good' } },
+  ]}
+/>
+
+Your editor does not run `tsc` on every key. It talks to **`tsserver`**, a long-running process that wraps the compiler as a **language service**. It keeps the program in memory, re-reads only what you edited, and answers questions about a position: what is the type here, what can complete here, what would fix this.
+
+Quick fixes, rename and "go to definition" are all questions to the same checker. This is why your editor can show a type error a moment before `tsc` finishes a full build, and why restarting the TS server is the usual cure when it shows something stale.
+
+The language service and `tsc` are the same compiler and give the same answers. They differ in how much work they do per request.
+
+## Transpile-only tools
+<StepMeta short="Transpile only" kind="technique" />
+
+<Flow
+  label='esbuild, SWC, Babel and Node strip types file by file and never run the checker'
+  w={24}
+  h={11}
+  nodes={[
+    { id: 'src', label: 'cart.ts', x: 0.5, y: 4.2, w: 4.5, h: 2, kind: 'plain' },
+    { id: 'strip', label: 'esbuild or SWC', sub: 'one file at a time', x: 9, y: 0.8, w: 6.5, h: 2, kind: 'worker' },
+    { id: 'node', label: 'Node', sub: 'type stripping', x: 10, y: 7.6, w: 5, h: 2, kind: 'server' },
+    { id: 'out', label: 'JavaScript', x: 19.5, y: 4.2, w: 4, h: 2, kind: 'plain' },
+  ]}
+  hops={[
+    { from: 'src', to: 'strip', label: 'a single file', note: 'The tool needs nothing else. That is the reason it can process thousands of files in parallel.' },
+    { at: 'strip', note: 'It scans, parses, drops the type syntax and writes JavaScript. There is no binder and no checker.', tag: { strip: 'no checker' } },
+    { from: 'strip', to: 'out', label: 'cart.js', kind: 'response', note: 'The speed has one cost: a type error is invisible here.', set: { out: 'good' } },
+    { from: 'src', to: 'node', label: 'run cart.ts', note: 'Node can also strip types itself, from 22.6 behind a flag. It only accepts erasable syntax.' },
+    { from: 'node', to: 'src', label: 'enum not erasable', kind: 'error', note: 'An enum or a parameter property needs code generated for it, so there is nothing to delete. See erasableSyntaxOnly.', set: { node: 'hot' } },
+  ]}
+/>
+
+esbuild, SWC and Babel are **transpile-only**: they handle one file at a time, strip the types, and never check them. Vite uses esbuild for this in dev. Node can do the same: it runs `.ts` files by stripping types (`--experimental-strip-types` from 22.6; on by default from 23.6 and 22.18). That works only for **erasable syntax**, so no `enum`, no `namespace` with code and no parameter properties. Nothing is type-checked there either.
+
+Working one file at a time has a catch. A tool that cannot see other files cannot tell whether `import { Product } from './types'` is a type or a value, and cannot always tell what to erase. `isolatedModules` makes `tsc` flag code that a single-file tool could not compile correctly, such as re-exporting a type without `export type`.
+
+So a real project runs both jobs, separately:
+
+```json
+{
+  "scripts": {
+    "dev": "vite",
+    "build": "vite build",
+    "typecheck": "tsc --noEmit",
+    "ci": "npm run typecheck && npm run build"
+  }
+}
+```
+
+`vite build` is fast and produces the bundle. `tsc --noEmit` is slower and produces the verdict. CI runs both.
+
+## The native compiler
+<StepMeta short="Go compiler" kind="idea" />
+
+<Flow
+  label='The checker moves from JavaScript to the Go compiler of TypeScript 7.0, which keeps the same phases and the tsc command'
+  w={24}
+  h={10.5}
+  nodes={[
+    { id: 'tsc', label: 'tsc', sub: 'written in TypeScript', x: 0.5, y: 3.8, w: 5, h: 2, kind: 'worker' },
+    { id: 'port', label: 'tsc 7.0', sub: 'native, Go', x: 9.5, y: 3.8, w: 6, h: 2, kind: 'pattern' },
+    { id: 'prev', label: 'tsc', sub: 'same command', x: 19.5, y: 0.8, w: 4, h: 2, kind: 'external' },
+    { id: 'blog', label: 'tsc6', sub: 'API tools stay on 6.x', x: 18.5, y: 7.4, w: 5, h: 2, kind: 'external' },
+  ]}
+  hops={[
+    { from: 'tsc', to: 'port', label: 'same phases', note: 'The port keeps the same pipeline: scanner, parser, binder, checker, emitter. The language is what changes.' },
+    { at: 'port', note: 'TypeScript 7.0 shipped on 8 July 2026. Full builds are typically 8x to 12x faster, with lower memory.', tag: { port: '8x to 12x' } },
+    { from: 'port', to: 'prev', label: 'same install', kind: 'data', note: 'It is still npm i -D typescript and the binary tsc. New flags such as --checkers set the parallelism.', set: { prev: 'active' } },
+    { from: 'port', to: 'blog', label: 'what is missing?', note: 'There is no programmatic API yet; 7.1 (in release candidate) is expected to add one. Embedded-language tooling stays on 6.x for now.' },
+    { from: 'blog', to: 'port', label: 'side by side', kind: 'response', note: 'The package @typescript/typescript6 provides the command tsc6, so API-based tools keep working.', set: { blog: 'good' } },
+  ]}
+/>
+
+TypeScript 7.0 shipped on 8 July 2026 with the compiler rewritten in **Go**. You still install it with `npm i -D typescript` and run `tsc`. The team reports typically **8x to 12x faster** full builds and lower memory. TypeScript 6.0 (March 2026) was the last JavaScript-based release, a bridge with new defaults and deprecations to prepare for the move.
+
+What does not change is the pipeline you just saw. The phases, the types and the errors are the same; the compiler runs as native code, with parallel checking (`--checkers`, default 4; `--singleThreaded` turns it off). One gap remains: 7.0 has no programmatic API yet, so tools that embed the checker stay on 6.x, and `@typescript/typescript6` gives you `tsc6` side by side. A new API is expected in 7.1, in release candidate as of December 2026.
+
+## The pipeline in short
+<StepMeta short="Recap" kind="recap" />
+
+<Flow
+  label='Text becomes tokens, a tree, symbols, types and finally output, and the editor and build use different parts'
+  w={24}
+  h={11.5}
+  nodes={[
+    { id: 'src', label: 'source.ts', x: 0.5, y: 3.8, w: 4.5, h: 2, kind: 'plain' },
+    { id: 'front', label: 'scan, parse, bind', sub: 'structure', x: 8.5, y: 3.8, w: 6, h: 2, kind: 'worker' },
+    { id: 'chk', label: 'checker', sub: 'types, errors', x: 8.5, y: 8.4, w: 6, h: 2, kind: 'worker' },
+    { id: 'emit', label: 'emitter', sub: 'js, d.ts, map', x: 18.5, y: 3.8, w: 5, h: 2, kind: 'worker' },
+  ]}
+  hops={[
+    { from: 'src', to: 'front', label: 'text', note: 'Every phase starts from the source text, one file after another.' },
+    { from: 'front', to: 'chk', label: 'AST, symbols', kind: 'data', note: 'The front half builds structure and the checker adds meaning to it.', tag: { chk: 'lazy' } },
+    { from: 'chk', to: 'emit', label: 'checked tree', kind: 'data', note: 'The emitter uses the tree and, for declarations, the types.' },
+    { from: 'front', to: 'emit', label: 'transpile only', kind: 'event', note: 'esbuild, SWC and Node skip the checker and go straight from structure to output.', set: { emit: 'good' } },
+    { at: 'chk', note: 'The editor and the build ask the same checker. The first asks about one position, the second about everything.' },
+  ]}
+/>
+
+- Five phases: scanner, parser (AST), binder (symbols, flow nodes), checker, emitter.
+- The checker is the slow phase. It is lazy and caches, so repeated plain types are cheap.
+- The emitter writes JS, `.d.ts` and source maps, and `target` decides how much syntax is rewritten.
+- `tsserver` runs the same checker for your editor, one position at a time.
+- esbuild, SWC, Babel and Node type stripping never type-check, so CI needs `tsc --noEmit`.
+- TypeScript 7.0 is the compiler in Go: same phases, 8x to 12x faster builds, API due in 7.1.
+
+Next, [Scaling the Build](#/typescript/build-performance) shows how to find the slow part of the checker.

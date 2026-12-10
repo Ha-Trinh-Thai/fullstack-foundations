@@ -1,0 +1,305 @@
+---
+title: "Scaling the Build: Performance & Project References"
+order: 2
+group: "The Compiler"
+summary: "Find what makes type checking slow and fix it, then split a large codebase into project references that build incrementally with tsc -b."
+minutes: 15
+level: advanced
+status: ready
+learn:
+  - text: How to measure a slow check with extendedDiagnostics and a trace
+    step: 2
+  - text: Which type patterns cost the most, and why the checker cannot cache them
+    step: 3
+  - text: The cheap fixes, from interface extends to annotated exports
+    step: 4
+  - text: How composite, references and tsc -b rebuild only what changed
+    step: 5
+  - text: How the shop monorepo splits into shared-types, web and api
+    step: 6
+  - text: Why paths aliases can undo references, and when splitting is not worth it
+    step: 7
+---
+
+A small project type-checks in a second. A large one can take long enough that the editor lags and CI waits. The cure is rarely "buy a faster machine". It is to find the few types that cost most, and to stop re-checking code that did not change.
+
+This lesson assumes you know the phases from [Inside the Compiler](#/typescript/compiler-pipeline), especially that the checker is lazy and caches. Slow checks are the cases where that cache does not help. Each Flow follows a measurement or a build as it moves.
+
+## The editor freezes
+<StepMeta short="Slow check" kind="problem" />
+
+<Flow
+  label='A save in the shop monorepo waits forty seconds for the checker while the developer and CI both stall'
+  w={24}
+  h={11.5}
+  nodes={[
+    { id: 'ed', label: 'editor', x: 0.5, y: 3.8, w: 4.5, h: 2, kind: 'client' },
+    { id: 'tsc', label: 'tsc', sub: 'whole monorepo', x: 10, y: 3.8, w: 5, h: 2, kind: 'worker' },
+    { id: 'ci', label: 'CI', sub: 'on every push', x: 10, y: 8.6, w: 5, h: 2, kind: 'server' },
+  ]}
+  hops={[
+    { from: 'ed', to: 'tsc', label: 'edit order.ts', note: 'One small edit in a shared type. The checker must find out what else it touches.' },
+    { at: 'tsc', note: 'The project is one big program with every package in it, so the change reaches thousands of files.', tag: { tsc: '40 s' }, set: { tsc: 'hot' } },
+    { from: 'tsc', to: 'ed', label: 'late errors', kind: 'error', note: 'Completions and squiggles arrive late. The developer stops trusting them and saves less often.', tag: { ed: 'lagging' } },
+    { from: 'ed', to: 'ci', label: 'git push', note: 'The same slow check runs again on every push, and nothing is reused between runs.' },
+    { from: 'ci', to: 'ed', label: 'red after 40 s', kind: 'response', note: 'The pipeline reports back minutes later, so the cost is paid at every step of the day.', tag: { ci: 'slow' } },
+  ]}
+/>
+
+The shop has grown. The web app, the API, the shared types and the SDK sit in one repository, and a type check takes about 40 seconds. Nobody changed the compiler; the project got bigger and a few types got harder.
+
+Two different problems hide here, and they have different fixes. Some types are **expensive**, so each check does too much work. Some projects are **too big to check at once**, so each change does too much work. Measure first to see which one you have. The steps run in that order: measure, find the costly types, apply cheap fixes, then split the project.
+
+## Measure first
+<StepMeta short="Measure" kind="technique" />
+
+<Flow
+  label='tsc reports where its time goes, writes a trace, and analyze-trace points at the slow files and types'
+  w={24}
+  h={11}
+  nodes={[
+    { id: 'dev', label: 'terminal', x: 0.5, y: 4.2, w: 4.5, h: 2, kind: 'client' },
+    { id: 'tsc', label: 'tsc', sub: 'with flags', x: 9.5, y: 4.2, w: 5, h: 2, kind: 'worker' },
+    { id: 'trace', label: 'trace folder', sub: 'JSON events', x: 19, y: 0.8, w: 4.5, h: 2, kind: 'plain' },
+    { id: 'an', label: 'analyze-trace', sub: '@typescript/', x: 19, y: 7.6, w: 4.5, h: 2, kind: 'external' },
+  ]}
+  hops={[
+    { from: 'dev', to: 'tsc', label: '--extendedDiagnostics', note: 'The first run shows check time, the number of instantiations and memory, which tells which phase hurts.', tag: { tsc: 'Check time' } },
+    { from: 'tsc', to: 'dev', label: 'a table of numbers', kind: 'data', note: 'If parse and bind are small and check time dominates, the checker is where to look.' },
+    { from: 'dev', to: 'tsc', label: '--generateTrace', note: 'A second run records timed events for every file and every type it had to work out.' },
+    { from: 'tsc', to: 'trace', label: 'trace files', kind: 'data', note: 'The output is raw JSON, in a format a browser trace viewer can open.', set: { trace: 'good' } },
+    { from: 'trace', to: 'an', label: 'hot spots', kind: 'data', note: 'Reading it by hand is slow, so analyze-trace sorts it and names the files and types that took longest.' },
+    { from: 'an', to: 'dev', label: 'the worst 5', kind: 'response', note: 'Now there is a short list to fix. Guessing would have cost a week.', set: { an: 'good' } },
+  ]}
+/>
+
+Do not optimise by feel. Three tools, in order of effort:
+
+```bash
+npx tsc --noEmit --extendedDiagnostics
+npx tsc --noEmit --generateTrace trace
+npx @typescript/analyze-trace trace
+```
+
+`--extendedDiagnostics` prints how long each phase took, and how many types and instantiations the checker made. Many instantiations means expensive types. `--generateTrace <dir>` writes a trace of the run. `@typescript/analyze-trace` reads that trace and lists the slowest files and the types that took longest, so you start with the biggest one.
+
+Change one thing, measure again, and keep the number if it dropped.
+
+## What costs time
+<StepMeta short="What costs" kind="idea" />
+
+<Flow
+  label='Four type patterns each make the checker redo work that the cache cannot reuse'
+  w={24}
+  h={11.5}
+  nodes={[
+    { id: 'chk', label: 'checker', sub: 'one request', x: 0.5, y: 4.7, w: 4.5, h: 2, kind: 'worker' },
+    { id: 'u', label: 'huge union', sub: 'hundreds of members', x: 10, y: 0.2, w: 6, h: 2, kind: 'interface' },
+    { id: 'c', label: 'deep conditional', sub: 'recursion per member', x: 10, y: 3.1, w: 6, h: 2, kind: 'pattern' },
+    { id: 'i', label: 'big intersections', sub: 'A and B and C', x: 10, y: 6.0, w: 6, h: 2, kind: 'interface' },
+    { id: 'r', label: 'inferred return', sub: 'an enormous type', x: 10, y: 8.9, w: 6, h: 2, kind: 'plain' },
+  ]}
+  hops={[
+    { from: 'chk', to: 'u', label: 'compare', note: 'Comparing two unions means comparing members pairwise. The work grows with the product of their sizes.' },
+    { from: 'chk', to: 'c', label: 'evaluate', note: 'A recursive conditional type runs again for each member and each level, and a new argument means a new result to build.', tag: { c: 'per input' } },
+    { from: 'chk', to: 'i', label: 'relate', note: 'An intersection is not saved as one named shape, so the checker may merge it again at each use.' },
+    { from: 'chk', to: 'r', label: 'infer', note: 'With no annotation on an exported function, the whole expanded type is rebuilt wherever it is used.' },
+    { at: 'chk', note: 'Error 2589 and 2590 are the limit of this: too deep, or a union too complex. The cost shows up long before the error.', tag: { chk: '2589, 2590' }, set: { chk: 'hot' } },
+  ]}
+/>
+
+Four shapes show up in traces again and again:
+
+- **Huge unions.** Comparing a union of hundreds of members with another is pairwise work. A generated union of every route string is the classic case.
+- **Deep conditional and recursive types.** Each distinct input is a new evaluation, and each level of recursion is another one. [Conditional Types & infer](#/typescript/conditional-types) explains why.
+- **Intersections of many object types.** `A & B & C` is not stored as a named shape the way an interface is, so the work of combining it can repeat.
+- **Huge inferred return types.** An exported function that returns a giant inferred type forces every caller to expand it.
+
+The two hard stops are error 2589, "Type instantiation is excessively deep and possibly infinite", and error 2590, "Expression produces a union type that is too complex to represent". If you see them you are far past the point of slow.
+
+## Cheap fixes
+<StepMeta short="Cheap fixes" kind="solution" />
+
+<Flow
+  label='Each cheap fix gives the checker a named, cached type to reuse instead of work to redo'
+  w={24}
+  h={11.5}
+  nodes={[
+    { id: 'chk', label: 'checker', sub: 'after the fixes', x: 0.5, y: 3.9, w: 4.5, h: 2, kind: 'worker' },
+    { id: 'iface', label: 'interface extends', sub: 'a named shape', x: 10, y: 0.4, w: 6, h: 2, kind: 'interface' },
+    { id: 'ann', label: 'annotated export', sub: 'explicit return type', x: 10, y: 3.9, w: 6, h: 2, kind: 'interface' },
+    { id: 'lib', label: 'skipLibCheck', sub: 'skips .d.ts files', x: 10, y: 7.4, w: 6, h: 2, kind: 'plain' },
+    { id: 'inc', label: '.tsbuildinfo', sub: 'incremental', x: 0.5, y: 8.6, w: 4.5, h: 2, kind: 'cache' },
+  ]}
+  hops={[
+    { from: 'iface', to: 'chk', label: 'cached shape', kind: 'response', note: 'An interface that extends others is a single named type whose relations are cached. An intersection of the same parts may be redone.', set: { iface: 'good' } },
+    { from: 'ann', to: 'chk', label: 'Promise<Order>', kind: 'response', note: 'An explicit return type stops the checker from inferring and expanding it at every call. It also keeps the public type stable.', set: { ann: 'good' } },
+    { from: 'lib', to: 'chk', label: 'skip library files', kind: 'response', note: 'Your dependencies were checked by their authors. Skipping .d.ts checking saves time and hides only bugs you cannot fix.', set: { lib: 'good' } },
+    { from: 'chk', to: 'inc', label: 'save the state', kind: 'data', note: 'With incremental on, tsc writes what it learned to a .tsbuildinfo file after the run.' },
+    { from: 'inc', to: 'chk', label: 'next run starts warm', kind: 'response', note: 'The next run reads the file, finds which files changed and checks only those and their dependents.', tag: { chk: 'faster' } },
+  ]}
+/>
+
+Try these before restructuring anything, because each is a small edit:
+
+- **Prefer `interface ... extends` to `&`** for object shapes. An interface is a named type whose relations the checker caches. [Object Types](#/typescript/object-types) covers the difference.
+- **Annotate exported return types.** `export async function getOrder(id: number): Promise<Order>` stops the checker from expanding an inferred type for every caller.
+- **Turn on `skipLibCheck`** to skip type-checking `.d.ts` files, all of them, in `node_modules` and your own. Your own declaration files lose their checks too, so keep a build that runs without it if you publish types.
+- **Turn on `incremental`.** It writes a `.tsbuildinfo` file and reuses it on the next run.
+
+Then split a huge union, or replace a deep recursion with a simpler type, if the trace named it.
+
+The compiler itself is also a lever. TypeScript 7.0 (July 2026) is written in Go, and typically builds 8x to 12x faster with lower memory. It checks in parallel: `--checkers` (default 4) sets the checker count, `--builders` the parallel project builds under `tsc -b`, and `--singleThreaded` turns it off. Its type-ordering is always stable, so you no longer need `--stableTypeOrdering`. Slow shapes are still slow, so measure first.
+
+## Project references
+<StepMeta short="References" kind="technique" />
+
+<Flow
+  label='tsc -b builds the packages in dependency order and skips any project whose inputs did not change'
+  w={24}
+  h={11.5}
+  nodes={[
+    { id: 'dev', label: 'tsc -b', sub: 'build mode', x: 0.5, y: 4.7, w: 4.5, h: 2, kind: 'client' },
+    { id: 'sh', label: 'shared-types', sub: 'composite', x: 10, y: 0.4, w: 5.5, h: 2, kind: 'worker' },
+    { id: 'api', label: 'api', sub: 'references shared-types', x: 10, y: 7.9, w: 5.5, h: 2, kind: 'worker' },
+    { id: 'info', label: '.tsbuildinfo', sub: 'and .d.ts output', x: 19, y: 4.7, w: 4.5, h: 2, kind: 'cache' },
+  ]}
+  hops={[
+    { from: 'dev', to: 'sh', label: 'build first', note: 'tsc -b reads the references and builds the projects other projects depend on first.' },
+    { from: 'sh', to: 'info', label: 'dist and info', kind: 'data', note: 'A composite project writes declarations plus a build info file. Its output is the contract for everything that depends on it.', set: { info: 'good' } },
+    { from: 'dev', to: 'api', label: 'then api', note: 'The api project now reads the declarations of shared-types and does not check its source again.' },
+    { from: 'info', to: 'api', label: 'only the .d.ts', kind: 'data', note: 'That is the saving: dependents see a small, checked surface and not every source file behind it.', tag: { api: 'reads .d.ts' } },
+    { at: 'api', note: 'On the next run, tsc -b compares timestamps and hashes with the saved info and skips every project that is up to date.', tag: { api: 'up to date' } },
+  ]}
+/>
+
+A **project reference** splits one big program into several smaller ones that depend on each other in a declared way. A referenced project needs `composite`, and the one that uses it lists it under `references`:
+
+```json
+{
+  "compilerOptions": {
+    "composite": true,
+    "outDir": "dist",
+    "rootDir": "src"
+  },
+  "references": [{ "path": "../shared-types" }],
+  "include": ["src"]
+}
+```
+
+`composite` turns on declaration output and incremental builds, and requires every input file to be matched by `include` or `files`. Run `tsc -b` from the root and it builds the referenced projects first, then the ones that depend on them. Each project's output is `.d.ts` files plus a `.tsbuildinfo`. This site's own `npx tsc -b` works the same way.
+
+Run `tsc -b` again after a small change, and it rebuilds only projects whose inputs changed, plus the ones that depend on them.
+
+## The shop monorepo
+<StepMeta short="Monorepo" kind="case" />
+
+<Flow
+  label='Changing a type in shared-types rebuilds shared-types and its dependents, while an unrelated package stays untouched'
+  w={24}
+  h={11.5}
+  nodes={[
+    { id: 'sh', label: 'shared-types', sub: 'Order, Product', x: 0.5, y: 4.7, w: 5, h: 2, kind: 'interface' },
+    { id: 'web', label: 'web', sub: 'React shop', x: 10, y: 0.4, w: 5, h: 2, kind: 'client' },
+    { id: 'api', label: 'api', sub: 'Express + pg', x: 10, y: 4.7, w: 5, h: 2, kind: 'server' },
+    { id: 'sdk', label: '@shop/sdk', sub: 'unchanged', x: 10, y: 9, w: 5, h: 2, kind: 'plain' },
+  ]}
+  hops={[
+    { at: 'sh', note: 'A developer adds a field to Order. This is the only package with a changed source file.', tag: { sh: 'changed' }, set: { sh: 'hot' } },
+    { from: 'sh', to: 'web', label: 'new .d.ts', kind: 'data', note: 'web depends on shared-types, so its inputs changed. It is checked again.', tag: { web: 'rebuild' } },
+    { from: 'sh', to: 'api', label: 'new .d.ts', kind: 'data', note: 'api depends on it too. Both packages see the new field and a handler that ignores it now fails to build.', tag: { api: 'rebuild' } },
+    { from: 'sh', to: 'sdk', label: 'no dependency', kind: 'event', note: 'The sdk package does not import Order, so its inputs are identical and the build skips it.', set: { sdk: 'good' }, tag: { sdk: 'skipped' } },
+    { at: 'api', note: 'Two small programs were checked and one was skipped. The old setup checked every file in the repository.', set: { api: 'good', web: 'good', sh: 'good' } },
+  ]}
+/>
+
+The shop monorepo has four packages: `shared-types` (the `Product`, `Order` and event types), `web` (the React shop), `api` (Express with `pg`) and the published `@shop/sdk`. Each gets its own `tsconfig.json` with `composite`. `web` and `api` list `shared-types` under `references`. A root `tsconfig.json` has `"files": []` and references all four, so `tsc -b` from the root builds everything in the right order.
+
+Edit a handler in `api` and only `api` is checked again. Change `Order` in `shared-types` and `shared-types`, `web` and `api` are checked, while an unrelated package is skipped. Editors also benefit, because each package is a smaller program for `tsserver` to hold.
+
+## Workspaces and paths
+<StepMeta short="Workspaces, paths" kind="technique" />
+
+<Flow
+  label='A paths alias pulls another package source into the program, so references stop saving any work'
+  w={24}
+  h={11.5}
+  nodes={[
+    { id: 'api', label: 'api', sub: 'imports @shop/shared-types', x: 0.5, y: 4.7, w: 5.5, h: 2, kind: 'server' },
+    { id: 'ws', label: 'node_modules link', sub: 'npm workspace', x: 10, y: 0.4, w: 6, h: 2, kind: 'plain' },
+    { id: 'paths', label: 'paths alias', sub: 'points at src', x: 10, y: 8.2, w: 6, h: 2, kind: 'pattern' },
+    { id: 'sh', label: 'shared-types', sub: 'dist or src', x: 19, y: 4.7, w: 4.5, h: 2, kind: 'interface' },
+  ]}
+  hops={[
+    { from: 'api', to: 'ws', label: 'import', note: 'npm workspaces link each package into node_modules, so the import resolves like any dependency.' },
+    { from: 'ws', to: 'sh', label: 'package.json types', kind: 'response', note: 'The link leads to the built .d.ts that the package exports. This is what a reference expects.', set: { sh: 'good' } },
+    { from: 'api', to: 'paths', label: 'import', note: 'A paths mapping to ../shared-types/src is a shortcut some setups add for convenience.' },
+    { from: 'paths', to: 'sh', label: 'the source files', kind: 'error', note: 'Now the source is part of the api program. It is parsed and checked there, and again in its own project.', set: { paths: 'hot' }, tag: { api: 'checks twice' } },
+    { at: 'api', note: 'The result is slower than before, and the output layout can break too. Resolve packages by name, not by path.' },
+  ]}
+/>
+
+In a monorepo, **npm workspaces** link your own packages into `node_modules`, so `import { Order } from '@shop/shared-types'` resolves like any dependency, and its `package.json` points at the built declarations.
+
+A `paths` alias in `tsconfig.json` can map the same name straight at `../shared-types/src`. It feels convenient, and it silently defeats references: `api` now pulls the other package's source into its own program, so those files are checked twice, and an editor jump lands on source and not on the `.d.ts`. Keep `paths` for aliases inside one package, such as `@/components`.
+
+## When not to split
+<StepMeta short="When not to" kind="idea" />
+
+<Flow
+  label='A small repo pays the setup cost of references and gets little speed back, so measure before splitting'
+  w={24}
+  h={10.5}
+  nodes={[
+    { id: 'small', label: 'small repo', sub: '200 files, 3 s', x: 0.5, y: 3.8, w: 5, h: 2, kind: 'plain' },
+    { id: 'split', label: 'project references', sub: 'config, build order', x: 9.5, y: 3.8, w: 6, h: 2, kind: 'pattern' },
+    { id: 'gain', label: 'check time', sub: 'about the same', x: 19.5, y: 0.8, w: 4, h: 2, kind: 'plain' },
+    { id: 'cost', label: 'upkeep', sub: 'more files to keep', x: 19.5, y: 7.4, w: 4, h: 2, kind: 'plain' },
+  ]}
+  hops={[
+    { from: 'small', to: 'split', label: 'split it?', note: 'The check takes three seconds. The idea feels tidy, so the team considers it.' },
+    { from: 'split', to: 'gain', label: 'saves little', kind: 'data', note: 'Every package still needs a check and a declaration build. The saving is small when the total is already small.', tag: { gain: 'about 1 s' } },
+    { from: 'split', to: 'cost', label: 'more config', kind: 'data', note: 'Each package adds a tsconfig, a build order and a dist folder, and every dependency must be declared twice.', set: { cost: 'hot' } },
+    { at: 'split', note: 'References pay off when most edits touch a small part of a large codebase. They do not pay when the repo is small.', tag: { split: 'measure' } },
+    { from: 'split', to: 'small', label: 'fix types first', kind: 'response', note: 'Cheap fixes and incremental come first. Split only when a trace shows the project is simply big.', set: { small: 'good' } },
+  ]}
+/>
+
+References have a price: more `tsconfig` files, a build order, declared dependencies and a `dist` folder to manage. A repo that checks in a few seconds gains little. Use the flags from step 4 first. Split when:
+
+- the check takes more than about 30 seconds even after the cheap fixes, and
+- most edits touch only one package.
+
+The measure to watch is the time of an edit-then-check loop in the editor and of `tsc -b` in CI, not how tidy the folders look.
+
+## Slow builds in short
+<StepMeta short="Recap" kind="recap" />
+
+<Flow
+  label='Measure, fix costly types, add incremental builds, then split with references only when a trace says so'
+  w={24}
+  h={10.5}
+  nodes={[
+    { id: 'm', label: 'measure', sub: 'diagnostics, trace', x: 0.5, y: 3.8, w: 5, h: 2, kind: 'plain' },
+    { id: 'f', label: 'cheap fixes', sub: 'interface, annotate', x: 9.5, y: 0.8, w: 6, h: 2, kind: 'pattern' },
+    { id: 'r', label: 'references', sub: 'tsc -b', x: 9.5, y: 7.4, w: 6, h: 2, kind: 'pattern' },
+    { id: 'ok', label: 'fast check', x: 19.5, y: 3.8, w: 4, h: 2, kind: 'interface' },
+  ]}
+  hops={[
+    { from: 'm', to: 'f', label: 'slow types', kind: 'data', note: 'If the trace names a type, fix that type first. It is the cheapest win.' },
+    { from: 'f', to: 'ok', label: 'less work', kind: 'response', note: 'Named shapes, explicit exports and skipLibCheck cut the cost of one check.', set: { ok: 'good' } },
+    { from: 'm', to: 'r', label: 'big program', kind: 'data', note: 'If no single type stands out and the project is simply large, split it.' },
+    { from: 'r', to: 'ok', label: 'only what changed', kind: 'response', note: 'tsc -b with incremental state rebuilds only the projects whose inputs changed.', tag: { ok: 'rebuilds less' } },
+    { at: 'ok', note: 'Run the measurement again. A fix you did not measure is a guess.' },
+  ]}
+/>
+
+- Measure with `--extendedDiagnostics`, then `--generateTrace` and `@typescript/analyze-trace`.
+- Costly shapes: huge unions, deep conditional types, big intersections and giant inferred returns.
+- Cheap fixes: `interface extends`, annotated exported returns, `skipLibCheck`, `incremental`.
+- TypeScript 7.0 (Go) gives 8x to 12x faster builds, with `--checkers` and `--builders` to tune it.
+- Project references use `composite`, `references` and `tsc -b`, and rebuild only what changed.
+- Resolve packages by name through workspaces; a `paths` alias onto source defeats references.
+- Small repos pay the setup cost and get little back, so split only when a trace says to.
+
+Next, [Testing Your Types](#/typescript/type-testing) guards the types you just optimised against a quiet regression.
