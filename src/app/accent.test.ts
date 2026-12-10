@@ -9,7 +9,7 @@ const css = readFileSync(join(root, 'src/styles/tokens.css'), 'utf8');
 
 describe('track accents', () => {
   const folders = readdirSync(join(root, 'content')).filter((f) => existsSync(join(root, 'content', f, '_track.yaml')));
-  it('finds the tracks', () => expect(folders.length).toBeGreaterThanOrEqual(6));
+  it('finds the tracks', () => expect(folders.length).toBeGreaterThanOrEqual(7));
   for (const folder of folders) {
     it(`${folder} has an icon and a text colour`, () => {
       const { color } = parse(readFileSync(join(root, 'content', folder, '_track.yaml'), 'utf8'));

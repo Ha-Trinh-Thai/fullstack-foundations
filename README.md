@@ -1,6 +1,6 @@
 # Foundations
 
-A personal course site for full-stack fundamentals, organized in six tracks:
+A personal course site for full-stack fundamentals, organized in seven tracks:
 
 - **Generic CS**: data structures and algorithms
 - **Frontend**: browsers, CSS, the JavaScript runtime, tooling, and frontend design patterns
@@ -8,6 +8,7 @@ A personal course site for full-stack fundamentals, organized in six tracks:
 - **System Design**: scaling, data, reliability, and whole systems
 - **Frameworks & Libraries**: React, Vue and Angular, building the same shop three times
 - **Testing**: manual testing and test design, then automated tests from unit to end-to-end, load and CI
+- **TypeScript**: how the checker works, generics and advanced types, up to type-level programming and tooling at scale
 
 Each lesson is a short series of steps. A step pairs a little text with a diagram that animates
 from one step to the next, plus callout cards. Your progress and theme are saved in the browser.

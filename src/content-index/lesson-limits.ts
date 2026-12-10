@@ -1,18 +1,18 @@
 /**
  * Per-track size limits on code in a lesson, checked by content-lint.test.ts.
- * Frontend, Backend, Frameworks and Testing lessons may show more code (they are about code); every other track keeps one block.
+ * Frontend, Backend, Frameworks, Testing and TypeScript lessons may show more code (they are about code); every other track keeps one block.
  */
 export const FENCE_LIMITS = {
   frontend: { count: 3, lines: 15 },
   other: { count: 1, lines: Infinity },
 } as const;
 /** Tracks that are about code and get the larger code-block limit. */
-export const CODE_TRACKS = new Set(['frontend', 'backend', 'frameworks', 'testing']);
+export const CODE_TRACKS = new Set(['frontend', 'backend', 'frameworks', 'testing', 'typescript']);
 export const MAX_DEMOS = 2;
 export const MAX_DEMO_SOURCE_LINES = 20;
 export const MAX_DEMO_KNOBS = 3;
-/** Lessons whose every step shows an animated <Flow>: the Frameworks, System Design and Testing tracks and both Design Patterns modules. */
-export const needsFlowOnEveryStep = (name: string) => /^(frameworks|system-design|testing)[\\/]|[\\/]design-patterns[\\/]/.test(name);
+/** Lessons whose every step shows an animated <Flow>: the Frameworks, System Design, Testing and TypeScript tracks and both Design Patterns modules. */
+export const needsFlowOnEveryStep = (name: string) => /^(frameworks|system-design|testing|typescript)[\\/]|[\\/]design-patterns[\\/]/.test(name);
 
 const FENCE = /^[ \t]*```[^\n]*\n[\s\S]*?^[ \t]*```[ \t]*$/gm;
 

@@ -20,6 +20,10 @@ describe('Icon', () => {
     const { container } = render(<Icon name="flask-conical" />);
     expect(container.querySelector('svg')).not.toBeNull();
   });
+  it('renders braces', () => {
+    const { container } = render(<Icon name="braces" />);
+    expect(container.querySelector('svg')).not.toBeNull();
+  });
   it('applies className', () => {
     const { container } = render(<Icon name="check" className="x" />);
     expect(container.querySelector('svg')!.classList.contains('x')).toBe(true);

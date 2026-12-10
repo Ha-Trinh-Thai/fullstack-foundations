@@ -1,5 +1,5 @@
 import {
-  Activity, AlertTriangle, AppWindow, Archive, ArrowLeft, ArrowRight, BookOpen, Check, ChevronDown,
+  Activity, AlertTriangle, AppWindow, Archive, ArrowLeft, ArrowRight, BookOpen, Braces, Check, ChevronDown,
   ChevronRight, Circle, CircleCheck,
   Clock, Code, Cog, Cpu, Database, DoorOpen, Folder, FolderOpen, Gauge, Globe, HardDrive, Info,
   Laptop, Layers, Lightbulb, List, ListOrdered, Lock, FlaskConical, Network, PanelLeftClose, PanelLeftOpen, Pause, Play, RotateCcw, Server,
@@ -46,6 +46,7 @@ const icons = {
   network: Network,
   layers: Layers,
   'flask-conical': FlaskConical,
+  braces: Braces,
   'book-open': BookOpen,
   code: Code,
   terminal: Terminal,
