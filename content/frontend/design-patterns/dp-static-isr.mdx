@@ -61,9 +61,24 @@ simulations of a cache and a clock.
   ]}
 />
 
-Server rendering a page that nobody can tell apart from the previous one is pure waste. In the
-flow the render server builds the identical Mug page again and again, paying database time and CPU
-for each, while the Mug itself changed once today.
+Why render the Mug page a hundred times when it came out identical the first time? In the flow the
+render server builds the same page again and again, paying database time and CPU for each, while the
+Mug itself changed once today. The smallest fix is a copy you keep:
+
+```tsx
+let cached: string | null = null;
+async function mugPage(): Promise<string> {
+  if (cached === null) {
+    const product = await db.products.find(1);
+    cached = renderToString(<ProductView product={product} />);
+  }
+  return cached;
+}
+```
+
+The first call queries the database and renders. Every later call skips both and returns the same
+string, so 100 shoppers cost 1 render, not 100. The sketch has an obvious hole: after the price
+changes, `cached` stays wrong forever. The rest of the lesson is about when to throw the copy away.
 
 Most of a shop is like this: product pages, category pages, the home page, the blog, help articles.
 They change when **someone edits them**, not when someone views them. Views outnumber edits by
@@ -100,7 +115,8 @@ saving. What stays per request: the cart, checkout, the account pages, search re
   ]}
 />
 
-**Static generation** runs your pages at **build time** and writes each one out as an HTML file. A
+How do you render a page before anyone asks for it? **Static generation** runs your pages at **build
+time** (when you deploy, not when a shopper visits) and writes each one out as an HTML file. A
 framework needs two things from you: **which** pages exist, and how to render one. In the Next.js
 App Router:
 
@@ -117,15 +133,17 @@ export default async function ProductPage({ params }: { params: Promise<{ id: st
 }
 ```
 
-Astro's equivalent is `getStaticPaths`, and Nuxt prerenders routes marked `prerender: true` (or the
-whole site with `nuxt generate`). The output is a folder of files, so it is hosted the way Builds &
-Deploys hosted the CSR app: on a CDN, close to every shopper (Content Delivery covers why that is
-fast).
+At build time the first function lists the catalogue, so for the shop it returns a list that starts with the ids 1, 2 and 3.
+The framework then runs `ProductPage` once per entry, so id 1 (the Mug) becomes an
+HTML file. With 50 products you get 50 files. Astro's equivalent is `getStaticPaths`, and Nuxt
+prerenders routes marked `prerender: true` (or the whole site with `nuxt generate`). The output is a
+folder of files, so it is hosted the way Builds & Deploys hosted the CSR app: on a CDN, close to
+every shopper (Content Delivery covers why that is fast).
 
 What you get is the best of both earlier lessons: content **in the HTML** like SSR, good for LCP and
 for bots, with the **TTFB of a static file** and no render servers. The page still hydrates if it has
 interactive parts. Watch the end of the flow, though: a product added after the build has no
-file. That, and stale prices, are the next step's problem.
+file, so the CDN answers 404. That, and stale prices, are the next step's problem.
 
 ## Stale until the next build
 <StepMeta short="Build limits" kind="problem" />
@@ -152,11 +170,22 @@ file. That, and stale prices, are the next step's problem.
   ]}
 />
 
-A pure static site has two limits, both visible in the flow:
+What happens when the Mug's price changes? A pure static site has one way to change a page: rebuild
+and redeploy everything. That gives two limits, both visible in the flow:
 
-- **Build-time explosion.** Build time grows with **pages × languages × render time**. Fifty products
-  build in seconds; 200,000 products in four languages at 300 ms each take days on one machine and
-  hours on eight. CI minutes cost money, and nobody can ship a typo fix while the build runs.
+- **Build-time explosion.** Build time grows with **pages × languages × render time**. Take the
+  flow's numbers, with 300 ms per page as an assumption:
+
+  ```ts
+  const pages = 200_000 * 4; // products x languages
+  const hours = (pages * 0.3) / 3600;
+  console.log(hours.toFixed(1));       // 66.7
+  console.log((hours / 8).toFixed(1)); // 8.3
+  ```
+
+  800,000 pages at 0.3 s is 240,000 seconds: 66.7 hours (almost three days) on one machine, 8.3
+  hours on eight. Fifty products build in seconds. CI minutes cost money, and nobody can ship a
+  typo fix while the build runs.
 - **Stale until the next build.** Every change, however small, means a full rebuild and redeploy. A
   wrong price stays live for the whole build, and new products return 404 until it finishes.
 
@@ -194,14 +223,34 @@ render **some** pages at build time and refresh **individual** pages afterwards.
   ]}
 />
 
-**Incremental Static Regeneration** (ISR, Next.js's name, now a general term) keeps the static files
-but gives each page a **revalidation window**. While the page is younger than the window it is served
-as is. The first request **after** the window gets the old page, instantly, and triggers a render in
-the background; once that finishes, the cache holds the new version for everyone after.
+Can a page refresh itself without a rebuild? **Incremental Static Regeneration** (ISR, Next.js's name,
+now a general term) keeps the static files but gives each page a **revalidation window**, a number
+of seconds it counts as fresh. While the page is younger than the window it is served as is. The
+first request **after** the window gets the old page, instantly, and triggers a render in the
+background; once that finishes, the cache holds the new version for everyone after. Here is the
+rule in code, with prices in cents and the 60-second window of the flow:
 
-Follow the flow, then try it in the demo below: set the price, wait, request twice. The first
-shopper after the window still sees $8 (nobody waits for a render), the next one sees $9. The
-worst-case staleness is the window plus the gap until the next visit.
+```ts
+const REVALIDATE = 60;
+let page = { price: 800, at: 0 }; // built at t = 0 with the Mug at $8
+let dbPrice = 800;
+
+function request(now: number): number {
+  const age = now - page.at;
+  const served = page.price;
+  if (age >= REVALIDATE) page = { price: dbPrice, at: now }; // background render
+  return served;
+}
+dbPrice = 900; // the admin sets $9; the cache does not know
+console.log(request(70)); // 800
+console.log(request(75)); // 900
+```
+
+At 70 seconds the page is 70 seconds old, past the window. The request is answered with the stored
+$8 and starts a render that stores $9 (the sketch does it instantly; in reality it takes a moment).
+At 75 seconds the page is 5 seconds old, so the next shopper gets $9. Nobody waits for a render. The
+worst-case staleness is the window plus the gap until the next visit. Follow the flow, then try the
+demo below: set the price, wait, request twice.
 
 <Demo
   height={280}
@@ -233,8 +282,8 @@ clock(); log('page built at deploy with $8');`}
 Two more ideas come with it:
 
 - **Pages on first request.** Pages not rendered at build time are rendered the first time someone
-  asks, then cached like the rest. Build only the top 1,000 products; the long tail fills in on demand.
-  That fixes both the build time and the 404 for new products.
+  asks, then cached like the rest. Build only the top 1,000 products; the long tail fills in on
+  demand. That fixes both the build time and the 404 for new products.
 - **The APIs.** In Next.js with Cache Components, a cached data function declares its lifetime with
   `'use cache'` and `cacheLife('hours')`; the older model uses `export const revalidate = 3600` in
   the route. Nuxt writes `'/products/**': { isr: 3600 }` in its route rules (Server Rendering &
@@ -270,9 +319,10 @@ files on any CDN".
   ]}
 />
 
-A timer guesses when content might have changed. Usually you **know**: the admin pressed Save. **On-demand
-revalidation** lets the code that changes the data tell the cache directly. The usual trigger is a
-webhook from the CMS or the admin backend:
+A timer only guesses when content might have changed. Usually you **know**: the admin pressed Save.
+**On-demand revalidation** lets the code that changes the data tell the cache directly. The usual
+trigger is a **webhook**, an HTTP request that the CMS or admin backend sends to your server when
+something changes:
 
 ```ts
 import { revalidateTag } from 'next/cache';
@@ -287,14 +337,27 @@ export async function POST(req: Request) {
 }
 ```
 
-The data function that loads the Mug declared `cacheTag('product-mug')`, and so did the home page's
-"featured products" query. One `revalidateTag` call marks **every** cached page that used that data
-as stale, which is why tags beat revalidating by path: the home page in the flow and in the demo
-also shows the Mug's price, and it is refreshed with no extra code. The `'max'` profile keeps stale-while-revalidate
-behaviour: the next visitor still gets the old page instantly while the new one renders. When the
-person who made the change must see it immediately (an admin saving and being redirected to the
-product), Next.js offers `updateTag` inside a Server Action, which expires the entry so the next
-request waits for fresh data.
+Read it in order. The route first checks a shared secret, so strangers cannot trigger it. It then
+reads which product changed (here `productId` is `'mug'`) and marks everything tagged
+`product-mug` stale. Where do tags come from? From the data function that loads the Mug:
+
+```ts
+import { cacheTag } from 'next/cache';
+
+async function getProduct(id: string) {
+  'use cache';
+  cacheTag('product-' + id);
+  return db.products.find(id);
+}
+```
+
+The home page's "featured products" query declared the same tag. So one `revalidateTag` call marks
+**every** cached page that used that data as stale, which is why tags beat revalidating by path:
+the home page in the flow and in the demo also shows the Mug's price, and it is refreshed with no
+extra code. The `'max'` profile keeps stale-while-revalidate behaviour: the next visitor still gets
+the old page instantly while the new one renders. When the person who made the change must see it
+immediately (an admin saving and being redirected to the product), Next.js offers `updateTag`
+inside a Server Action, which expires the entry so the next request waits for fresh data.
 
 <Demo
   height={280}
@@ -329,7 +392,8 @@ render();`}
 
 Untick the webhook in the demo to see the fallback: without it, the pages stay wrong until a timer
 runs out. That is why on-demand revalidation is usually **combined** with a long timer, a safety net
-for the webhook that failed.
+for the webhook that failed. In plain words: a timer asks "has it been long enough?", a tag says "this
+data changed".
 
 ## Stale-while-revalidate at the CDN
 <StepMeta short="SWR header" kind="idea" />
@@ -359,8 +423,9 @@ for the webhook that failed.
   ]}
 />
 
-You do not need a framework feature for revalidation. HTTP has one, defined in RFC 5861 and honoured
-by most CDNs: the **`stale-while-revalidate`** directive of `Cache-Control`.
+Do you need a framework for any of this? No. HTTP has the idea built in, defined in RFC 5861 and
+honoured by most CDNs: the **`stale-while-revalidate`** directive of `Cache-Control`. A response
+carries it like this:
 
 ```http
 HTTP/1.1 200 OK
@@ -370,15 +435,27 @@ Cache-Control: public, max-age=0, s-maxage=60, stale-while-revalidate=600
 
 `max-age=0` makes browsers check every time. `s-maxage=60` lets **shared caches** (the CDN) serve the
 page as fresh for 60 seconds. `stale-while-revalidate=600` lets them keep serving it for 600 seconds
-**after** that while they fetch a new copy in the background. Only past both windows does a shopper
-wait for the origin. The flow lands in each zone in turn.
+**after** that while they fetch a new copy in the background. Here is how the edge in the flow
+answers by the age of its copy:
 
-This is ISR's behaviour with a header instead of a platform: any server-rendered app (Express, Nuxt,
-Rails) gets static-like speed by setting it, and the origin renders at most once per window per edge
-instead of once per request. The Caching lesson's rule applies: the TTL is the safety net, and a
-**purge** through the CDN's API is the on-demand version (Content Delivery covered purging). Support
-details differ between CDNs (some refresh in the background, some on the next request), so check what
-yours does.
+```ts
+function edge(age: number): string {
+  if (age < 60) return 'HIT';
+  if (age < 60 + 600) return 'STALE, refetching';
+  return 'MISS';
+}
+console.log(edge(30));  // HIT
+console.log(edge(200)); // STALE, refetching
+console.log(edge(700)); // MISS
+```
+
+Only past both windows (60 + 600 seconds) does a shopper wait for the origin, the server that
+renders the page. This is ISR's behaviour with a header instead of a platform: any server-rendered
+app (Express, Nuxt, Rails) gets static-like speed by setting it, and the origin renders at most once
+per window per edge instead of once per request. The Caching lesson's rule applies: the TTL is the
+safety net, and a **purge** through the CDN's API is the on-demand version (Content Delivery covered
+purging). Support details differ between CDNs (some refresh in the background, some on the next
+request), so check what yours does.
 
 ## Trade-offs
 <StepMeta short="Trade-offs" kind="idea" />
@@ -403,10 +480,20 @@ yours does.
   ]}
 />
 
-Static generation and revalidation trade **freshness** for **cost**, and the flow puts numbers on
-it: SSR renders the busy Mug page 1.7 million times a day to be never stale; a 60-second window
-renders it 1,440 times and is at most a minute behind; tags render it a handful of times and are
-seconds behind, at the price of wiring.
+How much does freshness cost? Static generation and revalidation trade **freshness** for **cost**,
+and the flow puts numbers on it. At 20 requests a second there are 20 × 86,400 = 1,728,000 requests
+a day:
+
+```ts
+const perDay = 86_400; // seconds
+console.log(20 * perDay); // 1728000
+console.log(perDay / 60); // 1440
+```
+
+Per-request SSR renders the busy Mug page about 1.7 million times a day to be never stale. A
+60-second window renders it at most once a minute, 1,440 times a day (at this traffic every window
+has a visitor), and is at most a minute behind. Tags render it a handful of times, only when the
+price is edited, and are seconds behind, at the price of wiring.
 
 The costs that do not show in that table:
 
@@ -452,6 +539,8 @@ or in the browser.
     { from: 'cms', to: 'origin', label: 'revalidateTag', kind: 'event', note: 'An edit revalidates exactly the pages that used the changed data; a timer or stale-while-revalidate is the safety net.', tag: { cdn: 'mug stale' } },
   ]}
 />
+
+In plain words: do the work when the data changes, not each time someone looks.
 
 - When every shopper gets the **same HTML**, render it once and serve copies.
 - **Static generation** renders known pages at build time and serves them from a CDN: content in the

@@ -58,15 +58,44 @@ Reflect and the wrappers are real, not imitations.
   ]}
 />
 
-The product page has three widgets that each call `api.getProduct('mug')`. Three requests go out for
-the same data. One of them hits a brief server hiccup and that widget shows an error, though a second
-try would have worked. Nobody logged any of it.
+The product page has three widgets (price box, reviews, related products) that each run
+`await api.getProduct('mug')`. Three requests go out for the same data. One of them hits a brief server
+hiccup, a 503, and that widget shows an error, though a second try would have worked. Nobody logged
+any of it.
 
-Each fix is easy and small: a cache, a retry, a log line. The question is **where** to write it. Inside
-`getProduct` mixes three concerns into one function and does not help if the client is a third-party
-SDK you cannot edit. In every caller, it is duplicated three times. These are **cross-cutting
-concerns**, and wrapping is the pattern for them: leave the object alone and put something with the
-same shape in front of it.
+Each fix is easy and small: a cache, a retry, a log line. The question is **where** to write it. Put
+them inside `getProduct` and you get this (`Product` and `fetchJson` are assumed helpers):
+
+```ts
+const cache = new Map<string, Product>();
+
+async function getProduct(id: string): Promise<Product> {
+  console.log('getProduct', id);
+  const hit = cache.get(id);
+  if (hit) return hit;
+  for (let attempt = 0; ; attempt++) {
+    try {
+      const product = await fetchJson<Product>(`/products/${id}`);
+      cache.set(id, product);
+      return product;
+    } catch (err) {
+      if (attempt >= 1) throw err;
+    }
+  }
+}
+```
+
+One function now logs, caches and retries, and it still does not share a request between widgets
+that ask at the same moment: all three miss the cache, because the first answer has not arrived yet.
+It also does not help if the client is a third-party SDK you cannot edit. Put the same code in every
+caller instead, and it is duplicated three times.
+
+These are **cross-cutting concerns**: they cut across many calls and are not the object's own job.
+Wrapping is the pattern for them: leave the object alone and put something with the same shape in
+front of it.
+
+In plain words: a log, a cache and a retry belong around a call, not inside it and not in each
+caller.
 
 ## JavaScript's Proxy
 <StepMeta short="Proxy" kind="idea" />
@@ -92,11 +121,12 @@ same shape in front of it.
   ]}
 />
 
-`new Proxy(target, handler)` returns an object that behaves like `target`, except that the operations
-you name in `handler` go through your function first. Those functions are **traps**: `get` for
-reading a property, `set` for writing, `has` for `in`, `deleteProperty`, `apply` for calling a
-function, and about a dozen more. Every trap has a matching method on **`Reflect`** that performs the
-default operation, so a trap does its extra work and then forwards:
+A **Proxy** is a stand-in object that sits in front of another one. `new Proxy(target, handler)`
+returns an object that behaves like `target`, except that the operations you name in `handler` go
+through your function first. Those functions are **traps**: `get` for reading a property, `set` for
+writing, `has` for `in`, `deleteProperty`, `apply` for calling a function, and about a dozen more.
+Every trap has a matching method on **`Reflect`** that performs the default operation, so a trap does
+its extra work and then forwards:
 
 ```ts
 export function withLogging<T extends object>(target: T, name: string): T {
@@ -115,10 +145,29 @@ export function withLogging<T extends object>(target: T, name: string): T {
 export const api = withLogging(rawApi, 'api');
 ```
 
+Try it on a small `rawApi` (the `Mug` costs 8 dollars here):
+
+```ts
+const rawApi = { getProduct: async (id: string) => ({ id, price: 8 }) };
+const api = withLogging(rawApi, 'api');
+
+api.getProduct('mug');
+// api.getProduct [ 'mug' ]
+```
+
+In order: reading `api.getProduct` runs the `get` trap with `key` set to `'getProduct'`.
+`Reflect.get` reads the real function from `rawApi`. It is a function, so the trap returns a wrapper
+instead. The call `('mug')` goes to the wrapper, which logs the name and the arguments, then runs the
+real method with `value.apply(obj, args)`. A property that is not a function, such as a name or a
+number, is returned untouched.
+
 Callers keep writing `api.getProduct('mug')` and never know a proxy is there. That is the GoF Proxy:
 same interface, controlled access. You have already seen the most famous use: Vue's `reactive` is a
 Proxy whose `get` trap tracks and whose `set` trap triggers (Reactivity: ref, reactive, computed). MobX,
 Immer and Valtio are built on the same mechanism.
+
+In plain words: a Proxy lets you run your own code when someone reads, writes or calls something,
+without changing the thing itself.
 
 ## Validation and caching
 <StepMeta short="Set and get" kind="technique" />
@@ -150,8 +199,27 @@ Two traps cover most practical uses.
 
 **A `set` trap validates.** The cart line accepts only whole quantities from 1 to 99. The trap checks
 and returns `false` to refuse; in strict mode (modules and classes are always strict) a refused `set`
-throws a `TypeError`. Try `0`, `2.5` or `ten` in the demo. Every write goes through the check, however
-it is made, so no caller can forget it.
+throws a `TypeError`:
+
+```ts
+const line = new Proxy({ name: 'Mug', qty: 1 }, {
+  set(target, key, value) {
+    const ok = Number.isInteger(value) && value >= 1 && value <= 99;
+    if (key === 'qty' && !ok) return false;
+    return Reflect.set(target, key, value);
+  },
+});
+
+line.qty = 3;   // forwarded: line.qty is now 3
+line.qty = 2.5; // TypeError: 'set' on proxy: trap returned falsish for property 'qty'
+```
+
+For `line.qty = 3`, the check passes and `Reflect.set` stores the value. For `2.5`, `Number.isInteger`
+is false, so the trap returns `false` and the write never reaches the object. Every write goes
+through the check, however it is made, so no caller can forget it.
+
+In the demo, type a value in the box and press **line.qty = value**. Try `0`, `2.5` or `ten`: the page
+reports the refusal and the line keeps its old quantity.
 
 <Demo
   height={290}
@@ -186,9 +254,31 @@ $('cache').textContent = 'caching proxy: on'; $('line').textContent = '1 x Mug';
 />
 
 **A `get` trap caches.** Wrap the API client so that any method it returns remembers its result per
-argument list. The three widgets now produce **one** request, the first time; later page loads hit
-the memo and send none. Because the proxy stores the **promise**, three calls made at the same moment
-share one request instead of racing.
+argument list:
+
+```ts
+function cached<T extends object>(target: T): T {
+  const memo = new Map<string, unknown>();
+  return new Proxy(target, {
+    get(obj, key, receiver) {
+      const fn = Reflect.get(obj, key, receiver);
+      if (typeof fn !== 'function') return fn;
+      return (...args: unknown[]) => {
+        const k = String(key) + JSON.stringify(args);
+        if (!memo.has(k)) memo.set(k, fn.apply(obj, args));
+        return memo.get(k);
+      };
+    },
+  });
+}
+```
+
+The memo key for the Mug is `getProduct["mug"]`. The first widget misses, calls the real method and
+stores what it returned: a **promise**. The second and third widgets find that key and get the same
+promise back. So the three widgets produce **one** request, and later page loads send none. Because
+the proxy stores the promise, not the finished value, calls made at the same moment share one request
+instead of racing. In the demo, press **Load the product page** with caching on (it reports 1 request)
+and off (3 requests).
 
 The catch with caching is always the same one: the copy goes stale. If the Mug's price changes on the
 server, this proxy keeps returning 8 forever. Real caches need a lifetime and a way to invalidate, as
@@ -220,9 +310,10 @@ Nuxt's `useFetch` (Server Rendering & Nuxt), has already solved it.
   ]}
 />
 
-The GoF **Decorator** wraps an object in another with the same interface that adds behaviour, and
-decorators can wrap decorators. In JavaScript the most common form is a function that takes a function
-and returns a new one with the same signature, a higher-order function:
+A Proxy wraps a whole object. Often you only need to wrap one function. The GoF **Decorator** wraps an
+object in another with the same interface that adds behaviour, and decorators can wrap decorators. In
+JavaScript the most common form is a function that takes a function and returns a new one with the
+same signature, a higher-order function. Here is a retry decorator:
 
 ```ts
 type AsyncFn<A extends unknown[], R> = (...args: A) => Promise<R>;
@@ -238,18 +329,51 @@ export function withRetry<A extends unknown[], R>(fn: AsyncFn<A, R>, times = 2):
     }
   };
 }
-
-export const getPrice = withCache(withRetry(fetchPrice, 2));
 ```
+
+The returned function loops. Attempt 0 calls `fn`; if it throws and `attempt` is below `times`, the
+loop goes round again; with `times = 2` that allows three tries in all. When the last try also fails,
+the error is rethrown. A second decorator, `withCache`, remembers results by arguments. Stack them
+around a fake server that answers 503 twice and then works (the failure counts are an assumption for
+the example):
+
+```ts
+export function withCache<A extends unknown[], R>(fn: (...args: A) => R) {
+  const memo = new Map<string, R>();
+  return (...args: A): R => {
+    const key = JSON.stringify(args);
+    if (!memo.has(key)) memo.set(key, fn(...args));
+    return memo.get(key)!;
+  };
+}
+
+let requests = 0;
+const fetchPrice = async (id: string) => {
+  requests++;
+  if (requests <= 2) throw new Error('503');
+  return 8;
+};
+const getPrice = withCache(withRetry(fetchPrice, 2));
+
+console.log(await getPrice('mug'), requests);
+console.log(await getPrice('mug'), requests);
+// 8 3
+// 8 3
+```
+
+The first call misses the cache, runs the retry loop and reaches the server three times: two 503s,
+then 8. The second call finds the cached promise and sends nothing, so `requests` stays 3.
 
 Each wrapper does one job and knows nothing about the others, so you compose them: `withLog`,
 `withTimeout`, `withRetry`, `withCache`. A Proxy is one way to decorate a whole object; a wrapper
 function is the lighter way to decorate one function.
 
-**Order matters**, and the demo shows it. The fake server fails twice, then works. `withCache` outside
-`withRetry` caches the final success: three requests, then the second call is free. Swap them, and the
-cache sits inside the retry loop: it caches the **first, rejected** promise, every retry gets that same
-rejection back, and nothing ever reaches the server again. Same two wrappers, opposite result. Retries
+**Order matters**, and the demo shows it. `withCache` outside `withRetry` caches the final success:
+three requests, then the second call is free. Swap them, and the cache sits inside the retry loop: it
+caches the **first, rejected** promise, every retry gets that same rejection back, and nothing more
+reaches the server. Run the swapped stack above and the call ends with `Error: 503`, having sent one
+request. Same two wrappers, opposite result. In the demo, pick a stack button: it resets the fake
+server, calls the stack twice and prints each result and how many requests got through. Retries
 also need care of their own (only safe, idempotent requests, with backoff), which the Timeouts &
 Retries lesson in System Design covers.
 
@@ -307,7 +431,8 @@ Object.keys(stacks).forEach((k) => { const b = document.createElement('button');
   ]}
 />
 
-Python and Java have an `@decorator` syntax for this, and JavaScript has a proposal for one. The TC39
+Wrapping a function by hand works anywhere. Python and Java have an `@decorator` syntax that does it
+with one line above a method, and JavaScript has a proposal for the same. The TC39
 **decorators** proposal reached Stage 3 in March 2022, but no engine shipped it, and in May 2026 TC39
 moved it back to **Stage 2.7** (approved in principle, waiting on spec fixes, tests and an engine willing to ship). What that
 means in practice:
@@ -331,7 +456,15 @@ class Cart {
   items: string[] = [];
   @logged add(name: string) { this.items.push(name); }
 }
+
+new Cart().add('Mug');
+// → add [ 'Mug' ]
 ```
+
+`@logged` runs once, when the class is defined, not on each call. It receives the original `add` and
+returns a new function that logs, then calls the original. After that, `add` **is** the returned
+function, so `new Cart().add('Mug')` logs `→ add [ 'Mug' ]` and then pushes the Mug. The rest of
+what this means in practice:
 
 - **No browser ships them natively** yet (caniuse lists no support in Chrome, Firefox or Safari as of
   December 2026), so `@` code always goes through a compiler, which rewrites it roughly as the flow
@@ -344,6 +477,9 @@ class Cart {
 
 Most React and Vue code is functions, not classes, so you will write `withRetry(fn)` far more often
 than `@withRetry`. The idea is the same.
+
+In plain words: `@logged` is a shorthand for replacing a method with a wrapped copy of itself, and
+today a compiler does the replacing.
 
 ## Trade-offs
 <StepMeta short="Trade-offs" kind="case" />
@@ -369,6 +505,8 @@ than `@withRetry`. The idea is the same.
   ]}
 />
 
+Wrappers are not free, so weigh them before adding one.
+
 **When they help.** Concerns that cut across many calls and are not the object's own job: logging,
 metrics, validation, caching, retries, access checks, change tracking. Wrapping keeps the core code
 small and lets you add or remove the concern in one place, even around code you cannot edit.
@@ -385,7 +523,26 @@ Frameworks lean on them so you do not have to: Vue's reactivity, Immer's drafts,
 - **Things a Proxy breaks.** Methods that use **`#private` fields** throw when called through a
   proxy, because `this` is the proxy, not the instance. Built-ins with internal slots (`Map`, `Set`,
   `Date`) throw too, unless the trap binds methods to the target. And **identity**: the proxy is not
-  the target, so `===`, `Set` and `WeakMap` lookups miss.
+  the target, so `===`, `Set` and `WeakMap` lookups miss. Here is the first and last at work, on a
+  class with a private field and a proxy with no traps at all:
+
+  ```ts
+  class Cart {
+    #items = ['Mug'];
+    total() { return this.#items.length; }
+  }
+  const target = new Cart();
+  const proxy = new Proxy(target, {});
+
+  console.log(proxy === target);
+  console.log(new Set([target]).has(proxy));
+  proxy.total();
+  // false
+  // false
+  // TypeError: Cannot read private member #items from an object whose class did not declare it
+  ```
+
+  `proxy.total()` runs with `this` set to the proxy, which never declared `#items`.
 - **Debugging.** Devtools show a `Proxy` with a handler to dig through; stack traces gain wrapper
   frames; with several decorators, the **order** decides behaviour, as step 4 showed.
 
@@ -394,6 +551,8 @@ an explicit `validateQty(q)` before saving is clearer than a trap. For server da
 your data library already provides. Avoid proxies on hot paths and on class instances with private
 fields. And keep wrappers **thin**: a decorator that changes what a function returns, not just what
 happens around it, is a new function wearing an old name.
+
+In plain words: a wrapper hides behaviour from the caller, which is the point and also the cost.
 
 ## Proxy & Decorator, in short
 <StepMeta short="Recap" kind="recap" />
@@ -419,6 +578,9 @@ happens around it, is a new function wearing an old name.
     { at: ['p', 'cache', 'retry'], note: 'The costs: hidden behaviour, slower trapped access, broken private fields and identity, harder debugging. When you own the code, an explicit call is often clearer.' },
   ]}
 />
+
+In plain words: put repeated side concerns around a call with a Proxy or a decorator, and check the
+order and the costs.
 
 - **Cross-cutting concerns** (logging, caching, retries, validation) belong around code. Wrapping adds
   them in one place without editing the wrapped object.
