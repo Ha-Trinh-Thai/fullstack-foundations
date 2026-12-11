@@ -1,13 +1,9 @@
 /**
- * Per-track size limits on code in a lesson, checked by content-lint.test.ts.
- * Frontend, Backend, Frameworks, Testing and TypeScript lessons may show more code (they are about code); every other track keeps one block.
+ * Size limits on code in a lesson, checked by content-lint.test.ts.
+ * Every track: at most 2 fenced code blocks per step (the intro counts as one segment), each at most 25 lines.
  */
-export const FENCE_LIMITS = {
-  frontend: { count: 3, lines: 15 },
-  other: { count: 1, lines: Infinity },
-} as const;
-/** Tracks that are about code and get the larger code-block limit. */
-export const CODE_TRACKS = new Set(['frontend', 'backend', 'frameworks', 'testing', 'typescript']);
+export const MAX_FENCES_PER_STEP = 2;
+export const MAX_FENCE_LINES = 25;
 export const MAX_DEMOS = 2;
 export const MAX_DEMO_SOURCE_LINES = 20;
 export const MAX_DEMO_KNOBS = 3;
@@ -63,8 +59,6 @@ export function demoElements(body: string): { start: number; end: number; source
 
 /** Problems with the lesson's code blocks and demos; `name` is the path under content/. */
 export function lessonLimitProblems(name: string, text: string): string[] {
-  const track = name.split(/[\\/]/)[0];
-  const limit = CODE_TRACKS.has(track) ? FENCE_LIMITS.frontend : FENCE_LIMITS.other;
   const body = lessonBody(text);
   const demos = demoElements(body);
   const problems: string[] = [];
@@ -94,11 +88,18 @@ export function lessonLimitProblems(name: string, text: string): string[] {
 
   let rest = body;
   for (const d of [...demos].reverse()) rest = rest.slice(0, d.start) + rest.slice(d.end);
-  const fences = [...rest.matchAll(/^[ \t]*```[^\n]*\n([\s\S]*?)^[ \t]*```[ \t]*$/gm)];
-  if (fences.length > limit.count) problems.push(`${name}: ${fences.length} code blocks (max ${limit.count})`);
-  for (const f of fences) {
-    const lines = f[1].replace(/\n$/, '').split('\n').length;
-    if (lines > limit.lines) problems.push(`${name}: a code block is ${lines} lines (max ${limit.lines})`);
+  const blocks: string[] = [];
+  const masked = rest.replace(FENCE, (f) => `\uE000${blocks.push(f) - 1}\uE000`);
+  masked.split(/^## /m).forEach((segment, i) => {
+    const n = (segment.match(/\uE000\d+\uE000/g) ?? []).length;
+    if (n > MAX_FENCES_PER_STEP) {
+      const where = i === 0 ? 'intro' : `step ${i} "${segment.split('\n')[0].trim()}"`;
+      problems.push(`${name}: ${where} has ${n} code blocks (max ${MAX_FENCES_PER_STEP})`);
+    }
+  });
+  for (const f of blocks) {
+    const lines = f.replace(/^[^\n]*\n/, '').replace(/\n?[ \t]*```[ \t]*$/, '').split('\n').length;
+    if (lines > MAX_FENCE_LINES) problems.push(`${name}: a code block is ${lines} lines (max ${MAX_FENCE_LINES})`);
   }
   return problems;
 }

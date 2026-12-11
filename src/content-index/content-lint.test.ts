@@ -98,43 +98,37 @@ const demo = (htmlLines = 1) =>
   `<Demo\n  height={120}\n  html={\`${Array.from({ length: htmlLines }, (_, i) => `<p>${i}</p>`).join('\n')}\`}\n  css={\`p { color: red; }\`}\n/>`;
 
 describe('lessonLimitProblems', () => {
-  it('allows up to 3 fences of up to 15 lines in a Frontend lesson', () => {
-    expect(lessonLimitProblems('frontend/css/flexbox.mdx', lesson([fence(15), fence(3), fence(1, 'html')].join('\n\n')))).toEqual([]);
+  it.each(['generic-cs/x/y.mdx', 'system-design/data/x.mdx', 'frontend/css/x.mdx', 'typescript/advanced-types/x.mdx'])(
+    'allows 2 fences of 25 lines in one step: %s',
+    (name) => {
+      expect(lessonLimitProblems(name, lesson([fence(25, 'ts'), fence(25, 'ts')].join('\n\n')))).toEqual([]);
+    },
+  );
+
+  it('allows 2 fences in each of 9 steps', () => {
+    const step = (i: number) => `## Step ${i}\n\n<Flow label="f" nodes={[]} hops={[]} />\n\n${fence(3, 'ts')}\n\n${fence(3, 'ts')}\n`;
+    const text = `---\ntitle: T\norder: 1\n---\n\n${Array.from({ length: 9 }, (_, i) => step(i + 1)).join('\n')}`;
+    expect(lessonLimitProblems('system-design/x/y.mdx', text)).toEqual([]);
   });
 
-  it('flags a 4th fence and a fence longer than 15 lines in a Frontend lesson', () => {
-    const four = lessonLimitProblems('frontend/css/flexbox.mdx', lesson([fence(1), fence(1), fence(1), fence(1)].join('\n\n')));
-    expect(four.join('\n')).toMatch(/4 code blocks/);
-    const long = lessonLimitProblems('frontend/css/flexbox.mdx', lesson(fence(16)));
-    expect(long.join('\n')).toMatch(/16 lines/);
+  it('flags 3 fences in one step', () => {
+    const body = [fence(1), fence(1), fence(1)].join('\n\n');
+    expect(lessonLimitProblems('frontend/css/x.mdx', lesson(body)).join('\n')).toMatch(/step 1 "Step" has 3 code blocks \(max 2\)/);
   });
 
-  it('allows only 1 fence in other tracks', () => {
-    expect(lessonLimitProblems('generic-cs/trees/tries.mdx', lesson(fence(30, 'ts')))).toEqual([]);
-    expect(lessonLimitProblems('system-design/data/x.mdx', lesson([fence(2, 'ts'), fence(2, 'ts')].join('\n\n'))).join('\n')).toMatch(
-      /2 code blocks/,
-    );
+  it('flags a 26-line fence', () => {
+    expect(lessonLimitProblems('generic-cs/x/y.mdx', lesson(fence(26, 'ts'))).join('\n')).toMatch(/26 lines \(max 25\)/);
   });
 
-  it('gives Frameworks the Frontend limits: 3 fences of up to 15 lines', () => {
-    expect(lessonLimitProblems('frameworks/react/x.mdx', lesson([fence(15, 'tsx'), fence(3, 'ts'), fence(1, 'vue')].join('\n\n')))).toEqual([]);
-    expect(lessonLimitProblems('frameworks/vue/x.mdx', lesson([fence(1), fence(1), fence(1), fence(1)].join('\n\n'))).join('\n')).toMatch(/4 code blocks/);
+  it('does not start a new step at a "## " line inside a fence', () => {
+    const tricky = ['```md', '## Not a step', '```'].join('\n');
+    const out = lessonLimitProblems('generic-cs/x/y.mdx', lesson([fence(1), fence(1), tricky].join('\n\n'))).join('\n');
+    expect(out).toMatch(/step 1 "Step" has 3 code blocks/);
   });
 
-  it('gives Testing the Frontend limits: 3 fences of up to 15 lines', () => {
-    expect(lessonLimitProblems('testing/automation-testing/x.mdx', lesson([fence(15, 'ts'), fence(3, 'ts'), fence(1, 'ts')].join('\n\n')))).toEqual([]);
-    expect(lessonLimitProblems('testing/automation-testing/x.mdx', lesson([fence(1), fence(1), fence(1), fence(1)].join('\n\n'))).join('\n')).toMatch(/4 code blocks/);
-  });
-
-  it('gives TypeScript the Frontend limits: 3 fences of up to 15 lines', () => {
-    expect(lessonLimitProblems('typescript/advanced-types/x.mdx', lesson([fence(15, 'ts'), fence(3, 'ts'), fence(1, 'ts')].join('\n\n')))).toEqual([]);
-    expect(lessonLimitProblems('typescript/advanced-types/x.mdx', lesson([fence(1), fence(1), fence(1), fence(1)].join('\n\n'))).join('\n')).toMatch(/4 code blocks/);
-  });
-
-  it('gives Backend the Frontend limits: 3 fences of up to 15 lines', () => {
-    expect(lessonLimitProblems('backend/http/x.mdx', lesson([fence(15, 'sql'), fence(3, 'http'), fence(1, 'ts')].join('\n\n')))).toEqual([]);
-    expect(lessonLimitProblems('backend/http/x.mdx', lesson([fence(1), fence(1), fence(1), fence(1)].join('\n\n'))).join('\n')).toMatch(/4 code blocks/);
-    expect(lessonLimitProblems('backend/http/x.mdx', lesson(fence(16))).join('\n')).toMatch(/16 lines/);
+  it('counts the intro as a segment', () => {
+    const text = `---\ntitle: T\norder: 1\n---\n\n${[fence(1), fence(1), fence(1)].join('\n\n')}\n\n## Step\n`;
+    expect(lessonLimitProblems('generic-cs/x/y.mdx', text).join('\n')).toMatch(/intro has 3 code blocks/);
   });
 
   it('ignores fences inside {/* */} comments and export blocks', () => {
@@ -143,9 +137,9 @@ describe('lessonLimitProblems', () => {
   });
 
   it('counts export and import lines inside a fence as code lines', () => {
-    const code = ['```ts', ...Array.from({ length: 14 }, (_, i) => `export const a${i} = {`), 'import x from "y";', '}', '```'].join('\n');
-    expect(lessonLimitProblems('frontend/tooling/x.mdx', lesson([code, fence(1), fence(1)].join('\n\n'))).join('\n')).toMatch(
-      /16 lines/,
+    const code = ['```ts', ...Array.from({ length: 24 }, (_, i) => `export const a${i} = {`), 'import x from "y";', '}', '```'].join('\n');
+    expect(lessonLimitProblems('frontend/tooling/x.mdx', lesson(code)).join('\n')).toMatch(
+      /26 lines/,
     );
     const two = ['```js', 'export function f() {', '```', '', fence(1), '', '```js', '}', '```'].join('\n');
     expect(lessonLimitProblems('system-design/x/y.mdx', lesson(two)).join('\n')).toMatch(/3 code blocks/);

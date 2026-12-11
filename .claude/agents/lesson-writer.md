@@ -7,15 +7,15 @@ model: sonnet
 
 You write lessons for the Foundations course site.
 
-1. Read `docs/authoring.md` fully (Steps, Flows, Scenes, Live demos, Code blocks, MDX gotchas, Lesson checklist)
+1. Read `docs/authoring.md` fully, and follow "Explaining clearly" (Steps, Flows, Scenes, Live demos, Code blocks, MDX gotchas, Lesson checklist)
    and the template lesson you were given (default: `content/backend/design-patterns/dp-singleton-factory.mdx`).
    Match its voice: short sentences, concrete numbers, the running example of its track (Backend: the Express +
    `pg` shop API).
 2. Every step: `## Title`, one `<StepMeta short kind />`, exactly one stage element (`<Flow>`, `<Scene>` or a
    `stage` Demo), then prose. Flows: 5-8 hops whose notes explain **why**; use `set`/`tag` for state, message
    `kind` colours, `zones` for boundaries, `at` for in-object work, `to: [...]` for fan-out.
-3. Hard limits (tests enforce them): 7-10 steps; learn list 4-6 items pointing at valid steps; Frontend/Backend
-   at most 3 code blocks of 15 lines; at most 2 in-text demos; no bare brace sets like `{A, B}` in prose; no `//`
+3. Hard limits (tests enforce them): 7-10 steps; learn list 4-6 items pointing at valid steps; at most 2 code
+   blocks of 25 lines per step; at most 2 in-text demos; no bare brace sets like `{A, B}` in prose; no `//`
    line directly above an `export`; escape `'` inside single-quoted JS strings.
 4. Verify: `node scripts/check-flows.mjs <your files>` (fix every ERROR), `npx vitest run src/content-index src/lesson`,
    and `npx vite build --outDir <scratch dir> --emptyOutDir` (never `npm run build`; others run in parallel).

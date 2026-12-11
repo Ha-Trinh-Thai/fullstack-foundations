@@ -505,14 +505,103 @@ renders as plain text.
 ```
 ````
 
-Limits (a test checks them): **Frontend, Backend, Frameworks, Testing and TypeScript lessons: at most 3 code blocks, each at most 15 lines.**
-Every other track: at most 1 code block per lesson. Code inside `<Demo>` props does not count.
+Limits (a test checks them): **every track: at most 2 code blocks per step (the intro counts as a step), each at most 25 lines.** Code inside `<Demo>` props does not count.
+
+## Explaining clearly
+
+A reader should be able to follow every step without knowing the topic. Length is free; padding is not.
+
+### Each step, in this order
+
+1. **The question.** Open with the problem the step solves, in plain words, often as the question the reader would
+   ask: "Why does a second loop make it so much slower?"
+2. **New words.** Define every new term where it first appears, in the same sentence or the next: "*amortised* means
+   averaged over many calls". Never lean on a term that a later step explains. A term from an earlier lesson gets a
+   link or a half-sentence reminder.
+3. **Why, then how.** Say what goes wrong without the idea before you show how it works.
+4. **A worked example with real values.** Walk through one case with numbers, showing each intermediate value, not
+   only the result. Use the values on the stage. When the stage has none, use the shop: Mug (id 1, 800 cents), Cap
+   (id 2, 1200), Tote (id 3, 2000), carts, orders `pending → paid → shipped → delivered`, and the Express + `pg` API.
+5. **Code, where it helps.** Give a short example in the track's language (table below). Follow it with one or two
+   sentences that walk through it: what runs first, what it prints or returns, and which line is the point.
+6. **Optional:** an "In plain words:" line that restates a hard idea simply, or a `<Callout kind="watch-out">` with
+   the usual mistake and its fix.
+
+| Track | Code languages |
+|---|---|
+| Generic CS | `ts`: plain functions over arrays, maps and numbers, no libraries |
+| System Design | `ts`, `sql`, `json`, `yaml`, `http`, `bash`: whichever the step is about (a request, a schema, a config, a command) |
+| Testing | `ts` (Vitest, Playwright), `js` (k6), `yaml` (CI), `gherkin` (renders as plain text) |
+| TypeScript | `ts`, `tsx`, `json`, `bash` |
+| Frontend | `html`, `css`, `js`, `ts`, `tsx` |
+| Backend | the language the lesson already uses for Express and `pg` (`js` or `ts`), plus `sql`, `http`, `bash` |
+| Frameworks | `tsx` (React), `vue`, `angular-ts`, `angular-html`, `ts` |
+
+### Code
+
+- At most 2 blocks per step, 25 lines each (a test checks). Aim for 5-15 lines, with lines of 72 characters or fewer:
+  wider lines scroll sideways on a phone.
+- One idea per block. Leave out imports and setup that teach nothing, and say in the prose what is assumed ("`pool`
+  is a `pg` Pool").
+- Make it runnable as written where you can. Generic CS and TypeScript samples type-check under `strict` and run with
+  `node --experimental-strip-types`. Mark deliberate errors with `// error: <short reason>`.
+- Show what it prints in a trailing comment (`// 9`) or in the sentence after the block.
+- Use names from the shop or the stage (`prices`, `cart`, `orderId`), never `foo` or `bar`.
+- The code agrees with the stage: the same values, the same names, the same order of events.
+- Don't repeat a whole block in a later step. Show the changed lines and say what changed.
+
+### Sentences
+
+- Keep them short, about 20 words on average, with one idea each. Use the active voice: "the checker rejects it",
+  not "it is rejected".
+- Be concrete: "3 items need 9 checks, 6 items need 36" beats "it grows quadratically".
+- Point at the stage: "the O(n²) pile now has 16 cubes", "the third hop, `INSERT`". The prose and the stage must agree.
+- No padding: no "In this step we will…", no repeating the title or the previous step, no "simply", "just" or
+  "obviously".
+- Write in the second person and the present tense.
+
+### What stays
+
+Keep the facts, the number and order of steps, the titles, `##` headings, `StepMeta`, slugs, links, and the stage
+elements (`Flow`, `Scene`, `Diagram`, stage `Demo`). Keep the learn list too: reword an item only when its step's
+wording changed, and never change a `step:` number. Set `minutes` to the new reading time: about 200 words a minute,
+plus half a minute per code block.
+
+### Before and after
+
+Before: "A loop inside a loop is O(n²): double the input and the work goes up four times."
+
+After:
+
+> What happens when one loop runs inside another? Say a gift card is worth 2000 cents, and you want every pair of
+> products that uses it up exactly. The outer loop picks one product. For each pick, the inner loop walks the whole
+> list again.
+>
+> ```ts
+> const prices = [800, 1200, 2000]; // Mug, Cap, Tote
+> let checks = 0;
+> for (const a of prices) {
+>   for (const b of prices) {
+>     checks++;
+>     if (a !== b && a + b === 2000) console.log(a, b);
+>   }
+> }
+> console.log(checks);
+> ```
+>
+> It prints `800 1200` and `1200 800` (the same pair, found from both sides), then `9`: 3 products give 3 × 3 = 9
+> checks. 6 products give 36, and 1,000 products give a million. Doubling n multiplies the work by four, and that is
+> what O(n²), *quadratic* time, means. In the stage, the O(n²) pile towers over the others.
+>
+> In plain words: if every item has to meet every other item, the work grows with the square of the count.
 
 ## MDX gotchas
 
 - `{` and `<` start JSX in MDX. Inside prose, write them in backticks (`` `a < b` ``), or use words.
 - Components (`Diagram`, `Box`, `Scene`, `Block`, `Callout`, `Demo`, …) are available without imports, even
   inside `export` helpers. Only `screen` must be imported.
+- Inside a code fence, never start a line with `## `: the step-count test counts it as a step. Write `# ` or put text before it.
+- Inside a code fence, never put a `//` comment line directly above a line that starts with `export ` at column 0. The comment test flags it. Put a blank line between them, or move the comment to the end of a line.
 
 ## Build errors
 
@@ -546,5 +635,6 @@ Before you finish a lesson, check:
 - No double quotes inside attribute values.
 - Never write a set like `{A, B}` as bare text in the lesson body or in JSX children: MDX runs it as JavaScript (letters crash the page; numbers show only the last one). Use inline code or `{'{A, B}'}`. A test checks this.
 - Never put a `//` comment line directly above an `export` (MDX then reads the block as page text and the helper is undefined at runtime); use `{/* … */}` with a blank line after it. A test checks this.
-- Code blocks and demos stay within the limits above (Frontend, Backend, Frameworks, Testing, TypeScript: 3 code blocks of 15 lines, 2 demos; other tracks: 1 code block). A test checks this.
+- Code blocks and demos stay within the limits above (2 code blocks per step of at most 25 lines; 2 in-text demos per lesson). A test checks this.
+- Each step follows "Explaining clearly": question, terms defined, why before how, a worked example, code walked through.
 - Run `npm run build` after editing.
