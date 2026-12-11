@@ -2,7 +2,7 @@
 title: "Indexes at Scale"
 order: 2
 summary: "How a B-tree index finds one row among millions in a few page reads, what it costs to keep, and how it changes once the data is sharded."
-minutes: 12
+minutes: 15
 level: intermediate
 status: ready
 learn:
@@ -21,9 +21,13 @@ learn:
 ---
 
 Your `orders` table is the busiest thing in the shop, and it keeps growing. A query that was
-instant at launch now takes seconds, and the only thing that changed is the row count.
+instant at launch now takes seconds, and the only thing that changed is the row count. Why does
+the same query get slower when nobody touched the code?
 
-We'll use one table all the way through: **50 million orders**, about **200 bytes** per row.
+An **index** is the usual answer: an extra structure the database keeps next to the table so it
+can jump to a row instead of reading every row. This lesson builds one up from nothing, shows
+what it costs, and ends with what changes when the table is split across machines. You will use
+one table all the way through: **50 million orders**, about **200 bytes** per row.
 
 ## The full scan
 <StepMeta short="Full scan" kind="problem" />
@@ -45,11 +49,27 @@ We'll use one table all the way through: **50 million orders**, about **200 byte
   ]}
 />
 
-`SELECT * FROM orders WHERE id = 8841207` with no index makes the database check **every row**,
-because nothing says where that id lives. The cost is simply rows × time per row.
+Say a support tool runs `SELECT * FROM orders WHERE id = 8841207`. You want one row. Without an
+index, the database has no idea where that id lives, so it does the only thing it can: read
+**every row** and test each one. That is a *full table scan*.
 
-Say each row takes about 0.2 µs to read and test. 50M × 0.2 µs = **10 seconds**. Double the table
-and you double the wait, and every user who runs this query pays it.
+The cost is easy to write down: rows × time per row. Say the database reads and tests one row in
+about 0.2 µs (a microsecond is a millionth of a second). Then 50 million rows take
+50,000,000 × 0.2 µs = 10,000,000 µs = **10 seconds**. Double the table to 100 million rows and the
+wait doubles to 20 seconds. Every user who runs this query pays the full wait.
+
+```ts
+function scanSeconds(rows: number, microsPerRow: number): number {
+  return (rows * microsPerRow) / 1_000_000;
+}
+
+console.log(scanSeconds(50_000_000, 0.2));  // 10
+console.log(scanSeconds(100_000_000, 0.2)); // 20
+```
+
+The function is the whole argument: the result grows in a straight line with `rows`, and nothing
+in it can make it smaller except reading fewer rows. In PostgreSQL you would see this as a `Seq
+Scan` node in the query plan.
 
 <Callout kind="insight">
   This is the best case: the table is read in order, from fast storage. A scan still grows in a
@@ -74,16 +94,34 @@ and you double the wait, and every user who runs this query pays it.
     { at: 'ix', note: 'Eight keys take 3 steps.', tag: { ix: '3 steps' } },
     { at: 'ix', note: '50M keys take log₂(50M), about 26 steps, because 2²⁶ is about 67M. That is 26 comparisons instead of 50M.', tag: { ix: '≈ 26 steps' } },
     { from: 'ix', to: 'db', label: 'row pointer', kind: 'data', note: 'The match carries a pointer to the row, which is then fetched from the table.' },
-    { at: 'ix', note: 'The catch: on disk, 26 separate reads is still a lot. We want a shape that needs far fewer.', set: { ix: 'hot' } },
+    { at: 'ix', note: 'The catch: on disk, 26 separate reads is still a lot. The need is a shape that takes far fewer.', set: { ix: 'hot' } },
   ]}
 />
 
-An **index** is a second structure that stores the indexed column's values **in sorted order**,
-each next to a pointer to its row. Sorted means you can binary search: look at the middle, discard
-half, repeat.
+How could the database avoid reading 50 million rows? The same way you find a name in a phone
+book: the names are in order, so you open the middle, see which half your name is in, and throw
+the other half away.
 
-For 50M keys that is about 26 comparisons instead of 50M. The catch is that on disk, 26 separate
-reads is still a lot. We want a shape that needs far fewer.
+An index stores the column's values **in sorted order**, each next to a pointer to its row (the
+row's location in the table). Sorted order allows **binary search**: look at the middle key,
+discard the half that cannot contain your key, repeat on what is left. Each look halves the
+range, so the number of looks is log₂ of the key count. Eight keys take 3 looks (8 → 4 → 2 → 1).
+For 50 million keys it is about 26, because 2²⁶ is about 67 million.
+
+```ts
+function binarySteps(keys: number): number {
+  return Math.ceil(Math.log2(keys));
+}
+
+console.log(binarySteps(8));          // 3
+console.log(binarySteps(50_000_000)); // 26
+```
+
+That is 26 comparisons instead of 50 million. The catch: if every comparison is a separate disk
+read, 26 reads is still a lot, and a sorted list of 50 million keys is too big to keep in
+memory. The next step finds a shape that needs far fewer reads.
+
+In plain words: sorting the keys turns "check everything" into "halve the problem, repeatedly".
 
 ## A wide, shallow tree
 <StepMeta short="B-tree levels" kind="technique" />
@@ -109,14 +147,33 @@ reads is still a lot. We want a shape that needs far fewer.
   ]}
 />
 
-A **B-tree** (strictly a B+tree: pointers live in the leaves) packs hundreds of keys into each 8 KB page. A key plus its pointer takes roughly 20
-bytes, so a page holds on the order of 400 of them. Each page points to 400 children, so the
-tree grows **wide, not tall**.
+A disk does not read single keys. It reads a whole **page**, a fixed block of 8 KB. So the
+useful question is not "how few comparisons?" but "how few pages?". Binary search over a sorted
+list touches a different page on almost every step. A **B-tree** fixes that by making each page
+hold hundreds of keys, so one page read narrows the search by a factor of hundreds, not 2.
 
-Three levels reach 400³ = 64M keys, enough for our 50M rows. Reading the root, a branch and a leaf
-gives the row's location, and one more read fetches the row: **4 page reads**, about 0.4 ms at
-0.1 ms each. Four levels would cover 25.6 **billion** keys, so going from millions to billions
-adds a single read (5 in total).
+A key plus its pointer takes roughly 20 bytes, so an 8 KB page holds on the order of 400 of them.
+That number is the **fan-out**: each page points to up to 400 child pages. The tree is therefore
+**wide, not tall**. (Strictly this is a B+tree: the row pointers live in the bottom pages, the
+**leaves**.)
+
+Walk one lookup from the stage. The root page picks 1 of 400 branch pages, the branch page picks
+1 of 400 leaf pages, and the leaf holds the row's location. Three levels reach 400 × 400 × 400 =
+64 million keys, enough for 50 million rows. One more read fetches the row from the table: 3
+index pages + 1 table page = **4 page reads**, about 0.4 ms at 0.1 ms each.
+
+```ts
+function lookupReads(rows: number, fanout: number): number {
+  const levels = Math.ceil(Math.log(rows) / Math.log(fanout));
+  return levels + 1; // plus one read of the table row
+}
+
+console.log(lookupReads(50_000_000, 400));     // 4
+console.log(lookupReads(25_000_000_000, 400)); // 5
+```
+
+The second call is the point: going from 50 million rows to 25 billion adds a single read, because
+each level multiplies the reach by 400.
 
 <Callout kind="in-real-life">
   The root and the level below it (about 400 pages, roughly 3 MB) stay in memory, so a lookup
@@ -147,14 +204,51 @@ adds a single read (5 in total).
   ]}
 />
 
-Take the query: *the 20 newest paid orders for customer 7*. An index on
-`(customer_id, status, created_at)` sorts entries by customer, then by status within a customer,
-then by date. All of customer 7's paid orders sit **side by side, already in date order**, so the
-database finds the start once, walks backwards 20 entries, and stops. No sort, no scan.
+Real queries rarely filter on one column. The support dashboard asks for *the 20 newest paid
+orders for customer 7*. With one index per column the database picks one of them and filters the
+rest by hand. A **composite index** sorts by several columns at once, so one structure answers
+the whole question.
 
-The **left-prefix rule**: an index helps queries that use its leading columns, in order. Here that
-means `customer_id`, then `customer_id + status`, then all three. `status` alone, or
-`created_at` alone, can't use it, because those values are scattered across the whole index.
+You create it by listing the columns in order:
+
+```sql
+CREATE INDEX idx_orders_cust_status_created
+  ON orders (customer_id, status, created_at);
+
+SELECT id, total FROM orders
+WHERE customer_id = 7 AND status = 'paid'
+ORDER BY created_at DESC
+LIMIT 20;
+```
+
+The index is sorted by `customer_id`, then by `status` within each customer, then by
+`created_at` within each status. So all of customer 7's paid orders sit **side by side, already
+in date order**. The database finds the start of that run once, walks backwards 20 entries and
+stops: no sort, no scan.
+
+Order decides what the index can do. The **left-prefix rule** says an index helps a query that
+uses its leading columns, in order, with no gaps:
+
+```ts
+const index = ['customer_id', 'status', 'created_at'];
+
+function usablePrefix(index: string[], filters: string[]): string[] {
+  const used: string[] = [];
+  for (const col of index) {
+    if (!filters.includes(col)) break;
+    used.push(col);
+  }
+  return used;
+}
+
+console.log(usablePrefix(index, ['customer_id', 'status'])); // [ 'customer_id', 'status' ]
+console.log(usablePrefix(index, ['status']));                // []
+```
+
+The loop stops at the first column the query does not filter on, which is exactly how the index
+behaves. `status` alone gets an empty prefix because paid rows are scattered across the whole
+index, one run per customer. The same goes for `created_at` alone. (This is a simplified
+model: the database can also use the first column that is a range, and then it stops.)
 
 <Callout kind="rule">
   Put equality columns first, then the range or sort column last. Order is the whole design.
@@ -182,13 +276,34 @@ means `customer_id`, then `customer_id + status`, then all three. `status` alone
   ]}
 />
 
-An index entry only points at the row, so after finding it the database still **fetches the row**
-from the table. Those are random reads: 20 of them at 0.1 ms is about 2 ms.
+Even a perfect index lookup ends the same way: each entry only **points** at its row, so the
+database then fetches the row from the table. Those fetches are random reads. For the 20 orders
+of the last step that is 20 × 0.1 ms = about 2 ms, more than the index walk itself.
 
-If the query needs only `customer_id`, `status`, `created_at` and `total`, put `total` **in the
-index** too (an `INCLUDE` column in PostgreSQL, a wider key in MySQL). Now the index holds
-everything the query asks for, and the table is rarely read (PostgreSQL also checks a visibility map to skip it). That is a **covering index**, shown as
-an index-only scan.
+What if the entry already held every column the query needs? Then the table would not be needed
+at all. If the query asks for `customer_id`, `status`, `created_at` and `total`, you can add
+`total` to the index as an extra, unsorted payload column:
+
+```sql
+CREATE INDEX idx_orders_cust_status_created_cov
+  ON orders (customer_id, status, created_at) INCLUDE (total);
+```
+
+`INCLUDE` is PostgreSQL syntax; in MySQL you would widen the key instead. The index now holds
+everything the query asks for, so the plan becomes an **index-only scan**: 20 entries read, 0
+table fetches, about 0.2 ms instead of 2 ms. Such an index is called a **covering index**. (In
+PostgreSQL the database also consults a visibility map to know it may skip the table.)
+
+The price is size. Each entry grows from about 40 to 50 bytes, and with 50 million entries:
+
+```ts
+const entries = 50_000_000;
+const gb = (bytesPerEntry: number) => (entries * bytesPerEntry) / 1e9;
+
+console.log(gb(40), gb(50)); // 2 2.5
+```
+
+The index grows from 2 GB to 2.5 GB, so cover only the queries that are hot.
 
 <Callout kind="cost" title="Wider entries">
   Each entry grows from about 40 to 50 bytes, so this index grows from 2 GB to 2.5 GB. Cover only
@@ -218,16 +333,36 @@ an index-only scan.
   ]}
 />
 
-Reads got faster, but every index is a **second copy** that must stay sorted. An insert or delete
-touches the table and **every** index, so with three indexes one order means 4 writes. At 2,000
-inserts a second that is 8,000 page writes a second, before batching, and 4.5 GB extra to store
-and cache. (An update only touches the indexes that contain a changed column.)
+If indexes make reads so much faster, why not index every column? Because an index is a **second
+copy** of some of your data, and the database must keep that copy sorted. Every insert or delete
+touches the table **and every index**. (An update only touches the indexes that contain a column
+it changed.)
 
-Indexes also don't always help. Say 90% of orders are `shipped`. For `WHERE status = 'shipped'`
-that is 45M row lookups, and 45M × 0.1 ms is **4,500 seconds**, against a 10 second scan. The
-planner knows from its statistics that the column has **low selectivity**, so it ignores the index
-and scans. A rare value is different: `refunded` at 0.02% is 10,000 rows, 10,000 × 0.1 ms = 1 s,
-and the index wins.
+Count them for one new order. The table plus three indexes (primary key at 1 GB, by-customer at
+1 GB, the composite at 2.5 GB) is 1 + 3 = **4 writes**. At 2,000 inserts a second that is 8,000
+page writes a second, before batching, plus 4.5 GB more to store and keep in cache.
+
+The second cost is surprising: sometimes the database **ignores** an index you built. Say 90% of
+orders are `shipped`. Then `WHERE status = 'shipped'` matches 45 million rows, and following the
+index means 45 million random fetches. A rare value is the opposite:
+
+```ts
+function viaIndexSeconds(matches: number, msPerFetch = 0.1): number {
+  return Math.round(matches * msPerFetch) / 1000;
+}
+function breakEvenRows(scanSeconds: number, msPerFetch = 0.1): number {
+  return Math.round((scanSeconds * 1000) / msPerFetch);
+}
+
+console.log(viaIndexSeconds(45_000_000)); // 4500 (shipped, 90%)
+console.log(viaIndexSeconds(10_000));     // 1    (refunded, 0.02%)
+console.log(breakEvenRows(10));           // 100000
+```
+
+Against the 10 second scan, 4,500 seconds is a disaster, so the planner scans. It knows this
+because it keeps statistics on how common each value is; a value that matches many rows has
+**low selectivity**. For `refunded`, 1 second beats 10 and the index wins. The break-even is
+100,000 rows, only 0.2% of the table.
 
 <Callout kind="watch-out">
   An index pays off when it narrows the query to a small slice of the table. With these numbers
@@ -258,18 +393,34 @@ and the index wins.
   ]}
 />
 
-A support dashboard times out for one account. Customer 7 is a big business with **200,000
-orders**, and the query is the same as before: newest 20 paid orders. The plan reads like a story:
+Indexes in theory are tidy. In practice you meet them as a slow page. A support dashboard times
+out for one account: customer 7 is a big business with **200,000 orders**, and the query is the
+same one as before, the newest 20 paid orders.
 
-- Before the composite index existed, the planner picked `idx_customer`, the only index that fit `customer_id = 7`.
-- That returns **200,000 rows**, each a random table fetch: 200,000 × 0.1 ms = **20 s**.
-- Only then does it filter on `status`, sort by `created_at` and keep 20. Almost all the work is
-  thrown away.
+The database can describe what it did if you ask. In PostgreSQL you put `EXPLAIN ANALYZE` in
+front of the query and read the plan from the inside out. A plan for the slow version looks like
+this (shape and numbers illustrative):
 
-Read the plan by asking: how many rows does each node touch, and where is the first node that
-could have stopped early? Adding the composite index from step 4, with `total` included, lets it read 20
-entries in order and stop. Because `(customer_id)` is a prefix of the composite, `idx_customer` is
-now redundant: drop it to save 1 GB and one write per insert (3.5 GB, 3 writes).
+```text
+Limit
+  -> Sort (created_at DESC)
+       -> Filter (status = 'paid')
+            -> Index Scan using idx_customer on orders
+                 Index Cond: (customer_id = 7)   rows=200000
+```
+
+Read it like a story. Before the composite index existed, the planner used `idx_customer`, the
+only index that fits `customer_id = 7`. It returns **200,000 rows**, each a random table fetch:
+200,000 × 0.1 ms = **20 s**. Only then does it filter on `status`, sort by `created_at` and keep
+20. Almost all that work is thrown away.
+
+So ask two questions of any plan: how many rows does each node touch, and where is the first node
+that could have stopped early? Here the answer is the very first one. Add the composite index from
+step 4, with `total` included, and the plan shrinks to one node that reads 20 entries in order and
+stops, under 1 ms.
+
+One tidy-up follows. `(customer_id)` is a prefix of the composite index, so `idx_customer` is now
+redundant. Drop it to save 1 GB and one write per insert (3.5 GB of indexes, 3 writes).
 
 ## Indexes across shards
 <StepMeta short="Sharded" kind="case" />
@@ -298,17 +449,32 @@ now redundant: drop it to save 1 GB and one write per insert (3.5 GB, 3 writes).
   ]}
 />
 
-Now shard `orders` by `customer_id` across 4 shards, 12.5M rows each. A query by `customer_id` goes
-to **one shard** and uses that shard's index exactly as before.
+Now the table outgrows one machine, and you **shard** it: split the rows across several machines,
+called shards, by a **shard key**. Say you shard `orders` by `customer_id` across 4 shards, 12.5
+million rows each. A query by `customer_id` goes to one shard, and that shard's own indexes work
+exactly as before.
 
-But "find order by `order_ref`" isn't the shard key. With a **local secondary index**, each shard
-indexes only its own rows, so the router must **scatter** the query to all 4 shards and **gather**
-the answers. It costs 4 queries, and latency is the **slowest** shard.
+But "find the order with `order_ref` X9" does not mention the shard key, so the router cannot
+tell which shard to ask. With a **local secondary index**, each shard indexes only its own rows,
+so the router must **scatter** the query to all 4 shards and **gather** the answers. Latency is
+set by the slowest one:
 
-A **global secondary index** is partitioned by the indexed value itself, so one lookup finds which
-shard holds the row. Reads get cheap, but every write must also update an index partition that may
-live on another shard, which means a cross-shard write, usually done asynchronously and so briefly
-stale.
+```ts
+const shardMs = [4, 6, 5, 21]; // time each shard took, in ms
+const average = shardMs.reduce((a, b) => a + b, 0) / shardMs.length;
+const slowest = Math.max(...shardMs);
+
+console.log(average, slowest); // 9 21
+```
+
+You wait 21 ms, not the 9 ms average, and you paid for 4 queries instead of 1. Local indexes are
+cheap to write, because each write stays on one shard, but costly for any query off the shard key.
+
+A **global secondary index** flips the trade. It is partitioned by the indexed value itself
+(`order_ref`), so one lookup finds which shard holds the row, then one read fetches it. The
+price moves to writes: each insert must also update an index partition that may live on another
+shard, a cross-shard write, usually done asynchronously and so briefly stale. See
+[Sharding](#/system-design/sharding) for how the shard key is chosen.
 
 ## Putting it together
 <StepMeta short="Recap" kind="recap" />
@@ -323,13 +489,17 @@ stale.
     { id: 'db', label: 'orders', sub: '50M rows', x: 18, y: 3.5, w: 5, h: 2, kind: 'db' },
   ]}
   hops={[
-    { at: 'db', note: 'Where we started: a full scan reads rows × time per row, 50M × 0.2 µs = 10 seconds, and grows with the table.', tag: { db: 'scan 10 s' }, set: { db: 'hot' } },
+    { at: 'db', note: 'Back at the start: a full scan reads rows × time per row, 50M × 0.2 µs = 10 seconds, and grows with the table.', tag: { db: 'scan 10 s' }, set: { db: 'hot' } },
     { from: 'app', to: 'co', label: 'cust 7, paid, top 20', note: 'Now the query goes to the composite index. A B-tree needs 3 to 4 page reads even for billions of rows.' },
     { at: 'co', note: 'Customer, then status, then date, with total included: it serves the left prefix and covers the query.', tag: { co: 'covering' }, set: { co: 'good' } },
     { from: 'co', to: 'app', label: '20 rows', kind: 'response', note: 'The answer comes back in about 0.4 ms, without touching the table.', tag: { db: 'not touched' }, set: { db: 'normal' } },
     { at: 'app', note: 'Index what you filter, join and sort on; equality columns first, range last; drop indexes you do not use. Every index costs a write on every insert.', set: { app: 'good' } },
   ]}
 />
+
+Put the pieces back on the stage. You started with a full scan that cost 50M × 0.2 µs = 10
+seconds and grows with the table. You end with one covering composite index that answers the
+same kind of question in about 0.4 ms and never touches the table.
 
 - A scan costs **rows × time**, and it grows with the table. A B-tree needs **3–4 index page
   reads** (plus 1 table read) even for billions of rows, because each page fans out to hundreds of children.
@@ -339,6 +509,8 @@ stale.
   **low-selectivity** columns, correctly.
 - When sharded, a **local** index is cheap to write but forces scatter-gather for non-shard-key
   queries. A **global** index reads cheaply but makes writes cross-shard.
+
+In plain words: index what you filter, join and sort on, and nothing more.
 
 <Callout kind="remember">
   Read the plan before adding an index, and measure after. An index is a trade: faster reads for

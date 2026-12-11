@@ -3,7 +3,7 @@ title: "Transactions & Isolation at Checkout"
 order: 10
 group: "Building Blocks in Practice"
 summary: "Pick an isolation level per operation, stop a sale-day hot row from turning into a queue, and set the timeouts and pool sizes that keep Postgres alive."
-minutes: 14
+minutes: 19
 level: advanced
 status: ready
 learn:
@@ -21,10 +21,12 @@ learn:
     step: 8
 ---
 
-The feature: **stock handling at checkout** in the shop API. The concepts (anomalies, isolation levels,
-`BEGIN` and `COMMIT`) are in [Transactions](#/system-design/transactions) and
-[Transactions in Postgres](#/backend/transactions). This lesson makes the choices for one table on sale
-day: which level, how long a lock, which timeout, how many connections.
+Checkout has to take stock off a shelf without selling the same mug twice, and it has to do that when
+300 people are buying at once. The feature here is **stock handling at checkout** in the shop API. The
+concepts (anomalies, isolation levels, `BEGIN` and `COMMIT`) are in
+[Transactions](#/system-design/transactions) and [Transactions in Postgres](#/backend/transactions).
+This lesson makes the choices for one table on sale day: which isolation level, how long a lock, which
+timeout, how many connections.
 
 ## One hot row
 <StepMeta short="Hot row" kind="problem" />
@@ -47,12 +49,29 @@ day: which level, how long a lock, which timeout, how many connections.
   ]}
 />
 
-Postgres has plenty of power for 300 orders a second **across many rows**. The trouble is **one row**. An
-`UPDATE` locks the row until `COMMIT`, so updates to that row run strictly one after another.
+What goes wrong when a lot of people buy the same product at the same moment? Postgres has plenty of
+power for 300 orders a second **across many rows**. The trouble is **one row**. An `UPDATE` takes a
+*row lock*: a claim on that row that no other transaction can overlap. The lock is held until `COMMIT`,
+so every update to the hero mug's stock row runs strictly one after another, and the others wait.
 
-The ceiling is simple: **throughput = 1 / lock time**. At 5 ms of lock time that is 200 a second. At 300
-arrivals, the backlog grows by 100 a second, and every waiter holds a connection. The next steps lower
-the lock time, split the row, and bound the damage when neither is enough.
+That gives a ceiling you can compute: **throughput = 1 / lock time**. The stage uses 5 ms of lock time.
+One second holds 1000 ms, and each update takes 5 of them, so the row can do 200 updates a second.
+Orders arrive at 300 a second, so 100 a second join the line. After 10 seconds, 1,000 transactions are
+waiting, and each one holds a pooled connection.
+
+```ts
+const ceiling = (lockMs: number) => 1000 / lockMs; // updates per second
+const arrivals = 300;
+const backlogPerSec = arrivals - ceiling(5);
+console.log(ceiling(5), backlogPerSec, backlogPerSec * 10);
+// 200 100 1000
+```
+
+`ceiling` is the function the next step reuses. The last line prints the three numbers from the stage:
+the row's limit, the growth of the line each second, and the line after 10 seconds. The damage spreads
+because waiters keep their connections: once the pool is full, requests for other products queue too.
+
+In plain words: one row is a single-lane road, and the lock time is how long each car takes to pass.
 
 ## Isolation per operation
 <StepMeta short="Level per operation" kind="technique" />
@@ -76,14 +95,41 @@ the lock time, split the row, and bound the damage when neither is enough.
   ]}
 />
 
-Postgres defaults to Read Committed, and that is right for most of checkout. Choose a stronger level
-for **one operation at a time**, not for the whole app:
+How strict should a transaction be? *Isolation* is how much one running transaction can see of the
+others, and an *isolation level* is the setting that picks it. A stronger level blocks or aborts more
+transactions, so it costs throughput. Postgres defaults to **Read Committed**: each statement sees only
+data that was committed before it started. That is right for most of checkout. Choose a stronger level
+for **one operation at a time**, not for the whole app.
 
-- **Reserve stock**: Read Committed with a conditional `UPDATE ... WHERE available >= 1`. The condition
-  is the protection.
+- **Reserve stock**: Read Committed with a conditional `UPDATE ... WHERE available >= 1`. Say 1 unit is
+  left and two shoppers order at once. The first update takes the lock and sets `available` to 0. The
+  second waits, then re-checks its `WHERE` against the committed row, finds 0, and updates nothing. The
+  condition is the protection, so a stronger level adds cost and no safety.
 - **Single-use coupon**: a unique constraint. No level beats a constraint for "once".
-- **Reports**: Repeatable Read on a replica, so every number comes from one snapshot.
-- **Multi-row rules** (store credit, seller balances): Serializable plus a retry loop.
+- **Reports**: Repeatable Read, which gives the whole transaction one *snapshot* (a frozen view of the
+  data as of its first statement). It runs on a replica, so every number comes from one moment and
+  checkout is never blocked.
+- **Multi-row rules** (store credit, seller balances): Serializable plus a retry loop. Postgres aborts
+  one of two conflicting transactions with error `40001`.
+
+```sql
+-- stock: the WHERE clause is the guard
+UPDATE inventory SET available = available - 1
+ WHERE sku = 7 AND available >= 1;   -- 0 rows when sold out
+
+-- coupon: the second insert fails with 23505
+CREATE UNIQUE INDEX coupon_once ON coupon_uses (coupon, user_id);
+```
+
+The first statement returns "0 rows updated" for the second shopper, which is how the API knows to say
+"sold out". The second block makes a repeat coupon use fail inside the database, whatever the level.
+
+```sql
+BEGIN ISOLATION LEVEL REPEATABLE READ READ ONLY;
+SELECT count(*) FROM orders;               -- both reads see
+SELECT sum(total_cents) FROM orders;       -- the same snapshot
+COMMIT;
+```
 
 Higher levels cost more aborts and more bookkeeping, so each one needs a reason you can name.
 
@@ -109,15 +155,39 @@ Higher levels cost more aborts and more bookkeeping, so each one needs a reason 
   ]}
 />
 
-The cheapest fix is a shorter lock. Two rules:
+If the ceiling is 1 / lock time, what is the cheapest way to raise it? Hold the lock for less time. The
+old checkout locked the stock row, then called the payment provider inside the same transaction. The
+provider takes 300 ms, so the lock lasted 300 ms, and the row allowed about 3 orders a second. A
+network call inside a transaction ties your row to someone else's speed.
 
-1. **No network call inside a transaction.** Payment, email and warehouse calls stay outside, so the
-   lock never waits on someone else.
+Two rules fix it:
+
+1. **No network call inside a transaction.** Authorize the payment first, with no transaction open.
+   Payment, email and warehouse calls stay outside, so the lock never waits on someone else. A slow
+   provider now costs a connection, not a lock.
 2. **One conditional `UPDATE ... RETURNING`** instead of a read, a check in the app and a write. It
-   removes two round trips from the locked section.
+   reserves and reads back in one round trip, so two round trips leave the locked section.
 
-At about 1 ms of lock time the row takes 1,000 updates a second. If the payment fails afterwards, a
-compensating release gives the stock back. That trade is worth it, and [Design an E-commerce Order System](#/system-design/design-ecommerce) shows the release path.
+```sql
+UPDATE inventory
+   SET available = available - 1, reserved = reserved + 1
+ WHERE sku = $1 AND available >= 1
+RETURNING available;
+```
+
+The statement either changes one row and returns the new `available`, or changes none and returns
+nothing. That is the whole locked section, about 1 ms. Reusing `ceiling` from step 1:
+
+```ts
+console.log(ceiling(300).toFixed(1)); // 3.3
+console.log(ceiling(1));              // 1000
+console.log(arrivals / ceiling(1));   // 0.3
+```
+
+Before, 300 orders a second hit a ceiling of 3.3. Now the ceiling is 1,000, so 300 a second uses 30% of
+it. If the payment fails after the stock is reserved, a compensating release gives the stock back. That
+trade is worth it, and [Design an E-commerce Order System](#/system-design/design-ecommerce) shows the
+release path.
 
 ## Split the hot row
 <StepMeta short="Bucket rows" kind="technique" />
@@ -144,13 +214,36 @@ compensating release gives the stock back. That trade is worth it, and [Design a
   ]}
 />
 
-Shortening the lock has a floor. When one SKU is truly that popular, **split it**: ten bucket rows
-share the units, each order takes one from a random bucket, and a miss tries the next. Ten rows divide
-the contention by ten.
+What if one product is so popular that even a 1 ms lock is too slow? Say a launch is 3 times bigger:
+900 orders a second on one SKU, which is 90% of one row's 1,000 a second ceiling. There is no headroom
+left, and shortening the lock has a floor.
 
-The costs are real: "is it sold out?" now means looking at all ten, the last units are scattered, and
-rebalancing needs a background job. Use it only for the few SKUs that need it, and keep ordinary products
-on one row.
+Then **split the row**. Keep the stock in 10 bucket rows of 100 units each. Each order picks a random
+bucket and takes one unit from it. On average each bucket sees 900 / 10 = 90 updates a second, which is
+9% of its ceiling. If the chosen bucket is empty (bucket 8 in the stage), the conditional update touches
+no row, and the API tries the next one. Only when all 10 buckets return 0 rows is the SKU truly sold out.
+
+```ts
+const buckets = Array.from({ length: 10 }, () => 100);
+buckets[8] = 0; // bucket 8 is empty, as on the stage
+
+function take(start: number): number {
+  for (let i = 0; i < 10; i++) {
+    const b = (start + i) % 10;
+    if (buckets[b] > 0) { buckets[b]--; return b; }
+  }
+  return -1; // every bucket is empty: sold out
+}
+console.log(take(8)); // 9
+```
+
+`take(8)` starts at the empty bucket, finds 0, and moves on to bucket 9. In SQL each attempt is the same
+conditional `UPDATE` from the last step, with `WHERE sku = 7 AND bucket = $1`.
+
+The costs are real. "Is it sold out?" now means looking at all ten rows, so the product page shows the
+sum of the buckets, which is read-only, may be a second stale, and can come from a replica or Redis.
+The last units are scattered, and rebalancing needs a background job. Use buckets only for the few SKUs
+that need them, and keep ordinary products on one row.
 
 ## Timeouts as guardrails
 <StepMeta short="Timeouts" kind="technique" />
@@ -173,8 +266,10 @@ on one row.
   ]}
 />
 
-Waiting is the default, and on sale day waiting is how outages start. Three settings turn it into fast
-failure:
+What happens when waiting is the default? A statement that cannot get a lock waits as long as the lock
+holder takes. On sale day that is how outages start: the waiters pile up, hold connections, and the pool
+runs dry. A *timeout* is a limit that turns a wait into a quick, visible failure. Three settings do the
+work:
 
 - `lock_timeout`: how long to wait for a lock. 200 ms at checkout.
 - `statement_timeout`: how long one statement may run. 2 s for the order path, longer for reports.
@@ -193,6 +288,27 @@ UPDATE inventory
 RETURNING available;
 COMMIT;
 ```
+
+`SET LOCAL` applies only until the transaction ends, so the values cannot leak to the next user of a
+pooled connection. If the row is busy for longer than 200 ms, the `UPDATE` fails with code `55P03`
+(lock not available). A statement that runs over 2 s fails with `57014`. The API turns the first into
+a response:
+
+```ts
+try {
+  await reserveStock(client, sku); // BEGIN, SET LOCAL, UPDATE, COMMIT
+} catch (err) {
+  await client.query('ROLLBACK');
+  if ((err as { code?: string }).code === '55P03') {
+    return res.status(503).set('Retry-After', '1').json({ error: 'busy' });
+  }
+  throw err;
+}
+```
+
+The shopper sees "busy, try again" after 200 ms instead of a spinner after 30 s, and the connection
+goes back to the pool for the other 299 orders. `reserveStock` is the transaction above wrapped in a
+function.
 
 ## Retries and deadlocks
 <StepMeta short="Retry and order" kind="case" />
@@ -216,12 +332,49 @@ COMMIT;
   ]}
 />
 
-Two errors are worth retrying, and only these two: **`40001`** (serialization failure) and **`40P01`**
-(deadlock). The rule: retry the **whole transaction**, up to 3 times, with exponential delay and
-**jitter**, so that two victims do not collide again at the same instant. After 3, return an error.
+Which errors are safe to retry, and how do you stop the worst of them from happening? Two checkouts can
+*deadlock*: A holds the mug (SKU 7) and wants the lamp (SKU 9), while B holds the lamp and wants the
+mug. Each waits for the other, so neither can move. After `deadlock_timeout` (1 s by default) Postgres
+picks a victim, aborts it with code **`40P01`**, and lets the other continue. The second retryable error
+is **`40001`**, a serialization failure from step 2.
 
-Retrying fixes the symptom. The cure for deadlocks is **a fixed lock order**: sort the SKUs in an order
-(by id) before updating them. Then A and B both lock 7 then 9, and one simply waits for the other.
+Retry only those two. Retry the **whole transaction**, up to 3 times, with exponential delay and
+*jitter* (a random amount added to each wait), so two victims do not collide again at the same instant.
+After 3 tries, return an error.
+
+```ts
+const attempts = [1, 2, 3];
+for (const n of attempts) {
+  const base = 20 * 2 ** (n - 1);
+  console.log(n, `${base}-${base * 2} ms`);
+}
+// 1 20-40 ms
+// 2 40-80 ms
+// 3 80-160 ms
+console.log([9, 7].sort((a, b) => a - b)); // [ 7, 9 ]
+```
+
+The loop prints the window each retry waits in; the real delay is a random value inside it. The last
+line is the real cure: sort the SKUs before you lock them.
+
+Retrying fixes the symptom. The cure is **a fixed lock order**. If A and B both lock 7, then 9, one of
+them waits for the other, and no cycle can form.
+
+```ts
+async function withRetry<T>(run: () => Promise<T>): Promise<T> {
+  for (let n = 1; ; n++) {
+    try { return await run(); } catch (err) {
+      const code = (err as { code?: string }).code;
+      if (n === 3 || (code !== '40001' && code !== '40P01')) throw err;
+      const base = 20 * 2 ** (n - 1);
+      await new Promise((r) => setTimeout(r, base + Math.random() * base));
+    }
+  }
+}
+```
+
+`run` is one whole transaction, `BEGIN` to `COMMIT`. A different error, or a third failure, is thrown at
+once.
 
 ## Pool math
 <StepMeta short="Pool math" kind="technique" />
@@ -244,13 +397,35 @@ Retrying fixes the symptom. The cure for deadlocks is **a fixed lock order**: so
   ]}
 />
 
-Each Postgres connection is a process with its own memory, and throughput peaks long before 800 of them.
-Count first: **40 instances x 20 connections = 800**, four times `max_connections` (200).
+Why can the API not open as many connections as it likes? Each Postgres connection is a process
+with its own memory, and throughput peaks long before you reach hundreds of them. The server also has a
+hard cap, `max_connections`, here 200. Count what the API asks for: **40 instances x 20 connections =
+800**, four times the cap. A deploy that restarts all 40 instances at once makes it worse.
 
-A **pooler** in transaction mode fixes the arithmetic. The app opens many cheap connections to the
-pooler, and the pooler lends one of about **40** real connections (sized to the primary's cores) per
-transaction. Check the limits of transaction mode before you adopt it: no session-level `SET`, no session
-advisory locks, and prepared statements need support from the pooler.
+A *pooler* sits between the API and Postgres and fixes the arithmetic. In *transaction mode* it lends
+a real server connection only for the length of one transaction, then takes it back. The app keeps its
+800 cheap connections to the pooler, and the pooler uses about **40** real ones, sized to the primary's
+cores: a 16-core primary does best with 2 to 3 busy connections per core.
+
+```ts
+const instances = 40, perInstance = 20, maxConnections = 200;
+const asked = instances * perInstance;
+console.log(asked, asked / maxConnections); // 800 4
+
+const cores = 16;
+console.log(cores * 2.5); // 40
+
+const txnMs = 5, ordersPerSec = 300;
+console.log(ordersPerSec * txnMs / 1000); // 1.5
+```
+
+The first pair is the problem: 800 asked, four times the cap. The second line is the pool size, 40.
+The last line applies *busy connections = rate x time each is held*: 300 orders a second at 5 ms each
+keep only 1.5 connections busy on average. Forty is a lot of room.
+
+Check the limits of transaction mode before you adopt it. Session state does not survive between
+transactions, so a plain `SET`, session advisory locks and some prepared statements break. That is one
+more reason to use `SET LOCAL`.
 
 ## Replicas and read-your-writes
 <StepMeta short="Read your writes" kind="idea" />
@@ -275,12 +450,37 @@ advisory locks, and prepared statements need support from the pooler.
   ]}
 />
 
-With a primary and 2 replicas, most reads can leave the primary, but **replicas are behind**. The rule
-has two halves:
+Why does a shopper sometimes not see the order they just placed? With a primary and 2 *replicas* (copies
+that follow the primary's log), most reads can leave the primary. But replicas are **behind**: the lag is
+a few milliseconds when idle and seconds under load. In the stage, order 1042 commits on the primary, the
+confirmation page reads a replica 40 ms later, and gets "not found". That is a broken
+*read-your-writes* guarantee: you should always see what you just wrote.
 
-- **After a write, read the primary**: the confirmation page and "my orders" for the next few
-  seconds.
+The rule has two halves:
+
+- **After a write, read the primary**: the confirmation page and "my orders" for the next few seconds.
+  A cookie holding the time of the last write is enough.
 - **Everything else that can be a second stale reads a replica**: reports, dashboards, old order history.
+
+```ts
+const WINDOW_MS = 5_000;
+type Db = 'primary' | 'replica';
+
+function pickDb(lastWriteAt: number | undefined, now: number): Db {
+  const fresh = lastWriteAt !== undefined && now - lastWriteAt < WINDOW_MS;
+  return fresh ? 'primary' : 'replica';
+}
+console.log(pickDb(1000, 3000));      // primary
+console.log(pickDb(1000, 9000));      // replica
+console.log(pickDb(undefined, 9000)); // replica
+```
+
+Two seconds after the write the shopper reads the primary; eight seconds after, a replica. To see the
+lag itself, run this on a replica:
+
+```sql
+SELECT now() - pg_last_xact_replay_timestamp() AS lag;
+```
 
 The alternative, waiting for the replica to catch up before answering, makes checkout as slow as the
 slowest replica. Read-your-writes only for the user who just wrote is cheaper.
@@ -307,15 +507,33 @@ slowest replica. Read-your-writes only for the user who just wrote is cheaper.
   ]}
 />
 
-Some damage comes from **time**, not contention. A transaction that stays open holds a snapshot, and
-vacuum cannot remove any row version that snapshot might still need. One 2-hour report on a busy primary
-leaves two hours of dead rows behind, and the table stays fat until vacuum catches up.
+Can a transaction that touches nothing hurt you? Yes, through **time** rather than contention. Postgres
+keeps old row versions so that open transactions see a stable *snapshot*. *Vacuum* is the cleanup job
+that removes versions no open transaction can still see. A transaction that stays open holds a snapshot
+from the moment it began, so vacuum cannot remove anything it might still need.
 
-Two defences. Run long reads on a **dedicated reporting replica** (set a `statement_timeout` there as well), and **alert on the
-age of the oldest transaction** on the primary at 5 minutes. A replica is not free: with `hot_standby_feedback = on` it still holds back vacuum on the primary, and with it off
-the query is cancelled once it conflicts for longer than `max_standby_streaming_delay` (30 s by default). For a
-reporting replica, turn feedback off and raise the delay, since lagging is fine there. The `idle_in_transaction_session_timeout`
-from step 5 covers the sessions that went quiet.
+Take the monthly report that runs 2 hours on the primary. At 200,000 orders a day, about 17,000 orders
+arrive during those 2 hours, and each update leaves a dead row version behind. None can be removed until
+the report ends. Tables and indexes grow, queries slow down, and the damage outlasts the report.
+
+Two defences. Run long reads on a **dedicated reporting replica** and set a `statement_timeout` there
+as well. And **alert on the age of the oldest transaction** on the primary at 5 minutes:
+
+```sql
+SELECT pid, now() - xact_start AS age, state
+  FROM pg_stat_activity
+ WHERE xact_start IS NOT NULL
+ ORDER BY xact_start
+ LIMIT 5;
+```
+
+The first row is the oldest open transaction. Alert when its `age` passes 5 minutes. The report would
+show up at the top of this list after minute 5, long before it becomes a problem.
+
+A replica is not free. With `hot_standby_feedback = on` it still holds back vacuum on the primary. With
+it off, the query is cancelled once it conflicts for longer than `max_standby_streaming_delay` (30 s by
+default). For a reporting replica, turn feedback off and raise the delay, since lagging is fine there.
+The `idle_in_transaction_session_timeout` from step 5 covers the sessions that went quiet.
 
 ## Recap
 <StepMeta short="Recap" kind="recap" />
@@ -339,6 +557,9 @@ from step 5 covers the sessions that went quiet.
     { from: 'api', to: 'rep', label: 'reports, history', note: 'Replicas for reads that can be stale; the primary for read-your-writes. Alert on the oldest transaction.', set: { rep: 'good' } },
   ]}
 />
+
+What should you take away? Every number in this lesson came from one table on one sale day, and each one
+is a limit you can compute or set.
 
 - **Throughput on a hot row is 1 / lock time.** Shorten the lock (no network call inside, one conditional
   `UPDATE`), then split the SKU into bucket rows if it still burns.

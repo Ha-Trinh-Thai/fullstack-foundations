@@ -2,7 +2,7 @@
 title: "Rate Limiting"
 order: 2
 summary: Stop one noisy client from hurting everyone, with limits, 429s and a handful of counting tricks.
-minutes: 12
+minutes: 15
 level: intermediate
 status: ready
 learn:
@@ -20,9 +20,9 @@ learn:
     step: 9
 ---
 
-A small parcel-tracking API serves a few thousand people. One afternoon a customer's script, stuck in a loop, starts calling it as fast as it can. Nobody attacked anything. It was just a bug. Even so, everybody else's requests start timing out.
+A small parcel-tracking API serves a few thousand people. One afternoon a customer's script, stuck in a loop, starts calling it as fast as it can. Nobody attacked anything. It was a bug. Even so, everybody else's requests start timing out.
 
-**Rate limiting** is the habit of saying "that's enough for now" to a client before it can use up what the others need. We'll build it up from one rule to a shared, distributed limiter.
+**Rate limiting** means telling a client "that's enough for now" before it can use up what the others need. You will build it up from one rule to a limiter that several servers share. Along the way you meet a few terms: a *request rate* is how many requests arrive per second, a *burst* is many requests arriving at once, and a *gateway* is the server in front of the API that every request passes through first.
 
 ## One client floods the API
 <StepMeta short="The flood" kind="problem" />
@@ -44,9 +44,11 @@ A small parcel-tracking API serves a few thousand people. One afternoon a custom
   ]}
 />
 
-The API can do about **500 requests per second**. The normal users add up to 40 req/s, which is easy. The script adds **900 req/s**, so 940 arrive and the server can only keep up with a little over half of them.
+Why does one buggy client slow down everybody else? Because they share the same servers, and a server has a fixed amount of work it can finish per second.
 
-The servers don't know who is "good". They are shared, so one client's flood becomes everyone's outage.
+This API can do about **500 requests per second**. The normal users add up to 40 req/s, which is easy. The script adds **900 req/s**. Now 40 + 900 = 940 requests arrive every second, and the server finishes 500 of them: 500 ÷ 940 is a little over half. The rest queue up, wait, and time out. Look at the last hop on the stage: the timeouts go to the normal users too, not only to the script.
+
+The server has no idea which requests are "good". It serves whatever arrives, so one client's flood becomes everyone's outage.
 
 <Callout kind="insight">
   A shared resource needs a per-client budget. Without one, the loudest client decides the quality of service for everyone.
@@ -74,9 +76,21 @@ The servers don't know who is "good". They are shared, so one client's flood bec
   ]}
 />
 
-Put the rule at the front door. The gateway identifies each caller by a **key**: an API key, a user id, or (for anonymous traffic) an IP address. Each key gets a budget, here **100 requests per minute**.
+What should the API do with the extra requests? Refuse them early, cheaply, and tell the client how long to wait.
 
-Over budget, the gateway answers right away with **429 Too Many Requests** and a `Retry-After` header saying how many seconds to wait. The rejection is cheap, and the API never sees the request. Now 40 + about 2 = **42 req/s** reach the API.
+Put the rule at the front door. The gateway identifies each caller by a **key**: an API key, a user id, or (for anonymous traffic) an IP address. Each key gets a budget, here **100 requests per minute**, which is about 1.7 per second. The script sends 900 per second, so in its first minute it asks for 54,000 requests and gets 100 of them through.
+
+Over budget, the gateway does not forward the request. It answers at once with **429 Too Many Requests** and a `Retry-After` header that says how many seconds to wait:
+
+```http
+HTTP/1.1 429 Too Many Requests
+Retry-After: 30
+Content-Type: application/json
+
+{"error":"rate_limited","limit":100,"window":"60s"}
+```
+
+The status line is the signal: 429 means "you, specifically, are over your budget". `Retry-After: 30` is the instruction: do not come back for 30 seconds. The rejection takes almost no work, and the API never sees it. So the API now gets 40 req/s from users plus about 2 from the script: **42 req/s**, well under 500.
 
 <Callout kind="remember">
   Key choice matters. IP addresses are easy to see but several people can share one (an office), while one person can use many. Prefer an API key or user id once you have one.
@@ -104,9 +118,27 @@ Over budget, the gateway answers right away with **429 Too Many Requests** and a
   ]}
 />
 
-The simplest limiter is a **fixed window**: count requests per key per calendar minute and reset the counter when the minute changes. It needs one number per key, so it's cheap.
+How does the gateway count "100 per minute"? The simplest way is a **fixed window**: one counter per key per calendar minute. The counter goes up with each request and resets to zero when the minute changes.
 
-The weakness is the edge. A client can spend its whole budget in the last second of one window and its whole budget again in the first second of the next. The limit says 100 per minute, but for a moment the real rate is **double**.
+```ts
+const counts = new Map<string, number>();
+function allow(key: string, nowSec: number, limit = 100): boolean {
+  const window = Math.floor(nowSec / 60); // 0:00-0:59 is window 0
+  const id = `${key}:${window}`;
+  const used = (counts.get(id) ?? 0) + 1;
+  counts.set(id, used);
+  return used <= limit;
+}
+
+let passed = 0;
+for (let i = 0; i < 100; i++) if (allow("script", 59.9)) passed++;
+for (let i = 0; i < 100; i++) if (allow("script", 60.1)) passed++;
+console.log(passed); // 200
+```
+
+`Math.floor(nowSec / 60)` turns a time into a window number, so 59.9 s is window 0 and 60.1 s is window 1. The two bursts land in different windows, each with a fresh counter, so both pass. It prints `200`.
+
+That is the weakness, and the stage shows it: 100 requests at 0:59 and 100 at 1:00 are 200 requests in about 2 seconds. The limit says 100 per minute, but at the window edge the real rate is **double**. The upside is cost: one number per key.
 
 ## Sliding window
 <StepMeta short="Sliding window" kind="technique" />
@@ -129,10 +161,26 @@ The weakness is the edge. A client can spend its whole budget in the last second
   ]}
 />
 
-A **sliding window** always looks at "the last 60 seconds", not "this calendar minute". There are two ways to do it:
+Can you keep the cheapness and lose the edge? A **sliding window** always looks at "the last 60 seconds" instead of "this calendar minute". There are two ways to build it:
 
 - **Log:** keep a timestamp for every request and count those from the last 60 s. It is exact, but it stores up to 100 timestamps per key.
-- **Counter:** keep just two counters (previous and current window) and weight the previous one by how much of it still overlaps. It is an approximation that assumes requests were spread evenly inside the previous window, but it needs two numbers per key and removes the edge burst.
+- **Counter:** keep two counters (previous and current window) and weight the previous one by how much of it still overlaps. It assumes the previous window's requests were spread evenly, so it is an approximation, but it needs two numbers per key.
+
+Take the stage's case: a request arrives 15 seconds into the minute. The previous minute had 80 requests, the current one has 30 so far.
+
+```ts
+function slidingEstimate(
+  prev: number, curr: number, secIntoWindow: number, windowSec = 60,
+): number {
+  const overlap = 1 - secIntoWindow / windowSec; // share of prev left
+  return prev * overlap + curr;
+}
+
+console.log(slidingEstimate(80, 30, 15)); // 90
+console.log(slidingEstimate(80, 30, 45)); // 50
+```
+
+At 15 s, 25% of the current minute is gone, so the last 60 seconds still cover 75% of the previous minute: 80 × 0.75 + 30 = **90**. That is under 100, so the request passes. Thirty seconds later (45 s in) less of the old minute is left, and the estimate falls to 50 (assuming no new requests arrive in between). The estimate moves smoothly, so the burst at the edge of a window is no longer free.
 
 ## Token bucket
 <StepMeta short="Token bucket" kind="technique" />
@@ -156,9 +204,40 @@ A **sliding window** always looks at "the last 60 seconds", not "this calendar m
   ]}
 />
 
-A **token bucket** holds up to **capacity** tokens and gets **refilled** at a steady rate. Each request takes one token. No token means 429.
+What if a client has been quiet for a while? It should be allowed a short burst. A **token bucket** holds up to **capacity** tokens and is **refilled** at a steady rate. Each request takes one token, and no token means 429.
 
-This example uses 2 per second (120 per minute), a different limit from the 100 per minute above. That gives two knobs: the **refill rate** (2 per second) sets the long-run average, and the **capacity** (10) sets how big a burst is allowed. A client that has been quiet can send 10 at once, then is held to 2 per second. Real clients are bursty, so this is the most common choice. Many cloud APIs use it.
+This stage uses a bucket of 10 with a refill of 2 per second (120 a minute, a different limit from the 100 per minute above). That gives two knobs: the **refill rate** sets the long-run average, and the **capacity** sets the biggest burst.
+
+```ts
+class TokenBucket {
+  private tokens: number;
+  private last = 0;
+  constructor(private capacity: number, private refillPerSec: number) {
+    this.tokens = capacity;
+  }
+  take(nowSec: number): boolean {
+    const refill = (nowSec - this.last) * this.refillPerSec;
+    this.tokens = Math.min(this.capacity, this.tokens + refill);
+    this.last = nowSec;
+    if (this.tokens < 1) return false;
+    this.tokens -= 1;
+    return true;
+  }
+}
+```
+
+Nothing runs on a timer. `take` works out how many tokens arrived since the last call, caps the total at the capacity, then spends one. Now run the stage's story. `burst(n, t)` is a small helper that calls `take(t)` n times and counts the yeses:
+
+```ts
+const bucket = new TokenBucket(10, 2);
+const burst = (n: number, t: number) =>
+  Array.from({ length: n }, () => bucket.take(t))
+    .filter(Boolean).length;
+console.log(burst(6, 0)); // 6
+console.log(burst(11, 3)); // 10
+```
+
+A burst of 6 at time 0 leaves 4 tokens. Three seconds later the bucket gains 2 × 3 = 6, and 4 + 6 = 10 is exactly the capacity. A burst of 11 then gets 10 through and the eleventh finds no token: 429. Real clients are bursty, so this is the most common choice, and many cloud APIs use it.
 
 ## Leaky bucket
 <StepMeta short="Leaky bucket" kind="technique" />
@@ -181,9 +260,23 @@ This example uses 2 per second (120 per minute), a different limit from the 100 
   ]}
 />
 
-A **leaky bucket** is the mirror image. Requests drop into a queue (the bucket) and leak out at a **constant rate**. If the queue is full, new requests get 429.
+What if the service behind the gateway cannot take bursts at all, like a payment provider with a hard rate? A **leaky bucket** is the mirror image of the token bucket. Requests drop into a queue (the bucket) and leak out at a **constant rate**. If the queue is full, new requests get 429.
 
-The difference from the token bucket is the output. A token bucket lets a burst **through** immediately. A leaky bucket **smooths** it, so the API behind it sees a flat 2 req/s no matter how spiky the input. Pick it when the thing behind is fragile (a payment provider with a hard rate), and accept that requests wait.
+```ts
+const queueSize = 10;
+const leakPerSec = 2;
+let queued = 0;
+let rejected = 0;
+for (let i = 0; i < 14; i++) {
+  if (queued < queueSize) queued++;
+  else rejected++;
+}
+console.log(queued, rejected, queued / leakPerSec); // 10 4 5
+```
+
+A burst of 14 arrives. The first 10 fit in the queue, the other 4 find it full and get 429. The queue then drains at 2 per second, so the API sees a flat 2 req/s however spiky the input, and the last queued request waits 10 ÷ 2 = **5 seconds**.
+
+The difference from the token bucket is the output. A token bucket lets a burst **through** immediately. A leaky bucket **smooths** it, and the price is that requests wait.
 
 <Callout kind="watch-out">
   Names get mixed up. Some libraries call the token-bucket algorithm a leaky bucket "as a meter". The test is simple: do bursts pass through at once, or wait in line?
@@ -216,11 +309,28 @@ The difference from the token bucket is the output. A token bucket lets a burst 
   ]}
 />
 
-Real gateways run as several nodes. If each node counts alone, a client's total is spread across them. Splitting the limit evenly (100 ÷ 3 ≈ **33 per node**) is a rough fix. It only works if the load balancer spreads each client evenly, and a client stuck to one node gets only a third of its budget.
+Real gateways run as several nodes. What happens to a limit of 100 when three gateways each count on their own? Each sees only a third of the client's traffic, so each lets all of it through, and the client really gets 300.
 
-The usual answer is a **shared store** such as Redis, keyed by client and window. But "read the count, check it, write it back" is a **race**. Use an **atomic increment** instead, with an expiry of 60 s set on the first increment, so old counters clean themselves up. (That is a fixed window again; sliding variants keep more state.)
+Splitting the limit evenly (100 ÷ 3 ≈ **33 per node**) is a rough fix. It only works if the load balancer spreads each client evenly, and a client stuck to one node gets only a third of its budget. The usual answer is a **shared store** such as Redis, keyed by client and window. But how you use it matters. Here is the obvious version, with `redis` an ioredis client:
 
-Calling Redis adds about a millisecond to each request. A common trade-off is to keep small local counters and sync them to Redis in batches, accepting that the limit may be exceeded a little.
+```ts
+const key = `rl:${apiKey}:${Math.floor(Date.now() / 60_000)}`;
+const count = Number(await redis.get(key)) || 0; // read
+if (count >= 100) return res.status(429).end(); // check
+await redis.set(key, count + 1, "EX", 60); // write
+```
+
+On the stage the counter is at 99. Gateway 1 and gateway 2 both read 99 at the same moment, both see "under 100" and both write 100. Two requests got in where one should: 101 in total. Read, check, write is a **race**, because another request can slip in between the steps. The fix is an **atomic** operation, one that Redis finishes in a single step before it touches anything else:
+
+```ts
+const count = await redis.incr(key); // add 1 and return the new value
+if (count === 1) await redis.expire(key, 60); // old counters clean up
+if (count > 100) return res.status(429).end();
+```
+
+`INCR` returns 100 to one gateway and 101 to the next, so only one gets through. The expiry on the first increment lets each window's counter delete itself. (This is a fixed window again; sliding variants keep more state.)
+
+The shared store costs about a millisecond per request. A common trade-off is to keep small local counters and sync them to Redis in batches, accepting that the limit may be exceeded a little.
 
 ## Limits as product, limits as protection
 <StepMeta short="Tiers and shedding" kind="idea" />
@@ -245,9 +355,33 @@ Calling Redis adds about a millisecond to each request. A common trade-off is to
   ]}
 />
 
-Limits do two different jobs. As a **product decision**, they are quotas: free gets 100 a minute, pro gets 1,000, and the limit is part of what a customer pays for. They are predictable and the same whether the system is quiet or busy.
+Are limits only there to stop abuse? No, they do two different jobs.
 
-As **protection**, they are **load shedding**. When the whole system is overloaded, even well-behaved clients can add up to too much. Then the gateway drops the least important traffic first (bulk exports, free tier, retries) to keep the important requests, such as payments, working. The signal is the system's load, not any one key. Shedding usually answers 503 Service Unavailable (with Retry-After), while 429 is for a client over its own quota.
+As a **product decision**, limits are quotas: free gets 100 a minute, pro gets 1,000, and the limit is part of what a customer pays for. They are predictable and the same whether the system is quiet or busy.
+
+As **protection**, limits become **load shedding**: when the whole system is overloaded, even well-behaved clients can add up to too much. Then the gateway drops the least important traffic first (bulk exports, free tier, retries) to keep the important requests, such as checkout, working. The signal is the system's load, not any one key.
+
+```ts
+type Priority = "bulk" | "free" | "pro" | "checkout";
+const rank: Record<Priority, number> = {
+  bulk: 0, free: 1, pro: 2, checkout: 3,
+};
+
+// Under 70% load serve all; the hotter, the more tiers are dropped.
+function shed(load: number, who: Priority): boolean {
+  const minRank =
+    load < 0.7 ? 0 : load < 0.85 ? 1 : load < 0.95 ? 2 : 3;
+  return rank[who] < minRank;
+}
+
+for (const who of ["bulk", "free", "pro", "checkout"] as const) {
+  console.log(who, shed(0.9, who) ? "503" : "ok");
+}
+```
+
+At 90% load the stage's API is hot. The function sets the minimum rank to 2, so it prints `bulk 503`, `free 503`, `pro ok` and `checkout ok`. The thresholds here are made up for the example; real systems tune them from measured capacity.
+
+Shedding answers **503 Service Unavailable** (with `Retry-After`), because the client did nothing wrong. 429 is for a client over its own quota.
 
 ## Case: the retry storm
 <StepMeta short="Retry storm" kind="case" />
@@ -271,9 +405,25 @@ As **protection**, they are **load shedding**. When the whole system is overload
   ]}
 />
 
-A mobile app is released with a bug: when a request fails, it retries after exactly 1 second. Assume each of 1,000 phones sends about one request per second, against a 200 req/s limit. 800 are rejected, and **all 800 retry together** one second later, on top of the phones' normal traffic, so about 1,000 req/s keep arriving. Rejections are cheap, but that still loads the gateway.
+Does a 429 end the story? Only if the client behaves. A mobile app ships with a bug: when a request fails, it retries after exactly 1 second. Say 1,000 phones each send about one request a second against a 200 req/s limit. 200 get through and 800 get 429. A second later **all 800 retry together**, on top of the phones' normal traffic, so about 1,000 req/s keep arriving. Rejections are cheap, but that still keeps the gateway hot.
 
-The rules for a well-behaved client are short. Read `Retry-After` and **wait at least that long**. Without it, back off exponentially (1, 2, 4, 8 s, with a cap). Add **jitter** so phones don't retry in step. And only retry what is safe to repeat.
+The fix is on the client. It has three rules: read `Retry-After` and **wait at least that long**; without it, back off exponentially, doubling the wait (1, 2, 4, 8 s, up to a cap); and add **jitter**, a random part of the wait, so phones don't retry in step.
+
+```ts
+function waitMs(attempt: number, retryAfterSec: number, rand: number) {
+  const window = Math.min(30_000, 1000 * 2 ** attempt); // 1, 2, 4, 8 s ...
+  return Math.max(retryAfterSec * 1000, rand * window);
+}
+
+console.log(waitMs(0, 0, 1), waitMs(3, 0, 1)); // 1000 8000
+console.log(waitMs(1, 0, 0.5)); // 1000
+console.log(waitMs(0, 30, 0.1)); // 30000
+console.log(Math.round(800 / 30)); // 27
+```
+
+The first line shows the windows: 1 s after the first failure, 8 s after the fourth. The second line picks a random point (here half) inside the 2 s window. The third shows that a server's `Retry-After: 30` beats a short random wait. The last line is the stage's number: 800 retries spread over a 30-second window are about **27 per second**, not 800 at once.
+
+Only retry what is safe to repeat. [Timeouts & Retries](#/system-design/timeouts-retries) covers that.
 
 <Callout kind="rule">
   A 429 is a conversation, not a failure. Servers say how long to wait, and clients that listen are the ones that don't get banned.
@@ -300,6 +450,8 @@ The rules for a well-behaved client are short. Read `Retry-After` and **wait at 
     { from: 'gw', to: 'c', label: '429', kind: 'error', note: 'Over the limit: 429 with Retry-After. Good clients honour it, back off and add jitter.', tag: { gw: '429 if over' } },
   ]}
 />
+
+Here is the whole chain for one request. The client calls the gateway. The gateway checks a **token bucket** (2 req/s on average, a burst of 10) using a count it keeps in a shared Redis, incremented atomically. If the key is under its limit, the request goes to the API. If not, the gateway answers 429 with `Retry-After`, and a good client waits, backs off and adds jitter.
 
 - One flooding client hurts everyone, so give each **key** a budget and answer extra requests with **429 and Retry-After**.
 - **Fixed window** is cheapest but allows double at the edge. **Sliding window** fixes that. **Token bucket** allows bursts up to capacity. **Leaky bucket** smooths output.

@@ -2,7 +2,7 @@
 title: "Authentication at Scale"
 order: 1
 summary: Prove who a user is across many services, with passwords, sessions, tokens and a central identity provider.
-minutes: 12
+minutes: 16
 level: intermediate
 status: ready
 learn:
@@ -24,8 +24,9 @@ Every request to your system carries an unspoken question: **who is this?** With
 one login page that is easy. With a dozen services, three kinds of client and millions of users,
 it becomes a design problem of its own.
 
-This lesson is about **authentication**: proving who someone is. (Deciding what they may do is
-**authorization**, a separate job.) We'll follow an invented bike-share app, Pedal, as it grows.
+This lesson is about **authentication**: proving who someone is. Deciding what they may do is
+**authorization**, a separate job covered in [Authorization](#/system-design/authorization).
+You will follow an invented bike-share app, Pedal, as it grows from one service to many.
 
 ## Every service asks for a login
 <StepMeta short="Many logins" kind="problem" />
@@ -50,11 +51,20 @@ This lesson is about **authentication**: proving who someone is. (Deciding what 
   ]}
 />
 
-Pedal starts with a rides service, then adds billing and maps. If each one checks passwords on
-its own, riders log in three times, and a bug in any copy of the login code is a break-in.
+Why does adding a service make login worse? Pedal starts with a **rides** service that checks
+passwords against its own users table. Then it adds **billing**, and then **maps**. Each service
+needs to know who is calling, so each one grows its own login page and its own copy of the
+password table.
+
+The stage shows the cost. The rider types a password three times, and there are three tables
+that can leak and three copies of the login code that can hide a bug. A flaw in any one copy is a
+break-in, and it is the weakest copy that counts.
 
 The fix is to have **one place** that proves identity, and let every other service trust its
-answer. First, what does that one place do about passwords?
+answer. The rest of the lesson builds that place: how it checks a password, how it remembers the
+rider afterwards, and how the other services check the answer.
+
+In plain words: prove identity once, in one place, and pass the proof along.
 
 ## Passwords, done right
 <StepMeta short="Passwords + MFA" kind="technique" />
@@ -79,14 +89,64 @@ answer. First, what does that one place do about passwords?
   ]}
 />
 
-Never store a password, and never write one to a log. Store a **salted, deliberately slow hash**
-made with a purpose-built algorithm such as **argon2id** or **bcrypt**. The salt is a random value
-per user, so two people with the same password get different hashes. If the database leaks,
-attackers must guess one password at a time, slowly.
+What should that one place do with a password? First rule: never store one, and never write one
+to a log. If the table leaked, every account would leak with it. Instead you store a **hash**, the
+output of a one-way function. You cannot turn a hash back into the password, but you can hash
+what the rider types and compare.
 
-Also **rate-limit login attempts** (say, 5 failures a minute per account and per address; slow down or add a challenge rather than hard-locking, or attackers can lock real riders out) and add
-**multi-factor authentication (MFA)**: a code from an app or phone, or better, a passkey. A stolen
-password alone is then not enough.
+A plain fast hash is still a weak shield. An attacker with a leaked table tries billions of
+guesses a second. So you use a **deliberately slow** algorithm such as **argon2id** or
+**bcrypt**: one check takes about 100 ms, which is roughly 10 guesses a second per CPU core. You
+also add a **salt**, a random value stored beside each hash, so two riders with the same password
+get different hashes and one precomputed table cannot crack both.
+
+The sample uses `scrypt`, a slow hash that ships with Node, as a stand-in for argon2id.
+
+```ts
+import { randomBytes, scryptSync, timingSafeEqual } from 'node:crypto';
+
+function hashPassword(password: string) {
+  const salt = randomBytes(16);
+  return { salt, hash: scryptSync(password, salt, 32) };
+}
+function check(password: string, rec: ReturnType<typeof hashPassword>) {
+  return timingSafeEqual(scryptSync(password, rec.salt, 32), rec.hash);
+}
+const a = hashPassword('correct horse');
+const b = hashPassword('correct horse');
+console.log(a.hash.equals(b.hash)); // false
+console.log(check('correct horse', a), check('wrong', a)); // true false
+```
+
+Two riders with the same password get different hashes (`false`), because the salts differ. A
+right password matches and a wrong one does not (`true false`). `timingSafeEqual` compares in
+constant time, so the response time does not leak how many bytes matched.
+
+Slow hashing is half the defence. The other half is **rate-limiting** login attempts, so guessing
+is slow before it even starts. The stage allows 5 failures a minute per account and per address.
+
+```ts
+// key -> times of recent failures, in ms
+const failures = new Map<string, number[]>();
+function allowed(key: string, now: number) {
+  const past = failures.get(key) ?? [];
+  const recent = past.filter((t) => now - t < 60_000);
+  failures.set(key, recent);
+  return recent.length < 5;
+}
+const results: boolean[] = [];
+for (let i = 0; i < 6; i++) {
+  results.push(allowed('maya', i * 1000));
+  failures.get('maya')!.push(i * 1000); // each attempt failed
+}
+console.log(results); // [ true, true, true, true, true, false ]
+```
+
+Five failures in the last minute use up the budget, so the sixth attempt is refused. Slow down or add a
+challenge rather than hard-locking the account, or attackers can lock real riders out.
+
+Last, add **multi-factor authentication (MFA)**: a second proof, such as a code from a phone app or,
+better, a passkey. A stolen password alone is then not enough.
 
 <Callout kind="rule">
   Use a proven library or service for hashing, never your own scheme. Fast hashes such as plain
@@ -116,12 +176,37 @@ password alone is then not enough.
   ]}
 />
 
-After login, the server creates a random **session id**, stores who the user is under that id, and
-sends the id back in a cookie. A fresh id is issued at login, so an id planted earlier is useless (session fixation). Every request brings the cookie, and the server looks the id up.
+The rider has logged in. How does the next request prove it is the same rider, without a password
+every time? The classic answer is a **session**. After login, the server creates a random
+**session id**, stores who the user is under that id, and sends the id back in a cookie. Every
+request brings the cookie, and the server looks the id up.
 
-Revoking is trivial: **delete the entry** and that rider is logged out on the very next request.
-The price is a lookup on every request (about a millisecond), and at scale a **shared session
-store**, because any server may get the next request. That store now sits on the critical path.
+```ts
+import { randomUUID } from 'node:crypto';
+
+const sessions = new Map<string, string>(); // session id -> user
+const login = (user: string) => {
+  const sid = randomUUID(); // a fresh id every login
+  sessions.set(sid, user);
+  return sid;
+};
+const whoAmI = (sid: string) => sessions.get(sid) ?? null;
+
+const sid = login('maya');
+console.log(whoAmI(sid)); // maya
+sessions.delete(sid);
+console.log(whoAmI(sid)); // null
+```
+
+Maya logs in and the lookup finds her. Deleting the entry logs her out on the very next request,
+which is why revoking a session is trivial. A fresh id at login also means an id planted earlier
+by an attacker is useless (that attack is *session fixation*).
+
+The price shows on the stage. The next request lands on a different app server, and that server
+has no memory of Maya, so the sessions cannot live in one server's variable like the `Map`
+above. At scale they live in a **shared session store**, here holding about 1.2 GB. Each request
+pays a lookup of about a millisecond, and the store now sits on the critical path: if it is
+down, nobody is logged in.
 
 ## Signed tokens
 <StepMeta short="JWT tokens" kind="idea" />
@@ -146,13 +231,60 @@ store**, because any server may get the next request. That store now sits on the
   ]}
 />
 
-The alternative is a **signed token**, usually a **JWT**. It carries claims (user id, expiry) plus
-a signature made by the auth service. Each service verifies the signature with the auth service's
-**public key**, with **no store and no network call**, so it scales with the number of servers. (That is the asymmetric choice, such as RS256 or ES256. HS256 shares one secret instead, so only trusted services should verify.)
+Can the servers skip the lookup? A **signed token**, usually a **JWT** (JSON Web Token), carries
+the answer itself. It holds claims such as the user id and the expiry time, plus a **signature**
+that only the auth service can produce. Anyone can check the signature with the auth service's
+**public key**, but cannot forge one without its private key.
 
-The catch is **revocation**. A valid token stays valid until it expires, and nobody can reach into
-a rider's browser to delete it. A JWT is also only signed, not encrypted: anyone holding it can
-read the claims, so keep secrets out.
+```ts
+import { generateKeyPairSync } from 'node:crypto';
+import { createSign, createVerify } from 'node:crypto';
+
+const { publicKey, privateKey } = generateKeyPairSync('rsa', {
+  modulusLength: 2048,
+});
+const b64 = (o: object) =>
+  Buffer.from(JSON.stringify(o)).toString('base64url');
+
+function signToken(claims: object) {
+  const data = `${b64({ alg: 'RS256' })}.${b64(claims)}`;
+  const signer = createSign('sha256').update(data);
+  const sig = signer.sign(privateKey, 'base64url');
+  return `${data}.${sig}`;
+}
+```
+
+Verification needs only the public key. It checks the signature first, then the expiry.
+
+```ts
+function verifyToken(token: string, now: number) {
+  const [head, body, sig] = token.split('.');
+  const ok = createVerify('sha256')
+    .update(`${head}.${body}`)
+    .verify(publicKey, sig, 'base64url');
+  if (!ok) return null;
+  const claims = JSON.parse(Buffer.from(body, 'base64url').toString());
+  return claims.exp > now ? claims.sub : null;
+}
+// signToken, b64 and publicKey are from the block above
+const token = signToken({ sub: 'maya', exp: 1_000 });
+console.log(verifyToken(token, 500)); // maya
+console.log(verifyToken(token, 1_500)); // null (expired)
+const [head, , sig] = token.split('.');
+const forged = `${head}.${b64({ sub: 'admin', exp: 1_000 })}.${sig}`;
+console.log(verifyToken(forged, 500)); // null
+```
+
+The auth service holds `privateKey` and signs; each app server holds only `publicKey`, handed
+over once. A valid token passes and returns `maya`. An expired one returns `null`. A token whose
+body was swapped for `admin` fails the signature check, so a rider cannot promote themselves. In the stage,
+neither app server calls anyone: **no store and no network call**, so it scales with the number of
+servers. (This is the asymmetric style, RS256 or ES256. HS256 shares one secret instead, so only
+trusted services should verify.)
+
+The catch is **revocation**, taking access away early. A valid token stays valid until it
+expires, and nobody can reach into a rider's browser to delete it. A JWT is also only signed, not
+encrypted: anyone holding it can read the claims, so keep secrets out.
 
 <Callout kind="watch-out">
   Always check the signature, the expiry and the intended audience, and fix the allowed algorithm
@@ -183,13 +315,39 @@ read the claims, so keep secrets out.
   ]}
 />
 
-The compromise has two parts. The **access token** is short-lived, here **15 minutes**, so a
-stolen one is useful for at most that long. A **refresh token** lasts longer (say 30 days) and is
+If a token cannot be revoked, how do you limit the damage? Make it expire fast. The **access
+token** here lives **15 minutes**, so a stolen one is useful for at most that long. But a rider
+should not log in every 15 minutes. So a **refresh token**, lasting longer (say 30 days), is
 exchanged at the auth service for a new access token.
 
 Unlike the access token, the refresh token is **stored and checked server-side**, so it can be
-revoked. Rotate it on every use: if an old one is ever replayed, treat it as theft and end that
-whole login. Numbers like 15 minutes are a common choice, not a rule.
+revoked. It is also **rotated** on every use: each exchange invalidates the old refresh token and
+issues a new one.
+
+```ts
+import { randomUUID } from 'node:crypto';
+
+const refreshTokens = new Map<string, string>(); // token -> user
+refreshTokens.set('r1', 'maya');
+
+function refresh(old: string) {
+  const user = refreshTokens.get(old);
+  if (!user) return null; // unknown or already used: possible theft
+  refreshTokens.delete(old);
+  const next = randomUUID();
+  refreshTokens.set(next, user);
+  return next;
+}
+console.log(refresh('r1') !== null); // true
+console.log(refresh('r1')); // null
+```
+
+The first exchange works. Replaying `r1` returns `null`, because rotation already used it up. If
+an old refresh token is ever replayed, treat it as theft and end that whole login.
+
+Does the extra traffic hurt? 200,000 riders each refreshing once per 900 seconds (15 minutes) is
+about 220 refreshes a second. That is light, and each one is a chance for the auth service to say
+no. Numbers like 15 minutes and 30 days are a common choice, not a rule.
 
 ## One identity provider, many apps
 <StepMeta short="SSO, OIDC" kind="technique" />
@@ -215,14 +373,44 @@ whole login. Numbers like 15 minutes are a common choice, not a rule.
   ]}
 />
 
-Run login at a **central identity provider**. Apps send riders there, the rider signs in once
-(that's **single sign-on**), and the apps get tokens back. The standards are **OAuth 2.0** (how an
-app obtains limited access) and **OpenID Connect** (OIDC, a layer on top that adds an ID token
-saying who the user is).
+Where does that auth service come from, and how do a web app and a phone app both use it? Run
+login at a **central identity provider** (IdP). Apps send riders there, the rider signs in once
+(that is **single sign-on**, SSO), and the apps get tokens back. Two standards describe this.
+**OAuth 2.0** is how an app obtains limited access. **OpenID Connect** (OIDC) is a layer on top
+that adds an **ID token** saying who the user is.
 
-For browsers and mobile apps use the **authorization code flow with PKCE**. The app invents a
-one-time secret, sends only its hash at the start, and proves it holds the secret when swapping the
-code for tokens, so a code stolen in transit is useless.
+For browsers and phone apps, use the **authorization code flow with PKCE** (say "pixie"). The code
+travels through the browser, where it could be stolen, so PKCE makes a stolen code useless. The
+app invents a one-time secret, sends only its hash at the start, and shows the secret itself when
+it swaps the code for tokens. The provider checks that the two match.
+
+```ts
+import { createHash, randomBytes } from 'node:crypto';
+
+const sha = (s: string) =>
+  createHash('sha256').update(s).digest('base64url');
+const verifier = randomBytes(32).toString('base64url'); // stays in the app
+const challenge = sha(verifier); // goes out first
+// the verifier comes later, with the code; the provider re-hashes it
+const provider = sha(verifier);
+console.log(challenge.length, provider === challenge); // 43 true
+```
+
+```http
+GET /authorize?response_type=code&client_id=pedal-web
+    &redirect_uri=https://pedal.example/cb&scope=openid
+    &state=<random>&code_challenge=<challenge>
+    &code_challenge_method=S256 HTTP/1.1
+```
+
+The query is wrapped for width. `scope=openid` makes it an OpenID Connect login, and `state` is a
+random value the app checks on return.
+
+The request above is the first stage hop, "redirect + hash": only the `code_challenge` leaves the
+app. The code prints `43 true`: a SHA-256 hash is 32 bytes, which is 43 base64url characters, and
+the provider's re-hash of the verifier equals the challenge. An attacker holding only the stolen
+code cannot produce the verifier. The provider also shares its public keys with the gateway, so
+the gateway can verify the tokens.
 
 <Callout kind="rule">
   Don't implement the protocols or the cryptography yourself. Use a mature identity provider or a
@@ -258,13 +446,35 @@ code for tokens, so a code stolen in transit is useless.
   ]}
 />
 
-Checking at the **gateway** means expired and forged tokens never reach a service, and key
-handling lives in one place. The gateway passes the verified identity on, for example in a header.
+Now that tokens exist, who checks them? Three services could each verify every token, or one
+**gateway**, the single front door every request passes, could do it once. Checking at the gateway
+means expired and forged tokens never reach a service, and key handling lives in one place. The
+gateway then passes the verified identity on, for example in a header.
 
-But a service that blindly trusts that header is only as safe as the network. Make **service-to-service
-calls prove themselves** too: **mutual TLS** (each side presents a certificate) or short-lived
-service tokens. Many teams do both: coarse check at the edge, identity re-verified or at least
-authenticated inside. Authentication says who; each service still decides **what they may do**.
+But what stops someone from calling the rides service directly with their own header,
+`X-User-Id: maya`? A service that blindly trusts that header is only as safe as the network. So
+make **service-to-service calls prove themselves** too: **mutual TLS** (mTLS), where each side
+presents a certificate, or short-lived service tokens.
+
+```ts
+type Req = { peerCert: string; headers: Record<string, string> };
+
+function userFrom(req: Req): string | null {
+  // only the gateway may vouch for a user
+  if (req.peerCert !== 'gateway') return null;
+  return req.headers['x-user-id'] ?? null;
+}
+const headers = { 'x-user-id': 'maya' };
+console.log(userFrom({ peerCert: 'gateway', headers })); // maya
+console.log(userFrom({ peerCert: 'laptop', headers })); // null
+```
+
+The same header is accepted from the gateway and ignored from anyone else. The certificate
+decides, not the header. (Real mTLS checks the certificate during the TLS handshake. Here
+`peerCert` stands for its verified result.)
+
+Many teams do both: a coarse check at the edge, identity re-verified or at least authenticated
+inside. Authentication says who; each service still decides **what they may do**.
 
 ## Cookie safety
 <StepMeta short="Cookie flags" kind="technique" />
@@ -289,13 +499,27 @@ authenticated inside. Authentication says who; each service still decides **what
   ]}
 />
 
-If a browser keeps the session id or token in a cookie, set three flags. **HttpOnly** hides the
-cookie from page JavaScript, so an injected script can't copy it. **Secure** sends it only over
-HTTPS. **SameSite** (`Lax` or `Strict`) stops the browser attaching it to most requests started
-by other sites, which blunts cross-site request forgery. It guards against other **sites**, not other subdomains of yours, and the `__Host-` cookie prefix tightens scope.
+If the browser keeps the session id or token in a cookie, what can go wrong? Three attacks, and
+three flags to answer them, set in one header.
+
+```http
+Set-Cookie: __Host-sid=9f2c41; HttpOnly; Secure; SameSite=Lax; Path=/
+```
+
+- **HttpOnly** hides the cookie from page JavaScript. In the stage, an injected script runs
+  `document.cookie` and gets nothing, so it cannot copy the session.
+- **Secure** sends the cookie over HTTPS only, never over plain HTTP where it could be read.
+- **SameSite** (`Lax` or `Strict`) stops the browser attaching the cookie to most requests
+  started by other sites. In the stage, a page on another site makes the browser send
+  `POST /rides/cancel`. The cookie stays home, the request arrives anonymous and gets a 401. This
+  blunts **cross-site request forgery** (CSRF), where a hostile page makes your browser act as you.
+
+SameSite guards against other **sites**, not other subdomains of yours. The `__Host-` prefix
+in the name tightens the scope: the browser accepts it only with `Secure`, `Path=/` and no
+`Domain`, so a sibling subdomain cannot overwrite it.
 
 An HttpOnly cookie is generally a safer home for a token in a browser than local storage, which
-any script on the page can read. SameSite helps but isn't the only defence; sensitive actions
+any script on the page can read. SameSite helps but is not the only defence; sensitive actions
 should still use anti-forgery tokens or equivalent checks.
 
 ## Case: the stolen laptop
@@ -323,14 +547,32 @@ should still use anti-forgery tokens or equivalent checks.
   ]}
 />
 
-A rider reports a stolen laptop. The auth service **revokes that login's refresh token** and the
-sessions behind it, so nothing new can be minted. The old access token would still work for up to
-15 minutes, so the auth service also adds its id to a small **deny list** the gateway checks. The
-list stays tiny, because entries can be dropped once the token would have expired anyway.
+A rider reports a stolen laptop that is still logged in. You cannot reach into it to delete the
+token. What do you do, and how fast does it bite?
+
+First, the auth service **revokes that login's refresh token** and the sessions behind it, so
+nothing new can be minted. The old access token would still work for up to 15 minutes. To close that
+window, the auth service adds its id (the `jti` claim) to a small **deny list** that the gateway
+checks. The list stays tiny, because entries can be dropped once the token would have expired
+anyway. The stage shows 40 ids.
+
+```ts
+const denied = new Set(['jti-7']); // revoked access token ids
+
+function gatewayAllows(jti: string, signatureOk: boolean) {
+  return signatureOk && !denied.has(jti);
+}
+console.log(gatewayAllows('jti-7', true)); // false (stolen)
+console.log(gatewayAllows('jti-8', true)); // true
+```
+
+The stolen token has a perfectly valid signature, and the gateway still refuses it, so the thief
+gets a 401 at once, not in 15 minutes. Any other rider's token passes.
 
 If the **signing key** itself might have leaked, that is bigger: **rotate** it. Publish a new key
 (tokens name theirs with a key id), stop trusting the old one, and every access token it signed
-stops working. Clients then get new ones from their refresh tokens, unless you also revoke those. Practise this before you need it.
+stops working. Clients then get new ones from their refresh tokens, unless you also revoke those.
+Practise this before you need it.
 
 ## Recap
 <StepMeta short="Recap" kind="recap" />
@@ -356,6 +598,8 @@ stops working. Clients then get new ones from their refresh tokens, unless you a
     { from: 'gw', to: 'r', label: '200', kind: 'response', note: 'Plan for revocation and key rotation before an incident.', set: { s1: 'good' } },
   ]}
 />
+
+Pedal's login path from the first request to the stolen laptop:
 
 - **Passwords:** salted slow hash (argon2id or bcrypt), rate limits, MFA. Never log them.
 - **Sessions** are easy to revoke but need a shared store; **tokens** scale but live until expiry.

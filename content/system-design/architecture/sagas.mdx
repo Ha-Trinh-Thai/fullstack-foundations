@@ -2,7 +2,7 @@
 title: "Sagas"
 order: 3
 summary: "Book a trip across three services with no global transaction: local steps, compensations, and the messy cases."
-minutes: 13
+minutes: 16
 level: advanced
 status: ready
 learn:
@@ -22,10 +22,11 @@ learn:
 
 A trip booking sounds like one action: flight, hotel and payment, all or nothing. But in a system
 split into services, those three live in three programs with three databases, and no single
-transaction can cover them. A **saga** is the pattern that gets you "all or nothing", eventually,
-without a global lock.
+transaction can cover them. What do you do when step 3 fails after steps 1 and 2 have already
+happened? A **saga** is the pattern that gets you "all or nothing", eventually, without a global lock.
 
-We'll book one trip: a flight at 420, three hotel nights at 100 each, and one payment of 720.
+You'll book one trip: a flight at 420, three hotel nights at 100 each, and one payment of
+420 + 3 × 100 = 720. Each step adds one piece of the pattern, and the last three cover the messy cases.
 
 ## Three services, three databases
 <StepMeta short="No one txn" kind="problem" />
@@ -53,12 +54,28 @@ We'll book one trip: a flight at 420, three hotel nights at 100 each, and one pa
   ]}
 />
 
-Inside one database you would wrap the three writes in a transaction and let it commit or roll
-back as a unit. Here each service **owns its data** and only it may write to it. There is no
-`BEGIN` that spans all three.
+Why can't you wrap the booking in one transaction? In one database you would write `BEGIN`, three
+inserts and `COMMIT`, and the database would make them succeed or fail as a unit. Here each service
+**owns its data**: only flights writes to the flights database, only hotels to the hotels
+database, and so on. Look at what the booking service actually has to do:
 
-You could use two-phase commit, but as the Transactions lesson showed, it holds locks across
-services and blocks if the coordinator dies. Most teams avoid it for this kind of workflow.
+```sql
+-- flights db
+INSERT INTO seats (trip_id, status) VALUES ('t-881', 'held');
+-- hotels db
+INSERT INTO rooms_held (trip_id, nights) VALUES ('t-881', 3);
+-- payments db
+INSERT INTO charges (trip_id, amount) VALUES ('t-881', 720);
+```
+
+These are three separate connections to three separate databases. Each statement commits on its own,
+and there is no `BEGIN` that spans them. If the third fails, the first two are already
+committed and nobody rolls them back.
+
+You could use **two-phase commit** (a protocol where a coordinator asks every database "can you
+commit?", then tells them all to go), but as the [Transactions](#/system-design/transactions)
+lesson showed, it holds locks across services and blocks if the coordinator dies. Most teams avoid it
+for this kind of workflow.
 
 ## A saga: local steps plus undo
 <StepMeta short="Saga idea" kind="idea" />
@@ -87,15 +104,51 @@ services and blocks if the coordinator dies. Most teams avoid it for this kind o
   ]}
 />
 
-A saga is a **sequence of local transactions**. Each step commits on its own, immediately, and is
-visible to everyone. In exchange, every step that can be undone has a **compensating action**: a
-new transaction that semantically reverses it.
+If the three writes cannot be atomic, what can you promise instead? That every step that succeeded
+can be cancelled. A saga is a **sequence of local transactions**. Each step commits on its own,
+immediately, and is visible to everyone. In exchange, every step that can be undone has a
+**compensating action**: a new transaction that semantically reverses it.
 
 | Step | Compensation |
 |---|---|
 | Reserve seat | Cancel seat |
 | Reserve room | Release room |
 | Charge 720 | Refund 720 |
+
+In code, a step is a pair of functions, and a trip is a list of three:
+
+```ts
+type Step = { run: () => Promise<void>; undo: () => Promise<void> };
+
+const trip = (log: string[], cardOk: boolean): Step[] => {
+  const step = (name: string, undoName: string, fails = false): Step => ({
+    run: async () => {
+      if (fails) throw new Error('declined');
+      log.push(name);
+    },
+    undo: async () => { log.push(undoName); },
+  });
+  return [
+    step('reserve seat', 'cancel seat'),
+    step('reserve room', 'release room'),
+    step('charge 720', 'refund 720', !cardOk),
+  ];
+};
+```
+
+`step` builds one pair; `log` records what happened so you can read it back. The last step fails
+when `cardOk` is false. With a working card, running the steps in order is the happy path:
+
+```ts
+(async () => {
+  const log: string[] = [];
+  for (const s of trip(log, true)) await s.run();
+  console.log(log.join(' > '));
+})();
+// reserve seat > reserve room > charge 720
+```
+
+Three local commits, no global lock. The compensations sit unused until something fails.
 
 <Callout kind="insight">
   A compensation is not a rollback. The original step really happened and was committed; the
@@ -129,12 +182,32 @@ new transaction that semantically reverses it.
   ]}
 />
 
-Suppose the card is declined. Steps 1 and 2 already committed, so the saga runs their
-compensations **in reverse order**: release the room, then cancel the seat. The traveller gets a
-clean "booking failed" and nothing is left half-held.
+What happens when the card is declined? Steps 1 and 2 already committed, so the saga runs their
+compensations **in reverse order**: release the room, then cancel the seat. The failed step needs no
+undo, because it never took effect. Only the steps that succeeded before it do.
 
-The failed step needs no undo. Only the steps that succeeded before it do. This is the whole
-trick: instead of preventing a half-done state, you **detect it and walk back**.
+Here is the loop that does it, using `Step` and `trip` from step 2:
+
+```ts
+async function runSaga(steps: Step[]) {
+  const done: Step[] = [];
+  for (const s of steps) {
+    try { await s.run(); done.push(s); }
+    catch { for (const d of done.reverse()) await d.undo(); return 'failed'; }
+  }
+  return 'confirmed';
+}
+const log: string[] = [];
+runSaga(trip(log, false)).then((r) => console.log(r, '|', log.join(' > ')));
+// failed | reserve seat > reserve room > release room > cancel seat
+```
+
+Follow it. `done` collects each step that succeeded: after two steps it holds the seat and the room.
+The third `run` throws, so the `catch` walks `done` backwards: the room is released first, then the
+seat is cancelled, and the saga returns `failed`. The log shows all four local transactions in
+order. The traveller gets a clean "booking failed" and nothing is left half-held.
+
+This is the whole trick: instead of preventing a half-done state, you **detect it and walk back**.
 
 ## Choreography: services react
 <StepMeta short="Choreography" kind="technique" />
@@ -149,7 +222,7 @@ trick: instead of preventing a half-done state, you **detect it and walk back**.
     { id: 'pay', label: 'payments', x: 19, y: 5.5, w: 4.5, h: 2, kind: 'server' },
   ]}
   hops={[
-    { from: 'fl', to: 'ho', label: 'seat held', kind: 'event', note: 'Flights publishes an event. Nobody commands hotels; it just listens.', tag: { fl: 'seat held' } },
+    { from: 'fl', to: 'ho', label: 'seat held', kind: 'event', note: 'Flights publishes an event. Nobody commands hotels; it listens.', tag: { fl: 'seat held' } },
     { from: 'ho', to: 'pay', label: 'room held', kind: 'event', note: 'Hotels hears it, reserves a room and publishes its own event.', tag: { ho: 'room held' } },
     { at: 'pay', note: 'Payments hears that and tries the charge. The card is declined.', set: { pay: 'hot' } },
     { from: 'pay', to: ['ho', 'fl'], label: 'payment failed', kind: 'error', note: 'The failure event reaches both flights and hotels, and each compensates itself.', tag: { ho: 'released', fl: 'cancelled' } },
@@ -157,14 +230,43 @@ trick: instead of preventing a half-done state, you **detect it and walk back**.
   ]}
 />
 
-In **choreography** there is no central driver. Flights publishes "seat held"; hotels hears it
-and reserves a room; payments hears that and charges. On failure, payments publishes "payment
-failed" and the others compensate when they hear it.
+Who tells hotels to start, and who tells it to compensate? In **choreography** nobody does. Each
+service publishes an *event* (a message saying something happened) and the others listen. Flights
+publishes "seat held"; hotels hears it and reserves a room; payments hears that and charges. On
+failure, payments publishes "payment failed" and the others compensate when they hear it.
 
-It is loosely coupled and has no single point of control, which suits a short saga of two or
-three services. But the flow lives nowhere: to learn what happens when a trip is booked you must
-read every service. Add a fourth step and the event graph gets tangled, and it is easy to create
-cycles.
+```ts
+type Handler = () => void;
+const handlers = new Map<string, Handler[]>();
+const on = (event: string, h: Handler) =>
+  handlers.set(event, [...(handlers.get(event) ?? []), h]);
+const emit = (event: string) => {
+  console.log('emit', event);
+  (handlers.get(event) ?? []).forEach((h) => h());
+};
+
+on('seat held', () => emit('room held'));       // hotels reserves a room
+// payments: the card is declined
+on('room held', () => emit('payment failed'));
+on('payment failed', () => console.log('hotels: release room'));
+on('payment failed', () => console.log('flights: cancel seat'));
+emit('seat held');
+```
+
+The small `on`/`emit` pair stands in for a message broker. The program prints:
+
+```text
+emit seat held
+emit room held
+emit payment failed
+hotels: release room
+flights: cancel seat
+```
+
+Nothing above is a central driver. The flow is spread over four `on` lines. That is loosely coupled and
+has no single point of control, which suits a short saga of two or three services. But to learn what
+happens when a trip is booked you must read every service. Add a fourth step and the event graph
+gets tangled, and it is easy to create cycles.
 
 ## Orchestration: one coordinator
 <StepMeta short="Orchestration" kind="technique" />
@@ -185,18 +287,38 @@ cycles.
     { from: 'bk', to: 'fl', label: 'reserve seat', note: 'It sends each step as a command.' },
     { from: 'fl', to: 'bk', label: 'seat held', kind: 'response', note: 'The reply moves the saga on.', set: { fl: 'good' } },
     { from: 'bk', to: 'st', label: 'step 2 started', kind: 'data', note: 'Which step is next and what has succeeded sit in one readable place.' },
-    { from: 'bk', to: 'ho', label: 'reserve room', note: 'Services just do their local job.' },
+    { from: 'bk', to: 'ho', label: 'reserve room', note: 'Services do their local job.' },
     { from: 'bk', to: 'pay', label: 'charge 720', note: 'On failure this same component issues the compensations. The price: one more component, and more coupling to it.' },
   ]}
 />
 
-In **orchestration** a coordinator (a workflow engine or a service of your own) sends each step as
-a command, records the **saga state** durably, and on failure issues the compensations. The whole
-flow is in one readable place, which makes long sagas, timeouts and monitoring far easier.
+What if the flow is too long to keep in your head? In **orchestration** a coordinator (a workflow
+engine or a service of your own) sends each step as a *command* ("reserve a seat"), waits for the
+reply, and decides what comes next. It also records the **saga state** durably (in a database, so
+it survives a crash) before each step.
+
+Here is the record the stage writes when step 2 starts:
+
+```json
+{ "sagaId": "t-881", "status": "running",
+  "done": ["reserve seat"], "next": "reserve room" }
+```
+
+And this is what it holds after the card is declined and the walk back has begun:
+
+```json
+{ "sagaId": "t-881", "status": "compensating",
+  "done": ["reserve seat", "reserve room"],
+  "undone": ["reserve room"] }
+```
+
+If the orchestrator crashes between those two records, a new one reads the row, sees that the room is
+undone and the seat is not, and carries on from there. Without the record, a crash mid-saga loses
+track of what needs undoing. The whole flow also sits in one readable place, which makes long sagas,
+timeouts and monitoring far easier.
 
 The price: one more component to run, and services are now commanded by it, so there is more
-coupling to the orchestrator. It must persist its state, otherwise a crash mid-saga loses track
-of what needs undoing.
+coupling to the orchestrator.
 
 <Callout kind="rule">
   Two or three simple steps: choreography is fine. Longer flows, branches or deadlines:
@@ -224,13 +346,48 @@ of what needs undoing.
   ]}
 />
 
-Networks drop replies, and queues deliver **at least once**. So the orchestrator will retry, and a
-step may run twice. If "reserve room" ran twice you would hold two rooms; a second "refund 720"
-would pay out 1,440.
+What if the same command arrives twice? Networks drop replies, and queues deliver **at least
+once** (a message can come twice, never zero times). So the orchestrator will retry when a reply is
+slow, and a step may run twice. If "reserve room" ran twice you would hold two rooms. A second
+"refund 720" would pay out 1,440.
 
-Every step **and every compensation** must be **idempotent**: carry a unique key such as
-`t-881/hotel` and have the service store it with the result in the same local transaction. A
-repeat with that key just returns the saved answer. Compensations also need to tolerate arriving
+The cure is **idempotency**: doing the same operation twice has the same effect as doing it once.
+Every step **and every compensation** carries a unique key such as `t-881/hotel`, and the service
+remembers it:
+
+```ts
+const saved = new Map<string, string>();
+let roomsHeld = 0;
+function reserveRoom(key: string) {
+  const seen = saved.get(key);
+  if (seen) return seen;
+  roomsHeld += 1;
+  saved.set(key, `room-${roomsHeld}`);
+  return saved.get(key)!;
+}
+for (let i = 0; i < 3; i++) console.log(reserveRoom('t-881/hotel'));
+console.log('rooms held:', roomsHeld);
+// room-1
+// room-1
+// room-1
+// rooms held: 1
+```
+
+The orchestrator sends the same command three times, as on the stage. The first call reserves
+`room-1` and stores it under the key. The other two find the key and return the saved answer without
+reserving again, so only one room is held. In a real service the key and the reservation must be
+saved in the **same local transaction**:
+
+```sql
+BEGIN;
+INSERT INTO idempotency_keys (key, result)
+VALUES ('t-881/hotel', 'room-1')
+ON CONFLICT (key) DO NOTHING;   -- 0 rows? the key exists: ROLLBACK, return the saved result
+INSERT INTO reservations (trip_id, room) VALUES ('t-881', 'room-1');
+COMMIT;                          -- only reached on the first try
+```
+
+A retry hits the unique key, inserts nothing, and the service returns the first answer. Compensations also need to tolerate arriving
 early or twice: cancelling a hold that does not exist yet should record "cancelled" so the late
 reserve is ignored.
 
@@ -256,15 +413,34 @@ reserve is ignored.
   ]}
 />
 
-A saga gives up **isolation**. Once the room step commits, everyone can see it, even if the saga
-later cancels it. Another shopper may be told the room is sold out, then see it return 30 seconds
-later. Worse, someone could read or change data your saga is about to compensate.
+What can another user see while the saga is half done? Everything. A saga gives up **isolation**
+(the "I" in database ACID: other transactions do not see your unfinished work). Once the room step
+commits, everyone can see it, even if the saga later cancels it. Another shopper may be told the room
+is sold out, then see it return 30 seconds later. Worse, someone could read or change data your saga
+is about to compensate.
 
-Common countermeasures:
-- **Show a state, not a lie.** Mark the booking `pending`, and only `confirmed` at the end.
-- **Semantic locks.** Mark the row as reserved by saga t-881, so other sagas wait or skip it.
-- **Holds that expire.** A room is held for 15 minutes; if the saga does not confirm it, it
-  returns to stock by itself, even if a compensation message is lost.
+Three countermeasures, in the order the stage shows them. **Show a state, not a lie**: tell the
+traveller the booking is `pending`, and only `confirmed` at the end.
+
+```http
+HTTP/1.1 202 Accepted
+Content-Type: application/json
+
+{ "bookingId": "t-881", "status": "pending" }
+```
+
+Next, a **semantic lock** (a flag in the data that says "an unfinished saga owns this row"), plus a
+**hold that expires**:
+
+```sql
+UPDATE rooms
+SET held_by = 't-881', hold_expires_at = now() + interval '15 minutes'
+WHERE id = 7 AND (held_by IS NULL OR hold_expires_at < now());
+```
+
+If this updates 1 row, saga t-881 owns room 7 for 15 minutes. If it updates 0 rows, someone else's
+hold is live and the other shopper sees "sold out". If the saga never confirms, the hold expires and
+the room returns to stock by itself, even if a compensation message is lost.
 
 <Callout kind="watch-out">
   The lack of isolation is the real cost of sagas. Design every state a user can see in the
@@ -295,17 +471,34 @@ Common countermeasures:
   ]}
 />
 
-Suppose the saga emailed a confirmation after payment, then the next step, issuing the e-ticket,
-failed. Some actions are not reversible. The confirmation email already left. A taxi was dispatched. A
-refund returns the money but not the 3 days the customer spent believing the trip was booked. For
-these, the compensation is a **forward fix**: send a correction, apologise, offer a voucher.
+What if a step cannot be undone? Some actions are not reversible. The stage emailed a confirmation
+after payment, then the next step, issuing the e-ticket, failed. The email already left. A taxi was
+dispatched. A refund returns the money but not the 3 days the customer spent believing the trip was
+booked. For these, the compensation is a **forward fix**: send a correction, apologise, offer a
+voucher.
 
 Compensations themselves must not be abandoned: they are retried until they succeed (they are
 idempotent, so that is safe), with an alert or a human as the last resort.
 
 That is why step order matters. Put steps that are hard to undo **late**, after the cheap,
-reversible ones have succeeded. Send the confirmation email only after the ticket is issued, and
-treat any real-world side effect as a step that needs a human-level compensation.
+reversible ones have succeeded:
+
+```ts
+const steps = [
+  { name: 'send confirmation email', reversible: false },
+  { name: 'reserve seat', reversible: true },
+  { name: 'reserve room', reversible: true },
+  { name: 'charge 720', reversible: true },
+  { name: 'issue e-ticket', reversible: true },
+];
+const ordered = [...steps].sort((a, b) => Number(b.reversible) - Number(a.reversible));
+console.log(ordered.map((s) => s.name).join(', '));
+// reserve seat, reserve room, charge 720, issue e-ticket, send confirmation email
+```
+
+The sort puts reversible steps first and keeps their relative order. Now if the e-ticket fails, no
+email has gone out and the walk back is clean. Treat any real-world side effect as a step that
+needs a human-level compensation.
 
 ## Payment times out
 <StepMeta short="Unknown outcome" kind="case" />
@@ -328,14 +521,42 @@ treat any real-world side effect as a step that needs a human-level compensation
   ]}
 />
 
-The hardest case is not a clear failure but **silence**. The charge call timed out: it may have
-failed, or it may have succeeded with a lost reply. Compensating blindly is dangerous.
+What if the payments call never answers? The hardest case is not a clear failure but **silence**.
+The charge call timed out: it may have failed, or it may have succeeded with a lost reply, as on the
+stage. Compensating blindly is dangerous, because cancelling the seat and room could leave the
+customer paid up with nothing booked.
 
-First **resolve the unknown**: retry with the same idempotency key (safe, because it is
-idempotent) or query its status. If payments says "charged", continue the saga, or refund if
-you have already given up. If it says "never saw it", it still might arrive late, so first record a cancel for that key (a
-tombstone) so payments will refuse the charge, and only then compensate steps 2 and 1. Only a
-definite answer should drive a compensation.
+First **resolve the unknown**. Ask the owner of the data, using the key:
+
+```ts
+const charged = new Map<string, number>(); // payments' database: key -> cents
+function charge(key: string, cents: number, replyLost: boolean) {
+  if (!charged.has(key)) charged.set(key, cents);
+  if (replyLost) throw new Error('timeout');
+  return 'charged';
+}
+const statusOf = (key: string) => (charged.has(key) ? 'charged' : 'never saw it');
+
+try { charge('t-881/pay', 720, true); }
+catch { console.log('timeout; status:', statusOf('t-881/pay')); }
+console.log(charge('t-881/pay', 720, false), charged.size);
+// timeout; status: charged
+// charged 1
+```
+
+The first call stores the charge but its reply is lost, so the caller sees a timeout. The status
+query by key says `charged`, so the saga continues. Retrying with the same key is also safe: the
+second call returns `charged` and the map still holds one charge, not two.
+
+If payments says "never saw it", the call may still arrive late. So first record a cancel for that
+key (a *tombstone*, a marker that says "refuse this key"), and only then compensate steps 2 and 1:
+
+```sql
+INSERT INTO cancelled_keys (key) VALUES ('t-881/pay') ON CONFLICT DO NOTHING;
+```
+
+Payments checks this table before it charges, so a late request is refused. Only a definite answer
+should drive a compensation.
 
 <Callout kind="rule">
   Never treat a timeout as a failure. Ask the owner of the data what happened, using the key.
@@ -367,6 +588,9 @@ definite answer should drive a compensation.
     { from: 'bk', to: 'fl', label: 'cancel seat', note: 'All done or all undone, though not at the same instant for everyone watching.', set: { fl: 'good' }, tag: { bk: 'all undone' } },
   ]}
 />
+
+In plain words: a saga trades one big atomic commit for small commits you can walk back, and pays
+for it in idempotency keys, visible in-between states and some effects you can only apologise for.
 
 - A **saga** replaces one distributed transaction with local transactions plus **compensations**.
 - On failure, run the compensations of the completed steps **in reverse**.

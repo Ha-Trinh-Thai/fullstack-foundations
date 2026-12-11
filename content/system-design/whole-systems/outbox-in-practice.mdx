@@ -3,7 +3,7 @@ title: "Outbox: DB and Events in Step"
 order: 17
 group: "Building Blocks in Practice"
 summary: "Run a transactional outbox for the shop's order events in production: polling or CDC, relay throughput and lag, ordering, cleanup, and failure drills."
-minutes: 13
+minutes: 16
 level: advanced
 status: ready
 learn:
@@ -22,7 +22,8 @@ learn:
 ---
 
 The warehouse must hear about every order, and the order lives in Postgres while the event goes to
-Kafka. Writing to both is the classic dual write. The pattern that fixes it is in
+Kafka. Writing to both is the classic *dual write*: two systems, two separate writes, and no way to
+make them succeed together. The pattern that fixes it is in
 [Transactional Outbox](#/backend/dp-outbox). This lesson runs it at shop scale: the numbers,
 the settings and what you do when it breaks.
 
@@ -47,12 +48,31 @@ the settings and what you do when it breaks.
   ]}
 />
 
-On sale day the shop takes 300 orders a second for 10 minutes, which is 180,000 orders. Even a
-publish that fails one time in a thousand loses **180 of them**. Retrying inside the request does
-not fix it: if the API process dies between the commit and the publish, no code runs to retry.
+What goes wrong with a dual write? Here is the checkout code, with the two writes as functions
+you can assume exist:
 
-The order and its event must be saved together or not at all. The database can do that for one
-database, so the event goes into a table in the same transaction.
+```ts
+declare function insertOrder(id: number): Promise<void>; // COMMITs
+declare function publish(topic: string, event: object): Promise<void>;
+
+async function placeOrder(id: number) {
+  await insertOrder(id); // 1. committed: the shopper has paid
+  await publish("orders", { type: "order.placed", orderId: id }); // 2.
+}
+```
+
+Line 1 commits order 1042. If line 2 then times out (a broker restart, a network blip), or the
+process dies between the two lines, the order exists and its event does not. The API cannot undo
+the commit. The warehouse never hears, the shopper sees a paid order that never ships, and nothing
+in any log says why.
+
+How often? On sale day the shop takes 300 orders a second for 10 minutes, which is 180,000 orders.
+If one publish in a thousand fails, 0.1% of 180,000 is **180 lost orders**. Retrying inside the
+request does not help when the process itself dies: no code is left to retry.
+
+The order and its event must be saved together or not at all. One database can do that for you with
+a *transaction* (a group of writes that all commit or none do), so the event goes into a table in
+the same transaction as the order.
 
 ## The outbox in the shop
 <StepMeta short="Outbox table" kind="solution" />
@@ -78,13 +98,40 @@ database, so the event goes into a table in the same transaction.
   ]}
 />
 
-The checkout transaction now does two inserts: the `orders` row and an `outbox` row holding the
-event id, the key (order id) and the payload. The API never talks to Kafka. A **relay** process
-does, and it can be slow, down or restarted without losing a thing, because the unsent rows are
-still in the table.
+What does the fix look like in SQL? The shop adds an `outbox` table that sits next to `orders`. Each
+row is one event waiting to be sent: its key (the order id), its payload, and `sent_at`, which stays
+null until the event is published. The `shard` column says which relay owns the row (step 3 and
+step 6 explain it).
 
-The price is that events are delayed a little, and delivered **at least once**: the relay may
-send a row twice (step 8). Both are fine for the warehouse.
+```sql
+CREATE TABLE outbox (
+  id         bigserial PRIMARY KEY,
+  key        text NOT NULL,
+  payload    jsonb NOT NULL,
+  shard      int NOT NULL,
+  created_at timestamptz NOT NULL DEFAULT now(),
+  sent_at    timestamptz
+);
+```
+
+The checkout transaction now writes two rows. Order 1042 is a Mug and a Cap, 2,000 cents, and its
+shard is 0:
+
+```sql
+BEGIN;
+INSERT INTO orders (id, total_cents, status) VALUES (1042, 2000, 'paid');
+INSERT INTO outbox (key, payload, shard)
+VALUES ('1042', '{"type":"order.placed","orderId":1042}', 0);
+COMMIT;
+```
+
+Both inserts commit or neither does, so no order is saved without its event. The API never talks to
+Kafka. A **relay**, a separate process, reads the rows where `sent_at` is null, publishes each to
+the orders topic with the order id as key, and sets `sent_at` only after Kafka acks. The relay can
+be slow, down or restarted without losing a thing, because unsent rows stay in the table.
+
+The price is that events are delayed a little, and delivered **at least once**: the relay may send a
+row twice (step 8). Both are fine for the warehouse.
 
 ## Polling relay by the numbers
 <StepMeta short="Polling relay" kind="technique" />
@@ -109,16 +156,34 @@ send a row twice (step 8). Both are fine for the warehouse.
   ]}
 />
 
-Start with polling. The plan: poll every **200 ms**, take a batch of **500**, run **2 relays**.
-Capacity per relay is 500 rows × 5 polls a second = 2,500 events a second, so two relays can in
-theory take 5,000. In practice Kafka acks set the limit, about 3,000 events a second in
-total (used in step 7). Sale-day load is 300 a second, a tenth of that.
+How fast must the relay be? Start with polling, which means asking the table for new rows again
+and again. The plan: poll every **200 ms**, take a batch of **500** rows, and run **2 relays**.
 
-Each relay owns half the rows, chosen by a `shard` column (the order id hashed, modulo 2). This is why
-the query has no `FOR UPDATE SKIP LOCKED`: that suits interchangeable jobs, and outbox rows for
-one order are not interchangeable (step 6).
+```ts
+const pollMs = 200;
+const batch = 500;
+const pollsPerSec = 1000 / pollMs;
+const perRelay = batch * pollsPerSec;
+console.log(perRelay, perRelay * 2);
+
+const arrivalPerSec = 300; // sale-day events, half to each relay
+console.log((arrivalPerSec / 2) * (pollMs / 1000));
+```
+
+It prints `2500 5000`, then `30`. One relay can take 500 rows × 5 polls = 2,500 events a second on
+paper, and two can take 5,000. In practice Kafka acks set the limit, about 3,000 events a second in
+total (used in step 7). Sale-day load is 300 a second, a tenth of that. Each 200 ms poll finds
+about 30 rows, nowhere near the 500 limit. The cost is delay: an event waits up to one poll
+interval, about 200 ms (100 ms on average), plus the publish.
+
+Each relay owns half the rows, chosen by the `shard` column (the order id hashed, modulo 2). That
+is why the query has no `FOR UPDATE SKIP LOCKED`: that suits interchangeable jobs, and outbox rows
+for one order are not interchangeable (step 6). A partial index keeps the query cheap, because it
+holds only the unsent rows:
 
 ```sql
+CREATE INDEX outbox_unsent ON outbox (shard, id) WHERE sent_at IS NULL;
+
 SELECT id, key, payload
 FROM outbox
 WHERE sent_at IS NULL AND shard = $1
@@ -127,6 +192,9 @@ LIMIT 500;
 -- after the broker acks:
 UPDATE outbox SET sent_at = now() WHERE id = ANY($2);
 ```
+
+Polling breaks down at tens of thousands of events a second, which is where CDC (next step) starts
+to pay.
 
 ## Or CDC
 <StepMeta short="CDC" kind="technique" />
@@ -149,15 +217,38 @@ UPDATE outbox SET sent_at = now() WHERE id = ANY($2);
   ]}
 />
 
-**Change data capture** (CDC) reads the database's own write-ahead log through a logical
-replication slot, with a connector such as Debezium. There are no polling queries, events leave
-within milliseconds, and nothing in the app has to mark rows sent.
+Is there a way to avoid polling? Yes. Postgres already writes every committed change to its
+*write-ahead log* (WAL), the file it uses to recover after a crash. **Change data capture** (CDC)
+reads that log through a *logical replication slot*, a bookmark that Postgres keeps for the reader.
+A connector such as Debezium keeps only the outbox inserts and publishes them in commit order.
+There are no polling queries, events leave within milliseconds instead of up to 200, and nothing in
+the app has to mark rows sent.
 
-The risk is the slot. A stopped connector makes Postgres keep WAL for it, on the primary's disk. At
-10 MB/s of WAL, an hour of downtime is 36 GB. Two guards: alert on the retained WAL per slot
-(for example above 5 GB), and set `max_slot_wal_keep_size` so Postgres drops a runaway slot
-instead of filling the disk. Dropping the slot costs a re-snapshot, which is better than a
-checkout outage.
+The setup is a few statements:
+
+```sql
+CREATE PUBLICATION outbox_pub FOR TABLE outbox;
+SELECT pg_create_logical_replication_slot('outbox_slot', 'pgoutput');
+ALTER SYSTEM SET max_slot_wal_keep_size = '20GB';
+SELECT pg_reload_conf();
+```
+
+The risk is the slot. It promises the connector its place, so Postgres keeps all WAL since the
+connector last read, on the primary's disk. If the connector crashes and nobody notices for an
+hour, at 10 MB/s of WAL that is 10 × 3,600 = 36,000 MB, **36 GB** pinned. Left alone, the disk fills
+and the primary stops taking writes: checkout is down because a side process stopped.
+
+Two guards. Alert on the retained WAL per slot, for example above 5 GB, which at 10 MB/s is about 8
+minutes of downtime. And set `max_slot_wal_keep_size` (20 GB above, about 33 minutes) so Postgres
+drops a runaway slot instead of filling the disk. Dropping the slot costs a re-snapshot, which is
+better than a checkout outage. This query shows what each slot holds:
+
+```sql
+SELECT slot_name,
+  pg_size_pretty(pg_wal_lsn_diff(pg_current_wal_lsn(), restart_lsn))
+    AS retained
+FROM pg_replication_slots;
+```
 
 ## Pick one
 <StepMeta short="Poll or CDC" kind="idea" />
@@ -181,14 +272,19 @@ checkout outage.
   ]}
 />
 
-The choice is mostly about people. Polling is a loop you can read in one sitting and debug with
-`psql`. CDC is a platform: Kafka Connect, a slot, schema handling. Pick **polling** while events
-stay in the low thousands per second and the team is small, which is the shop today. Pick **CDC**
-when many services each have an outbox, throughput climbs past what polling should carry, or the
-product needs events in milliseconds.
+Which one should the shop run? The choice is mostly about people. Polling is a small program and a
+table: you can read it in one sitting and debug it with `psql`. It fits a few thousand events a
+second and a small team. CDC is a platform: one connector serves many tables with no per-table
+polling, at the price of a Kafka Connect cluster, a slot to babysit and connector settings to learn.
 
-The outbox table is the same in both, so moving from polling to CDC later changes the relay and
-nothing else.
+Pick **polling** while events stay in the low thousands per second and the team is small. The shop
+at 300 events a second is far inside its limits, so it starts there, with nothing to run but the
+relay. Pick **CDC** when ten or more services each have an outbox table, throughput climbs past
+what polling should carry (tens of thousands of events a second), or 200 ms of delay is too much for
+the product.
+
+You can switch later. The outbox table is the same in both, and consumers only see events on the
+topic, so moving from polling to CDC changes the relay and nothing else.
 
 ## Order per order
 <StepMeta short="Ordering" kind="technique" />
@@ -212,14 +308,33 @@ nothing else.
   ]}
 />
 
-Order matters **within one order**, not across orders. Two rules keep it:
+Two relays run in parallel. Can they send order 1042's `paid` event before its `placed` event? Not
+if you design it so. Order matters **within one order**, not across orders. Two rules keep it:
 
 1. Key every event by order id, so Kafka puts them on one partition.
 2. Make sure one relay at a time owns each order's rows, by the `shard` column.
 
-If a relay dies, another process takes over its shard, and only after the old one is known
-to be gone (a lease row in Postgres with a fencing token, or a Postgres advisory lock; a Redis lock is only an efficiency
-hint, as in [Cache and Locks with Redis](#/system-design/redis-cache-and-locks)). Two relays on one shard, even
+The shard is a hash of the order id modulo the number of relays. This sketch uses the plain id as
+the hash:
+
+```ts
+const relays = 2;
+const shardOf = (orderId: number) => orderId % relays;
+
+console.log(shardOf(1042)); // 0
+console.log(shardOf(77)); // 1
+```
+
+Order 1042 always goes to relay 0, so its `placed` and `paid` rows are claimed by the same relay,
+`placed` first because the query sorts by `id`. They reach Kafka with key 1042, on one partition, in
+that order. Order 77 belongs to relay 1. It runs in parallel and may publish before or after 1042,
+which nobody cares about.
+
+Without the shard, a free-for-all `SKIP LOCKED` would let relay 0 take `placed` while relay 1 takes
+`paid`, and `paid` could reach Kafka first. If a relay dies, another process takes over its shard,
+and only after the old one is known to be gone (a lease row in Postgres with a fencing token, or a
+Postgres advisory lock; a Redis lock is only an efficiency hint, as in
+[Cache and Locks with Redis](#/system-design/redis-cache-and-locks)). Two relays on one shard, even
 for a moment, can reorder events.
 
 ## Broker down 10 minutes
@@ -241,18 +356,31 @@ for a moment, can reorder events.
     { at: 'db', note: '300 rows a second x 600 s = 180,000 unsent rows, about 180 MB at 1 KB. A small table by Postgres standards.', tag: { db: '180k waiting' }, set: { db: 'hot' } },
     { from: 'rl', to: 'k', label: 'publish fails', kind: 'error', note: 'The relay retries with backoff and marks nothing sent. It must not give up and it must not skip rows.' },
     { from: 'rl', to: 'k', label: '3,000/s', kind: 'event', note: 'Kafka is back. The relay publishes about 3,000 a second while 300 a second still arrive, so the backlog shrinks by 2,700 a second.', set: { k: 'good' } },
-    { at: 'db', note: '180,000 / 2,700 is about 67 seconds. In about a minute the warehouse is current again. Without the outbox those 180,000 events would simply be gone.', tag: { db: 'caught up' }, set: { db: 'good' } },
+    { at: 'db', note: '180,000 / 2,700 is about 67 seconds. In about a minute the warehouse is current again. Without the outbox those 180,000 events would be gone.', tag: { db: 'caught up' }, set: { db: 'good' } },
   ]}
 />
 
-The test of an outbox is a bad day, so run this one. Kafka goes away for 10 minutes at the peak.
-Checkout does not care. The outbox accumulates 300 × 600 = **180,000 rows**, about 180 MB.
+What if Kafka itself is down? The test of an outbox is a bad day, so run this one. Kafka goes away
+for 10 minutes at the peak. Checkout does not care: it never touches Kafka, and the outbox
+accumulates rows.
 
-When the broker returns, the relay publishes at about 3,000 events a second while new events
-keep arriving at 300, so the backlog drains at 2,700 a second: 180,000 ÷ 2,700 is about **67
-seconds**. Check two things before trusting this: the relay backs off instead of hammering a
-sick broker, and the consumers can take 10 times the normal rate for a minute (the
-[Kafka lesson](#/system-design/kafka-event-streaming) covers lag and scaling).
+```ts
+const backlogRows = 300 * 600; // 300 a second for 600 seconds
+const drainPerSec = 3000 - 300; // relay speed minus new arrivals
+
+console.log(backlogRows, Math.round(backlogRows / drainPerSec));
+```
+
+It prints `180000 67`. That is 180,000 unsent rows, about 180 MB at 1 KB each, a small table by
+Postgres standards. When the broker returns, the relay publishes about 3,000 events a second while
+300 a second still arrive, so the backlog shrinks by 2,700 a second: 180,000 ÷ 2,700 is about **67
+seconds**. In about a minute the warehouse is current again. Without the outbox those 180,000
+events would be gone.
+
+Check two things before trusting this. The relay must back off and retry instead of hammering a
+sick broker, and it must never give up or skip rows. And the consumers must be able to take 10 times
+the normal rate for a minute (the [Kafka lesson](#/system-design/kafka-event-streaming) covers lag
+and scaling).
 
 ## Sent twice
 <StepMeta short="Duplicates" kind="case" />
@@ -275,12 +403,29 @@ sick broker, and the consumers can take 10 times the normal rate for a minute (t
   ]}
 />
 
-Marking the row after the publish is deliberate: crash in between and you resend, never lose.
-Cost: up to one batch (500 events) can be delivered twice after each relay crash. Sending less
-per batch shrinks the window but does not remove it, so the answer sits on the consumer: use the
-outbox row id as the **event id** and have each consumer record the ids it handled in the same
-transaction as its effect. The keys for every hop are in
-[Idempotency: No Double Charges](#/system-design/idempotency-end-to-end).
+Can the warehouse receive one event twice? Yes, and it is by design. The relay publishes a batch of
+500 and Kafka acks it. If the relay crashes before it sets `sent_at` on those 500 rows, they still
+look unsent after the restart, so it publishes the same 500 again. Marking the row after the
+publish is deliberate: crash in between and you resend, never lose. The producer's idempotence only
+covers retries inside one session, not a new process.
+
+The cost is up to one batch (500 events) delivered twice after each relay crash. Sending less per
+batch shrinks the window but does not remove it, so the answer sits on the consumer. Use the outbox
+row id as the **event id**, and record the ids a consumer handled in the same transaction as its
+effect:
+
+```sql
+BEGIN;
+INSERT INTO handled_events (event_id) VALUES ('8f2a')
+ON CONFLICT DO NOTHING;
+-- 1 row inserted: first time, do the work, then COMMIT.
+-- 0 rows inserted: a repeat, so ROLLBACK and skip the work.
+```
+
+The first time event 8f2a arrives, the insert adds a row and the worker ships the order. When the
+repeat arrives, the insert finds the id already there and adds nothing, so the worker drops the
+event. The 500 repeated events cost 500 cheap inserts, not 500 double shipments. The keys for
+every hop are in [Idempotency: No Double Charges](#/system-design/idempotency-end-to-end).
 
 ## Cleanup and lag alerts
 <StepMeta short="Cleanup, alerts" kind="technique" />
@@ -304,14 +449,40 @@ transaction as its effect. The keys for every hop are in
   ]}
 />
 
-Without cleanup the table grows forever: 600,000 rows a day is about 600 MB. Partition by day and drop
-the partition once it is older than 7 days (about 4.2 GB kept). If partitions are too much
-machinery, delete sent rows in small batches and vacuum, but expect bloat. Keep unsent rows no
-matter their age.
+What stops the outbox table growing forever? A sent row is useless after a while, and the table
+gains rows all day. On the stage: 200,000 orders a day × 3 events (placed, paid, shipped) =
+600,000 rows, about 600 MB a day at 1 KB each. Deleting 600,000 rows leaves dead rows that bloat
+the table and its index. Instead, partition the table by day (a *partition* is a sub-table for one
+range of values) and drop whole partitions once they are older than 7 days:
 
-Alert on the **age of the oldest unsent row**, normally under a second, paging above **30 seconds**.
-Also alert on retained WAL if you use CDC. These two numbers say whether the outbox is working
-without looking at either side's logs.
+```sql
+CREATE TABLE outbox_2026_11_27 PARTITION OF outbox
+  FOR VALUES FROM ('2026-11-27') TO ('2026-11-28');
+
+SELECT count(*) FROM outbox_2026_11_20 WHERE sent_at IS NULL;
+-- only when that prints 0:
+DROP TABLE outbox_2026_11_20; -- 7 days old, instant, no dead rows
+```
+
+This assumes `outbox` was created `PARTITION BY RANGE (created_at)`, with `created_at` in its
+primary key, which the plain table in step 2 skipped for brevity. Seven days of rows is about 4.2
+GB kept. If partitions are too much machinery, delete sent rows in small batches and vacuum, but
+expect bloat. Keep unsent rows no matter their age.
+
+How do you know the relay works? Alert on the **age of the oldest unsent row**, normally under a
+second:
+
+```sql
+SELECT coalesce(extract(epoch FROM now() - min(created_at)), 0)
+  AS oldest_unsent_seconds
+FROM outbox
+WHERE sent_at IS NULL;
+```
+
+Page when it passes **30 seconds**: the relay is stuck, slow or dead, and the warehouse is behind.
+A row count would miss a stuck relay with only a few rows. The runbook: check the relay process,
+then the broker, then the slot or the poison row at the head of a shard. If you use CDC, also alert
+on retained WAL.
 
 ## Recap
 <StepMeta short="Recap" kind="recap" />
@@ -334,6 +505,8 @@ without looking at either side's logs.
     { at: 'db', note: 'Partition by day, drop after 7 days, and page when the oldest unsent row is older than 30 s.', tag: { db: 'age alert' } },
   ]}
 />
+
+Six rules cover the whole outbox:
 
 - The order and its event are written in one transaction, so a failed publish loses nothing.
 - Poll every 200 ms in batches of 500 at first, one relay per shard; use CDC when scale demands it.

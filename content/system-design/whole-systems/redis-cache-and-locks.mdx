@@ -3,7 +3,7 @@ title: "Cache & Locks with Redis"
 order: 11
 group: "Building Blocks in Practice"
 summary: "Put a shared Redis in front of the product catalogue, survive hot keys and stampedes, and use it as a lock only where a lock is enough."
-minutes: 14
+minutes: 17
 level: intermediate
 status: ready
 learn:
@@ -21,8 +21,11 @@ learn:
     step: 9
 ---
 
-The feature: the **product catalogue** read path of the shop, and the one job that must run on a single
-instance. The idea of a cache is in [Caching](#/system-design/caching), and the in-process version is in
+Shoppers open product pages far more often than sellers change them, so the same answer gets computed
+thousands of times. The feature here is the **product catalogue** read path of the shop, plus the one job
+that must run on a single instance. A *cache* is a fast store that keeps copies of answers, and
+*Redis* is the shared in-memory store used for it. The idea of a cache is in
+[Caching](#/system-design/caching), and the in-process version is in
 [Caching in an app](#/backend/app-caching). Here the cache is shared by all 40 API instances, so its
 size, its failures and its locks become design decisions.
 
@@ -47,9 +50,26 @@ size, its failures and its locks become design decisions.
   ]}
 />
 
-Product pages are the textbook cache case: **read-heavy, rarely changing, and concentrated**. 5,000 reads
-a second land on the primary, and Postgres is already busy writing orders. The hot set is tiny: 2,000
+Why does the database struggle when nothing is changing? On sale day product pages peak at 5,000 reads
+a second, and each read runs the same query again, though a product changes a few times a week. Postgres
+sits at 70% busy from reads alone, and the 300 orders a second still need to write.
+
+The reads are also concentrated. Product pages are the textbook cache case: **read-heavy, rarely
+changing, and concentrated**. Most reads hit the same 2,000 products, so each product is read
+5,000 / 2,000 = 2.5 times a second, and the answer is the same every time. The hot set is tiny: 2,000
 products of about 4 KB is only 8 MB.
+
+```ts
+const readsPerSec = 5000;
+const hotProducts = 2000;
+const kbPerProduct = 4;
+console.log(readsPerSec / hotProducts);          // 2.5
+console.log((hotProducts * kbPerProduct) / 1000, 'MB'); // 8 MB
+```
+
+The first line is the repeated work: 2.5 identical queries per product per second. The second line is
+how little memory it takes to remember all the answers. The load is almost entirely repeated work, which
+is exactly what a cache removes.
 
 ## Cache-aside, sized
 <StepMeta short="Cache-aside" kind="solution" />
@@ -64,7 +84,7 @@ products of about 4 KB is only 8 MB.
     { id: 'db', label: 'orders db', x: 10.5, y: 7, w: 4.5, h: 2, kind: 'db' },
   ]}
   hops={[
-    { from: 'api', to: 'r', label: 'GET product:v3:42', note: 'The key carries a format version (v3). When the cached shape changes, bump to v4 and old entries are simply never read again.' },
+    { from: 'api', to: 'r', label: 'GET product:v3:42', note: 'The key carries a format version (v3). When the cached shape changes, bump to v4 and old entries are never read again.' },
     { from: 'r', to: 'api', label: 'miss', kind: 'response', note: 'First read, or the entry expired.' },
     { from: 'api', to: 'db', label: 'SELECT product 42', kind: 'data', note: 'Load from the source of truth.' },
     { from: 'api', to: 'r', label: 'SET ... EX 300+', kind: 'data', note: 'Store with a TTL of 5 minutes plus up to 60 s of random jitter, so entries loaded together do not all expire together.', tag: { r: '5 min TTL' }, set: { r: 'good' } },
@@ -73,14 +93,39 @@ products of about 4 KB is only 8 MB.
   ]}
 />
 
-The pattern is the one from the concept lesson: look in Redis, on a miss read Postgres and write the
-answer back. The decisions are numbers:
+How do you put a cache in front of the database without it growing or going stale? **Cache-aside** is the
+pattern: look in Redis first, and on a *miss* (key not found) read Postgres and write the answer back.
+A *hit* is a key that was found. The decisions that matter are numbers:
 
-- **Key**: `product:v3:42`. The version in the key is the cheap way to change the cached shape.
+- **Key**: `product:v3:42`. The `v3` is a format version. When the cached shape changes, bump it to
+  `v4` and the old entries are never read again.
 - **Value**: about 4 KB. 100,000 products is **400 MB**, a small instance.
-- **TTL**: 5 minutes plus up to 60 s of jitter. Without jitter, a warm-up fills the cache in one second and
-  everything expires in one second.
-- **Hit rate**: 95% leaves 5% x 5,000 = **250 database reads a second**. A 90% rate would leave 500.
+- **TTL** (time to live, the seconds before Redis deletes the key): 5 minutes plus up to 60 s of random
+  *jitter*. Without jitter, a warm-up fills the cache in one second and everything expires in one second.
+- **Hit rate**: the share of reads answered by Redis. At 95%, 5% x 5,000 = **250 database reads a
+  second**. A 90% rate would leave 500.
+
+```ts
+async function getProduct(id: number) {
+  const key = `product:v3:${id}`;
+  const hit = await redis.get(key);
+  if (hit) return JSON.parse(hit);
+  const { rows } = await pool.query('SELECT * FROM products WHERE id = $1', [id]);
+  const ttl = 300 + Math.floor(Math.random() * 60);
+  await redis.set(key, JSON.stringify(rows[0]), { EX: ttl });
+  return rows[0];
+}
+```
+
+`redis` is a node-redis client and `pool` a `pg` Pool. Product 42's first read misses, runs the `SELECT`
+and stores the row for 300 to 359 seconds. The next reads return at the `if (hit)` line without touching
+Postgres. The sizing and the database load are plain arithmetic:
+
+```ts
+const missRate = (hitRate: number) => Math.round(5000 * (1 - hitRate));
+console.log(100_000 * 4 / 1000, 'MB'); // 400 MB
+console.log(missRate(0.95), missRate(0.9)); // 250 500
+```
 
 ## Invalidate after commit
 <StepMeta short="Invalidate" kind="technique" />
@@ -105,12 +150,35 @@ answer back. The decisions are numbers:
   ]}
 />
 
-Invalidation has an order rule: **database commit, then delete the key**. Delete first, and a concurrent
-reader can load the old row and write it back after your delete.
+When a seller changes a price, how does the cached copy get fixed? Invalidation has an order rule:
+**database commit, then delete the key**. Say the Mug costs 800 cents and the seller sets it to 900.
+If you delete the key first, this can happen:
 
-Delete rather than overwrite the key: a delete is idempotent and cannot lose a race. Publishing the
-event is a second write that can fail, so treat the TTL as part of the design. It bounds staleness at
-the hard TTL (10 minutes with serve-stale), whatever goes wrong. A price you cannot afford to show stale is read from Postgres.
+1. The seller's request deletes `product:v3:1`.
+2. A reader misses, reads the row from Postgres, and still gets 800, because the update has not committed.
+3. The seller's update commits: the row says 900.
+4. The reader writes 800 into Redis, and the stale price stays for up to 5 minutes.
+
+Commit first, delete second, and step 2 cannot return the old row. Delete the key rather than
+overwriting it: a delete is *idempotent* (doing it twice has the same effect as once) and cannot lose a race
+between two writers.
+
+```ts
+await pool.query('UPDATE products SET price_cents = $2 WHERE id = $1', [1, 900]);
+await queue.publish('price.changed', { productId: 1 });  // after the commit
+
+// in the price worker:
+await redis.del('product:v3:1');
+```
+
+The single `UPDATE` commits when the statement ends, so the event is published only after the new price
+is durable. The worker handles the event, so the seller's request does not wait for Redis. The next
+reader misses and loads 900.
+
+Publishing the event is a second write that can fail: if the process dies between `COMMIT` and publish,
+the key stays stale. Treat the TTL as part of the design. It bounds staleness at the hard TTL (10 minutes
+with serve-stale, step 4), whatever goes wrong, and an outbox closes the gap fully. A price you cannot
+afford to show stale is read from Postgres.
 
 ## Stampede on one key
 <StepMeta short="Stampede" kind="solution" />
@@ -135,15 +203,49 @@ the hard TTL (10 minutes with serve-stale), whatever goes wrong. A price you can
   ]}
 />
 
-The stampede from [Caching in an app](#/backend/app-caching) gets worse with a shared cache, because 40
-instances all miss at once. Two layers fix it:
+What if a hot product's key expires while 500 shoppers are reading it? Every request finds the key gone
+and runs the same `SELECT`. That is a **stampede**: one expiry becomes 500 database reads at once. It is
+worse with a shared cache, because 40 instances all miss together. (The in-process version is in
+[Caching in an app](#/backend/app-caching).) Two layers fix it.
 
-1. **Single-flight per instance**: concurrent misses for one key share one promise. 500 requests become at
-   most 40.
-2. **One refresher across instances**: a short lock (`SET ... NX PX 5000`) so only the winner reads Postgres.
+**Single-flight per instance**: concurrent misses for one key share one promise, so one instance makes one
+read. 500 requests become at most 40, one per instance.
 
-Losers either wait about 20 ms and read Redis again, or, better, **serve the stale copy**: store the value
-with a soft expiry of 5 minutes and a hard TTL of 10, and refresh in the background after the soft one.
+```ts
+const inflight = new Map<string, Promise<string>>();
+let dbReads = 0;
+
+async function loadFromDb(key: string): Promise<string> {
+  dbReads++;
+  await new Promise((r) => setTimeout(r, 10));
+  return `row for ${key}`;
+}
+function singleFlight(key: string): Promise<string> {
+  let p = inflight.get(key);
+  if (!p) {
+    p = loadFromDb(key).finally(() => inflight.delete(key));
+    inflight.set(key, p);
+  }
+  return p;
+}
+await Promise.all(Array.from({ length: 500 }, () => singleFlight('product:v3:7')));
+console.log(dbReads); // 1
+```
+
+All 500 calls arrive while the first load is still running, so 499 of them get the same promise and
+`dbReads` is 1. That is one instance. With 40 instances you would still see 40.
+
+**One refresher across instances**: a short Redis lock so only the winner reads Postgres. 500 reads
+become 1.
+
+```ts
+const won = await redis.set('lock:refresh:7', token, { NX: true, PX: 5000 });
+if (!won) return stale; // the copy past its soft expiry
+```
+
+The losers either wait about 20 ms and read Redis again, or, better, **serve the stale copy**. Store the
+value with a *soft expiry* of 5 minutes and a *hard TTL* of 10. After the soft expiry, readers still get
+the old copy while one request refreshes it in the background.
 
 ## A hot key
 <StepMeta short="Hot key" kind="technique" />
@@ -167,14 +269,40 @@ with a soft expiry of 5 minutes and a hard TTL of 10, and refresh in the backgro
   ]}
 />
 
-Caching moves a hot spot instead of removing it. A single key still lives on one Redis node, so one hot
-product can saturate it. Two moves, in order of cost:
+Does a cache with 5,000 reads a second spread the load evenly? Not always. A key lives on exactly one
+Redis node, so adding nodes does not help a **hot key**: that node takes every read for it while the
+others idle. Say one flash-sale product takes 3,000 of the 5,000 reads a second. All 3,000 land on one
+node.
 
-- A **1-second in-process cache** in front: 3,000 reads a second become 40 (one per instance).
-- **Read replicas** for keys that stay hot.
+Two moves, in order of cost:
 
-The price is up to 1 s of staleness, accepted for product pages. Detect hot keys by measuring: a top-keys
-report from the Redis client library, or sampling the keys of the reads.
+- A **1-second in-process cache** in front of Redis. Each of the 40 instances asks Redis once a second,
+  so 3,000 reads become 40.
+- **Read replicas** of Redis for keys that stay hot, accepting that they lag by milliseconds.
+
+```ts
+const local = new Map<string, { value: string; until: number }>();
+let redisReads = 0;
+
+function getLocal(key: string, now: number): string {
+  const e = local.get(key);
+  if (e && e.until > now) return e.value;
+  redisReads++; // one trip to Redis
+  const value = 'row';
+  local.set(key, { value, until: now + 1000 });
+  return value;
+}
+for (let i = 0; i < 75; i++) getLocal('product:v3:7', i * 13);
+console.log(redisReads, redisReads * 40); // 1 40
+```
+
+One instance sees 3,000 / 40 = 75 reads a second. The loop sends 75 reads, 13 ms apart, within one
+second, and only the first goes to Redis. Times 40 instances, that is 40 reads a second instead of
+3,000.
+
+The price is up to 1 s of staleness, accepted for product pages. It is fine for a catalogue and never
+for the stock check at checkout. Find hot keys by measuring: a top-keys report from the Redis client
+library, or sampling the keys of the reads.
 
 ## Redis is down
 <StepMeta short="Redis down" kind="case" />
@@ -199,12 +327,42 @@ report from the Redis client library, or sampling the keys of the reads.
   ]}
 />
 
-A cache that can take the shop down is not a cache, it is a dependency. Make it optional:
+What happens to the shop when Redis stops answering? A cache that can take the shop down is not a cache,
+it is a dependency. Without a timeout each request waits 30 s, and 5,000 a second exhaust every thread.
+Make Redis optional with three things:
 
-- **Timeout 50 ms**, not the client default.
-- A **breaker** so the 50 ms is not paid on every request ([the pattern](#/backend/dp-retry-circuit-breaker) is in Backend).
-- A **concurrency cap on the fallback**: 5,000 reads a second cannot all hit Postgres. 2,000 a second at 10 ms
-  each is 20 in flight; the rest get a local copy or a clear error.
+- **Timeout 50 ms**, not the client default. A normal reply takes about 1 ms, so 50 ms is generous.
+- A **breaker** (a switch that stops calling a failing service for a while) so the 50 ms is not paid on
+  every request. [The pattern](#/backend/dp-retry-circuit-breaker) is in Backend. After 30 s it lets a few
+  trial calls through, and when Redis answers, the cache refills gradually thanks to the jittered TTLs.
+- A **concurrency cap on the fallback**: 5,000 reads a second cannot all hit Postgres. The budget is
+  2,000 reads a second at 10 ms each, which is 2,000 x 0.010 = 20 in flight. Over the cap, serve the
+  1-second local copy or a short 503, never an unbounded queue.
+
+```ts
+function withTimeout<T>(p: Promise<T>, ms: number): Promise<T> {
+  const limit = new Promise<never>((_, reject) =>
+    setTimeout(() => reject(new Error('timeout')), ms));
+  return Promise.race([p, limit]);
+}
+console.log(2000 * 10 / 1000); // 20
+withTimeout(new Promise(() => {}), 50).catch((e) => console.log(e.message));
+// timeout (printed 50 ms later)
+```
+
+The promise that never settles stands for a dead Redis. After 50 ms the race rejects, and the caller
+can fall back. The first printed line is the cap: 20 reads in flight.
+
+```ts
+let inFlight = 0;
+const CAP = 20;
+async function fallbackRead(id: number) {
+  if (inFlight >= CAP) throw new Error('503: busy');
+  inFlight++;
+  try { return (await pool.query('SELECT * FROM products WHERE id = $1', [id])).rows[0]; }
+  finally { inFlight--; }
+}
+```
 
 Test it by killing Redis in staging during a load test and watching Postgres, not Redis.
 
@@ -227,12 +385,17 @@ Test it by killing Redis in staging during a load test and watching Postgres, no
     { from: 'a2', to: 'r', label: 'SET NX PX 30000', note: 'API 2 asks a moment later.' },
     { from: 'r', to: 'a2', label: 'nil', kind: 'response', note: 'The key exists, so API 2 skips this run. The 30 s expiry means a crashed holder cannot block the job forever.', tag: { a2: 'skipped' } },
     { from: 'a1', to: 'db', label: 'release expired', kind: 'data', note: 'API 1 runs the sweeper: expired reservations return their units to available.' },
-    { from: 'a1', to: 'r', label: 'compare and delete', note: 'Release only if the key still holds our token. A plain DEL could remove a lock another instance took after ours expired.', tag: { a1: '' } },
+    { from: 'a1', to: 'r', label: 'compare and delete', note: 'Release only if the key still holds the caller\'s token. A plain DEL could remove a lock another instance took after the first one expired.', tag: { a1: '' } },
   ]}
 />
 
-The sweeper from the e-commerce design must run on one instance at a time, though all 40 run the same
-code. A Redis lock is the shortest way:
+How do you make sure a job runs on one instance when all 40 run the same code? The sweeper from the
+e-commerce design releases reservations that expired, every minute, and it must not run twice at once. A
+*lock* is a claim only one holder can have. In Redis the claim is one command, `SET key token NX PX 30000`:
+
+- `NX` sets the key only if it does not exist yet, so the first caller wins.
+- `PX 30000` expires the key after 30 s, so a crashed holder cannot block the job forever.
+- `token` is a random value that identifies the holder.
 
 ```ts
 const token = crypto.randomUUID();
@@ -248,7 +411,10 @@ try {
 }
 ```
 
-The token is what makes the release safe. The expiry is what makes the lock survive a crash.
+On the stage, API 1 asks first and gets `OK`. API 2 asks a moment later, gets `nil`, and skips this run.
+Of 40 instances, one sweeps and 39 skip. The `finally` block releases the lock only if the key still
+holds your token. A plain `DEL` could remove a lock that another instance took after yours expired.
+The token is what makes the release safe, and the expiry is what makes the lock survive a crash.
 
 ## The lease runs out
 <StepMeta short="Lease runs out" kind="problem" />
@@ -273,13 +439,38 @@ The token is what makes the release safe. The expiry is what makes the lock surv
   ]}
 />
 
-A lock with an expiry has a hole: **the holder can outlive its lease**. A 40-second pause, a long garbage
-collection or a stuck network call, and two instances both think they hold the lock.
+What if the holder is slow rather than dead? A lock with an expiry has a hole: **the holder can outlive
+its lease**. The *lease* is the 30 s the lock is valid. On the stage, API 1 takes the lock, then
+pauses for 40 s (garbage collection, a stalled VM, a stuck network call). The lease ran out 10 s ago.
+API 2 takes the lock, and two instances now believe they hold it. API 1 does not know it lost the lock.
 
-The safe fix is a **fencing token**: every acquire gets a number that only goes up, every write carries
-it, and **the database rejects a token lower than one it has seen**. The cheaper fixes shrink the
-window: a lease at least 10 times the job's normal duration, and renewing it while working. Renewing
-lowers the chance of the problem, but it never makes it impossible.
+The safe fix is a **fencing token**: a number that only goes up. Every acquire also takes the next number
+from a Redis counter (`INCR`), here 41 for API 1 and 42 for API 2. Every write carries it, and **the
+database rejects a token lower than one it has seen**.
+
+```sql
+UPDATE sweeper_state
+   SET fence = $1, last_run = now()
+ WHERE fence < $1;   -- 0 rows updated means: you lost the lock
+```
+
+```ts
+let maxSeen = 0;
+function write(token: number): boolean {
+  if (token < maxSeen) return false; // refused
+  maxSeen = token;
+  return true;
+}
+console.log(write(42)); // true
+console.log(write(41)); // false
+```
+
+API 2 writes with 42 first and the database remembers 42. API 1 wakes up and writes with 41, which is
+below 42, so it is refused. Fencing makes the lock safe even when the lease is wrong.
+
+The cheaper fixes shrink the window: a lease at least 10 times the job's normal duration (30 s for a 2 s
+job), and renewing it every 10 s while working. Renewing lowers the chance of the problem, but it never
+makes it impossible.
 
 ## Lock or constraint
 <StepMeta short="Lock or constraint" kind="technique" />
@@ -302,14 +493,33 @@ lowers the chance of the problem, but it never makes it impossible.
   ]}
 />
 
-The test for a lock is: **what happens if two holders run at once?**
+When is a Redis lock enough? Ask one question: **what happens if two holders run at once?**
 
-- **Only wasted work** (the sweeper, a nightly rebuild): a Redis lock is enough.
-- **Wrong money or stock**: Redis cannot decide. Use a conditional `UPDATE`, a unique constraint or a
-  database lock, and optionally the Redis lock on top to cut contention.
+- **Only wasted work** (the sweeper, a nightly rebuild): a Redis lock is enough. It is for *efficiency*.
+- **Wrong money or stock**: Redis cannot decide, because a lock can always be lost to a pause or a
+  failover. Use a conditional `UPDATE`, a unique constraint or a database lock, and optionally the Redis
+  lock on top to cut contention. That is for *correctness*.
 
-Run the lock keys on a **separate Redis instance** from the cache: caches evict under pressure, locks
-must not, and a flush of the cache should not release every lock.
+For stock the database already decides, as in [Transactions & Isolation at Checkout](#/system-design/db-transactions-in-practice):
+
+```sql
+UPDATE inventory SET available = available - 1
+ WHERE sku = 7 AND available >= 1;
+```
+
+Two shoppers, one unit left: one update changes a row, the other changes none, with or without a lock.
+
+Run the lock keys on a **separate Redis instance** from the cache. Caches evict under pressure, which is
+their job: losing an entry only costs a database read. Locks must not be evicted early, or two holders
+appear. A flush of the cache should not release every lock either.
+
+```text
+# cache instance
+maxmemory-policy allkeys-lru
+
+# lock instance: a few small keys, never evicted
+maxmemory-policy noeviction
+```
 
 ## Recap
 <StepMeta short="Recap" kind="recap" />
@@ -333,6 +543,8 @@ must not, and a flush of the cache should not release every lock.
     { at: 'db', note: 'Money and stock are protected by constraints and fencing tokens, not by a Redis lock.', tag: { db: 'decides' }, set: { db: 'good' } },
   ]}
 />
+
+What should you take away? One catalogue read path and one job, sized with numbers.
 
 - **Size the cache**: 100,000 x 4 KB = 400 MB; a 95% hit rate turns 5,000 reads a second into 250.
 - **Invalidate after the commit** by deleting the key; the TTL (with jitter) is the safety net.

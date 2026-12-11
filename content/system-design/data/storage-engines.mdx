@@ -2,7 +2,7 @@
 title: "Storage Engines"
 order: 3
 summary: "How a database turns writes into bytes on disk, and why B-trees and LSM-trees make opposite trade-offs."
-minutes: 13
+minutes: 15
 level: intermediate
 status: ready
 learn:
@@ -20,12 +20,14 @@ learn:
     step: 7
 ---
 
-Under every database there is a **storage engine**: the part that decides how rows become bytes on
-a disk, how they are found again, and what survives a power cut. The query language on top can
-look identical while the engine underneath behaves in opposite ways.
+Under every database there is a **storage engine**: the part that decides how rows become bytes
+on a disk, how they are found again, and what survives a power cut. The query language on top can
+look identical while the engine underneath behaves in opposite ways. Why would you care? Because
+the same workload can run comfortably on one engine and melt another.
 
-We'll follow a delivery app with two workloads. Couriers send **20,000 location events a second**
-(200 bytes each), and customers browse a **catalogue** that is read far more than it is changed.
+You will follow a delivery app with two workloads. Couriers send **20,000 location events a
+second** (200 bytes each), and customers browse a **catalogue** that is read far more than it is
+changed. By the end you will know which engine suits which, and why.
 
 ## What sits under the database
 <StepMeta short="The engine" kind="problem" />
@@ -52,12 +54,29 @@ We'll follow a delivery app with two workloads. Couriers send **20,000 location 
   ]}
 />
 
-A database has to do two things that pull in different directions. It must be **fast**, which
-means working in memory and touching the disk as little as possible. And it must be **durable**:
-once it says "saved", the data has to survive a crash.
+Start from the problem the engine has to solve. A database must be **fast**, and a database must
+be **durable**, meaning that once it says "saved" the data survives a crash. These pull in
+opposite directions. Memory is fast but forgets everything when the power goes. A disk keeps
+data, but it is slow, and it works in whole **pages** (fixed-size blocks, 16 KB in this lesson),
+not single rows.
 
-The engine is the layer that reconciles the two. Its main choice is how to arrange data on disk,
-and the two big families are **B-trees** and **LSM-trees**.
+Do the arithmetic for the courier app. 20,000 events a second × 200 bytes = 4,000,000 bytes, so
+**4 MB/s** arrives. A 16 KB page holds 16,384 ÷ 200 = about 82 rows. If every event rewrote its
+own page you would write 82 times more bytes than you received.
+
+```ts
+const eventsPerSec = 20_000;
+const rowBytes = 200;
+const pageBytes = 16_384;
+
+console.log((eventsPerSec * rowBytes) / 1_000_000); // 4 (MB/s arriving)
+console.log((pageBytes / rowBytes).toFixed(1));      // 81.9 (rows per page)
+```
+
+The engine is the layer that reconciles speed and safety. It works in memory first and touches
+the disk as little as it can, yet it must not lose an acknowledged write. Its main design
+choice is how to arrange data on disk, and the two big families are **B-trees** and
+**LSM-trees**. The next two steps solve the safety half; the rest compare the families.
 
 ## Write the log first
 <StepMeta short="Write-ahead log" kind="technique" />
@@ -85,13 +104,39 @@ and the two big families are **B-trees** and **LSM-trees**.
   ]}
 />
 
-The fix is the **write-ahead log (WAL)**. Before the engine changes anything else, it appends a
-record of the change to the end of a log file and calls **fsync**, which tells the operating
-system to push the bytes to the physical disk. Only then does it acknowledge the write.
+Memory is lost on a crash, and flushing a 16 KB page for every 200-byte change is too slow. How
+can the engine promise "saved" cheaply? With a **write-ahead log (WAL)**: before it changes
+anything else, it appends a short record of the change to the end of a log file, and calls
+**fsync**. That is an operating-system call that pushes the bytes all the way to the physical
+disk, not just into a buffer. Only after that does it say "saved".
 
-Appending is cheap: it is one sequential write at the end of a file. The data pages can be
-updated later, lazily, because the log already holds the truth. Engines batch several writes into
-one fsync (**group commit**) so the disk is not asked to sync 20,000 times a second.
+Appending is cheap because it is one sequential write at the end of a file, no hunting around
+the disk. The big data pages can be updated later, lazily, since the log already holds the truth.
+
+Here is the idea as a toy. The order of the two lines inside `put` is the whole technique:
+
+```ts
+type LogRecord = { seq: number; key: string; value: string };
+
+const log: LogRecord[] = [];                // lives on disk
+const memory = new Map<string, string>();   // lost on a crash
+
+function put(key: string, value: string): string {
+  log.push({ seq: log.length + 1, key, value }); // 1. append (and fsync)
+  memory.set(key, value);                        // 2. then apply
+  return 'saved';
+}
+
+console.log(put('courier:7', 'lat 10.77')); // saved
+console.log(log.length);                    // 1
+```
+
+`log.push` comes first, so by the time `put` returns `'saved'` the change is on disk. If the
+program died between the two lines, the log would still hold the write.
+
+One more detail is cost. An fsync takes real time, so engines batch several writes into one
+(**group commit**). If one fsync covers 20 events, 20,000 ÷ 20 = 1,000 fsyncs a second instead of
+20,000, which one disk can actually do.
 
 <Callout kind="rule">
   Log first, change later. A write is durable when its log record is fsynced, not when the data
@@ -125,13 +170,36 @@ one fsync (**group commit**) so the disk is not asked to sync 20,000 times a sec
   ]}
 />
 
-When the server restarts, memory is empty. The engine opens the log, finds the **last
-checkpoint** (a point after which everything earlier is known to be in the data files), and
-**replays** every record after it. Writes that were acknowledged are all in the log, so none are
-lost. A half-written record at the very end was never acknowledged, so it is simply discarded.
+The power is cut. Memory is wiped, but the log survived, because every acknowledgement came
+after an fsync. How does the engine get its state back? It **replays** the log: it reads the
+records in order and applies each one to memory again.
 
-Checkpoints keep the replay short. Without them, recovery would re-read the log from the first
-write ever made.
+Replaying from the first write ever made would take longer every year, so the engine writes
+**checkpoints**. A checkpoint marks a point after which everything earlier is known to be in the
+data files, so recovery starts there. A half-written record at the very end was never
+acknowledged, so the engine discards it. Nothing the app was told "saved" can be lost.
+
+Extend the toy from the last step. It reuses `log`, `put` and `LogRecord`:
+
+```ts
+put('courier:7', 'lat 10.78');
+put('courier:9', 'lat 10.40');
+
+function recover(log: LogRecord[], checkpoint: number): Map<string, string> {
+  const rebuilt = new Map<string, string>();
+  for (const rec of log) {
+    if (rec.seq > checkpoint) rebuilt.set(rec.key, rec.value);
+  }
+  return rebuilt;
+}
+
+console.log([...recover(log, 0)]);
+// [ [ 'courier:7', 'lat 10.78' ], [ 'courier:9', 'lat 10.40' ] ]
+```
+
+The log now has three records. `recover` re-applies them in order, so `courier:7` ends at its
+newest value, `lat 10.78`. With `checkpoint` set to 2, only record 3 would be replayed, because
+records 1 and 2 are already in the data files.
 
 <Callout kind="insight">
   Both engine families below use a log like this. They differ in what they do with the data
@@ -165,19 +233,33 @@ write ever made.
   ]}
 />
 
-A **B-tree** keeps keys sorted in fixed-size **pages**. In InnoDB (the default engine of MySQL,
-16 KB pages) a clustered B-tree holds the rows themselves in its leaves. PostgreSQL differs: its
-heap is unordered and its indexes are B-trees (8 KB pages). Inner pages hold keys and pointers;
-to find a row you walk root, inner, leaf.
+The first family is the **B-tree**. It keeps keys sorted in fixed-size pages and edits those
+pages **in place**. Inner pages hold keys and pointers; to find a row you walk root, inner, leaf.
+In InnoDB (MySQL's default engine, with 16 KB pages) a clustered B-tree holds the rows
+themselves in its leaves. PostgreSQL differs: its table (the heap) is unordered and its indexes
+are B-trees with 8 KB pages. See [Indexes at Scale](#/system-design/indexes) for how the tree
+fans out.
 
-To change a row, the engine finds its leaf, modifies it in memory and later **writes the whole
-page back in place**. Reads are excellent: with about 350M rows (70 GB) a tree is only four
-levels deep, and the top three (e.g. roughly 360 MB, with a fan-out near 200) stay in memory, so a lookup costs about **one
-disk read**.
+To change a courier's row, the engine appends to the log (for durability, as always), then
+finds the leaf in the page cache, changes it there, and later writes the **whole 16 KB page
+back** to where it came from. Reads are the strength. With about 350M rows (70 GB) the tree is
+only four levels deep. The top three (roughly 360 MB with a fan-out near 200) stay in memory,
+so a lookup costs about **one disk read**.
 
-The price is on the write side. A 200 B change rewrites 16 KB, about **82×** the bytes, and the
-writes land at scattered places on disk. (If keys arrive in order, changes hit the same
-rightmost page again and again, and the cost falls a lot.)
+The weakness is on the write side:
+
+```ts
+function writeAmplification(pageBytes: number, changeBytes: number): number {
+  return pageBytes / changeBytes;
+}
+
+console.log(writeAmplification(16_384, 200).toFixed(0)); // 82
+```
+
+A 200-byte change rewrites 16 KB, about **82×** the bytes, and the page lives at a scattered
+place on disk. This is **write amplification**: bytes written to disk per byte of user data.
+It is the worst case, when changes scatter. If keys arrive in order, edits hit the same
+rightmost page again and again and the cost falls a lot.
 
 ## LSM-trees: never overwrite
 <StepMeta short="LSM-tree" kind="technique" />
@@ -207,18 +289,43 @@ rightmost page again and again, and the cost falls a lot.)
   ]}
 />
 
-An **LSM-tree** (log-structured merge-tree) never edits data in place. A write goes to the log and
-into a sorted in-memory structure, the **memtable**. When the memtable reaches 64 MB it is
-written out as one **immutable sorted file** in a single sequential pass. At 4 MB/s of events
-(20,000 × 200 B) that is a new file every 16 seconds.
+What if the engine never edited a page at all? That is the **LSM-tree** (log-structured
+merge-tree). A write goes to the log (durability) and into the **memtable**, a sorted structure
+in memory. Nothing on disk is changed. When the memtable reaches 64 MB it is written out as one
+**immutable sorted file** (never edited afterwards) in a single sequential pass.
+
+Time it with the courier numbers. Events arrive at 4 MB/s, so the memtable fills in 64 ÷ 4 =
+**16 seconds**, and a new file appears about every 16 seconds:
+
+```ts
+const memtable = new Map<string, string>();
+const fillSeconds = (memtableMb: number, mbPerSec: number) => memtableMb / mbPerSec;
+
+memtable.set('courier:9', 'lat 10.40');
+memtable.set('courier:7', 'lat 10.78');
+
+function flush(): [string, string][] {
+  const file = [...memtable].sort(([a], [b]) => (a < b ? -1 : 1));
+  memtable.clear();
+  return file;
+}
+
+console.log(fillSeconds(64, 4)); // 16
+console.log(flush());
+// [ [ 'courier:7', 'lat 10.78' ], [ 'courier:9', 'lat 10.40' ] ]
+```
+
+`flush` is the key move: it sorts what is in memory and emits it as a file in one go, then
+empties the memtable. Keys went in out of order and come out sorted.
 
 Files pile up, so a background job called **compaction** merges them into bigger sorted files on
 lower levels, dropping overwritten and deleted values as it goes. Each level is about 10× bigger
 than the one above. RocksDB, LevelDB and Cassandra use this design.
 
-Writes are cheap and sequential: a deliberately optimistic **10×** rewrite over a byte's lifetime (leveled compaction can cost several times more in practice) (4 MB/s becomes about
-40 MB/s of disk writes), and mostly large sequential writes, which disks like. This is leveled
-compaction; other strategies trade differently.
+Compaction rewrites data, which is the price. In an optimistic model a byte is rewritten about
+**10×** on its way down (leveled compaction can cost several times more in practice), so 4 MB/s
+becomes about 40 MB/s of disk writes. Those are mostly large sequential writes, which disks like.
+Other compaction strategies trade differently.
 
 ## Reading an LSM-tree
 <StepMeta short="Bloom filters" kind="idea" />
@@ -248,14 +355,42 @@ compaction; other strategies trade differently.
   ]}
 />
 
-Because the same key can live in several files (the newest wins), a read has to look in the
-memtable and then in files from newest to oldest. With 4 level-0 files plus one on each of 3
-deeper levels, that is **7 files**. Reading all of them would be 7 disk reads for one row.
+Never overwriting has a cost on the read side. The same key can live in several files, and the
+newest copy wins, so a read must look in the memtable and then in files from newest to oldest.
+With 4 level-0 files plus one on each of 3 deeper levels that is **7 files**, which could mean 7
+disk reads for one row.
 
-A **bloom filter** is a small in-memory bit table per file that answers "is this key in the
-file?" with either **definitely not** or **maybe**. It never gives a false "no", and with about 1%
-false "maybe" answers, a lookup costs roughly 1 real read plus 7 × 0.01 wasted ones, about
-**1.07** (rounded up; strictly 1 + 6 × 0.01). Range scans get less help, because filters answer exact keys.
+A **bloom filter** avoids most of them. It is a small bit table kept in memory for each file,
+and it answers "is this key in the file?" with either **definitely not** or **maybe**. It never
+says a false "no", so skipping a file on "definitely not" is always safe. Here is a tiny one:
+
+```ts
+class Bloom {
+  private bits = new Array<boolean>(64).fill(false);
+  private spots(key: string): number[] {
+    let a = 7, b = 31;
+    for (const ch of key) {
+      a = (a * 31 + ch.charCodeAt(0)) % 64;
+      b = (b * 17 + ch.charCodeAt(0)) % 64;
+    }
+    return [a, b];
+  }
+  add(key: string): void { this.spots(key).forEach((i) => (this.bits[i] = true)); }
+  mightContain(key: string): boolean { return this.spots(key).every((i) => this.bits[i]); }
+}
+
+const filter = new Bloom();
+filter.add('courier:7');
+console.log(filter.mightContain('courier:7')); // true  (maybe here)
+console.log(filter.mightContain('courier:8')); // false (definitely not)
+```
+
+`add` sets two bits for a key. `mightContain` checks both are set, so a key that was added always
+passes, while a different key usually hits at least one empty bit. A real filter uses more bits
+per key so false "maybe" answers stay near 1%.
+
+At 1% false maybes, a lookup costs 1 real read plus 7 × 0.01 wasted ones, about **1.07** (rounded
+up; strictly 1 + 6 × 0.01). Range scans get less help, because filters answer exact keys.
 
 <Callout kind="remember">
   A bloom filter can waste a read, but it can never hide data.
@@ -289,15 +424,28 @@ false "maybe" answers, a lookup costs roughly 1 real read plus 7 × 0.01 wasted 
   ]}
 />
 
-Engines are compared by three **amplification** factors: how much more you write, read or store
-than the data itself needs.
+Engines are compared on three **amplification** factors: how much more than the data itself you
+write, read or store. Without these terms, "B-trees are better at reads" is a feeling.
 
-**Write amplification** is bytes written to disk per byte of user data. **Read amplification** is
-disk reads per lookup. **Space amplification** is disk used per byte of live data. You cannot
-push all three to the best value at once; each design buys one by paying with another.
+- **Write amplification** is bytes written to disk per byte of user data. B-tree: 16,384 ÷ 200
+  is about 82×. LSM: about 10×. Writes are where the LSM-tree wins.
+- **Read amplification** is disk reads per lookup. B-tree: 1. LSM: about 1.07 with bloom
+  filters, up to 7 without.
+- **Space amplification** is disk used per byte of live data. B-tree pages are about 70% full,
+  so 1 ÷ 0.7 is about 1.4×. LSM is about 1.1×, because most data sits in the biggest level.
 
-The figures here are approximate, from a simplified model (leveled compaction, uniform random
-keys, 16 KB pages). Real numbers depend on the engine, its settings and the workload.
+```ts
+const spaceAmplification = (pageFill: number) => (1 / pageFill).toFixed(1);
+
+console.log(spaceAmplification(0.7)); // 1.4
+```
+
+You cannot push all three to the best value at once; each design buys one by paying with
+another. The LSM-tree pays in reads and compaction work to win on writes and space. The B-tree
+pays in writes to win on reads.
+
+These figures come from a simplified model (leveled compaction, uniform random keys, 16 KB
+pages). Real numbers depend on the engine, its settings and the workload.
 
 ## Pick for the workload
 <StepMeta short="Choosing" kind="solution" />
@@ -320,13 +468,26 @@ keys, 16 KB pages). Real numbers depend on the engine, its settings and the work
   ]}
 />
 
-**Write-heavy event log.** At 4 MB/s of data, a B-tree with scattered keys could generate
-4 × 82 ≈ **330 MB/s** of random page writes, close to what one SSD can take. An LSM-tree turns the
-same load into about **40 MB/s** of sequential writes and leaves room to spare. Pick **LSM**.
+Now use the numbers. Start from the workload, then compare. The two workloads of the courier
+app land on opposite sides.
 
-**Read-heavy catalogue.** 50,000 reads a second with only about 50 updates means write
+**Write-heavy event log.** The data arrives at 4 MB/s. A B-tree with scattered keys could write
+4 × 82 ≈ **330 MB/s** of random pages, close to what one SSD can take. An LSM-tree turns the same
+load into about **40 MB/s** of sequential writes and leaves room to spare. Pick **LSM**.
+
+**Read-heavy catalogue.** 50,000 reads a second with only about 50 updates a second means write
 amplification barely matters, while predictable reads do. A **B-tree** gives about one disk read
 per lookup and no background merging to compete with queries. Pick **B-tree**.
+
+```ts
+const diskMbPerSec = (dataMbPerSec: number, amp: number) => dataMbPerSec * amp;
+
+console.log(diskMbPerSec(4, 82)); // 328 (B-tree, about 330)
+console.log(diskMbPerSec(4, 10)); // 40  (LSM)
+```
+
+Read the output as "how hard the disk works for the same 4 MB/s". The answer is not "LSM is
+better"; it is "LSM is better for this workload".
 
 <Callout kind="rule">
   Start from the workload. Writes far outnumber reads, think LSM. Reads dominate, think B-tree.
@@ -361,18 +522,34 @@ per lookup and no background merging to compete with queries. Pick **B-tree**.
   ]}
 />
 
-Suppose compaction is given a **30 MB/s** disk budget (the rest serves reads). Leveled compaction
-at about 10× rewrite can only absorb **3 MB/s** of new data, but events arrive at **4 MB/s**.
+An LSM-tree can look healthy right up to the day it stalls. The trouble is **compaction debt**:
+data arrives faster than compaction can merge it. Suppose compaction is given a **30 MB/s** disk
+budget (the rest serves reads). At the 10× rewrite, that budget clears only 30 ÷ 10 = **3 MB/s**
+of new data, but events arrive at **4 MB/s**.
 
-The shortfall is 1 MB/s, so the backlog grows by about one level-0 file a minute. Three things
-follow: **reads slow down** because each lookup has more files to check, **disk use climbs**
-because overwritten and deleted values are not yet purged, and at about 20 level-0 files (the
-default slowdown trigger in RocksDB) the engine **throttles writes** to let compaction catch up.
-That is the latency spike users feel.
+```ts
+function backlogMbPerSec(arrival: number, diskBudget: number, rewrite: number): number {
+  return arrival - diskBudget / rewrite;
+}
 
-The fixes: give compaction more disk throughput and threads (at least 40 MB/s here), use larger
-memtables to cut flush count, spread load over more nodes, or smooth the ingest rate. Alert on
-level-0 file count and pending compaction bytes before the stall happens.
+const backlog = backlogMbPerSec(4, 30, 10);
+console.log(backlog);                       // 1 (MB/s)
+console.log(backlog * 60);                  // 60 (MB a minute)
+console.log((backlog * 60 / 64).toFixed(2)); // 0.94 (level-0 files a minute)
+```
+
+The shortfall is 1 MB/s, which is 60 MB a minute: about one 64 MB level-0 file a minute. From 4
+files, about 16 minutes of this reaches 20 files, the default slowdown trigger in RocksDB. Three
+things follow along the way:
+
+- **Reads slow down**, because each lookup has more files to check.
+- **Disk use climbs**, because overwritten and deleted values are not yet purged.
+- **Writes are throttled** at 20 files, to let compaction catch up. That is the latency spike
+  users feel.
+
+The fixes: give compaction more disk throughput and threads (at least 40 MB/s here, since 4 ×
+10 = 40), use larger memtables to cut the flush count, spread load over more nodes, or smooth
+the ingest rate. Alert on level-0 file count and pending compaction bytes before the stall.
 
 <Callout kind="watch-out">
   An LSM-tree can look healthy until compaction debt builds up. Watch the backlog, not just
@@ -406,9 +583,17 @@ level-0 file count and pending compaction bytes before the stall happens.
   ]}
 />
 
+Here is the engine you ended up with, the healthy LSM version, which keeps the log, the
+memtable, flushed files and compaction in step. Every acknowledged write is first in the log,
+so a crash only costs a replay. The B-tree answers the same safety question with the same log
+but a different data layout.
+
 - A storage engine decides how data sits on disk and survives crashes.
 - A **write-ahead log** appended and fsynced first makes writes durable; recovery replays it from the last checkpoint.
 - **B-trees** (InnoDB, and PostgreSQL's indexes) update pages in place, a simplification that fits InnoDB best: great reads, write amplification from rewriting whole pages.
 - **LSM-trees** (RocksDB, Cassandra) buffer in a memtable, flush sorted immutable files and compact them: great writes, reads helped by bloom filters.
 - Compare engines by **write, read and space amplification**, and pick for the workload.
 - Watch **compaction debt** on LSM systems: when it falls behind, reads slow, disk grows and writes stall.
+
+In plain words: B-trees pay on every write to keep reads simple; LSM-trees pay later, in the
+background, to keep writes simple.

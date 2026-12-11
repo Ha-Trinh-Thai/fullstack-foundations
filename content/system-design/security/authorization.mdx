@@ -2,7 +2,7 @@
 title: "Authorization"
 order: 2
 summary: "Authentication says who you are; authorization decides what you may do, and it has to be checked on every request."
-minutes: 12
+minutes: 16
 level: intermediate
 status: ready
 learn:
@@ -21,10 +21,11 @@ learn:
 ---
 
 Logging in proves **who you are**. It says nothing about **what you may do**. That second question
-is authorization, and broken access control is one of the most common causes of real data leaks.
+is **authorization**, and broken access control is one of the most common causes of real data
+leaks. (Proving identity is the job of [Authentication at Scale](#/system-design/authentication).)
 
-We'll follow an invoicing app called Ledgerly. Each customer company (a tenant) keeps its own
-invoices, and people inside a company have different powers.
+You will follow an invoicing app called Ledgerly. Each customer company, called a **tenant**,
+keeps its own invoices, and people inside a company have different powers.
 
 ## The invoice that wasn't hers
 <StepMeta short="IDOR bug" kind="problem" />
@@ -47,12 +48,39 @@ invoices, and people inside a company have different powers.
   ]}
 />
 
-Maya works at Acme. Her invoice page lives at `/invoices/1042`. She changes the number to 1043 and
-sees an invoice from a different company. This bug is called an **insecure direct object
-reference (IDOR)**, and it is one form of broken access control.
+Can a user who is properly logged in still read data that is not theirs? Yes, and the stage shows
+how. Maya works at Acme. Her invoice page lives at `/invoices/1042`. She changes the number in
+the URL to 1043 and sees an invoice from a different company, Bolt Co. This bug is called an
+**insecure direct object reference (IDOR)**: the app hands out an object because the caller named
+its id, without asking whether the caller may have it. It is one form of broken access control.
 
 Authentication passed: she really is Maya. The server never asked whether Maya may see *this*
-invoice.
+invoice. Here is the bug in code, with the fix beside it.
+
+```ts
+type Invoice = { id: number; tenant: string };
+const invoices: Invoice[] = [
+  { id: 1042, tenant: 'acme' },
+  { id: 1043, tenant: 'bolt' },
+];
+const maya = { id: 'maya', tenant: 'acme' };
+
+const buggy = (id: number) => invoices.find((i) => i.id === id);
+const fixed = (id: number) =>
+  invoices.find((i) => i.id === id && i.tenant === maya.tenant);
+
+console.log(buggy(1043)); // { id: 1043, tenant: 'bolt' }
+console.log(fixed(1043)); // undefined
+console.log(fixed(1042)); // { id: 1042, tenant: 'acme' }
+```
+
+`buggy` is the stage's query: it looks up by id only, so Bolt's invoice comes back. `fixed` adds
+the owner to the lookup, so 1043 is not found for Maya while 1042 still is. In SQL the same fix is
+one more condition:
+
+```sql
+SELECT * FROM invoices WHERE id = 1043 AND tenant_id = 'acme';
+```
 
 <Callout kind="watch-out">
   Random ids such as UUIDs make guessing harder, but they are not a fix. Ids leak through logs,
@@ -81,13 +109,40 @@ invoice.
   ]}
 />
 
-The fix is a check on **every request, on the server**, before it touches the data. Hiding the
-button in the UI is not a check, because anyone can call the API directly.
+Where should the check live? The fix is a check on **every request, on the server**, before it
+touches the data. Hiding the button in the UI is not a check, because anyone can call the API
+directly. In the stage, the API asks a **policy** (the code or service that holds the rules)
+first, and the database is never read for a "no".
 
-Two habits make this hold up. First, **deny by default**: access is granted only when a rule says
-yes, so a forgotten rule fails closed instead of open. Second, check **each object**, not just
-each route. "Can Maya call `GET /invoices/:id`?" is not the same question as "can Maya read
-invoice 1043?". Many APIs answer 404 instead of 403 for objects the caller may not know exist, so the reply does not confirm they exist; we draw 403 as a simplification.
+Two habits make this hold up. First, **deny by default**: access is granted only when a rule
+says yes, so a forgotten rule fails closed instead of open. Second, check **each object**, not
+just each route. "Can Maya call `GET /invoices/:id`?" is not the same question as "can Maya read
+invoice 1043?".
+
+```ts
+type User = { id: string; tenant: string };
+type Rule = (u: User, action: string, inv: Invoice) => boolean;
+
+const rules: Rule[] = [
+  (u, action, inv) => action === 'read' && u.tenant === inv.tenant,
+];
+const can = (u: User, action: string, inv: Invoice) =>
+  rules.some((rule) => rule(u, action, inv));
+
+console.log(can(maya, 'read', invoices[0])); // true  (invoice 1042)
+console.log(can(maya, 'read', invoices[1])); // false (invoice 1043)
+console.log(can(maya, 'delete', invoices[0])); // false (no rule)
+```
+
+`can` answers yes only if some rule says yes. Invoice 1043 matches no rule, so the answer is no,
+and so is `delete`, which nobody wrote a rule for. That is deny by default: with an empty list
+`some` returns `false`. The API turns the `false` into a `403`, and the stage's database stays
+untouched, so foreign invoices served: 0.
+
+Many APIs answer 404 instead of 403 for objects the caller may not know exist, so the reply does
+not confirm they exist. The stage draws 403 for simplicity.
+
+(The `Invoice` type and `maya` come from the previous step's block.)
 
 ## Roles
 <StepMeta short="RBAC" kind="technique" />
@@ -112,13 +167,32 @@ invoice 1043?". Many APIs answer 404 instead of 403 for objects the caller may n
   ]}
 />
 
-**Role-based access control (RBAC)** gives each person roles, and each role a set of
-permissions. Maya is an `editor`, editors can read and edit invoices, so she can. It is easy to
-explain, to audit ("who has admin?") and to review.
+Writing one rule per person does not scale. How do you grant powers to hundreds of people? Give
+them **roles**. **Role-based access control (RBAC)** gives each person roles, and each role a set
+of permissions. The stage has three roles: viewer (read), editor (read and edit) and admin
+(everything). Maya is an editor, so she may edit.
 
-Roles answer "what kind of person is this?", but not "which invoice?". When you try to squeeze
-that in ("editor-for-team-sales-in-EU"), you get **role explosion**: dozens of near-duplicate
-roles that nobody dares to delete.
+```ts
+const roles: Record<string, string[]> = {
+  viewer: ['read'],
+  editor: ['read', 'edit'],
+  admin: ['read', 'edit', 'delete', 'manage'],
+};
+const hasPermission = (role: string, action: string) =>
+  roles[role]?.includes(action) ?? false;
+
+console.log(hasPermission('editor', 'edit')); // true
+console.log(hasPermission('editor', 'delete')); // false
+```
+
+Maya's `PATCH /invoices/1042` carries the role `editor`, and editors may `edit`, so the policy
+allows it. A request to delete would fail. RBAC is easy to explain, to audit ("who has admin?")
+and to review.
+
+Roles answer "what kind of person is this?", but not "which invoice?". Try to squeeze that in
+("editor for the sales team in the EU") and you get **role explosion**. With 3 roles, 4 teams and
+5 regions, every combination is its own role: 3 × 4 × 5 = **60 roles**, most used by one or two
+people, and nobody dares delete them.
 
 <Callout kind="insight">
   Roles are a good fit for coarse powers (view, edit, administer). Use something finer for
@@ -149,13 +223,40 @@ roles that nobody dares to delete.
   ]}
 />
 
-Real rules are about **relationships to a specific object**: "editors of this document", "the owner
-of this invoice", "members of the team that owns it". A relationship-based system stores those
-facts and answers by looking for a path from the person to the object.
+So how do you say "Maya may edit invoice 1042 but not 1043" without 60 roles? Real rules are about
+**relationships to a specific object**: "editors of this document", "the owner of this invoice",
+"members of the team that owns it". A **relationship-based** system stores those facts as small
+records and answers by looking for a path from the person to the object.
+
+The stage stores two facts. Maya is a **member of** the team Acme Finance, and Acme Finance is an
+**editor of** invoice 1042.
+
+```ts
+type Tuple = [subject: string, relation: string, object: string];
+const tuples: Tuple[] = [
+  ['maya', 'member', 'acme-finance'],
+  ['acme-finance', 'editor', 'invoice:1042'],
+];
+function canEdit(user: string, object: string) {
+  const teams = tuples
+    .filter(([s, r]) => s === user && r === 'member')
+    .map(([, , team]) => team);
+  return tuples.some(
+    ([s, r, o]) => r === 'editor' && o === object &&
+      (s === user || teams.includes(s)),
+  );
+}
+console.log(canEdit('maya', 'invoice:1042')); // true
+console.log(canEdit('maya', 'invoice:1043')); // false
+```
+
+For 1042 the path exists: Maya, then Acme Finance, then the invoice. For 1043 no fact connects
+Maya to Bolt's invoice, so the answer is no (the stage marks it "no path").
 
 **Attribute-based** rules look at properties instead: the invoice's tenant, its amount, the time
-of day, whether the request comes from the office network. Most real systems mix roles, relations
-and a few attributes. Inside a single check, an explicit deny wins over an allow in most engines.
+of day, whether the request comes from the office network. For example, an editor may change
+invoices only up to a ceiling amount. Most real systems mix roles, relations and a few attributes.
+Inside a single check, an explicit deny wins over an allow in most engines.
 
 ## One tenant never sees another
 <StepMeta short="Tenants" kind="technique" />
@@ -184,14 +285,40 @@ and a few attributes. Inside a single check, an explicit deny wins over an allow
   ]}
 />
 
-In a **multi-tenant** system many customers share the same tables. The rule that protects them is
-blunt: **a tenant id on every row, and a tenant filter on every query**, with the id coming from
-the authenticated identity.
+When many customers share the same tables, how do you keep them apart? In a **multi-tenant**
+system the rule is blunt: **a tenant id on every row, and a tenant filter on every query**. The
+id comes from the authenticated identity (Maya's verified token says tenant `acme`), never from
+the request body, which a caller controls.
 
-Application code is written by humans, and one missed filter is a breach. So add a second line of
-defence: **row-level security (RLS)** in the database. The app sets the current tenant per
-transaction (`SET LOCAL`, so a pooled connection never carries a tenant over to the next request), and the database refuses to show other rows. With no tenant set, the policy should return no rows. If the app is correct, RLS never fires;
-if it isn't, RLS catches the bug.
+Application code is written by humans, and one missed filter is a breach: the stage's "bug: no
+WHERE" query would return every tenant's rows. So add a second line of defence, **row-level
+security (RLS)**: the database itself adds the tenant filter to every query on the table.
+
+```sql
+ALTER TABLE invoices ENABLE ROW LEVEL SECURITY;
+CREATE POLICY tenant_isolation ON invoices
+  USING (tenant_id = current_setting('app.tenant_id', true));
+```
+
+The policy says a row is visible only when its `tenant_id` equals the setting `app.tenant_id`.
+The app sets that per request, inside a transaction (`client` is a `pg` client).
+
+```ts
+await client.query('BEGIN');
+await client.query(
+  "SELECT set_config('app.tenant_id', $1, true)", [tenant]);
+// no WHERE below
+const { rows } = await client.query('SELECT * FROM invoices');
+await client.query('COMMIT');
+```
+
+`set_config` with `true` as its last argument works like `SET LOCAL`: the value lasts only for
+this transaction, so a pooled connection never carries a tenant over to the next request. The
+`SELECT` has no `WHERE`, yet it returns only the `tenant` rows. With no tenant set, the policy
+matches nothing, so the stage's buggy query gets 0 rows.
+
+If the app is correct, RLS never fires. If it is not, RLS catches the bug. One catch: the app must
+connect as a plain, limited database role, because table owners and superusers bypass RLS.
 
 ## Where to check
 <StepMeta short="Where to check" kind="technique" />
@@ -218,14 +345,37 @@ if it isn't, RLS catches the bug.
   ]}
 />
 
-In a distributed system, put cheap, **coarse checks at the gateway** (valid token, right scope,
-rate limit) and **fine-grained checks in the service that owns the data**. A gateway cannot know
-that invoice 1043 belongs to Bolt; the invoice service can.
+In a system with a gateway and many services, which layer does the checking? Both, for different
+questions. Put cheap, **coarse checks at the gateway**: is the token valid, does it have the right
+scope, is this route open to the caller's role, is the caller within a rate limit? Anyone can
+answer those without the data. Put **fine-grained checks in the service that owns the data**.
+In the stage, the gateway cannot know that invoice 1043 belongs to Bolt; only the invoice service
+knows the owner, tenant and state.
 
-Rules can live in each service's code, or in one **policy engine** that services call for a
-decision (the policy decision point). A central engine gives one place to change and audit rules;
-local checks are faster and have no extra network hop. Many teams use both: a shared engine or
-library, called from inside each service.
+```ts
+type Req = { scopes: string[]; user: User; invoiceId: number };
+
+function gateway(req: Req) {
+  return req.scopes.includes('invoices:read'); // coarse
+}
+function invoiceService(req: Req) {
+  const inv = invoices.find((i) => i.id === req.invoiceId);
+  return !!inv && can(req.user, 'read', inv); // fine-grained
+}
+const req = { scopes: ['invoices:read'], user: maya, invoiceId: 1043 };
+console.log(gateway(req)); // true
+console.log(invoiceService(req)); // false
+```
+
+The gateway lets the request through, because the token is fine. The service refuses, because
+this invoice is not Maya's. If the gateway were bypassed, the service still has its own check.
+
+The rules can live in each service's code, or in one **policy engine** that services call for a
+decision (the *policy decision point*). A central engine gives one place to change and audit rules,
+and every service uses the same ones. Local checks are faster and have no extra network hop. Many
+teams use both: a shared engine or library, called from inside each service.
+
+(The `User`, `invoices`, `maya` and `can` names come from earlier blocks.)
 
 <Callout kind="remember">
   Never rely on the gateway alone. If another service can be called internally, or the gateway is
@@ -256,13 +406,42 @@ library, called from inside each service.
   ]}
 />
 
-Calling a policy engine for every request adds latency, so services **cache decisions**. The
-price is **staleness**: after a permission is removed, cached copies keep saying yes until they
-expire.
+Asking the policy engine on every request adds latency, so services **cache decisions**: they
+remember "Dan may read invoice 1043" for a while. What goes wrong? **Staleness**. After a
+permission is removed, cached copies keep saying yes until they expire.
+
+The stage's timeline: at 09:59:59 the API caches Dan = yes with a 60-second **TTL** (time to
+live). At 10:00:00 an admin removes Dan's access. At 10:00:20 Dan asks again. The cache still says
+yes until 10:00:59.
+
+```ts
+let danMayRead = true; // what the policy knows
+const ttl = 60; // seconds
+const cache = new Map<string, { allowed: boolean; at: number }>();
+
+function cachedCan(key: string, now: number) {
+  const hit = cache.get(key);
+  if (hit && now - hit.at < ttl) return hit.allowed;
+  const allowed = danMayRead; // ask the policy
+  cache.set(key, { allowed, at: now });
+  return allowed;
+}
+console.log(cachedCan('dan:1043', 0)); // true   (09:59:59)
+danMayRead = false; // 10:00:00: admin removes access
+console.log(cachedCan('dan:1043', 21)); // true   (10:00:20, stale)
+console.log(cachedCan('dan:1043', 61)); // false  (expired)
+```
+
+Time is in seconds from 09:59:59. At second 21 Dan still gets a stale yes. By second 61 the entry
+has expired and the policy says no. Dan was served for up to 60 seconds after losing access.
+
+The fix is a short TTL plus an **invalidation event**: when access is revoked, the policy tells
+caches to drop the entry (`cache.delete('dan:1043')`), so the next request asks again. For risky
+actions such as payments, skip the cache altogether.
 
 The same applies to roles stored inside a token. A token that lists roles is valid until it
 expires, so keep access tokens short (minutes, not days), and for sensitive actions check the
-live policy instead of the cache.
+live policy instead.
 
 ## Services need least privilege too
 <StepMeta short="Least privilege" kind="technique" />
@@ -287,14 +466,31 @@ live policy instead of the cache.
   ]}
 />
 
-Least privilege is not only for people. A PDF worker only needs to read one invoice, so give it a
-**scoped, short-lived token** for that, and a **separate service account** that can read but not
-write. If that worker is compromised, the damage stops at what its token and account allow.
-Avoid one shared super-key that every service uses.
+Least privilege means giving something only the access it needs, and it applies to code as well
+as people. If a PDF worker that renders invoices is compromised, what can it do? The answer
+depends on what you gave it. In the stage, the API hands the worker a **scoped, short-lived
+token** for one invoice, not a shared super-key.
+
+```json
+{ "sub": "pdf-worker", "scope": "invoices:read", "invoice": 1043,
+  "exp": 1765360500 }
+```
+
+The token allows reading invoice 1043 and nothing else. The worker also connects to the database
+with its own **service account** that can read but not write.
+
+```sql
+CREATE ROLE pdf_worker LOGIN;
+GRANT SELECT ON invoices TO pdf_worker;
+```
+
+The worker's `SELECT` of invoice 1043 works. The stage's `UPDATE invoices` fails (shown in red),
+because the account has no `UPDATE` right. The damage stops at what the token and account allow.
 
 Finally, **audit logs**: record who did what to which object, when, and whether it was allowed.
-Write to a write-once store (for example object storage with object lock) that the application cannot edit or delete, and log denials too, because a burst of
-403s is often the first sign of someone probing ids.
+Write to a write-once store (for example object storage with object lock) that the application
+cannot edit or delete. Log denials too, because a burst of 403s is often the first sign of
+someone probing ids. The cost is small: 2 million decisions a day × 300 bytes = 600 MB a day, about 219 GB a year. Cheap enough to keep.
 
 ## Case: safe support impersonation
 <StepMeta short="Impersonation" kind="case" />
@@ -320,13 +516,37 @@ Write to a write-once store (for example object storage with object lock) that t
   ]}
 />
 
-Support often needs to see what a customer sees. The unsafe way is to log in as the customer, or
-to share a password. The safe way is **impersonation as a separate, narrow permission**.
+Support agents often need to see what a customer sees. The unsafe way is to log in as the
+customer, or to share a password: then the audit log blames Maya for what an agent did. The safe
+way is **impersonation as a separate, narrow permission**.
 
-Only agents with the support role, and only with an open ticket, can start it. The session token
-records **both** identities, the agent acting and the customer being viewed, so the audit log
-never blames Maya for what an agent did. Limit it to read-only, 15 minutes, block irreversible
-actions, and notify the customer.
+In the stage, the agent asks to "view as Maya". The gateway forwards a session token that
+records **both** identities, using an `act` (acting) claim:
+
+```json
+{ "sub": "maya", "act": { "sub": "agent-31" }, "scope": "invoices:read",
+  "ticket": "T-5521", "exp": 1765360500 }
+```
+
+The API then asks the policy whether this agent may start the session at all.
+
+```ts
+type Agent = { role: string; openTickets: string[] };
+const mayImpersonate = (a: Agent, ticket: string) =>
+  a.role === 'support' && a.openTickets.includes(ticket);
+
+const agent: Agent = { role: 'support', openTickets: ['T-5521'] };
+console.log(mayImpersonate(agent, 'T-5521')); // true
+console.log(mayImpersonate(agent, 'T-9999')); // false
+```
+
+Only the support role, with an open ticket for this customer, can start it. The policy answers
+"allow, read-only". The session lasts 15 minutes and carries the `invoices:read` scope, so an
+irreversible action such as an export gets a 403, as in the stage's last hop. Block the other
+irreversible actions the same way (pay, change password), and notify the customer afterwards.
+
+Every action is written to the audit log as agent plus customer, so the record shows who really
+acted.
 
 ## Recap
 <StepMeta short="Recap" kind="recap" />
@@ -352,6 +572,8 @@ actions, and notify the customer.
     { from: 'db', to: 'api', label: 'Acme rows only', kind: 'response', note: 'Foreign invoices served: 0.' },
   ]}
 />
+
+One request, three layers of defence, no foreign invoice served:
 
 - A logged-in user can still read other people's data if the server never checks the object (IDOR).
 - Check every request on the server; allow only on an explicit rule, deny otherwise.

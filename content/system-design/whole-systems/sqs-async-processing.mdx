@@ -21,11 +21,7 @@ learn:
     step: 8
 ---
 
-The payment provider tells the shop that a payment succeeded by calling a **webhook**. The shop must then
-confirm the order (stock was reserved at checkout), create the warehouse pick and send the email. On AWS the natural tool is **SQS**, a
-managed queue with no servers to run. The queue basics are in
-[Message Queues](#/system-design/queues). This lesson is about SQS's own knobs and the numbers that
-set them.
+When a customer pays, the payment provider tells the shop by calling a **webhook**: an HTTP endpoint on your API that the provider calls when something happens. The shop must then confirm the order (stock was reserved at checkout), create the warehouse pick and send the email. On AWS the natural tool for the waiting is **SQS**, a managed queue with no servers to run. The queue basics are in [Message Queues](#/system-design/queues). This lesson is about SQS's own settings and the numbers that set them.
 
 ## Webhooks that cannot wait
 <StepMeta short="Webhooks" kind="problem" />
@@ -49,12 +45,20 @@ set them.
   ]}
 />
 
-A webhook is a call you cannot slow down. The provider wants a **2xx** quickly, and if it does not
-get one it sends the event again. So a slow handler produces more load, in the form of retries.
+Why can't the webhook handler do the work? Because the caller is not patient. The provider wants a `2xx` status within a few seconds, and if it does not get one it sends the same event again. A slow handler therefore creates more load, in the form of retries.
 
-The handler takes 2 s because it calls three services (orders, warehouse, email). On sale day that is **300 webhooks/s × 2 s = 600
-requests open at once**, about 15 on each of the 40 instances. One slow dependency and every one of them waits,
-the answers come late, the retries start, and the load doubles just when the shop is busiest.
+The handler takes about 2 s, because it makes three calls: the orders service, the warehouse API and the email. Count the requests held open at once with the rule *open requests = arrival rate × time each takes*.
+
+```ts
+const openRequests = (perSec: number, seconds: number) =>
+  perSec * seconds;
+console.log(openRequests(300, 2));
+console.log(openRequests(300, 2) / 40);
+// 600
+// 15
+```
+
+On sale day 300 webhooks/s × 2 s = **600 requests open at once**, about 15 on each of the 40 API instances. Now one dependency slows down. Every one of those requests waits, the answers go back after the provider gave up, and it retries. A second webhook for the same payment arrives while the first is still running. The load doubles just when the shop is busiest.
 
 ## Accept, enqueue, 200
 <StepMeta short="Accept, enqueue" kind="solution" />
@@ -75,17 +79,34 @@ the answers come late, the retries start, and the load doubles just when the sho
     { from: 'api', to: 'q', label: 'SendMessage', kind: 'event', note: 'One message with the event id and the body goes to SQS.', tag: { q: '1 message' } },
     { from: 'api', to: 'pp', label: '200', kind: 'response', note: 'The handler answers in about 10 ms. 300 x 10 ms = 3 requests open at once, not 600.', tag: { api: '10 ms' }, set: { api: 'good' } },
     { from: 'q', to: 'wk', label: 'message', kind: 'event', note: 'The worker does the slow part at its own pace, outside the provider\'s clock.' },
-    { at: 'wk', note: 'If the queue send fails, the handler answers 500 and the provider retries. That is the one case where we want the retry.' },
+    { at: 'wk', note: 'If the queue send fails, the handler answers 500 and the provider retries. That is the one case where you want the retry.' },
   ]}
 />
 
-The handler does three things: **verify the signature, send to SQS, answer 200**. It takes about 10 ms,
-so the same 300 webhooks/s keep only **3 requests open** instead of 600. The 2 seconds of work moves to
-workers, away from the provider's timer.
+The fix is to do the minimum inside the request and move the rest behind a queue. The handler does three things: **verify the signature, send one message to SQS, answer 200**. A *signature* is a hash the provider computes with a shared secret, so the handler can check the call is real in a few milliseconds. Anything unsigned is rejected before it reaches the queue.
 
-If the `SendMessage` call itself fails, answer a 5xx and let the provider retry. That is the only path
-where we want one. Retries from the provider can still arrive for events we did accept, so the worker
-dedupes by the provider's event id (see [Idempotency](#/system-design/idempotency-end-to-end)).
+```ts
+app.post('/webhooks/payments', express.raw({ type: '*/*' }),
+  async (req, res) => {
+    if (!verify(req.body, req.get('X-Signature'))) {
+      return res.sendStatus(400);
+    }
+    const event = JSON.parse(req.body.toString());
+    try {
+      await sqs.send(new SendMessageCommand({
+        QueueUrl: WEBHOOKS_URL,
+        MessageBody: JSON.stringify({ eventId: event.id, event }),
+      }));
+      res.sendStatus(200);
+    } catch {
+      res.sendStatus(500); // ask the provider to retry
+    }
+  });
+```
+
+`verify` checks the signature and `sqs` is an SQS client. The order matters: verify first, then enqueue, then answer. The handler takes about 10 ms, so with the `openRequests` sum from step 1, 300 × 0.01 = **3 requests open** instead of 600. The 2 s of work moves to a worker, away from the provider's clock.
+
+If `SendMessage` itself fails, the handler answers 500. That is the one case where you want the provider to retry. Provider retries can still arrive for events you did accept, so the worker dedupes by the provider's event id (see [Idempotency](#/system-design/idempotency-end-to-end)).
 
 ## Standard or FIFO
 <StepMeta short="Standard or FIFO" kind="technique" />
@@ -110,13 +131,20 @@ dedupes by the provider's event id (see [Idempotency](#/system-design/idempotenc
   ]}
 />
 
-SQS comes in two kinds. **Standard** gives very high throughput, at-least-once delivery and
-best-effort order. It suits independent jobs such as emails. **FIFO** keeps order **per message group**
-and deduplicates within a **5-minute window**, but it has lower throughput limits.
+SQS comes in two kinds, and the choice is about order. **Standard** has very high throughput, but it delivers *at least once* (a message can arrive twice) and in best-effort order. It suits independent jobs such as emails. **FIFO** (first in, first out) keeps order **per message group** and removes duplicates within a **5-minute window**, but its throughput limits are lower.
 
-The trick is the **`MessageGroupId`**. Use the **order id**. Messages of one order stay in order, and
-only one is in flight per group, but 300 orders/s means thousands of groups, so processing is still
-parallel. A single group id for everything would turn the queue into one lane.
+Fulfilment events for one order must stay in order: paid, then packed, then shipped. The `MessageGroupId` is the tool. Use the **order id**.
+
+```ts
+await sqs.send(new SendMessageCommand({
+  QueueUrl: FULFILMENT_FIFO_URL, // the name ends in .fifo
+  MessageBody: JSON.stringify({ orderId: 1042, step: 'paid' }),
+  MessageGroupId: '1042',
+  MessageDeduplicationId: 'order-1042-paid',
+}));
+```
+
+Messages with group `1042` are delivered in order, and only one is in flight per group. But 300 orders/s means thousands of groups, so different orders still run in parallel. The deduplication id makes a publisher retry within 5 minutes a no-op, but it does not cover a replay an hour later. One group id for everything would turn the queue into a single lane, so use FIFO only for streams where order matters.
 
 ## Visibility timeout and long polling
 <StepMeta short="Visibility" kind="technique" />
@@ -138,13 +166,32 @@ parallel. A single group id for everything would turn the queue into one lane.
   ]}
 />
 
-The **visibility timeout** is how long a received message is hidden from other workers. The default is
-30 s. Size it from the p99 work time with room to spare. With Lambda as the consumer, AWS advises at
-least **6 × the function timeout**: a 30 s function means 180 s.
+How does SQS stop two workers from taking the same message? When a worker receives a message, SQS hides it from every other worker for the **visibility timeout**, 30 s by default. If the worker deletes the message in that time, it is gone. If not, the message reappears. A crashed worker never deletes, so its message comes back.
 
-For a rare long job do not raise the timeout for everyone. Receive with the normal one and **extend** it
-with `ChangeMessageVisibility` while the worker is alive. Also use **long polling**: a receive can wait up
-to **20 s**. Idle workers then make about 1 call per 20 s instead of a stream of empty ones.
+Size the timeout from the p99 work time (99 of 100 jobs are faster). Here p99 is 6 s, so 30 s has room. With Lambda as the consumer, AWS advises at least **6 × the function timeout**: a 30 s function means 180 s.
+
+```ts
+const { Messages = [] } = await sqs.send(new ReceiveMessageCommand({
+  QueueUrl: WEBHOOKS_URL,
+  WaitTimeSeconds: 20,       // long polling
+  MaxNumberOfMessages: 10,
+  VisibilityTimeout: 30,
+}));
+```
+
+`WaitTimeSeconds: 20` is **long polling**: the call waits up to 20 s for a message instead of returning empty at once. 20 idle workers on short polling make about 200 empty calls a second, and with long polling about 1.
+
+Now the rare long job. This order is big and needs 45 s, so it would reappear at 30 s and a second worker would start it too. Do not raise the timeout for everyone. Extend it while the worker is alive:
+
+```ts
+await sqs.send(new ChangeMessageVisibilityCommand({
+  QueueUrl: WEBHOOKS_URL,
+  ReceiptHandle: msg.ReceiptHandle,
+  VisibilityTimeout: 30, // counted from now
+}));
+```
+
+At 20 s the worker asks for 30 more seconds, which hides the message until 50 s. It finishes at 45 s and deletes the message.
 
 ## Batches and partial failures
 <StepMeta short="Batches" kind="technique" />
@@ -168,13 +215,39 @@ to **20 s**. Idle workers then make about 1 call per 20 s instead of a stream of
   ]}
 />
 
-A receive returns up to **10 messages**. Batches cut the number of calls by 10 and the cost of each
-round trip. They also create a trap. If one message fails and the worker simply throws, **all 10** come
-back, and the nine good ones are processed twice.
+A receive can return up to **10 messages**. Batching cuts the receive calls by a factor of ten. It also sets a trap. Say a worker processes 10 messages and number 7 fails. If the worker simply throws, none are deleted, so **all 10** return after the visibility timeout and the nine good ones are processed twice.
 
-Delete **only the successes**. With a plain worker, call `DeleteMessageBatch` with the ids that
-worked. With Lambda, turn on partial batch responses and list the failed ids in `batchItemFailures`.
-Duplicates still happen (a crash after the work, before the delete), so keep the consumer idempotent.
+Delete **only the successes**.
+
+```ts
+const done: { Id: string; ReceiptHandle: string }[] = [];
+for (const msg of Messages) {
+  try {
+    await handle(msg);
+    done.push({
+      Id: msg.MessageId!,
+      ReceiptHandle: msg.ReceiptHandle!,
+    });
+  } catch (err) {
+    console.error('failed', msg.MessageId); // left to return
+  }
+}
+if (done.length > 0) {
+  await sqs.send(new DeleteMessageBatchCommand({
+    QueueUrl: WEBHOOKS_URL, Entries: done,
+  }));
+}
+```
+
+`Messages` comes from the receive in step 4. Nine messages land in `done` and are deleted in one call. Message 7 stays. It returns after the visibility timeout, and that receive counts toward the redrive limit in step 6.
+
+With Lambda you do not call delete yourself. Enable `ReportBatchItemFailures` and return the failed ids, and Lambda retries only those:
+
+```ts
+return { batchItemFailures: [{ itemIdentifier: failedMessageId }] };
+```
+
+Duplicates can still happen, for example a crash after the work and before the delete, so keep the consumer idempotent.
 
 ## DLQ and redrive
 <StepMeta short="DLQ, redrive" kind="solution" />
@@ -192,14 +265,13 @@ Duplicates still happen (a crash after the work, before the delete), so keep the
   hops={[
     { from: 'q', to: 'wk', label: 'receive 1', kind: 'event', note: 'The first of up to five receives.' },
     { from: 'wk', to: 'q', label: 'fails, no delete', kind: 'error', note: 'The worker fails and does not delete. After the visibility timeout the message returns, and SQS counts the receive.', tag: { q: 'ReceiveCount 5' } },
-    { from: 'q', to: 'dlq', label: 'maxReceiveCount', kind: 'event', note: 'When the count passes maxReceiveCount (5), SQS moves the message to the DLQ itself. No code of ours does it.', tag: { dlq: '1 message' }, set: { dlq: 'hot' } },
+    { from: 'q', to: 'dlq', label: 'maxReceiveCount', kind: 'event', note: 'When the count passes maxReceiveCount (5), SQS moves the message to the DLQ itself. No code of yours does it.', tag: { dlq: '1 message' }, set: { dlq: 'hot' } },
     { from: 'dlq', to: 'al', label: 'not empty', kind: 'data', note: 'An alarm on the DLQ depth tells someone. The DLQ keeps messages 14 days, longer than the 4 days of the source.', tag: { al: 'fires' } },
     { from: 'dlq', to: 'q', label: 'start redrive', kind: 'event', note: 'The fix is deployed. A redrive moves the messages back to the source queue to be processed again.', set: { dlq: 'good' } },
   ]}
 />
 
-SQS can dead-letter for you. Set a **redrive policy** on the source queue with the DLQ's ARN and a
-`maxReceiveCount` of **5**:
+What if a message fails every time? Without a limit, it returns after each visibility timeout for as long as it lives. SQS can park it for you. Set a **redrive policy** on the source queue: the ARN (the AWS resource name) of a **dead-letter queue** (DLQ, a side queue for messages that keep failing) and a `maxReceiveCount` of **5**.
 
 ```json
 {
@@ -208,10 +280,18 @@ SQS can dead-letter for you. Set a **redrive policy** on the source queue with t
 }
 ```
 
-Give the DLQ a **longer retention than the source**. A message's age counts from when it was first sent,
-so a DLQ with 4 days (the default) would delete a message 4 days after it first arrived, which may be hours after it
-landed. Source 4 days, DLQ 14 days. Alarm on a non-empty DLQ. After the fix, **redrive** moves messages
-back to the source queue in one action.
+SQS counts each receive. When the count passes 5, SQS moves the message to the DLQ itself, with no code of yours. An alarm on the DLQ depth tells someone.
+
+Give the DLQ a **longer retention than the source**. A message's age counts from when it was first sent, not from when it reached the DLQ. With the same 4 days on both, a message that fails on day 3 would be deleted a day later. Source 4 days, DLQ 14 days.
+
+After the cause is fixed and deployed, a **redrive** moves the messages back to the source queue in one action:
+
+```bash
+aws sqs start-message-move-task \
+  --source-arn arn:aws:sqs:eu-west-1:123456789012:webhooks-dlq
+```
+
+The command takes the DLQ as its source, and the messages return to the queue they came from.
 
 ## Fan-out with SNS
 <StepMeta short="SNS fan-out" kind="idea" />
@@ -236,13 +316,15 @@ back to the source queue in one action.
   ]}
 />
 
-When several services need the same event, do not put them all on one queue (they would compete for
-messages). Publish to an **SNS topic** and give each service its own **SQS queue**, subscribed to it.
-That is **fan-out**: one publish, one copy per queue.
+What if several services need the same event? Do not put them all on one queue: they would compete, and each message would reach only one of them. Publish the event to an **SNS topic** (a broadcast channel) and give each service its own **SQS queue**, subscribed to the topic. That is **fan-out**: one publish, one copy per queue.
 
-Each queue then has its own DLQ, alarm and scaling. A slow email provider fills the email queue only.
-Adding a consumer is a new subscription and not a deploy of the publisher. The order-paid events
-here also feed the pipeline of [Order Processing with a Queue](#/system-design/queue-order-processing).
+The stage shows `order.paid` published once and copied to the fulfilment, email and analytics queues. Each queue has its own DLQ, alarm and scaling:
+
+- **Fulfilment** is strict and fast, with an alarm at 2 minutes of age.
+- **Email** has a looser alarm and its own retry settings. A slow email provider fills the email queue only.
+- **Analytics** can fall behind an hour without harm.
+
+The API does not know who listens. Adding a fourth consumer is a new subscription, not a deploy of the publisher. The order-paid events here also feed the pipeline of [Order Processing with a Queue](#/system-design/queue-order-processing).
 
 ## Scale and alarm on age
 <StepMeta short="Scale on age" kind="technique" />
@@ -266,14 +348,30 @@ here also feed the pipeline of [Order Processing with a Queue](#/system-design/q
   ]}
 />
 
-Alarm on **`ApproximateAgeOfOldestMessage`**: it is the delay a customer would feel. When the alarm fires,
-scale the workers on **backlog per worker**. With a 30 s age target and 2 s of work per message, one
-worker should hold no more than 15 messages.
+When should the worker pool grow? The signal is **`ApproximateAgeOfOldestMessage`**, the CloudWatch metric for how long the oldest message has waited. It is the delay a customer would feel. A 60 s alarm says the workers are behind.
 
-Then add a **cap**. Scaling on backlog alone would grow the pool until it knocked over the orders
-database. The cap is 400 workers: 400 ÷ 2 s = 200/s, against 300/s arriving. The backlog grows by 100/s for
-10 minutes (**60,000 messages**) and drains in about 5 minutes after the sale. That delay is the price of
-protecting the database.
+To decide how many workers, scale on **backlog per worker**. With a 30 s age target and 2 s of work per message, one worker should hold at most 30 ÷ 2 = 15 messages. Then add a **cap**. Scaling on backlog alone would grow the pool until it knocked over the orders database, which takes 400 concurrent handlers through its pooler.
+
+```ts
+const perWorker = (targetAgeSec: number, jobSec: number) =>
+  Math.floor(targetAgeSec / jobSec);
+
+function sale(arrive: number, workers: number, jobSec: number,
+              secs: number) {
+  const out = workers / jobSec;
+  const backlog = Math.max(0, arrive - out) * secs;
+  return { out, backlog };
+}
+const result = sale(300, 400, 2, 600);
+console.log(perWorker(30, 2));
+console.log(result);
+console.log(result.backlog / result.out / 60);
+// 15
+// { out: 200, backlog: 60000 }
+// 5
+```
+
+400 workers finish 400 ÷ 2 s = 200 messages/s against 300/s arriving. The backlog grows by 100/s for 10 minutes, which is **60,000 messages**. If arrivals stopped, 200/s would drain it in 5 minutes, so the delay is minutes. That delay is the price of protecting the database.
 
 ## Limits and when not SQS
 <StepMeta short="Limits" kind="idea" />
@@ -297,16 +395,20 @@ protecting the database.
   ]}
 />
 
-SQS is simple, and the simplicity has edges:
+SQS is simple, and the simplicity has edges.
 
-- **No replay.** A deleted message is gone. A new service wanting last week's events needs a log.
-- **Large payloads** go to S3, and the message holds a pointer.
-- **Delay up to 15 minutes**, **retention 4 days by default and 14 at most**: not a scheduler for next week.
+- **No replay.** A deleted message is gone. A new service that wants last week's events needs a log.
+- **Large payloads** do not belong in a message. Store the PDF in S3 first and send a pointer, only a few hundred bytes.
+- **Delay up to 15 minutes**, **retention 4 days by default and 14 at most**: SQS is no scheduler for next week and no history.
 - **Order and exactly-once** only inside FIFO's rules.
 
-If the shop is on AWS and wants no servers, SQS is the default. If many services need replay of the same
-stream, look at [Event Streaming with Kafka](#/system-design/kafka-event-streaming), whose step 9 compares
-all three brokers.
+The pointer for an invoice looks like this, and the worker fetches the PDF from S3 with it:
+
+```json
+{ "bucket": "shop-invoices", "key": "2026/11/invoice-1042.pdf" }
+```
+
+If the shop is on AWS and wants no servers, SQS is the default. If many services need replay of the same stream, look at [Event Streaming with Kafka](#/system-design/kafka-event-streaming), whose step 9 compares all three brokers.
 
 ## Recap
 <StepMeta short="Recap" kind="recap" />

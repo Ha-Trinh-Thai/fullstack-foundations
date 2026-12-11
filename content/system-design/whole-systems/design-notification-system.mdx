@@ -3,7 +3,7 @@ title: "Design a Notification System"
 order: 5
 group: "Method & Case Studies"
 summary: "Send order updates, password resets and sale campaigns over push, email and SMS: a queue per channel, retries with backoff, and at-least-once delivery that the user sees once."
-minutes: 13
+minutes: 16
 level: advanced
 status: ready
 learn:
@@ -52,14 +52,25 @@ spends its time on the decisions that are specific to messages that leave the bu
   ]}
 />
 
-The first version of notifications is one line in the checkout code: `sendEmail(order)`. It works until
-the provider is slow. Then **every request waits on a vendor** that we do not control, and a failed
-call has to decide between failing a paid order and losing the email.
+What goes wrong if checkout sends the confirmation email itself? The first version of notifications is one line in the checkout code: `sendEmail(order)`, called before the API answers. It works until the email provider (a vendor such as a mail-sending service) is slow.
 
-The second problem is mixing kinds of mail. A password reset must arrive in seconds. A campaign to
-10 million shoppers can be late. When both go through the same call, the campaign wins by sheer
-volume. We want **a service that accepts the request in milliseconds and sends later**, with the
-urgent mail never waiting behind the bulk.
+Say checkout does 120 ms of its own work (an assumption for the example) and the provider normally answers in 80 ms. Then the stage's bad minute arrives:
+
+```ts
+const ownWorkMs = 120;
+console.log(ownWorkMs + 80); // 200
+console.log(ownWorkMs + 4000); // 4120
+const campaign = 10_000_000;
+console.log((campaign / 1000 / 3600).toFixed(1)); // 2.8
+```
+
+A normal checkout takes 200 ms. With the provider at 4 seconds it takes 4,120 ms, and every request holds a thread the whole time. If the call times out, you must choose between failing a paid order and losing the email, and neither is acceptable. **Every request now waits on a vendor you do not control.**
+
+The second problem is mixing kinds of mail. A password reset must arrive in seconds. A campaign to 10 million shoppers can be late. Send both through the same call at the provider's 1,000 emails a second, and a reset queued behind the campaign waits about 10,000 seconds, 2.8 hours (the last line). The campaign wins by sheer volume.
+
+You want **a service that accepts the request in milliseconds and sends later**, with urgent mail never waiting behind bulk mail.
+
+In plain words: do not make the shopper wait for the postman.
 
 ## Requirements
 <StepMeta short="Requirements" kind="technique" />
@@ -78,17 +89,26 @@ urgent mail never waiting behind the bulk.
     { at: 'ns', note: 'Preferences come first: opt-outs, the channels a shopper allows, and quiet hours for marketing.', tag: { ns: 'check prefs' } },
     { from: 'ns', to: 'sh', label: 'push + email', kind: 'event', note: 'Delivery goes over push, email and SMS, whichever the shopper allows and the message needs.' },
     { at: 'ns', note: 'Transactional (reset, receipt) versus marketing (campaign). A reset must never be lost and never visibly sent twice.', set: { ns: 'hot' }, tag: { ns: 'exact' } },
-    { at: 'ns', note: 'Marketing may be hours late. Saying so out loud is what lets us throttle it later.', set: { ns: 'good' }, tag: { ns: 'sloppy' } },
+    { at: 'ns', note: 'Marketing may be hours late. Saying so out loud is what makes it possible to throttle it later.', set: { ns: 'good' }, tag: { ns: 'sloppy' } },
   ]}
 />
 
-**Functional:** three channels (push, email, SMS); two classes of message, **transactional** (order
-updates, password resets) and **marketing** (sale campaigns); per-user preferences, opt-out and
-quiet hours; templates so callers send data, not HTML.
+Before any boxes, decide what must be exact and what may be late. The shop's notices come in two classes. **Transactional** messages respond to something a shopper did: an order update, a receipt, a password reset. **Marketing** messages are sent because the shop wants to: a sale campaign. The *functional* requirements (what it does) are three channels (push, email, SMS), the two classes, per-user preferences with opt-out and quiet hours, and templates so callers send data, not HTML.
 
-**Non-functional:** a reset arrives within seconds, is never lost and is never *visibly* sent
-twice. A campaign may finish hours after it starts. The caller gets an answer in milliseconds
-whatever the providers are doing.
+The *non-functional* requirements (how well) differ by class. You can write them down as a table that the rest of the design must keep:
+
+```yaml
+transactional:   # reset, receipt, shipped
+  late: seconds at most
+  lost: never
+  sent twice: never visibly
+marketing:       # sale campaign
+  late: hours are fine
+  lost: acceptable after a few retries
+  quiet hours: held until morning
+```
+
+Read the stage's hops with it. A caller such as the shop API asks for "order shipped" by template and never talks to a provider. The service checks preferences first (opt-outs, allowed channels, quiet hours). Then comes the rule from the table: a reset is *exact*, a campaign is *sloppy*. Saying so out loud is what lets you throttle marketing in step 8. The caller also gets an answer in milliseconds, whatever the providers are doing.
 
 <Callout kind="rule">
   Split the traffic by what late costs. If a message may be late, it can be throttled. If it may not,
@@ -115,13 +135,19 @@ whatever the providers are doing.
   ]}
 />
 
-Orders alone are small: 200,000 orders × 3 notices is **600,000 a day**, about 7 a second. The
-**campaign** is what sizes the system. Ten million emails in one hour is **about 2,800 a second**,
-and the provider plan allows **1,000**.
+How much traffic is this, and which part sizes the system? Start with the stage's numbers. The shop has 200,000 orders a day and sends about 3 notices per order (placed, shipped, delivered). Then one campaign goes to 10 million shoppers within 1 hour, against a provider plan of 1,000 sends a second.
 
-That gives the first design rule: 10M ÷ 1,000 per second is 10,000 seconds, so the campaign takes
-**about 3 hours**, and it must leave room for resets while it runs. Throttling is not a failure
-mode here. It is the plan.
+```ts
+const perDay = 200_000 * 3;
+console.log(perDay, Math.round(perDay / 86_400)); // 600000 7
+const campaign = 10_000_000;
+console.log(Math.round(campaign / 3600)); // 2778
+console.log((campaign / 1000 / 3600).toFixed(1)); // 2.8
+```
+
+Orders alone are small: **600,000 a day**, about **7 a second**. The **campaign** is what sizes the system: 10 million in one hour is **about 2,800 a second**, nearly three times the **1,000** the plan allows. The provider answers anything above its limit with **429** (HTTP "too many requests").
+
+That gives the first design rule. Sending at the plan's full 1,000 a second, the campaign takes 10M ÷ 1,000 = 10,000 seconds, **about 3 hours**. It must also leave room for resets while it runs. Throttling is not a failure mode here. It is the plan.
 
 ## API and data model
 <StepMeta short="API + data" kind="technique" />
@@ -145,13 +171,7 @@ mode here. It is the plan.
   ]}
 />
 
-Callers use one endpoint: `POST /notifications` with the user, the template name, the template data
-and a **dedupe key** the caller builds from what happened, such as `order-1042-shipped`. The service
-answers **202 Accepted** with the notification id.
-
-Three tables hold the state. `notification` has the user, template, channel, a status
-(`queued`, `sent`, `failed`) and a **unique** dedupe key. `preferences` has the channels, opt-outs
-and quiet hours per user. `templates` has the text per channel and language.
+What does a caller send, and how does the service stay safe when the caller retries? Callers use one endpoint, `POST /notifications`. The body names the user, a template, its data, the class, and a **dedupe key** (short for de-duplication key): a string the caller builds from *what happened*, such as `order-1042-shipped`. Two requests with the same key mean the same notification.
 
 ```json
 {
@@ -162,6 +182,26 @@ and quiet hours per user. `templates` has the text per channel and language.
   "dedupe_key": "order-1042-shipped"
 }
 ```
+
+The service writes one row and answers **202 Accepted** with the notification id. 202 means "accepted", not "delivered". Now the shop API times out and sends the same request again. The row must not appear twice:
+
+```sql
+CREATE TABLE notification (
+  id         bigserial PRIMARY KEY,
+  user_id    text NOT NULL,
+  template   text NOT NULL,
+  status     text NOT NULL DEFAULT 'queued',
+  dedupe_key text NOT NULL UNIQUE
+);
+
+INSERT INTO notification (user_id, template, dedupe_key)
+VALUES ('u_8841', 'order_shipped', 'order-1042-shipped')
+ON CONFLICT (dedupe_key) DO NOTHING;
+```
+
+The first insert creates the row with status `queued`. The retry hits the `UNIQUE` key, inserts nothing, and the service reads the first row's id and answers `202` with it again. The key, not application code, is what stops the second row. Callers can retry freely, which is the first half of one visible send.
+
+Two more tables hold the rest: `preferences` (channels, opt-outs and quiet hours per user) and `templates` (the text per channel and language).
 
 ## High-level design
 <StepMeta short="Design" kind="solution" />
@@ -188,14 +228,21 @@ and quiet hours per user. `templates` has the text per channel and language.
   ]}
 />
 
-The flow has five parts. The **service** checks preferences, renders the template and writes the
-row. It then puts one message per channel on that channel's queue, as in
-[Message Queues](#/system-design/queues). **Channel workers** read their queue and call the
-provider. The caller got its 202 long before any of this.
+How does one accepted request become an email and a push without blocking anyone? The flow has five parts. The **service** checks preferences, renders the template (fills in the data) and writes the row. It then puts one message per allowed channel on that channel's **queue**, as in [Message Queues](#/system-design/queues). **Channel workers** read their queue and call the provider. The caller got its 202 long before any of this.
 
-A queue per channel is the key choice. Push, email and SMS have different providers, rate limits
-and failure modes. Separate queues turn "the SMS vendor is down" into "SMS is backing up" instead
-of "notifications are down".
+Take the stage's shopper, who wants email and push but not SMS:
+
+```ts
+type Prefs = { email: boolean; push: boolean; sms: boolean };
+const prefs: Prefs = { email: true, push: true, sms: false };
+const queues: string[] = [];
+for (const channel of ["email", "push", "sms"] as const) {
+  if (prefs[channel]) queues.push(`${channel}-queue`);
+}
+console.log(queues); // [ 'email-queue', 'push-queue' ]
+```
+
+The loop skips SMS, so order 1042 lands on two queues, and one worker per queue picks it up. A queue per channel is the key choice. Push, email and SMS have different providers, rate limits and failure modes. Separate queues turn "the SMS vendor is down" into "SMS is backing up" instead of "notifications are down". Workers are also the only code that knows a provider's API, so changing vendor touches one place.
 
 ## Retries and backoff
 <StepMeta short="Retries" kind="technique" />
@@ -216,20 +263,37 @@ of "notifications are down".
     { from: 'pv', to: 'wk', label: '429', kind: 'error', note: 'Too many requests. This is temporary: retry, but not at once, or every worker retries together.', set: { wk: 'hot' }, tag: { wk: 'attempt 2' } },
     { at: 'wk', note: 'Backoff doubles the wait (1 s, 2 s, 4 s, capped at 1 hour) and jitter adds a random share, so retries spread out. Doubling reaches the cap after about 1 hour and 12 tries; then one try an hour fills 24 hours, about 35 tries in all.' },
     { from: 'pv', to: 'wk', label: '410 bad token', kind: 'error', note: 'A different kind of error: this device token is dead. Retrying cannot help.', tag: { wk: 'permanent' } },
-    { at: 'wk', note: 'A 4xx like this stops at once: delete the token and mark the row failed. A retry would waste a slot of our 1,000 a second.', set: { wk: 'normal' } },
+    { at: 'wk', note: 'A 4xx like this stops at once: delete the token and mark the row failed. A retry would waste a slot of the 1,000 a second.', set: { wk: 'normal' } },
     { from: 'wk', to: 'dl', label: 'after ~35 tries', kind: 'error', note: 'A transient error that never clears ends here, so a person can look. An alert fires when this queue is not empty.', set: { dl: 'hot' }, tag: { dl: 'alert' } },
   ]}
 />
 
-Errors fall in two groups, and treating them alike is the common mistake. **429 and 5xx** are
-temporary: retry with exponential **backoff and jitter**, as in
-[Timeouts & Retries](#/system-design/timeouts-retries). **Other 4xx** are permanent: a dead device
-token, an invalid address, an unsubscribed number. Stop at once, clean up (remove the token, add the
-address to a suppression list) and mark the row `failed`.
+A provider call can fail in two very different ways, and the worker must tell them apart. **Temporary** errors, such as **429** and **5xx** (server errors), may succeed later. **Permanent** errors, such as other 4xx (a dead device token, an invalid address, an unsubscribed number), never will. Treating them alike is the common mistake.
 
-Each message has a retry budget. **Marketing** gets a few tries over an hour and is then dropped,
-because a late campaign is worse than none. **Transactional** retries for **24 hours**: waits double from 1 s up to a 1 hour cap, which is about 35 tries. After the
-last attempt a message goes to the **dead-letter queue**, which should normally be empty.
+```ts
+function decide(status: number) {
+  if (status === 429 || status >= 500) return "retry";
+  if (status >= 400) return "stop"; // 410 bad token: clean up
+  return "done";
+}
+console.log(decide(429), decide(410), decide(200)); // retry stop done
+```
+
+On the stage, the 429 means retry and the 410 means stop at once: delete the token, add bad addresses to a suppression list, mark the row `failed`. A retry would waste a slot of your 1,000 a second.
+
+For a retry, wait before trying again. *Exponential backoff* doubles the wait each time, and *jitter* adds a random share so workers do not all retry together (see [Timeouts & Retries](#/system-design/timeouts-retries)). How many tries does a 24-hour budget buy, with waits of 1 s, 2 s, 4 s, up to a 1 hour cap?
+
+```ts
+let waited = 0;
+let tries = 0;
+while (waited < 86_400) {
+  waited += Math.min(2 ** tries, 3600);
+  tries++;
+}
+console.log(tries); // 35
+```
+
+The waits double to the cap after 12 tries (about 1 hour in total), then one try an hour fills the rest of the 24 hours: **about 35 tries**. **Marketing** gets only a few tries over an hour and is then dropped, because a late campaign is worse than none. After the last attempt, a message goes to the **dead-letter queue**, a holding queue for jobs that keep failing. It should normally be empty, and an alert fires when it is not.
 
 ## The delivery guarantee
 <StepMeta short="Guarantee" kind="idea" />
@@ -246,24 +310,38 @@ last attempt a message goes to the **dead-letter queue**, which should normally 
   ]}
   hops={[
     { from: 'q', to: 'wk', label: 'order-1042', note: 'The queue delivers at least once: it keeps the message until the worker acknowledges it.' },
-    { from: 'wk', to: 'em', label: 'send, ref 1042', note: 'The worker passes our notification id as an idempotency key or reference, where the provider supports one.' },
+    { from: 'wk', to: 'em', label: 'send, ref 1042', note: 'The worker passes the notification id as an idempotency key or reference, where the provider supports one.' },
     { from: 'em', to: 'wk', label: 'accepted', kind: 'response', note: 'The provider took it. Now the worker only has to record that.' },
     { at: 'wk', note: 'The worker crashes here, before it updates the row and before it acknowledges the queue. This is the gap.', set: { wk: 'down' }, tag: { wk: 'crash' } },
     { from: 'q', to: 'wk', label: 'order-1042 again', kind: 'event', note: 'The visibility timeout ends and the queue redelivers to a healthy worker.', set: { wk: 'normal' }, tag: { wk: '' } },
     { from: 'wk', to: 'em', label: 'send, ref 1042', note: 'Same key as before. A provider with idempotency support drops the duplicate and still answers accepted; one without it sends again.' },
-    { from: 'wk', to: 'db', label: 'UPDATE sent', kind: 'data', note: 'Now the row says sent. A worker that sees sent before sending simply acknowledges and stops.', set: { db: 'good' }, tag: { db: 'sent' } },
+    { from: 'wk', to: 'db', label: 'UPDATE sent', kind: 'data', note: 'Now the row says sent. A worker that sees sent before sending acknowledges and stops.', set: { db: 'good' }, tag: { db: 'sent' } },
   ]}
 />
 
-The queue promises **at least once**, so a message can arrive twice. Two checks make that
-invisible. The **status row** stops a second send when the first is already recorded. The **provider
-idempotency key** (our notification id) stops a second send when the crash came before the row was
-updated, where the provider supports one. Many email and SMS providers do not.
+The queue promises **at least once**: it keeps a message until a worker acknowledges it, so a message can arrive twice. How do you keep one shopper from getting two emails? Two checks. The **status row** stops a second send when the first is already recorded. The **provider idempotency key** (your notification id, sent as a reference) stops a second send when the crash came before the row was updated, where the provider supports one. Many email and SMS providers do not.
 
-What is left is a small gap. If the worker dies after the provider accepted and the provider does not
-dedupe, one shopper gets two emails. That needs a crash inside a window of a few milliseconds. At 600,000
-sends a day, even one crash per 100,000 sends gives about 6 repeats a day. We accept that for
-email and state it. For a reset, the user can only be annoyed, not harmed.
+The stage's crash, in code. The provider here drops a repeated reference, as one with idempotency support does:
+
+```ts
+const status = new Map([[1042, "queued"]]);
+const accepted = new Set<number>(); // the provider's memory
+function work(id: number, crash = false) {
+  if (status.get(id) === "sent") return "skip";
+  const reply = accepted.has(id) ? "duplicate dropped" : "sent";
+  accepted.add(id);
+  if (crash) return "crashed before UPDATE";
+  status.set(id, "sent");
+  return reply;
+}
+console.log(work(1042, true)); // crashed before UPDATE
+console.log(work(1042)); // duplicate dropped
+console.log(work(1042)); // skip
+```
+
+First run: the provider accepts, then the worker dies before `status.set`. The queue redelivers. The second run passes the same id, so the provider drops the duplicate, and the row finally says `sent`. A third delivery sees `sent` and stops. Without the provider's help, the second run would have sent again.
+
+What is left is a small gap. If the worker dies after the provider accepted and the provider does not dedupe, one shopper gets two emails. That needs a crash inside a window of a few milliseconds. At 600,000 sends a day, even one crash per 100,000 sends gives about 6 repeats a day. You accept that for email and say so. For a reset, the user can only be annoyed, not harmed.
 
 ## Priorities and rate limits
 <StepMeta short="Priorities" kind="technique" />
@@ -284,19 +362,31 @@ email and state it. For a reset, the user can only be annoyed, not harmed.
     { from: 'qt', to: 'tb', label: 'receipt', note: 'Transactional mail is next. Together these two use about 30 a second in the busy hour, and about 300 a second on a sale day.' },
     { at: 'tb', note: 'One bucket refills at 1,000 tokens a second, the provider plan. A send takes a token, and when there are none the worker waits instead of getting a 429.', set: { tb: 'active' } },
     { from: 'qm', to: 'tb', label: 'campaign drip', note: 'Marketing only gets tokens that the first two left over, about 700 a second. Ten million emails take about 4 hours instead of 3. That is the price of safe resets.', tag: { qm: '10M waiting' } },
-    { from: 'tb', to: 'em', label: '1,000/s', kind: 'data', note: 'The provider never sees more than its plan, so it never rejects us.', set: { em: 'good' } },
+    { from: 'tb', to: 'em', label: '1,000/s', kind: 'data', note: 'The provider never sees more than its plan, so it never rejects a send.', set: { em: 'good' } },
     { at: 'qm', note: 'Quiet hours become delays: a campaign message due at 02:00 in the shopper\'s time zone is held until 08:00 instead of being sent.', set: { qm: 'hot' }, tag: { qm: 'held to 8:00' } },
   ]}
 />
 
-Three queues, not one. **Critical** (resets, login codes) and **transactional** (receipts, shipping)
-are drained first. **Marketing** takes only what they leave. Separate queues are the only way to give
-urgent mail a guarantee, since a single queue is first in, first out.
+How do you keep a 10-million-email campaign from blocking resets? Use separate queues. **Critical** (resets, login codes) and **transactional** (receipts, shipping) are drained first. **Marketing** takes only what they leave. A single queue is first in, first out, so only separate queues give urgent mail a guarantee.
 
-A **token bucket** per provider enforces the plan. It refills at 1,000 tokens a second, so workers
-slow down on their own instead of being rejected. With resets and receipts using about 300 a second on a sale day,
-the campaign gets about 700, so 10M ÷ 700 is about 4 hours. **Quiet hours** need no new machinery: a
-message that is not allowed yet is sent back to its queue with a delay.
+A **token bucket** enforces the provider's plan: it refills at 1,000 tokens a second, a send takes one token, and when the bucket is empty a worker waits instead of getting a 429. Run one second of a sale day, when resets and receipts use about 300 a second:
+
+```ts
+let tokens = 1000; // refilled every second
+const take = (wanted: number) => {
+  const got = Math.min(wanted, tokens);
+  tokens -= got;
+  return got;
+};
+const urgent = take(300);
+const campaign = take(5000); // marketing asks for far more
+console.log(urgent, campaign); // 300 700
+console.log((10_000_000 / campaign / 3600).toFixed(1)); // 4.0
+```
+
+Urgent mail takes its 300 first, so marketing gets the 700 left over. At 700 a second, 10M ÷ 700 is about 4 hours instead of 3. That is the price of safe resets. The provider never sees more than 1,000 a second, so it never rejects you.
+
+**Quiet hours** need no new machinery. A marketing message due at 02:00 in the shopper's time zone is sent back to its queue with a delay until 08:00.
 
 ## Tracking and failover
 <StepMeta short="Tracking" kind="case" />
@@ -318,19 +408,33 @@ message that is not allowed yet is sent back to its queue with a delay.
     { from: 'pa', to: 'br', label: 'timeout x10', kind: 'error', note: 'Provider A has an outage. Ten calls in a row time out.', set: { pa: 'down', br: 'hot' }, tag: { br: 'OPEN' } },
     { from: 'br', to: 'pb', label: 'send via B', note: 'With the breaker open, calls stop going to A and go to provider B at once. A reset still reaches the phone.', set: { pb: 'good' } },
     { from: 'pb', to: 'db', label: 'callback: delivered', kind: 'event', note: 'Providers report back by webhook. A delivered callback moves the row from sent to delivered.', set: { db: 'good' }, tag: { db: 'delivered' } },
-    { from: 'pb', to: 'db', label: 'callback: bounced', kind: 'event', note: 'A bounce means the address or number is bad. The row is failed and the address goes on a bounce list, so we stop sending to it.', set: { db: 'hot' }, tag: { db: 'bounce list' } },
+    { from: 'pb', to: 'db', label: 'callback: bounced', kind: 'event', note: 'A bounce means the address or number is bad. The row is failed and the address goes on a bounce list, so sending to it stops.', set: { db: 'hot' }, tag: { db: 'bounce list' } },
   ]}
 />
 
-A send ending in "accepted" is not the same as the user having the message. Providers send
-**callbacks**: delivered, bounced, complained. A small endpoint receives them and updates the
-status row, so support can answer "did my reset go out?". A **bounce list** keeps us from mailing
-dead addresses, which protects the sender's reputation.
+When does "accepted by the provider" become "the shopper has it"? Only when the provider says so. Providers send **callbacks** (also called webhooks): HTTP calls back to you with results such as delivered, bounced and complained. A small endpoint receives them and updates the status row, so support can answer "did my reset go out?".
 
-When a provider has an outage, a **circuit breaker** (see
-[Circuit Breaker: Surviving a Dead Provider](#/system-design/circuit-breaker-in-practice)) stops the
-calls and the worker uses a second provider. Email and SMS usually have a backup contract for this.
-Marketing can wait for provider A to recover. A reset cannot.
+```json
+{ "ref": "1042", "event": "bounced", "channel": "sms" }
+```
+
+A bounce means the address or number is bad. The row becomes `failed` and the address goes on a **bounce list**, so you stop sending to it. That protects the sender's reputation with mail providers.
+
+The other failure is a provider outage. A **circuit breaker** (see [Circuit Breaker: Surviving a Dead Provider](#/system-design/circuit-breaker-in-practice)) counts failures and, past a threshold, *opens*: it stops calling the sick provider. Follow the stage with 12 SMS sends while provider A is down:
+
+```ts
+let failures = 0;
+const results: string[] = [];
+for (let call = 1; call <= 12; call++) {
+  if (failures < 10) {
+    failures++; // breaker still closed: try A, it times out
+    results.push("A timeout");
+  } else results.push("B"); // breaker open: use provider B
+}
+console.log(results.slice(9)); // [ 'A timeout', 'B', 'B' ]
+```
+
+The first 10 calls time out on A, and the tenth opens the breaker. Calls 11 and 12 go straight to provider B, so a reset still reaches the phone. (A real breaker would also resend the failed call itself through B.) Email and SMS usually have a backup contract for this. Marketing can wait for provider A to recover. A reset cannot.
 
 ## Recap
 <StepMeta short="Recap" kind="recap" />
@@ -354,14 +458,11 @@ Marketing can wait for provider A to recover. A reset cannot.
   ]}
 />
 
-Accept fast with a **dedupe key**. **Queue** per channel and priority. **Throttle** to the provider
-plan so a 10M campaign takes hours and resets still take seconds. **Retry** temporary errors,
-**stop** on permanent ones. Use a **status row and a provider id** so at-least-once looks like
-once. **Fail over** to a second provider.
+Follow one notification through the stage. The shop API sends order 1042's request with a dedupe key. The service accepts it in milliseconds, checks preferences, renders the template and writes the row. It queues the message by channel and priority. A worker takes a token, calls the provider, and the callback later marks the row `delivered`.
 
-The costs: campaigns are slower on purpose, a rare duplicate is possible and stated, and every
-provider needs callbacks, a bounce list and a backup. Quiet hours and preferences add a lookup to
-every send.
+Accept fast with a **dedupe key**. **Queue** per channel and priority. **Throttle** to the provider plan, so a 10M campaign takes hours and resets still take seconds. **Retry** temporary errors, **stop** on permanent ones. Use a **status row and a provider id** so at-least-once looks like once. **Fail over** to a second provider.
+
+The costs: campaigns are slower on purpose, a rare duplicate is possible and stated, and every provider needs callbacks, a bounce list and a backup. Quiet hours and preferences add a lookup to every send.
 
 <Callout kind="remember">
   A notification system is a set of promises by class. Say which messages may be late, which may never

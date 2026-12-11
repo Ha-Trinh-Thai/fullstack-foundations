@@ -20,12 +20,15 @@ learn:
     step: 6
 ---
 
-Every row needs a name that no other row has. With one database, `AUTO_INCREMENT` does it for free.
-Once many servers write at once, or the data is split across shards, that free counter becomes
-the hard part.
+Every row needs a name that no other row has: its **ID**. With one database, `AUTO_INCREMENT` (a
+counter the database bumps on every insert) hands out IDs for free. Once many servers write at
+once, or the data is split across shards (see [Sharding](#/system-design/sharding)), that free
+counter becomes the hard part.
 
-We'll give IDs to an orders platform with **20 million orders a day**. That is 20M ÷ 10⁵ s
-(one day, rounded) = **200 orders/s** on average, and about **600/s** at peak (3× the average).
+You will give IDs to an orders platform with **20 million orders a day**. That is
+20M ÷ 10⁵ s (one day, rounded) = **200 orders/s** on average, and about **600/s** at peak
+(3× the average). Each step tries one way to make IDs and shows where it breaks, until one design
+fits.
 
 ## One counter, many writers
 <StepMeta short="Many writers" kind="problem" />
@@ -49,11 +52,23 @@ We'll give IDs to an orders platform with **20 million orders a day**. That is 2
   ]}
 />
 
-Auto-increment is a counter inside **one** database. It is cheap, tiny (8 bytes) and sorted. It
-stops being safe the moment two databases both think they own the next number.
+Why does a counter that works on one database fail on two? Each database keeps its own counter and
+knows nothing about the other. On the stage, shard 1 hands out 1001 to app 1. Shard 2, writing at
+the same time, also hands out 1001 to app 2.
 
-A common patch (a simplification, since real setups differ) is for shard `k` of `n` to step by `n` (shard 1 gives 1, 9, 17 …, shard 2 gives 2,
-10, 18 …). That avoids collisions today, but adding a ninth shard means changing every step.
+```sql
+-- on shard 1
+INSERT INTO orders (customer_id) VALUES (42) RETURNING id;  -- 1001
+-- on shard 2
+INSERT INTO orders (customer_id) VALUES (77) RETURNING id;  -- 1001
+```
+
+Both inserts are correct on their own shard. Merge the rows later, or move one to another shard,
+and id 1001 exists twice. Two different orders now have the same name.
+
+A common patch (a simplification, since real setups differ) is for shard `k` of `n` to step by `n`.
+With 8 shards, shard 1 gives 1, 9, 17 and so on, and shard 2 gives 2, 10, 18. That avoids collisions
+today, but adding a ninth shard means changing every step.
 
 <Callout kind="watch-out">
   The other fix, one shared counter for all writers, makes that counter the bottleneck. Both paths
@@ -84,12 +99,25 @@ A common patch (a simplification, since real setups differ) is for shard `k` of 
   ]}
 />
 
-A **ticket server** is one small service that owns the counter. Each app server asks for a **block**
-of, say, 1,000 IDs, then hands them out from memory with no network call.
+Can one shared counter be made cheap enough? Yes, if apps ask for IDs in bulk. A **ticket server**
+is one small service that owns the counter. An app asks it for a **block** of 1,000 IDs, then hands
+them out from memory with no network call per ID.
 
-At 600 IDs/s peak, the ticket server sees only 600 ÷ 1,000 = **0.6 requests/s**, so load is not the
-problem. The problem is that it is still one box: if it is down, nobody gets new blocks. It needs
-replicas or a failover pair, and a crashed app server just loses the unused part of its block.
+```sql
+UPDATE id_blocks
+SET next_id = next_id + 1000
+WHERE name = 'orders'
+RETURNING next_id - 1000 AS first_id;
+```
+
+Each call moves the counter forward by 1,000 and returns the start of the block. On the stage, app 1
+gets 1 to 1,000 and app 2 gets 1,001 to 2,000. They can never overlap, because the update is atomic
+(it happens as one indivisible step).
+
+Do the load arithmetic: 600 IDs/s at peak ÷ 1,000 IDs per block = **0.6 requests/s** on the ticket
+server. Load is not the problem. The problem is that it is still one box. If it is down, nobody gets
+new blocks, so it needs a failover pair. A crashed app server also loses the unused part of its
+block, which leaves harmless gaps in the numbers.
 
 <Callout kind="insight">
   Batching turns "one network call per ID" into "one per thousand IDs". That trick returns in
@@ -118,13 +146,25 @@ replicas or a failover pair, and a crashed app server just loses the unused part
   ]}
 />
 
-A **UUIDv4** is made on any machine with no coordination: 122 random bits (6 bits are fixed
-version and variant marks). Collisions need around 2⁶¹ IDs, which is out of reach.
+Can you avoid the central service entirely? Yes, if each machine picks IDs at random from a space so
+large that two machines never pick the same one. A **UUIDv4** is a 128-bit ID, 122 of them random (6
+bits are fixed version and variant marks). Any machine makes one with no coordination, and a
+collision needs around 2⁶¹ IDs, which is out of reach.
 
-The cost is **index locality**. A B-tree keeps keys sorted in pages. A random key lands on a
-random page, so once the index is larger than memory almost every insert reads a cold page from
-disk, and full pages split, leaving the tree emptier and bigger. Sorted keys instead append to the
-right-most page, which stays warm.
+```sql
+CREATE TABLE orders (
+  id          uuid PRIMARY KEY DEFAULT gen_random_uuid(),
+  customer_id bigint NOT NULL,
+  created_at  timestamptz NOT NULL DEFAULT now()
+);
+```
+
+The database makes the ID, but an app could as well. The cost shows up in the index behind
+`PRIMARY KEY`. The key is 16 bytes against 8 for a counter, and it is random. A **B-tree** keeps
+keys sorted in fixed-size pages on disk. A random key lands on a random page, so once the index is
+larger than memory almost every insert reads a cold page from disk, and full pages split, leaving
+the tree emptier and bigger. Sorted keys append to the right-most page instead, which stays warm.
+That is why the stage tags both shards "scattered".
 
 <Callout kind="remember">
   UUIDv4 is the right pick when writes are modest or the key is not the clustered primary key.
@@ -153,16 +193,29 @@ right-most page, which stays warm.
   ]}
 />
 
-A **Snowflake-style** ID packs three fields into 64 bits:
+Can an ID be coordination-free, small and sorted? Twitter's **Snowflake** design says yes: build the
+ID from fields instead of random bits. A **Snowflake-style** ID packs four fields into 64 bits:
 
 1. **1 sign bit** (always 0, so the value stays positive).
-2. **41 bits of timestamp**, in milliseconds since a custom epoch.
+2. **41 bits of timestamp**, in milliseconds since a custom epoch (a start date you choose).
 3. **10 bits of machine id**, unique per generator.
 4. **12 bits of sequence**, a counter that resets every millisecond.
 
-Two machines never collide because their machine bits differ. The same machine never collides
-because the sequence differs inside one millisecond. Time sits in the high bits, so IDs are
-**roughly sorted** by creation time and inserts go to the right edge of the index.
+```ts
+function makeId(ms: number, node: number, seq: number): bigint {
+  return (BigInt(ms) << 22n) | (BigInt(node) << 12n) | BigInt(seq);
+}
+const a = makeId(1000, 1, 0);  // 4194308096n
+const b = makeId(1000, 2, 0);  // 4194312192n
+const c = makeId(1001, 1, 0);  // 4198502400n
+console.log(a < b && b < c);   // true
+```
+
+The shifts slide each field into its place: time moves left by 22 bits (10 + 12), the machine id by
+12. Two machines never collide because their machine bits differ (`a` and `b`). The same machine
+never collides because the sequence differs within one millisecond. Because time sits in the high
+bits, IDs are **roughly sorted** by creation time (`a < b < c`), so inserts go to the right edge of
+the index, which stays in memory. The total is 1 + 41 + 10 + 12 = 64 bits, an 8-byte signed `BIGINT`.
 
 ## The arithmetic
 <StepMeta short="The numbers" kind="technique" />
@@ -181,19 +234,27 @@ because the sequence differs inside one millisecond. Time sits in the high bits,
     { at: 'a1', note: 'Time: 2^41 ms is about 2.2 trillion ms. One year is 3.16×10^10 ms, so that is about 69.7 years from a custom epoch.', tag: { a1: '69 years' } },
     { at: 'a1', note: 'Machines: 2^10 = 1,024 generators.', tag: { a1: '1,024 machines' } },
     { at: 'a1', note: 'Sequence: 2^12 = 4,096 ids per millisecond per machine, about 4.1 million a second.', set: { a1: 'good' }, tag: { a1: '4.1M ids/s' } },
-    { from: 'a1', to: 'db1', label: 'ids', kind: 'data', note: 'Our peak is 600/s across the whole platform, so one machine could do it a thousand times over.' },
+    { from: 'a1', to: 'db1', label: 'ids', kind: 'data', note: 'The peak is 600/s across the whole platform, so one machine could do it a thousand times over.' },
     { at: 'a1', note: 'If a millisecond\'s sequence runs out, the generator waits for the next millisecond. The total is fixed: each bit given to one field is taken from another.' },
   ]}
 />
 
-Each field is a power of two:
+How long does a Snowflake ID last, and is it fast enough? Each field is a power of two, so the
+answers come from the bit counts.
+
+```ts
+const msPerYear = 1000 * 60 * 60 * 24 * 365.25;
+console.log((2 ** 41 / msPerYear).toFixed(1)); // 69.7 years
+console.log(2 ** 10);                          // 1024 machines
+console.log(2 ** 12);                          // 4096 ids per ms each
+```
 
 - **Time:** 2⁴¹ ms ≈ 2.2 trillion ms. One year is about 3.16×10¹⁰ ms, so that is **about 69.7
   years**. Counting from a custom epoch such as 2026-01-01, IDs last until about 2095.
 - **Machines:** 2¹⁰ = **1,024** generators.
 - **Sequence:** 2¹² = **4,096 IDs per millisecond per machine**, about 4.1 million a second.
 
-Our peak is 600/s across the whole platform, so a single machine could do it a thousand times
+Your peak is 600/s across the whole platform, so a single machine could do it a thousand times
 over. If a millisecond's sequence runs out, the generator waits for the next millisecond.
 
 <Callout kind="rule">
@@ -223,13 +284,33 @@ over. If a millisecond's sequence runs out, the generator waits for the next mil
   ]}
 />
 
-Snowflake IDs trust the clock. If NTP steps a machine back by 5 ms, the generator could reuse a
-timestamp it already used, and with the sequence reset it could **repeat an ID**.
+What if the clock the ID depends on moves backwards? Snowflake IDs trust the clock. Computers fix
+drift with **NTP** (a protocol that corrects the clock), and a correction can step the time back.
+On the stage, app 2 issued an ID at t101 and then its clock reads t99. With the sequence reset, the
+generator could reuse a timestamp and **repeat an ID**.
 
-The standard guard is to store the **last timestamp** used. If the clock reads earlier, a small
-gap (a few ms) is waited out; a big one makes the generator **refuse to issue IDs** and raise an
-alert, because a duplicate is worse than an error. Some designs also persist the last timestamp
-across restarts. Machine IDs need care too: two machines given the same node number will collide.
+The standard guard stores the **last timestamp** used and compares it with now:
+
+```ts
+let last = 0;
+function nextMs(now: number): number {
+  if (now < last) {
+    const behind = last - now;
+    if (behind > 1) throw new Error(`clock went back ${behind} ms`);
+    now = last; // 1 ms behind: keep the last timestamp
+  }
+  last = now;
+  return now;
+}
+```
+
+Call `nextMs(100)` then `nextMs(101)` and it returns 100 and 101, so `last` is 101. A reading of 100 is
+1 ms behind, within the 1 ms tolerance, so the function keeps returning 101 and the sequence moves on.
+The stage's case is a reading of 99: 2 ms behind `last`, over the tolerance, so `nextMs(99)` throws
+`clock went back 2 ms`. The generator refuses to issue IDs and raises an alert, because a duplicate
+is worse than an error. The tolerance is a policy you choose, and 1 ms is strict. Some designs also persist the last
+timestamp across restarts. Machine IDs need care too: two machines given the same node number will
+collide.
 
 <Callout kind="watch-out">
   Skew between machines is harmless for uniqueness (the machine bits differ) but it does mean IDs
@@ -258,11 +339,23 @@ across restarts. Machine IDs need care too: two machines given the same node num
   ]}
 />
 
-**UUIDv7** keeps the 128-bit UUID shape but starts with a **48-bit millisecond timestamp**, then
-version and variant marks, then **74 random bits**. **ULID** is similar: 48 bits of time plus 80
-random bits, written as 26 sortable text characters.
+Can you get Snowflake's sorted inserts without assigning machine numbers? Yes, with a time-ordered
+UUID. **UUIDv7** keeps the 128-bit UUID shape but starts with a **48-bit millisecond timestamp**,
+then version and variant marks, then **74 random bits**. **ULID** is similar: 48 bits of time plus
+80 random bits, written as 26 sortable text characters.
 
-You get Snowflake's insert locality without assigning machine IDs, and a standard format that
+```http
+POST /orders
+Content-Type: application/json
+
+{ "id": "01926b3e-7c1a-7d3f-9a42-5e8b1c0d4f27", "customerId": 42 }
+```
+
+The first 12 hex characters, `01926b3e-7c1a`, are the timestamp, so a newer ID always sorts after an
+older one from another millisecond. The rest is random. The server can store the ID as is, in a
+`uuid` column, and the insert goes to the right edge of the index.
+
+You get Snowflake's insert locality, no machine IDs to hand out, and a standard format that
 databases and libraries already understand. The price is 16 bytes instead of 8 (every secondary
 index entry repeats the key) and uniqueness that rests on random bits, not on a machine number.
 
@@ -294,16 +387,25 @@ index entry repeats the key) and uniqueness that rests on random bits, not on a 
   ]}
 />
 
-An ID in a URL is a message to the outside world. A **sequential** ID is guessable: try 1042, then
-1043. It also leaks volume: if one order is 1042 on Monday and 140,001,042 the next Monday, you
-sell about **140 million orders a week** (our 20M a day × 7).
+Is an ID safe to show in a URL? Not always. An ID in a URL is a message to the outside world, and a
+**sequential** ID is guessable. A snooper who gets `GET /orders/1042` tries 1043 next. It also leaks
+volume: the stage shows one order as 1042 on Monday and 140,001,042 the next Monday, so you sell about
+**140 million orders a week** (20M a day × 7). A competitor learns that from two samples.
 
-Time-ordered IDs (Snowflake, v7) reveal **when** a row was made. Random UUIDv4 reveals nothing.
-But hiding the ID is not access control: the server must still check that this user owns order
-1042.
+```http
+GET /orders/1042 HTTP/1.1
+Host: api.shop.test
+Authorization: Bearer <token of another customer>
+
+HTTP/1.1 403 Forbidden
+```
+
+Hiding the ID is not access control. The server must still check that this user owns order 1042,
+and answer 403 when not. Time-ordered IDs (Snowflake, v7) also reveal **when** a row was made.
+Random UUIDv4 reveals nothing.
 
 A common pattern is to keep the fast internal key and expose a **separate random token**
-(`ord_k3x9…`) in a unique column.
+(`ord_k3x9…`) in a unique column. The database indexes both, and only the token leaves your system.
 
 ## Case: orders on 8 shards
 <StepMeta short="8 shards" kind="case" />
@@ -328,19 +430,25 @@ A common pattern is to keep the fast internal key and expose a **separate random
     { from: 'a1', to: ['d1', 'd2'], label: 'INSERT', kind: 'data', note: 'Eight shards, chosen by customer. 600 ÷ 8 = 75 inserts/s per shard, tiny next to 4.1M/s per machine.', tag: { d1: '75/s', d2: '75/s' } },
     { from: 'a2', to: ['d3', 'd4'], label: 'INSERT', kind: 'data', note: 'Shard-local auto-increment would collide on merge. A ticket server adds a dependency to every order.', tag: { d3: '75/s', d4: '75/s' } },
     { at: 'd1', note: 'Time-ordered ids let each shard append to the right edge of its index. UUIDv4 would double the key size and scatter it.', set: { d1: 'good' } },
-    { at: 'a2', note: '7.3 billion rows a year × 8 bytes = 58 GB per index, half of a UUID. Publicly we expose a random token, and alert if a clock goes back.', tag: { a2: '8 B key' } },
+    { at: 'a2', note: '7.3 billion rows a year × 8 bytes = 58 GB per index, half of a UUID. Publicly, expose a random token, and alert if a clock goes back.', tag: { a2: '8 B key' } },
   ]}
 />
 
-Eight shards, chosen by customer, with the app generating the key. Shard-local auto-increment
-would collide on merge and complicate resharding. A ticket server adds a dependency to every
-order. UUIDv4 doubles the key size and scatters each shard's index.
+Which design fits the platform you started with? Compare the options against its numbers: 8 shards,
+chosen by customer, with the app generating the key.
 
-So: a **Snowflake-style 64-bit ID** made in the app (node bits assigned from a lease, not by hand),
-time-ordered so each shard appends to the right edge of its index. The numbers are small: 75
-inserts/s per shard against 4.1M/s per machine. Key size matters at 20M × 365 ≈ **7.3 billion rows
-a year**, where 8 extra bytes per row is about 58 GB per index. We expose a random order token
-publicly, and alert if a generator sees its clock go back.
+- Shard-local auto-increment would collide on merge and complicate resharding.
+- A ticket server adds a dependency to every order.
+- UUIDv4 doubles the key size and scatters each shard's index.
+
+So pick a **Snowflake-style 64-bit ID** made in the app, with node bits assigned from a lease (a
+claim on a number that expires) rather than by hand. It is time-ordered, so each shard appends to the
+right edge of its index. The load is tiny: 600 ÷ 8 = 75 inserts/s per shard, against 4.1M/s one
+machine can make.
+
+Key size is where the choice pays off. 20M × 365 = **7.3 billion rows a year**. At 8 bytes per key
+that is 7.3B × 8 ≈ 58 GB per index, half of what a 16-byte UUID would take. Publicly you expose a
+random order token, and you alert if a generator sees its clock go back.
 
 ## Recap
 <StepMeta short="Recap" kind="recap" />
@@ -362,6 +470,9 @@ publicly, and alert if a generator sees its clock go back.
     { from: 'a2', to: 'db2', label: 'INSERT', kind: 'data', note: 'Guard against clocks going backwards, and never treat an id as a secret.', set: { db2: 'good' } },
   ]}
 />
+
+Two app servers and two shards, each tagged with the choice made: 64-bit, time-ordered IDs made in
+the app. Pick by need.
 
 - One counter works for one database. Many writers or shards need a different plan.
 - A **ticket server** is simple, and batching ranges cuts its load, but it is still a hot spot.

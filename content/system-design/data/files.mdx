@@ -2,7 +2,7 @@
 title: "Files & Media"
 order: 11
 summary: "Keep big files in object storage, upload straight to it, process them in the background and serve them through a CDN."
-minutes: 12
+minutes: 16
 level: intermediate
 status: ready
 learn:
@@ -20,12 +20,9 @@ learn:
     step: 7
 ---
 
-Photos and videos are the heaviest thing most apps ever store. A profile row is a few hundred
-bytes; one video is tens of megabytes. That difference changes where the bytes should live, how
-they get in, and how they get out again.
+Where should a 20 MB video live once a phone has uploaded it? The answer is not the obvious one. A profile row is a few hundred bytes; one video is tens of megabytes, and that gap changes where the bytes should live, how they get in, and how they get out again.
 
-We'll follow a clip-sharing app. Assumptions (round numbers): **50,000 uploads a day**, each
-**20 MB** on average.
+You will follow a clip-sharing app. The round-number assumptions: **50,000 uploads a day**, each **20 MB** on average.
 
 ## Where do the bytes go?
 <StepMeta short="Bytes problem" kind="problem" />
@@ -47,10 +44,29 @@ We'll follow a clip-sharing app. Assumptions (round numbers): **50,000 uploads a
   ]}
 />
 
-The first instinct is to save the file where the code runs. Two common versions, both painful:
+Where do you put a file that is 100,000 times bigger than a normal row? Start with the numbers. A **terabyte** (TB) is 1,000,000 MB, and the app takes in 50,000 clips of 20 MB every day.
 
-- **In the database.** Every backup, replica and restore now copies 365 TB. Big blobs also push the hot rows out of memory, so ordinary queries slow down.
-- **On the app server's disk.** One server holds only some of the files. If it dies, those files are gone; if you add a second server, requests must find the right one.
+```ts
+const uploadsPerDay = 50_000;
+const clipMb = 20;
+
+// Decimal units: 1 TB = 1,000,000 MB.
+function tbStored(days: number): number {
+  return (uploadsPerDay * clipMb * days) / 1_000_000;
+}
+
+console.log(tbStored(1));   // 1
+console.log(tbStored(365)); // 365
+```
+
+50,000 × 20 MB is 1,000,000 MB, so **1 TB arrives every day** and 365 TB a year, counting one copy. `tbStored` is the small function the later steps reuse for money and capacity.
+
+The first instinct is to save the file where the code already runs. There are two common versions, and both hurt:
+
+- **In the database.** Every backup, replica and restore now copies 365 TB. Big blobs (binary large objects) also push the hot rows out of memory, so ordinary queries slow down.
+- **On the app server's disk.** One server holds only some of the files. If it dies, those files are gone. If you add a second server, every request must first find the server that holds the file.
+
+In plain words: a database is built for many small facts you search, and a clip is one big thing you only ever read whole.
 
 <Callout kind="watch-out">
   Databases are for small, queryable facts. Files are big, rarely edited and read whole. They need
@@ -78,13 +94,27 @@ The first instinct is to save the file where the code runs. Two common versions,
   ]}
 />
 
-**Object storage** (S3, GCS, Azure Blob and similar) keeps objects in **buckets**. You write a whole
-object under a key, read it back by key, or delete it. There are no folders (a `/` in a key is just
-a character) and no partial edits: to change a file you upload a new one.
+If neither the database nor a disk fits, what does? A service built for exactly this: **object storage** (S3, GCS, Azure Blob and similar). It keeps **objects** in **buckets**. An object is the file's bytes plus a little metadata, stored under a **key**, which is just a name such as `clips/8841/original.mp4`. You write a whole object under a key, read it back by key, or delete it. There are no partial edits: to change a file you upload a new one.
 
-The service stores each object in several places (copies or erasure-coded fragments across
-machines and zones). That is why providers describe it as **designed for** very high durability,
-far beyond one disk or one server. Capacity is effectively "add more".
+Keys look like paths, but there are no folders. A `/` is an ordinary character, and "listing a folder" means listing every key that starts with a prefix.
+
+```ts
+const bucket = new Map<string, string>();
+bucket.set("clips/8841/original.mp4", "20 MB of bytes");
+bucket.set("clips/8841/thumb.jpg", "40 KB of bytes");
+bucket.set("clips/9002/original.mp4", "35 MB of bytes");
+
+function listPrefix(prefix: string): string[] {
+  return [...bucket.keys()].filter((key) => key.startsWith(prefix));
+}
+
+console.log(listPrefix("clips/8841/"));
+// [ 'clips/8841/original.mp4', 'clips/8841/thumb.jpg' ]
+```
+
+The `Map` stands in for a bucket: a flat table from key to bytes. `listPrefix` finds clip 8841's two objects without any folder existing, and clip 9002 stays out of the result.
+
+Why is this safe for the clips? The service stores each object in several places (copies, or erasure-coded fragments across machines and zones). That is why providers describe it as **designed for** very high durability, far beyond one disk or one server. Capacity is effectively "add more". In the stage, the app server and the database are back to normal, and only the bucket holds the 20 MB.
 
 ## A row that points to the object
 <StepMeta short="Key in the DB" kind="technique" />
@@ -110,12 +140,29 @@ far beyond one disk or one server. Capacity is effectively "add more".
   ]}
 />
 
-The database keeps a **metadata row**: who owns the file, its size and type, its **object key**, and
-a status. The bucket keeps the bytes. To show a clip, you read the row (cheap, indexed, queryable)
-and use the key to fetch the object.
+The bucket stores bytes, but it cannot answer "which clips does user 17 own?" or "which clips are still processing?". How do you search files you can only fetch by key? You keep a small **metadata row** in the database: who owns the file, its size, its **object key** and a status. The bucket holds the bytes, and the row holds the pointer.
 
-Choose keys on purpose. Keys with an id and a version, like `clips/8841/original.mp4`, avoid
-collisions and make it easy to find everything for one clip.
+```sql
+CREATE TABLE clips (
+  id         bigint PRIMARY KEY,
+  owner_id   bigint NOT NULL,
+  object_key text   NOT NULL,
+  size_bytes bigint NOT NULL,
+  status     text   NOT NULL
+);
+
+INSERT INTO clips (id, owner_id, object_key, size_bytes, status)
+VALUES (8841, 17, 'clips/8841/original.mp4', 20000000, 'ready');
+```
+
+This is the row from the stage: clip 8841, 20 MB, status `ready`. (The real flow starts a row as `pending`; step 4 shows why.) To show the clip, you run one cheap, indexed query and use the key it returns to fetch the object:
+
+```sql
+SELECT object_key FROM clips WHERE id = 8841 AND owner_id = 17;
+-- clips/8841/original.mp4
+```
+
+Choose keys on purpose. A key with an id and a version, like `clips/8841/original.mp4`, avoids collisions and makes it easy to find everything for one clip with a prefix listing.
 
 ## Upload without the middleman
 <StepMeta short="Pre-signed URL" kind="technique" />
@@ -142,15 +189,47 @@ collisions and make it easy to find everything for one clip.
   ]}
 />
 
-Sending 1 TB a day through your app servers wastes their CPU, memory and bandwidth just to copy
-bytes. Instead:
+So far the phone sends 20 MB to the app server, which copies it to the bucket. What does that cost? At 1 TB a day, your app servers spend CPU, memory and bandwidth moving bytes they never look at. The fix is to let the phone talk to the bucket directly, without giving it the bucket's password. A **pre-signed URL** does that: a link, valid for a short time, for one upload to one key, with a signature only the app can produce.
 
 1. The client asks the app: "I want to upload a clip."
-2. The app checks who they are, creates the metadata row (status `pending`) and returns a **pre-signed URL** for one key.
+2. The app checks who they are, creates the metadata row with status `pending`, and returns a pre-signed URL.
 3. The client uploads straight to the bucket with that URL.
 
-The signature proves the app allowed it, so the bucket stays private. The app handles one tiny
-request per upload, not 20 MB.
+Here is the idea in code. The real S3 signature scheme is more involved, but the shape is the same: the app signs the key plus an expiry with a secret that only it knows.
+
+```ts
+import { createHmac, timingSafeEqual } from "node:crypto";
+
+const secret = "server-only-secret";
+
+function sign(key: string, expiresAt: number): string {
+  return createHmac("sha256", secret)
+    .update(`${key}:${expiresAt}`)
+    .digest("hex");
+}
+
+const key = "clips/8841/original.mp4";
+const expiresAt = 1_000 + 15 * 60; // now = 1,000 s, valid 15 minutes
+const signature = sign(key, expiresAt);
+```
+
+The bucket knows the secret too, so it recomputes the signature and checks the clock:
+
+```ts
+function allowed(k: string, exp: number, sig: string, now: number) {
+  const a = Buffer.from(sig);
+  const b = Buffer.from(sign(k, exp));
+  // compare in constant time, length first
+  return now <= exp && a.length === b.length && timingSafeEqual(a, b);
+}
+
+console.log(allowed(key, expiresAt, signature, 1_060)); // true
+console.log(allowed(key, expiresAt, signature, 2_000)); // false
+const other = "clips/1/x.mp4";
+console.log(allowed(other, expiresAt, signature, 1_060)); // false
+```
+
+The link works for 60 s into its 15 minutes, fails after expiry, and fails for any other key, because the signature covers both. That is why the bucket can stay private, and why the app handles one tiny request per upload, not 20 MB.
 
 ## Big files and bad networks
 <StepMeta short="Multipart" kind="technique" />
@@ -173,12 +252,29 @@ request per upload, not 20 MB.
   ]}
 />
 
-A single request for a 100 MB video on a phone network will fail sometimes. **Multipart** (or
-resumable) uploads split the file into parts, say 10 MB each. Parts go up independently, the
-bucket remembers which ones arrived, and a final "complete" call stitches them together. Each part
-needs its own signed URL (or the client uses temporary credentials), and S3 requires parts of at
-least 5 MiB except the last. After a
-dropped connection the client resends only what is missing.
+What happens when a phone loses signal at 60% of a 100 MB upload? With one single request, the whole upload starts again. **Multipart** (also called resumable) uploads split the file into **parts**, say 10 MB each. The parts go up independently, the bucket remembers which ones arrived, and a final "complete" call stitches them into one object.
+
+```ts
+const partMb = 10;
+
+function partCount(sizeMb: number): number {
+  return Math.ceil(sizeMb / partMb);
+}
+
+function missingParts(count: number, arrived: number[]): number[] {
+  const have = new Set(arrived);
+  return Array.from({ length: count }, (_, i) => i + 1)
+    .filter((n) => !have.has(n));
+}
+
+const parts = partCount(100);
+console.log(parts); // 10
+console.log(missingParts(parts, [1, 2, 3, 4, 5, 6])); // [ 7, 8, 9, 10 ]
+```
+
+A 100 MB video makes 10 parts. The connection drops after part 6, the phone asks the bucket what it has, and `missingParts` says parts 7 to 10 are left. The phone resends 4 × 10 MB, not 100 MB.
+
+Two practical details. Each part needs its own signed URL (or the client uses temporary credentials). And S3 requires parts of at least 5 MiB, except the last one.
 
 <Callout kind="watch-out">
   An abandoned multipart upload keeps its parts, and you pay for them. Add a lifecycle rule that
@@ -210,13 +306,34 @@ dropped connection the client resends only what is missing.
   ]}
 />
 
-Users should not wait while you resize photos or transcode video. When the upload completes, the
-bucket emits an event, a **queue** holds the job, and **workers** pull jobs, make a thumbnail and
-a few video sizes, write them under new keys, and mark the row `ready`.
+After the upload, a clip still needs a thumbnail and a smaller 720p copy. Should the customer wait while that happens? Transcoding (converting video to another size or format) can take many seconds, so no: it runs in the background.
 
-If a worker crashes, the job goes back to the queue. Make jobs **idempotent** (same input, same
-output key) so a retry does no harm. The upload event confirms the file really arrived and moves the row from
-`pending` to `processing`; the worker moves it to `ready` when it finishes.
+When the upload completes, the bucket emits an event. A **queue** holds the job, and **workers**, separate programs that pull jobs from the queue, make a thumbnail and a few video sizes, write them under new keys and mark the row `ready`. The upload event confirms that the file really arrived and moves the row from `pending` to `processing`; the worker moves it to `ready` when it finishes.
+
+If a worker crashes, the job goes back to the queue and another worker retries it. A retry must do no harm. A job is **idempotent** when running it twice leaves the same result as running it once. The easiest way is to make the output key depend only on the input:
+
+```ts
+const written = new Map<string, string>(); // output key -> status
+
+function makeThumbnail(clipId: number): string {
+  const outputKey = `clips/${clipId}/thumb.jpg`; // same input, same key
+  written.set(outputKey, "written");
+  return outputKey;
+}
+
+makeThumbnail(8841);
+makeThumbnail(8841); // a retry
+console.log(written.size); // 1
+```
+
+The retry overwrites the same key, so you still have one thumbnail, not two. The last step of the job guards the status change the same way:
+
+```sql
+UPDATE clips SET status = 'ready'
+WHERE id = 8841 AND status = 'processing';
+```
+
+If the row is already `ready`, the `WHERE` matches nothing and the retry changes nothing.
 
 ## Serving through a CDN
 <StepMeta short="CDN" kind="solution" />
@@ -240,13 +357,20 @@ output key) so a retry does no harm. The upload event confirms the file really a
   ]}
 />
 
-Viewers should not read from the bucket directly. A **CDN** keeps copies of popular files at edge
-locations near viewers, so most requests never reach the bucket and play faster. A hit ratio of about 95% is normal
-for ordinary clips; a hot clip can reach 98%, as the case below shows.
+Once the files exist, who serves them to thousands of viewers? Not the bucket directly. A **CDN** (content delivery network) keeps copies of popular files at **edge** locations near viewers. A request the edge can answer from its copy is a **hit**; one it must pass on to the bucket is a **miss**. Most requests then never reach the bucket, and they play faster. About 95% hits is normal for ordinary clips, and the next step shows 98% for a hot one.
 
-For that to work, treat published objects as **immutable**: a new version gets a new key, and
-the CDN can cache it with a long lifetime. Overwriting the same key means stale copies or manual
-cache purges. Private media can use signed URLs or cookies at the edge.
+For caching to work, treat published objects as **immutable**: a new version gets a new key, and the CDN can keep the old one for a long time. In the stage, the key `clips/8841/v3/720p.mp4` carries its version. The first viewer misses, the edge fetches from the bucket once, and the second viewer gets a hit. The response tells the CDN how long it may keep the copy:
+
+```http
+GET /clips/8841/v3/720p.mp4 HTTP/1.1
+Host: cdn.clips.test
+
+HTTP/1.1 200 OK
+Content-Type: video/mp4
+Cache-Control: public, max-age=31536000, immutable
+```
+
+`max-age=31536000` is 365 days in seconds, and `immutable` says the bytes under this key will never change. If you overwrote the same key instead, viewers would see stale copies until you purged every edge by hand. Private media can use signed URLs or cookies at the edge.
 
 ## Cold data costs less
 <StepMeta short="Storage classes" kind="technique" />
@@ -267,12 +391,36 @@ cache purges. Private media can use signed URLs or cookies at the edge.
   ]}
 />
 
-Most clips are watched a lot in their first weeks and then rarely. Providers offer **storage
-classes**: hot ones cost more to store and less to read; cold ones the opposite, and may add a
-retrieval fee or delay. A **lifecycle rule** moves objects automatically by age.
+After a year you hold 365 TB, but who watches a clip from last March? Most clips are watched a lot in their first weeks and then rarely. Providers therefore offer **storage classes**: hot ones cost more to store and less to read, cold ones the opposite, and may add a retrieval fee or a delay. A **lifecycle rule** moves objects between classes automatically by age.
 
-The prices in the Flow are round, made-up numbers to show the shape. Check real ones before you plan.
-After a year at 1 TB a day, only the last 30 TB are fresh, so most of the 365 TB can sit cold.
+The prices below are round, made-up numbers to show the shape, so check real ones before you plan. Say standard costs $23 per TB-month and cold costs $4. After a year at 1 TB a day, only the last 30 TB are fresh, so the other 335 TB can sit cold. This reuses the 365 TB from step 1.
+
+```ts
+const standardPerTb = 23; // dollars per TB-month
+const coldPerTb = 4;
+
+function monthlyCost(freshTb: number, coldTb: number): number {
+  return freshTb * standardPerTb + coldTb * coldPerTb;
+}
+
+console.log(monthlyCost(365, 0));  // 8395
+console.log(monthlyCost(30, 335)); // 2030
+console.log(Math.round((1 - 2030 / 8395) * 100)); // 76
+```
+
+All standard is 365 × 23 = $8,395 a month. Tiered is 30 × 23 + 335 × 4 = 690 + 1,340 = $2,030, about 76% less. In S3 the rule is a small JSON document; this one also cleans up the abandoned multipart uploads from step 5:
+
+```json
+{
+  "Rules": [{
+    "ID": "cold-after-30-days",
+    "Status": "Enabled",
+    "Filter": { "Prefix": "clips/" },
+    "Transitions": [{ "Days": 30, "StorageClass": "GLACIER_IR" }],
+    "AbortIncompleteMultipartUpload": { "DaysAfterInitiation": 3 }
+  }]
+}
+```
 
 <Callout kind="cost" title="Check the access pattern">
   Cold tiers punish reads. Move data only when it really is rarely touched, and keep original
@@ -300,12 +448,29 @@ After a year at 1 TB a day, only the last 30 TB are fresh, so most of the 365 TB
   ]}
 />
 
-A 40 MB clip gets **100,000 views in an hour**. Served only from the bucket, that is about 8.9
-gigabits per second of reads on a few hot keys. With a **98% hit ratio**, only 80 GB comes through
-(roughly 0.18 Gbps), and viewers get it from a nearby edge.
+What happens when one clip suddenly goes viral? Say a 40 MB clip gets **100,000 views in an hour**. That is 100,000 × 40 MB = 4 TB in one hour. How hard would that hit a bucket without a CDN, and how hard with a 98% hit ratio?
 
-This is a simplification: real CDNs have many edges, each fetching its own first copy, and
-sometimes a middle tier to shield the bucket. The app servers and database never saw any of it.
+```ts
+function viralLoad(views: number, clipMb: number, hitRatio: number) {
+  const totalGb = (views * clipMb) / 1000;
+  const bucketGb = totalGb * (1 - hitRatio);
+  const gbps = (gb: number) => (gb * 8) / 3600; // gigabits per second
+  return {
+    totalGb,
+    bucketGb,
+    direct: gbps(totalGb),
+    viaCdn: gbps(bucketGb),
+  };
+}
+
+const r = viralLoad(100_000, 40, 0.98);
+console.log(r.totalGb, r.bucketGb.toFixed(0)); // 4000 80
+console.log(r.direct.toFixed(1), r.viaCdn.toFixed(2)); // 8.9 0.18
+```
+
+Served only from the bucket, 4,000 GB in 3,600 s is about **8.9 gigabits per second** of reads on a few hot keys. With a 98% hit ratio, only the 2% misses come through: 4 TB × 0.02 = 80 GB, roughly **0.18 Gbps**. Viewers get the rest from a nearby edge.
+
+This is a simplification. Real CDNs have many edges, each fetching its own first copy, and sometimes a middle tier to shield the bucket. Even so, the app servers and the database never saw any of it.
 
 ## Recap
 <StepMeta short="Recap" kind="recap" />
@@ -332,6 +497,8 @@ sometimes a middle tier to shield the bucket. The app servers and database never
     { from: 'cdn', to: 'v', label: 'video, hit', kind: 'response', note: 'After that, about 95% of requests are hits. Old data ages to cold storage.', set: { cdn: 'good' }, tag: { cdn: '95% hits' } },
   ]}
 />
+
+What should you remember about files? The path of one clip tells the whole design: a row in the database holds the key, the phone sends the bytes straight to the bucket, a worker makes the extra sizes, and viewers watch through the CDN.
 
 - Do not store big files in the database or on one server's disk.
 - Put them in **object storage**; keep a metadata row with the **key** and status.

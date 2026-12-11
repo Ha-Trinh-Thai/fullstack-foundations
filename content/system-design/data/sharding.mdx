@@ -2,7 +2,7 @@
 title: "Sharding"
 order: 5
 summary: Split one big database across several machines by a shard key, and live with the trade-offs.
-minutes: 12
+minutes: 13
 level: intermediate
 status: ready
 learn:
@@ -20,12 +20,14 @@ learn:
     step: 8
 ---
 
-Replicas copy a database. That helps with reads and with surviving a crash, but every copy still
+Replicas copy a database. That helps with reads and with surviving a crash, but every replica still
 holds **all** the data, and every write still goes through **one leader**. When the data or the
-write rate outgrows a single machine, copying more won't help. We have to **split** the data.
+write rate outgrows one machine, more copies do not help. You have to **split** the data.
 
-We'll follow a food-delivery app and its `orders` table. Numbers are rounded, and the "3,000
-writes per second per leader" limit is an assumption for this lesson, not a universal figure.
+You will follow a food-delivery app and its `orders` table. The numbers are rounded, and the
+"3,000 writes per second per leader" limit is an assumption for this lesson, not a universal
+figure. Each step adds one idea: why splitting is needed, how a key picks the home of a row, which
+keys work and which wreck the spread, and what splitting costs.
 
 ## One leader, too many writes
 <StepMeta short="Write wall" kind="problem" />
@@ -49,12 +51,24 @@ writes per second per leader" limit is an assumption for this lesson, not a univ
   ]}
 />
 
-At the dinner peak the app takes **9,000 order writes per second**. Our leader tops out at around
-**3,000**, so it is three times overloaded. Adding read replicas doesn't change that: replicas
-only apply the leader's writes, they don't take any of them.
+Why can't you add more database servers? Because the kind of server you add matters. A
+**replica** is a copy that applies the leader's writes and answers reads. It never accepts a write
+itself. So 2 replicas or 20 leave the write rate on the leader exactly where it was.
 
-The table is also **2 TB**, and each replica stores a full copy. Both limits, writes and disk,
-point at the same answer: no single machine should hold all of it.
+Count it with the stage's numbers. At the dinner peak the app takes **9,000 order writes per
+second**, and one leader tops out at about **3,000**. The table is also **2 TB**, and each replica
+stores all of it. Both limits, writes and disk, point the same way.
+
+```ts
+const peakWrites = 9000;   // writes/s at the dinner peak
+const leaderLimit = 3000;  // writes/s one leader can take
+console.log(Math.ceil(peakWrites / leaderLimit)); // 3
+```
+
+The code prints 3: you need three machines' worth of write capacity, and replicas supply none of it.
+Rounding up matters, because 2.2 leaders means buying 3.
+
+In plain words: replicas make reading cheaper, but only splitting the data makes writing cheaper.
 
 <Callout kind="rule">
   Replicas scale reads. To scale writes (or size), split the data.
@@ -80,19 +94,30 @@ point at the same answer: no single machine should hold all of it.
     { at: 'r', note: 'The router reads the shard key, customer_id, and maps it to exactly one shard.', tag: { r: 'key: customer_id' } },
     { from: 'r', to: ['s1', 's2', 's3', 's4'], label: 'row by key', note: 'Each order goes to one shard, and about a quarter of the rows go to each. 9,000 ÷ 4 = 2,250 writes/s, 75% of 3,000.', set: { s1: 'good', s2: 'good', s3: 'good', s4: 'good' }, tag: { s1: '2,250 w/s', s2: '2,250 w/s', s3: '2,250 w/s', s4: '2,250 w/s' } },
     { at: 's1', note: 'Each shard is its own small database with its own leader, and 2 TB ÷ 4 = 500 GB of disk.', tag: { s1: '500 GB' } },
-    { from: 'r', to: 's3', label: 'one row', kind: 'response', note: 'A given row lives on one shard only, so a lookup by shard key touches just one machine.' },
+    { from: 'r', to: 's3', label: 'one row', kind: 'response', note: 'A given row lives on one shard only, so a lookup by shard key touches only one machine.' },
   ]}
 />
 
-**Sharding** (horizontal partitioning) keeps a different slice of the rows on each machine. Each
-slice is a **shard**, and each shard is its own small database with its own leader.
+If no single machine can hold the table, how does a query find its row once the table is in pieces?
+You pick a **shard key**, a column such as `customer_id`. A function maps each key value to exactly
+one **shard**, and a **router** (a small service, or a library inside the app) applies that function
+and sends the query there. **Sharding**, also called horizontal partitioning, keeps a different slice
+of the rows on each machine. Each shard is its own small database with its own leader.
 
-For every row we pick a **shard key**, a column such as `customer_id`. A function maps the key to
-a shard, and a router (or a library in the app) uses it to send each query to the right place.
-With four shards the load drops to 2,250 writes/s each, leaving headroom, and each disk holds
-about 500 GB.
+With four shards, the stage's numbers work out like this. A quarter of the orders go to each shard,
+so 9,000 ÷ 4 = **2,250 writes/s** each, which is 75% of the 3,000 limit. The disk splits too:
+2 TB ÷ 4 = **500 GB** per shard.
 
-The whole design now rests on one choice: how the key maps to a shard.
+```ts
+function writesPerShard(writes: number, shards: number): number {
+  return writes / shards;
+}
+console.log(writesPerShard(9000, 4)); // 2250
+```
+
+The function is the whole capacity plan: more shards, less load on each. The hard part is the
+mapping from key to shard, which the next steps compare. Note that a lookup by shard key touches one
+machine, because a row lives on one shard only.
 
 ## Range sharding
 <StepMeta short="Range" kind="technique" />
@@ -118,12 +143,25 @@ The whole design now rests on one choice: how the key maps to a shard.
   ]}
 />
 
-In **range sharding** each shard owns a contiguous slice of the key space, here order date. Range
-queries are cheap: "all orders in March" touches one shard, and neighbouring rows sit together.
+What is the simplest way to map keys to shards? Give each shard a contiguous slice of the key space.
+That is **range sharding**. Here the key is the order date: shard 1 holds January, shard 2 February,
+and so on.
 
-The catch is a **hot spot**. Orders arrive in time order, so all new writes hit the newest shard
-while the older ones sit nearly idle. We're back to one overloaded machine, 9,000 writes/s
-against a 3,000 limit. Any key that grows steadily (dates, auto-increment ids) has this problem.
+```ts
+function monthShard(orderedAt: string): number {
+  const month = Number(orderedAt.slice(5, 7)); // "2026-03-14" -> 3
+  return month; // shard 1 = Jan, 2 = Feb, 3 = Mar, 4 = Apr
+}
+console.log(monthShard("2026-03-14"), monthShard("2026-04-02")); // 3 4
+```
+
+The function keeps neighbouring dates together, so "all orders in March" reads shard 3 and
+nothing else. That is the upside, and the stage's last hop shows it.
+
+The catch is a **hot spot**, a shard that gets far more traffic than the rest. Orders arrive in time
+order and every new order is dated today. So all 9,000 writes/s hit the April shard, against its
+3,000 limit, while Jan to Mar sit idle. You are back to one overloaded machine. Any key that grows
+steadily, such as a date or an auto-increment id, has this problem.
 
 <Callout kind="watch-out">
   Range sharding on a time-like key concentrates today's writes on one shard.
@@ -152,15 +190,34 @@ against a 3,000 limit. Any key that grows steadily (dates, auto-increment ids) h
   ]}
 />
 
-**Hash sharding** computes `shard = hash(customer_id) mod 4`. A good hash scatters keys almost
-uniformly, so rows and writes spread evenly, with no hot spot from time ordering.
+How do you spread writes evenly when the keys arrive in order? Scramble them first. **Hash
+sharding** runs the key through a **hash function** (a function that turns any value into a
+scattered-looking number) and takes the remainder: `shard = hash(customer_id) mod 4`. Customer 1001
+and customer 1002 end up on unrelated shards.
 
-The price is that neighbours are no longer neighbours. A range query like "all orders from last
-week" has no single home and must ask every shard.
+```ts
+function hash(key: number): number {
+  let h = 2166136261;
+  for (const ch of String(key)) {
+    h = Math.imul(h ^ ch.charCodeAt(0), 16777619) >>> 0;
+  }
+  return h;
+}
+const counts = [0, 0, 0, 0];
+for (let id = 1; id <= 1000; id++) counts[hash(id) % 4]++;
+console.log(counts); // [ 252, 249, 249, 250 ]
+```
 
-A third option is a **directory** (lookup table): a small service stores "this key lives on
-that shard", so you can place keys however you like and move them one by one. It is flexible, but
-the lookup is one more component to keep fast, correct and highly available.
+The loop sends customer ids 1 to 1,000 through the hash and counts how many land on each of four
+shards. Each gets about 250. The same spread on the stage gives 2,250 writes/s per shard, with no
+hot spot from time ordering.
+
+The price: neighbours are no longer neighbours. "All orders from last week" has no single home, so
+the router must ask all four shards.
+
+A third option is a **directory** (a lookup table). A small service stores "this key lives on that
+shard", so you place keys however you like and move them one by one. It is flexible, but the lookup
+is one more component to keep fast, correct and highly available.
 
 ## Choosing the shard key
 <StepMeta short="Hot key" kind="case" />
@@ -178,7 +235,7 @@ the lookup is one more component to keep fast, correct and highly available.
     { id: 's4', label: 'shard 4', x: 15, y: 9.5, w: 6, h: 2, kind: 'db' },
   ]}
   hops={[
-    { from: 'u', to: 'r', label: '9,000 writes/s', note: 'Suppose we had picked restaurant_id as the shard key. It looks natural.', tag: { r: 'key: restaurant' } },
+    { from: 'u', to: 'r', label: '9,000 writes/s', note: 'Suppose restaurant_id had been picked restaurant_id as the shard key. It looks natural.', tag: { r: 'key: restaurant' } },
     { from: 'r', to: 's2', label: 'one chain: 4,200', note: 'One giant chain takes 4,200 of the 9,000 writes, and all of them go to the same shard.', set: { s2: 'hot' }, tag: { s2: '4,200 w/s' } },
     { from: 'r', to: ['s1', 's2', 's3', 's4'], label: '1,200 w/s each', note: 'The other 4,800 writes come from small restaurants and hash evenly: about 1,200 per shard. Shard 2 now carries 5,400.', set: { s1: 'good', s3: 'good', s4: 'good' }, tag: { s1: '1,200 w/s', s2: '5,400 w/s', s3: '1,200 w/s', s4: '1,200 w/s' } },
     { at: 's2', note: 'Hashing cannot fix this: the same key always hashes to the same place. This is the hot key problem.' },
@@ -186,9 +243,11 @@ the lookup is one more component to keep fast, correct and highly available.
   ]}
 />
 
-Suppose we had picked `restaurant_id` as the key. It looks natural, but one giant chain gets
-4,200 of the 9,000 writes/s, and every one of them lands on the same shard. Hashing can't fix
-this: the same key always hashes to the same place. This is the **hot key** (celebrity) problem.
+Hashing is even, so is any key good enough? No. Suppose you chose `restaurant_id`. It looks natural,
+but one giant chain takes 4,200 of the 9,000 writes/s, and every one lands on the same shard. The
+other 4,800 writes come from small restaurants and hash evenly: 1,200 per shard. Shard 2 now carries
+1,200 + 4,200 = **5,400**, almost double its limit. Hashing cannot help, because the same key always
+hashes to the same place. This is the **hot key** (or celebrity) problem.
 
 A good shard key has three properties:
 
@@ -198,9 +257,19 @@ A good shard key has three properties:
 - **Matches the main query.** If most queries filter by the key ("my orders"), each one goes to a
   single shard.
 
-`customer_id` fits all three. When one key is still too hot, you can **salt** it, for example
-`restaurant_id` plus a bucket from 0 to 3, which spreads that one chain over four shards. The
-cost is that reading it back now means asking all four.
+`customer_id` fits all three. When a key is still too hot, you can **salt** it: add a small random
+or rotating suffix so one value becomes several.
+
+```ts
+function saltedKey(restaurantId: number, orderId: number): string {
+  const bucket = orderId % 4;           // 0, 1, 2 or 3
+  return `${restaurantId}#${bucket}`;
+}
+console.log(saltedKey(7, 1001), saltedKey(7, 1002)); // 7#1 7#2
+```
+
+Restaurant 7's orders now hash as four different keys, so they spread over four shards. The cost is
+that reading all of restaurant 7's orders now asks all four.
 
 ## Cross-shard work
 <StepMeta short="Cross-shard" kind="problem" />
@@ -226,17 +295,39 @@ cost is that reading it back now means asking all four.
   ]}
 />
 
-Now we sharded by `customer_id`. "Show my orders" is one shard. But "top 10 dishes today" has no
-key: the router does a **scatter-gather**, asking every shard and merging the partial results.
-It costs N queries instead of one, and it is as slow as the slowest shard.
+What happens to a query that does not mention the shard key? The router has nothing to route by.
+"Show my orders" carries a `customer_id` and goes to one shard. "Top 10 dishes today" does not. The
+router does a **scatter-gather**: it sends the query to every shard (scatter), then merges the
+partial answers (gather). That costs N queries instead of one, and the answer is only as fast as the
+slowest shard, which is shard 2 on the stage.
 
-Joins across shards are worse: the matching rows may be on different machines. Common answers
-are to **denormalise** (store the restaurant name inside each order, so no join is needed), to
-keep small shared tables copied to every shard, or to join in the application.
+Here is the merge for two shards, each returning its own top dishes:
+
+```ts
+type Dish = { name: string; orders: number };
+const partials: Dish[][] = [
+  [{ name: "pho", orders: 40 }, { name: "pad thai", orders: 25 }],
+  [{ name: "pho", orders: 35 }, { name: "ramen", orders: 30 }],
+];
+const totals = new Map<string, number>();
+for (const part of partials)
+  for (const d of part)
+    totals.set(d.name, (totals.get(d.name) ?? 0) + d.orders);
+console.log([...totals].sort((a, b) => b[1] - a[1]).slice(0, 2));
+// [ [ 'pho', 75 ], [ 'ramen', 30 ] ]
+```
+
+Pho appears in both lists, so the router adds 40 + 35 = 75. The merge is cheap, but it needs every
+shard's list first. Note also a subtle trap: a dish that is 3rd on every shard could be 1st overall,
+so real systems ask each shard for more than 10.
+
+**Joins** across shards are worse, because matching rows may sit on different machines. Common
+answers are to **denormalise** (store the restaurant name inside each order, so no join is needed),
+to copy small shared tables to every shard, or to join in the application.
 
 **Transactions** across shards are harder still. Moving money between two accounts on different
-shards needs a protocol such as two-phase commit or a saga, which is slow and has failure modes
-of its own. A good key keeps related rows on the same shard, so most transactions never leave it.
+shards needs a protocol such as two-phase commit or a saga, which is slow and has failure modes of
+its own. A good key keeps related rows on one shard, so most transactions never leave it.
 
 ## Shards need replicas too
 <StepMeta short="Replicas" kind="solution" />
@@ -267,13 +358,28 @@ of its own. A good key keeps related rows on the same shard, so most transaction
   ]}
 />
 
-Sharding spreads the data out, but it also spreads the **risk**. With four shards, there are
-four machines whose loss would destroy a quarter of the data. So every shard is itself a small
-replicated database, with a leader and one or more followers, exactly like the previous lesson.
+Sharding spreads the data, but does it make the system safer? It makes it riskier. With four
+shards there are four machines, and losing one destroys a quarter of the data. The fix is the
+previous lesson's ([Replication](#/system-design/replication)): every shard is itself a small replicated database, a leader plus one or more
+**followers** (replicas of that shard).
 
-If shard 2's leader crashes, its follower is promoted and the other three shards never notice.
-Followers can also serve reads for their shard. Real systems usually keep two or more copies
-per shard; the Flow shows one to stay small.
+On the stage, shard 2's leader crashes. Its follower is **promoted** (made the new leader), the
+router sends shard 2's writes there, and the other three shards never notice. Followers can also
+serve reads for their shard. A config for the layout could look like this:
+
+```yaml
+shards:
+  - id: 1
+    leader: db-1a
+    followers: [db-1b, db-1c]
+  - id: 2
+    leader: db-2a
+    followers: [db-2b, db-2c]
+# shards 3 and 4 follow the same pattern
+```
+
+Each shard lists a leader and two followers, so a failure of one machine leaves two copies. The
+stage draws one follower per shard to stay small, but real systems usually keep two or more.
 
 <Callout kind="remember">
   Sharding scales size and writes. Replication gives safety and read capacity. You usually need both.
@@ -295,7 +401,7 @@ per shard; the Flow shows one to stay small.
     { id: 's5', label: 'shard 5', sub: 'new', x: 19, y: 5, w: 4, h: 2, kind: 'db' },
   ]}
   hops={[
-    { at: 'r', note: 'Traffic grows, so we add a fifth shard. The busiest shard drops to 9,000 ÷ 5 = 1,800 writes/s. The router must now use hash(key) mod 5.', tag: { r: 'mod 5 now' } },
+    { at: 'r', note: 'Traffic grows, so a fifth shard is added. The busiest shard drops to 9,000 ÷ 5 = 1,800 writes/s. The router must now use hash(key) mod 5.', tag: { r: 'mod 5 now' } },
     { at: 'r', note: 'Look at 20 consecutive hash values: only 4 land on the same shard under both rules. So 4 ÷ 20 = 20% stay and about 80% of keys move.', tag: { r: '80% move' } },
     { from: 's1', to: 's5', label: 'move keys', kind: 'data', note: 'The new shard fills with data from the old ones: 2 TB ÷ 5 = 400 GB, while live traffic keeps arriving.', set: { s5: 'hot' }, tag: { s5: '400 GB in' } },
     { from: 's2', to: 's5', label: 'move keys', kind: 'data', note: 'Every old shard sends a slice, so every shard spends disk, network and CPU on moving data.' },
@@ -304,16 +410,25 @@ per shard; the Flow shows one to stay small.
   ]}
 />
 
-Suppose traffic grows and we add a fifth shard, which would cut the busiest shard to 9,000 ÷ 5 =
-1,800 writes/s. The router must now use `hash(key) mod 5` instead of `mod 4`, and that
-changes the home of almost every key. Looking at 20 consecutive hash values, only 4 land on the
-same shard under both rules, so **about 80% of keys move**. That is 1.6 TB moved (400 GB of it into the new shard, the rest shuffled between the old ones) while live
-traffic keeps arriving (a simplification: real hashes are not consecutive numbers, but the
-fraction holds).
+What if traffic grows and four shards are no longer enough? Add a fifth, which cuts the busiest
+shard to 9,000 ÷ 5 = 1,800 writes/s. But the router must now compute `hash(key) mod 5` instead of
+`mod 4`, and that changes the home of almost every key. Check it on 20 consecutive hash values:
 
-Resharding like this is slow, risky and spikes load on every shard. Fixing it means choosing a
-mapping where adding a shard moves only a small slice. That idea is **consistent hashing**, and
-it is the next lesson. Another common fix is to start with many fixed logical shards (say 1,024 slots) mapped onto a few machines, so growth moves whole slots instead of rehashing keys.
+```ts
+let stay = 0;
+for (let h = 0; h < 20; h++) if (h % 4 === h % 5) stay++;
+console.log(stay, `${((20 - stay) / 20) * 100}% move`); // 4 80% move
+```
+
+Only the values 0, 1, 2 and 3 map to the same shard under both rules, so 4 of 20 stay and **about
+80% of keys move**. With 2 TB, that is 1.6 TB on the move: 400 GB into the new shard (2 TB ÷ 5), the
+rest shuffled between the old ones, while live traffic keeps arriving. This is a simplification,
+because real hashes are not consecutive numbers, but the fraction holds.
+
+Resharding like this is slow, risky and spikes load on every shard. The fix is a mapping where
+adding a shard moves only a small slice. That idea is **consistent hashing**, the next lesson ([Consistent Hashing](#/system-design/consistent-hashing)).
+Another common fix is to start with many fixed logical shards (say 1,024 slots) mapped onto a few
+machines, so growth moves whole slots instead of rehashing keys.
 
 <Callout kind="insight">
   The shard key decides your spread. The mapping decides how painful growth is.
@@ -346,7 +461,11 @@ it is the next lesson. Another common fix is to start with many fixed logical sh
   ]}
 />
 
-- **Why shard:** one leader caps write rate and disk, and replicas don't change either.
+The whole design fits in one picture. The router is the front door, the one place that knows the
+shard map. It hashes `customer_id`, takes it mod 4, and sends each write to one of four shards at
+2,250 writes/s, inside the 3,000 limit. Every shard also has a follower.
+
+- **Why shard:** one leader caps write rate and disk, and replicas change neither.
 - **How:** a shard key maps each row to one shard. Range gives easy scans but hot spots; hash
   gives an even spread but no range scans; a directory gives control at the cost of a lookup.
 - **Pick the key** for high cardinality, even access and your main query. Watch for hot keys.

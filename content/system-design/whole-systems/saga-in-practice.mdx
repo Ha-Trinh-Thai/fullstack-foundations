@@ -3,7 +3,7 @@ title: "Saga: Checkout Across Services"
 order: 18
 group: "Building Blocks in Practice"
 summary: "Run the shop's checkout saga for real: an orchestrator with durable state, timeouts that mean unknown, reservation TTLs as a safety net, and stuck sagas you can find and fix."
-minutes: 14
+minutes: 18
 level: advanced
 status: ready
 learn:
@@ -50,13 +50,37 @@ find the sagas that got stuck.
   ]}
 />
 
-On sale day the shop takes 300 orders a second for 10 minutes, which is 180,000 orders. Every one
-touches four databases. A database transaction cannot span them, and a distributed one (two-phase
-commit) would hold locks in four places at once.
+Why can't checkout roll back when the last step fails? Because there is nothing to roll back to. A *database transaction* is an all-or-nothing change inside one database: `BEGIN`, some writes, then `COMMIT` or `ROLLBACK`. The shop's checkout touches four databases, one per service, and no `BEGIN` spans them. Each service commits on its own, and a commit in another service is out of reach for the orders service.
 
-If just **1% of checkouts** meet a failed step, 1,800 orders are left half-finished: stock held, a card
-authorized, nothing shipping. A saga gives each step an undo, and one owner that makes sure the
-undo runs.
+The stage shows it. Inventory commits the reservation, payments commits the authorization, and then shipping is down. Two commits are final and the third never happens.
+
+```ts
+const done: string[] = [];
+async function checkout(shippingUp: boolean) {
+  done.push("inventory: reserved 3 items"); // commits in its own db
+  done.push("payments: card authorized");   // commits in its own db
+  if (!shippingUp) throw new Error("shipping is down");
+  done.push("shipping: shipment created");
+}
+checkout(false).catch((e) => {
+  console.log(e.message); // shipping is down
+  done.forEach((d) => console.log(d));
+});
+```
+
+It prints `shipping is down`, then the two lines in `done`. The error is thrown, but nothing removes the first two entries: they stand for commits in other databases.
+
+Now scale it. On sale day the shop takes 300 orders a second for 10 minutes, which is 300 × 600 = 180,000 orders. A distributed transaction (*two-phase commit*, where every service votes and then all commit together) would hold locks in four places at once, so it does not fit this load.
+
+```ts
+const orders = 300 * 600;
+const halfDone = Math.round(orders * 0.01); // 1% meet a failed step
+console.log(orders, halfDone); // 180000 1800
+```
+
+1,800 orders sit half-finished: stock held, a card authorized, nothing shipping. A *saga* is the fix: a chain of local transactions where each step has an undo, and one owner makes sure the undo runs.
+
+In plain words: when you cannot roll back across services, you write the rollback yourself, step by step.
 
 ## The flow
 <StepMeta short="The flow" kind="solution" />
@@ -82,7 +106,33 @@ undo runs.
   ]}
 />
 
-The saga for one checkout has five steps, and each that changes something has an undo:
+What does the shop do when step 3 fails? It undoes steps 2 and 1. A *saga* is a sequence of local transactions, one per service. Each step that changes something has a *compensation*: a new action that cancels its effect in business terms (release the stock, void the card), since the original commit cannot be erased. An *orchestrator* is the single piece of code that runs the steps in order and, on a failure, runs the compensations.
+
+The stage walks one failure. Reserve and authorize both succeed. The address check fails, so the orchestrator runs the undos in reverse order: void the authorization first, then release the stock. Stock returns, the card is never charged, and no email went out.
+
+```ts
+type Step = { name: string; undo?: string };
+const steps: Step[] = [
+  { name: "reserve", undo: "release" },
+  { name: "authorize", undo: "void" },
+  { name: "check address" }, // validates only: nothing to undo
+];
+function run(failAt: string) {
+  const done: Step[] = [];
+  for (const s of steps) {
+    if (s.name === failAt) {
+      for (const d of done.reverse()) if (d.undo) console.log(d.undo);
+      return;
+    }
+    done.push(s);
+  }
+}
+run("check address");
+```
+
+It prints `void`, then `release`. The line that matters is `done.reverse()`: the last completed step is undone first, like unwinding a stack.
+
+The five steps of one checkout are:
 
 1. **Reserve** stock in inventory. Undo: release it.
 2. **Authorize** the card in payments. Undo: void the authorization.
@@ -90,9 +140,7 @@ The saga for one checkout has five steps, and each that changes something has an
 4. **Confirm** the order. Undo: mark it cancelled.
 5. **Create the shipment**. Payments **captures** the money when the parcel leaves.
 
-The capture is the **pivot**, the point of no return. Before it, every step can be compensated. After
-it, a failure means a refund, which is a new action with a fee and a delay, not an undo. So order the steps
-so that the hard-to-undo ones come last, and put all the checks that can fail, such as the address, before the confirmation and the pivot.
+The capture is the **pivot**, the point of no return. Before it, every step can be compensated. After it, a failure means a refund, which is a new payment with a fee and a delay, not an undo. So put the hard-to-undo steps last, and every check that can fail (such as the address) before the confirmation and the pivot.
 
 ## Durable state
 <StepMeta short="Saga state" kind="technique" />
@@ -116,9 +164,9 @@ so that the hard-to-undo ones come last, and put all the checks that can fail, s
   ]}
 />
 
-Each checkout gets one row. It holds the state, the current step, the number of attempts and a
-deadline. Every move is one transaction: update the row and write the next command to the
-[outbox](#/system-design/outbox-in-practice).
+What if the orchestrator crashes halfway through a checkout? If its progress lived only in memory, the saga is lost and the stock stays held. So keep the progress in the database. Each checkout gets one row: the state, the current step, the number of attempts and a *deadline* (the time by which the step must have finished).
+
+Every move is one transaction that does two things: update the row, and write the next command to the [outbox](#/system-design/outbox-in-practice), a table a relay reads and sends. Either both writes exist or neither does. That is the first hop on the stage. After the crash, the relay still finds the command and sends it, and a fresh orchestrator resumes any saga whose deadline has passed.
 
 ```sql
 CREATE TABLE saga (
@@ -134,9 +182,29 @@ CREATE INDEX saga_open ON saga (deadline_at)
   WHERE state NOT IN ('DONE', 'CANCELLED', 'PARKED');
 ```
 
-At 300 orders a second and four state changes each, that is about 1,200 writes a second on the orders
-database. A table handles that. A workflow engine earns its place when you have many saga types,
-timers that last days or human steps; the choice is the team and the volume, not the pattern.
+The partial index covers only unfinished sagas, so finding the open ones stays cheap as finished rows pile up. Now the two queries that use it. The `outbox` columns here are assumed; the outbox lesson has the full design.
+
+```sql
+-- move order 1042 to step 2, and save the command, atomically
+BEGIN;
+UPDATE saga
+   SET state = 'AUTHORIZING', step = 2, attempts = 0,
+       deadline_at = now() + interval '30 seconds', updated_at = now()
+ WHERE order_id = 1042 AND state = 'RESERVED';
+INSERT INTO outbox (topic, key, payload)
+VALUES ('payments.authorize', '1042', '{"orderId": 1042}');
+COMMIT;
+
+-- a fresh instance picks up sagas that missed their deadline
+SELECT order_id, state, step FROM saga
+ WHERE deadline_at < now()
+   AND state NOT IN ('DONE', 'CANCELLED', 'PARKED')
+ LIMIT 100 FOR UPDATE SKIP LOCKED;
+```
+
+The `AND state = 'RESERVED'` guard is the point of the update: if two instances race, only one changes a row, and the other sees zero rows and stops. `SKIP LOCKED` lets two recovering instances take different sagas instead of waiting for each other.
+
+At 300 orders a second and four state changes each, that is about 1,200 writes a second on the orders database. A table handles that. A workflow engine earns its place when you have many saga types, timers that last days or human steps. The choice is the team and the volume, not the pattern.
 
 ## A timeout means unknown
 <StepMeta short="Timeout" kind="case" />
@@ -160,13 +228,27 @@ timers that last days or human steps; the choice is the team and the volume, not
   ]}
 />
 
-A timeout is not a failure, it is **unknown**. The step may have run, may be running, or may never
-have started. The orchestrator marks the saga as waiting, asks the provider for the payment by our own
-key, and only then picks a branch: continue if it was authorized, retry if the provider has never seen
-it, compensate if it was declined.
+What should the orchestrator do when payments does not answer in 3 seconds? A *timeout* only says that no reply arrived in time. It does not say what happened. The authorization may have run, may still be running, or may never have started: the outcome is **unknown**.
 
-If the provider cannot be reached at all, the saga stays in the waiting state and the deadline decides.
-That is why the saga row stores a deadline: unknown outcomes need a clock, not a guess.
+Both quick answers are wrong. Voiding blindly could cancel a payment that is going through. Failing the order could leave the shopper authorized for an order that does not exist. So the orchestrator marks the saga as waiting and asks.
+
+That works because every request carries a *key*: an id made from the order (here 1042) so that every repeat means the same payment. The stage shows it. The command to payments and the charge to the provider both carry `1042`. After the timeout, the orchestrator asks "status of 1042?", and the provider answers `authorized`. Asking is safe to repeat; a second charge would not be.
+
+```ts
+type Provider = "authorized" | "declined" | "never-seen";
+function decide(status: Provider) {
+  if (status === "authorized") return "continue";
+  if (status === "declined") return "compensate";
+  return "retry"; // same key, so a repeat is harmless
+}
+for (const s of ["authorized", "declined", "never-seen"] as const) {
+  console.log(s, "->", decide(s));
+}
+```
+
+It prints `authorized -> continue`, `declined -> compensate`, `never-seen -> retry`. In the stage the answer is the first one, so the saga moves on instead of failing a paid order.
+
+If the provider cannot be reached at all, the saga stays in the waiting state and the deadline decides. That is why the saga row stores a deadline: unknown outcomes need a clock, not a guess.
 
 ## Safety nets
 <StepMeta short="Safety nets" kind="technique" />
@@ -191,13 +273,26 @@ That is why the saga row stores a deadline: unknown outcomes need a clock, not a
   ]}
 />
 
-The compensation is the fast path. The net is for when the saga itself is lost. Give every reservation
-a **TTL of 15 minutes**, far above the normal 2 to 3 seconds a saga takes, so a slow but healthy saga is
-never cut off. Give every authorization the same, and rely on the provider letting it lapse.
+What if a bug loses a saga entirely, so no compensation ever runs? The stock stays held and the card stays authorized, and nobody notices. A *safety net* is a limit that cleans up by itself, without any saga code running. The compensation is the fast path. The net is for when the saga itself is gone.
 
-Without the net, 0.1% lost sagas on a 180,000-order sale strand 180 orders and about 540 units of stock
-until a person notices. With it they come back by themselves. The net is not a replacement for the
-undo: it is why a bug in the undo costs minutes of stock, not a lost sale.
+A *TTL* (time to live) is an expiry time stored with the thing it protects. Give every reservation a **TTL of 15 minutes**: 900 seconds, about 300 times the 2 to 3 seconds a healthy saga takes, so a slow but healthy saga is never cut off. Give every authorization a similar life and rely on the provider letting it lapse.
+
+Take the sale day. Say 0.1% of its 180,000 orders lose their saga to a bug. Each order holds 3 items.
+
+```ts
+const lost = Math.round(180_000 * 0.001); // sagas that vanish
+const units = lost * 3;                   // 3 items each
+console.log(lost, units); // 180 540
+```
+
+That is 180 orders and 540 units, as the stage shows. Without a net, the stock stays held until a person notices. With the net, inventory runs a sweep like this one, and the 540 units are for sale again within 15 minutes:
+
+```sql
+UPDATE reservation SET status = 'RELEASED'
+ WHERE status = 'HELD' AND expires_at < now();
+```
+
+The authorizations lapse later, after days (check your provider). The net is slower than a compensation, but it needs no code to run. It is not a replacement for the undo: it is why a bug in the undo costs minutes of stock, not a lost sale.
 
 ## Compensations fail too
 <StepMeta short="Failed undo" kind="case" />
@@ -220,13 +315,24 @@ undo: it is why a bug in the undo costs minutes of stock, not a lost sale.
   ]}
 />
 
-Compensations are code, and code fails. Never drop a failed undo and never retry it without limit. Retry
-with growing waits for hours, since most outages are shorter, then **park** the saga: move it to a queue
-that a person watches, with the full row attached.
+What happens when a compensation itself fails? The order is cancelled for the shopper, but the authorization is still there because payments was deploying when the void arrived. Compensations are code, and code fails. Never drop a failed undo, because that leaks money. Never retry it without limit, because that hides the problem.
 
-The undo has to be safe to repeat, just like the forward steps (see
-[Idempotency: No Double Charges](#/system-design/idempotency-end-to-end)). A parked saga is
-a ticket, not an error log line, so the alert is "the parking queue is not empty".
+Instead, retry with growing waits (*backoff*): 1 s, 5 s, 30 s, then every 5 minutes. Most outages are shorter than a few minutes, so early retries usually win. The attempt count and the next time are saved in the saga row, so a restart continues the count. Retries use the same key every time, so a void that arrives twice voids once.
+
+```ts
+const waitSeconds = (attempt: number) => [1, 5, 30][attempt] ?? 300;
+let elapsed = 0;
+let attempt = 0;
+while (elapsed < 6 * 3600) {
+  elapsed += waitSeconds(attempt);
+  attempt++;
+}
+console.log(attempt); // 75
+```
+
+It prints `75`: three quick retries, then 72 five-minute ones fill the 6 hours. Then the saga is **parked**: moved to a queue that a person watches, with the full row attached. A parked saga is a ticket, not a log line, so the alert is "the parking queue is not empty". The person fixes the cause or voids by hand, then replays the saga.
+
+The undo must be safe to repeat, like the forward steps. See [Idempotency: No Double Charges](#/system-design/idempotency-end-to-end).
 
 ## Find stuck sagas
 <StepMeta short="Stuck sagas" kind="technique" />
@@ -250,13 +356,30 @@ a ticket, not an error log line, so the alert is "the parking queue is not empty
   ]}
 />
 
-A saga that has stopped moving looks like a healthy row. The partial index on `deadline_at` makes the
-query cheap: it covers only sagas that are not finished. Count them by state every minute. Zero is
-normal. A state with a growing count points at the step that is stuck.
+How do you notice a saga that has stopped moving? A stuck saga looks like any other row, so you look for rows that are past their deadline. Every minute, count the unfinished sagas whose `deadline_at` has passed, grouped by state. The partial index from step 3 makes this cheap.
 
-Add a **nightly reconciliation**: orders against the payments the provider shows. It finds the cases the
-saga never knew about, such as a charge that went through while the saga recorded a failure. Fix them and
-fix the cause.
+```sql
+SELECT state, count(*) AS late
+  FROM saga
+ WHERE deadline_at < now()
+   AND state NOT IN ('DONE', 'CANCELLED', 'PARKED')
+ GROUP BY state;
+```
+
+Say it returns one row, `AUTHORIZING | 3`, as on the stage. Zero is normal. A count that grows means a step is stuck, and the state name tells you which: here, payments. Alert on the count (over 10) and on the age of the oldest one, not on single sagas that a retry will fix.
+
+The monitor only sees what the saga recorded. A charge that went through while the saga recorded a failure is invisible to it. So add a **nightly reconciliation**: list yesterday's payments from the provider and compare them with your orders.
+
+```ts
+const confirmedOrders = new Set([1040, 1041, 1042]);
+const providerCharges = new Set([1040, 1042, 1043]);
+for (const id of providerCharges)
+  if (!confirmedOrders.has(id)) console.log("charge, no order:", id);
+for (const id of confirmedOrders)
+  if (!providerCharges.has(id)) console.log("order, no charge:", id);
+```
+
+It prints `charge, no order: 1043` and `order, no charge: 1041`. Both are mismatches, and the target is zero. On the stage the real compare covers about 200,000 orders. Fix each case, then fix the cause.
 
 ## Change it while it runs
 <StepMeta short="New version" kind="technique" />
@@ -281,12 +404,25 @@ fix the cause.
   ]}
 />
 
-Sagas are long-lived. When you deploy, some are in step 2. The saved row says `version`, and the code
-keeps both definitions. New sagas start on the new version. Old ones finish on the old version.
+What if you change the saga while 300 checkouts are in flight? A saga lives for seconds, sometimes hours (a parked one), so a deploy always catches some in the middle. Say you add a fraud check before the authorization. A saga already at step 2 saved the number `2`. If the code now has a new step 2, that saved number points at the wrong action.
 
-Two rules keep it safe. **Add** steps rather than reorder them, because a saved step number must keep
-meaning the same action. And **remove** an old version only when the count of open sagas on it is zero,
-which you can read straight from the table.
+The fix is a `version` column on the row (it is in the table from step 3). New sagas start on the new version. Old ones finish on the old version, and the code keeps both definitions.
+
+```ts
+const v1 = ["reserve", "authorize", "confirm", "ship"];
+const v2 = ["reserve", "fraud check", "authorize", "confirm", "ship"];
+const definitions: Record<number, string[]> = { 1: v1, 2: v2 };
+
+function nextAction(row: { version: number; step: number }) {
+  return definitions[row.version][row.step];
+}
+console.log(nextAction({ version: 1, step: 1 })); // authorize
+console.log(nextAction({ version: 2, step: 1 })); // fraud check
+```
+
+The same saved step, `1`, means two different actions. The row's version decides, so the v1 saga still authorizes and the v2 saga runs the fraud check first.
+
+Two rules keep this safe. **Add** steps rather than reorder them, because a saved step number must keep meaning the same action. And **remove** an old version only when the count of open sagas on it is zero, parked ones included, which you can read straight from the table.
 
 ## What the shopper sees
 <StepMeta short="Shopper view" kind="idea" />
@@ -311,13 +447,25 @@ which you can read straight from the table.
   ]}
 />
 
-Show **Processing**, not success, until the saga has passed the address check and confirmed the order. Send the confirmation
-email after that and not before, since an email cannot be undone. The saga is the only place that knows the
-true state, so the page reads from it.
+What does the shopper see while all of this runs? A saga takes about 2 to 3 seconds, so the API cannot hold the request open for it. It starts the saga and answers at once with `202 Accepted`, meaning "received, not finished".
 
-A cancel request during the saga sets a flag. The orchestrator reads it before each step and starts the
-undo path. Once the capture has happened, the same click starts a refund instead, and the page should
-say that.
+```http
+POST /checkout
+202 Accepted
+{"orderId": 1042, "status": "processing"}
+```
+
+The page shows **Processing**, not success, and polls every 2 seconds or listens for a push. It shows success only after the saga has passed the address check and confirmed the order. The confirmation email goes out after that, never before: an email cannot be recalled. The saga is the only place that knows the true state, so the page reads from it.
+
+A shopper may cancel at step 2. The API cannot stop code in another service, so it sets a flag on the saga row.
+
+```http
+POST /orders/1042/cancel
+202 Accepted
+{"orderId": 1042, "status": "cancelling"}
+```
+
+The orchestrator reads the flag before each step and starts the undo path. Once the capture has happened, the same click starts a refund instead, and the page must say so.
 
 ## Recap
 <StepMeta short="Recap" kind="recap" />

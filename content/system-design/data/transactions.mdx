@@ -2,7 +2,7 @@
 title: "Distributed Transactions & Isolation"
 order: 10
 summary: "Make multi-step changes all-or-nothing, understand what concurrent users can see, and why crossing databases is hard."
-minutes: 13
+minutes: 14
 level: advanced
 status: ready
 learn:
@@ -20,12 +20,15 @@ learn:
     step: 8
 ---
 
-A transfer is two writes: take money from one account, add it to another. If anything goes
-wrong between them, money appears or vanishes. And when many users touch the same rows at once,
-even correct-looking code can produce wrong answers.
+A money transfer is two writes: take money from one account, add it to another. What if something
+fails between them? Money appears or vanishes. And when many users touch the same rows at once,
+even code that looks correct can produce wrong answers. This lesson shows both problems and the
+tools that fix them.
 
-We'll use two accounts, **Ana with 100** and **Ben with 50**, a transfer of **30**, and a few
-other tiny tables, and walk from one database to many.
+You use two accounts, **Ana with 100** and **Ben with 50**, a transfer of **30**, and a few other
+tiny tables. You start with one database and finish with several. The SQL examples use an
+`accounts` table with `name` and `balance` columns. For how a database lays out rows and finds them
+fast, see [Indexes](#/system-design/indexes).
 
 ## A transfer that half-happens
 <StepMeta short="Half a transfer" kind="problem" />
@@ -46,11 +49,22 @@ other tiny tables, and walk from one database to many.
   ]}
 />
 
-Moving 30 from Ana to Ben is **two** updates. Run them one at a time and a crash, a deadlock or a
-network error between them leaves the database in a state that never should exist: 30 is gone.
+What goes wrong if you move money with two separate statements? Moving 30 from Ana to Ben is
+**two** updates. The stage runs them one at a time. The first takes 30 from Ana: 100 - 30 = 70. The
+database then crashes, so the second update (Ben 50 + 30 = 80) never arrives.
 
-Retrying doesn't help either, because the first update already happened. What we want is for the
-pair to behave like **one** step: both happen, or neither does.
+```sql
+UPDATE accounts SET balance = balance - 30 WHERE name = 'Ana'; -- Ana: 70
+-- the database crashes here
+UPDATE accounts SET balance = balance + 30 WHERE name = 'Ben'; -- never runs
+```
+
+The first statement is saved. The second never runs. Ana has 70 and Ben still has 50, so the total
+is 70 + 50 = **120** instead of 150. 30 has vanished. A crash is one cause. A deadlock or a
+network error between the two statements does the same.
+
+Retrying does not help either: run the pair again and Ana loses another 30. What you want is for
+the pair to behave like **one** step: both updates happen, or neither does.
 
 ## Transactions and ACID
 <StepMeta short="ACID" kind="idea" />
@@ -72,11 +86,27 @@ pair to behave like **one** step: both happen, or neither does.
   ]}
 />
 
-A **transaction** groups several operations into one unit. The classic promise is **ACID**:
+How do you make two statements behave like one? You wrap them in a **transaction**: a group of
+operations that the database treats as a single unit. `BEGIN` opens it, `COMMIT` makes it final,
+and `ROLLBACK` undoes it.
+
+```sql
+BEGIN;
+UPDATE accounts SET balance = balance - 30 WHERE name = 'Ana'; -- 70
+UPDATE accounts SET balance = balance + 30 WHERE name = 'Ben'; -- 80
+COMMIT;
+```
+
+On the stage, a crash before `COMMIT` would roll both updates back, so Ana is 100 and Ben is 50
+again. After `COMMIT`, both changes become real at once and the total is 70 + 80 = **150**. In a
+Node app with `pg`, you run the same three statements on one client and call `ROLLBACK` in the
+`catch` block.
+
+The classic promise of a transaction is **ACID**, four properties:
 
 - **Atomicity**: all of it happens or none of it does (the database undoes partial work using its log).
 - **Consistency**: the data respects your rules (for example, balances never go negative). The database enforces the constraints you declare; the rest is on your code.
-- **Isolation**: concurrent transactions don't see each other's half-finished work. How strictly is a dial, and the rest of this lesson.
+- **Isolation**: concurrent transactions don't see each other's half-finished work. How strictly is a dial, and the rest of this lesson is about it.
 - **Durability**: once committed, it survives a crash (the change is flushed to a log on disk first).
 
 <Callout kind="remember">
@@ -105,13 +135,31 @@ A **transaction** groups several operations into one unit. The classic promise i
   ]}
 />
 
-**Dirty read**: you read a value another transaction wrote but hasn't committed. If that
-transaction rolls back, you used data that never officially existed. Almost every database
-forbids this, even at its weakest common level.
+What can session B see while session A is halfway through a transaction? Two problems come from
+reading at the wrong moment. Each is called an *anomaly*: a result that could not happen if the
+transactions ran one after another.
 
-**Non-repeatable read**: you read the same row twice in one transaction and get different
-answers. Timeline: A reads Ana = 100. B commits Ana = 70. A reads Ana again and sees 70. A report
-that adds up several reads can then be internally inconsistent.
+A **dirty read** means you read a value another transaction wrote but has not committed. On the
+stage, session A updates Ana to 70 without committing. Session B reads Ana and gets 70. Then A rolls
+back, and Ana is 100 again. B acted on a value that never officially existed. Almost every database
+forbids dirty reads, even at its weakest common level.
+
+A **non-repeatable read** means you read the same row twice in one transaction and get different
+answers.
+
+```sql
+-- session A                     -- session B
+BEGIN;
+SELECT balance FROM accounts
+  WHERE name = 'Ana';  -- 100
+                                 UPDATE accounts SET balance = 70
+                                   WHERE name = 'Ana'; -- commits
+SELECT balance FROM accounts
+  WHERE name = 'Ana';  -- 70
+```
+
+A reads Ana as 100. B commits 70. A reads again inside the same transaction and now sees 70. A
+report that adds up several reads can then disagree with itself.
 
 ## Lost update
 <StepMeta short="Lost update" kind="technique" />
@@ -135,12 +183,24 @@ that adds up several reads can then be internally inconsistent.
   ]}
 />
 
-Two people book a seat at the same moment. Each session **reads** the count (10), computes 9 in
-application code, and **writes** it back. The second write overwrites the first, so one booking
-silently disappears.
+What if two sessions read a value, change it in application code, and write it back? Say two
+people book a seat at the same moment. The table says 10 seats are left. Each session **reads** the
+count, computes 10 - 1 = 9, and **writes** 9 back. The second write overwrites the first.
 
-Nothing failed and no error was raised, which is what makes this anomaly nasty. It's the classic
-read-modify-write race, and it can happen under read committed.
+```ts
+let seats = 10;
+
+const readA = seats; // session A reads 10
+const readB = seats; // session B reads 10, before A has written
+seats = readA - 1;   // A writes 9
+seats = readB - 1;   // B writes 9, overwriting A
+console.log(seats);  // 9, but two seats were sold: it should be 8
+```
+
+The code plays the stage's timeline in order: both reads come before either write. It prints `9`.
+Two sales produced one decrement, and no error was raised, which is what makes this anomaly nasty.
+It is the classic **read-modify-write** race (read a value, change it, write it back), and it can
+happen under read committed, a common default.
 
 ## Write skew and phantoms
 <StepMeta short="Skew, phantoms" kind="technique" />
@@ -165,13 +225,24 @@ read-modify-write race, and it can happen under read committed.
   ]}
 />
 
-**Write skew**: two transactions read the same facts, then each writes a *different* row based on
-what it read. Neither overwrites the other, so lost-update protection doesn't notice, but together
-they break a rule that each one checked alone (here, "at least one moderator online").
+Can transactions break a rule even when neither one overwrites the other? Yes, and the stage shows
+how. The rule: at least 1 moderator must stay online. 2 are online. Mia checks the count and sees
+2, so she may leave. Raj checks before Mia has written, also sees 2, and also may leave.
 
-**Phantom**: a query like "any bookings for room 4 between 10:00 and 11:00?" returns nothing, so
-two sessions each insert a booking in that slot. The rows they checked didn't exist yet, so there
-was nothing to lock. A new row appearing in a range you already queried is the phantom.
+```sql
+SELECT count(*) FROM moderators WHERE online; -- Mia sees 2, Raj sees 2
+UPDATE moderators SET online = false WHERE name = 'Mia'; -- session A
+UPDATE moderators SET online = false WHERE name = 'Raj'; -- session B
+```
+
+Each writes a *different* row, so lost-update protection finds no overlap. The result is **0**
+online: each decision was valid alone, but based on a read that was no longer true by commit time.
+That is **write skew**: two transactions read the same facts, then each writes a different row based
+on what it read.
+
+A **phantom** is the same idea for rows that do not exist yet. A query asks "any bookings for
+room 4 between 10:00 and 11:00?" and gets nothing, so two sessions each insert a booking in that
+slot. There was no row to lock. A new row appearing in a range you already queried is the phantom.
 
 <Callout kind="insight">
   Write skew and phantoms are the same idea: a decision based on a read that is no longer true by
@@ -200,7 +271,20 @@ was nothing to lock. A new row appearing in a range you already queried is the p
   ]}
 />
 
-Databases offer **isolation levels**, a dial between speed and safety:
+How do you pick how much of this to put up with? Databases offer **isolation levels**, a dial
+between speed and safety. A stronger level prevents more anomalies, and costs more waiting or more
+aborted transactions. You choose per transaction.
+
+```sql
+BEGIN ISOLATION LEVEL REPEATABLE READ;
+SELECT balance FROM accounts WHERE name = 'Ana'; -- 100
+-- B commits Ana = 70 meanwhile
+SELECT balance FROM accounts WHERE name = 'Ana'; -- still 100
+COMMIT;
+```
+
+At repeatable read, the second `SELECT` returns 100 again, because the transaction works from one
+snapshot. At read committed it would return 70. The levels, from weakest to strongest:
 
 - **Read committed**: you only see committed data, but each statement sees the latest commit. Prevents dirty reads. Allows non-repeatable reads, lost updates, write skew, phantoms.
 - **Repeatable read / snapshot**: the transaction sees one consistent snapshot taken at its start (at its first read in MySQL), usually built with **MVCC** (multi-version concurrency control: old row versions are kept so readers never block writers). Prevents non-repeatable reads. Write skew is still possible. The SQL standard says phantoms are allowed here, but PostgreSQL's snapshot version prevents them, so check your database.
@@ -231,14 +315,30 @@ aborts the second writer, while MySQL does not stop a plain read-modify-write.
   ]}
 />
 
-Three standard fixes, simplest first:
+How do you stop two sessions overwriting each other? There are three standard fixes, simplest
+first. All three apply to the seat table from the lost-update step, where the right answer after two
+bookings is 10 - 2 = 8.
 
-1. **Atomic update**: let the database do the arithmetic, `UPDATE seats SET n = n - 1 WHERE n > 0`. The read and write happen as one step under a row lock.
-2. **Explicit lock**: `SELECT ... FOR UPDATE` locks the row, so the second session waits until the first commits. At read committed it then reads the fresh value; in PostgreSQL at repeatable read it gets a serialization error and must retry.
-3. **Optimistic version check**: read the row with its `version`, then `UPDATE ... SET n = 9, version = 8 WHERE id = 1 AND version = 7`. If it changes 0 rows, someone else got there first, so re-read and retry. No locks held, which suits low contention.
+```sql
+-- 1. Atomic update: the database does the arithmetic
+UPDATE seats SET n = n - 1 WHERE id = 1 AND n > 0;
 
-For write skew, the fix is a lock on the rows you *read* (`FOR UPDATE` on the roster), a database
-constraint, or serializable isolation.
+-- 2. Explicit lock: the second session waits
+BEGIN;
+SELECT n FROM seats WHERE id = 1 FOR UPDATE;
+UPDATE seats SET n = 9 WHERE id = 1;
+COMMIT;
+
+-- 3. Optimistic check: version 7 must still be current
+UPDATE seats SET n = 9, version = 8 WHERE id = 1 AND version = 7;
+```
+
+1. **Atomic update.** The read and the write become one step under a row lock. This is the stage: session A sends `n = n - 1` and gets 10 - 1 = 9. Session B waits for A's lock, then runs on the fresh value, 9 - 1 = 8.
+2. **Explicit lock.** `SELECT ... FOR UPDATE` locks the row, so the second session waits until the first commits. At read committed it then reads the fresh value. In PostgreSQL at repeatable read it gets a serialization error and must retry.
+3. **Optimistic version check.** Read the row with its `version`, then update only if the version is unchanged. If the update changes 0 rows, someone else got there first, so re-read and retry. No locks are held, which suits low contention.
+
+For write skew the fix is different: lock the rows you *read* (`FOR UPDATE` on the roster), add a
+database constraint, or use serializable isolation.
 
 ## Across two databases
 <StepMeta short="Two-phase commit" kind="technique" />
@@ -262,12 +362,30 @@ constraint, or serializable isolation.
   ]}
 />
 
-Now Ana's account is in bank A's database and Ben's in bank B's. One database can't make both
-updates atomic, so we need agreement between them. **Two-phase commit (2PC)** is the classic
-protocol, led by a **coordinator**:
+What changes when Ana's account is in bank A's database and Ben's is in bank B's? One database
+cannot make both updates atomic, because each only controls its own data. You need the two to agree.
+**Two-phase commit (2PC)** is the classic protocol, led by a **coordinator** (the node that runs the
+protocol and decides the outcome):
 
 1. **Prepare**: the coordinator asks each participant "can you commit?". A participant that says yes has written the change durably and **promised** it can commit, so it keeps its locks.
 2. **Commit**: if everyone said yes, the coordinator logs the decision and tells all to commit. If anyone said no, it tells all to abort.
+
+On the stage, both banks vote yes, the coordinator logs the decision, then both commit and release
+their locks. PostgreSQL exposes the two phases directly:
+
+```sql
+-- on bank A's database (bank B runs the matching + 30)
+BEGIN;
+UPDATE accounts SET balance = balance - 30 WHERE name = 'Ana';
+PREPARE TRANSACTION 'transfer-42';  -- phase 1: promise to commit
+-- the coordinator logs "all yes", then:
+COMMIT PREPARED 'transfer-42';      -- phase 2
+```
+
+`PREPARE TRANSACTION` saves the transaction on disk and detaches it from the session, so it
+survives a crash. `COMMIT PREPARED` (or `ROLLBACK PREPARED`) can run later, even from another
+connection. The server needs `max_prepared_transactions` set above 0. An application coordinator
+runs these two commands on each bank in turn.
 
 ## When the coordinator fails
 <StepMeta short="Blocked" kind="case" />
@@ -291,15 +409,26 @@ protocol, led by a **coordinator**:
   ]}
 />
 
-The weak spot is the gap between the phases. If the coordinator dies after collecting the yes
-votes, the participants are **in doubt**: they promised to commit, so they can't unilaterally
-abort, and they can't commit without knowing the decision. They hold locks and **block** other
-transactions until the coordinator recovers.
+What if the coordinator dies after collecting the votes? That is the weak spot of 2PC: the gap
+between the phases. On the stage, both banks said yes, and then the coordinator crashes before it
+sends the decision. The banks ask "commit?" and get no answer.
 
-Add the extra network round trips and the lock time, and many systems avoid 2PC across services.
-It is still used inside some databases and in XA-style setups. The common alternative is to give
-up one big atomic step and use a chain of local transactions with compensations, called a
-**saga** (see the Sagas lesson).
+A participant in that state is **in doubt**. It promised to commit, so it cannot abort alone, and it
+cannot commit without knowing the decision, since the other bank might have been told the opposite.
+It keeps its locks and **blocks** other transactions on those rows until the coordinator returns.
+
+```sql
+SELECT gid, prepared FROM pg_prepared_xacts;
+-- transfer-42 | 2026-12-10 09:14:02+00   (still waiting, locks held)
+```
+
+This view lists prepared transactions that are waiting for a decision. An entry that stays for
+minutes means rows are locked for minutes.
+
+Add the extra network round trips and the lock time, and many systems avoid 2PC across services. It
+is still used inside some databases and in XA-style setups. The common alternative is to give up one
+big atomic step and use a chain of local transactions with compensations, called a **saga** (see
+[Sagas](#/system-design/sagas)).
 
 <Callout kind="watch-out">
   2PC trades availability for atomicity: one crashed coordinator can freeze rows in every
@@ -326,6 +455,12 @@ up one big atomic step and use a chain of local transactions with compensations,
     { from: 'svc', to: ['A', 'B'], label: 'commit', note: 'Everyone said yes, so both commit. 2PC blocks if the coordinator fails, so many systems use sagas instead.', set: { B: 'good' }, tag: { B: '2PC' } },
   ]}
 />
+
+The stage replays the whole lesson. Inside one database, the service runs `BEGIN`, both updates and
+`COMMIT`, which makes the transfer atomic and durable: 70 + 80 = 150. Choose the weakest isolation
+level that is still correct, and make everything else atomic with one statement or a lock. Across
+two databases one commit is not enough, so the service asks both to prepare, and commits when both
+say yes.
 
 - A **transaction** makes multi-step changes atomic and durable.
 - **Isolation** decides what concurrent transactions can see: dirty read, non-repeatable read, lost update, write skew and phantom are the anomalies.

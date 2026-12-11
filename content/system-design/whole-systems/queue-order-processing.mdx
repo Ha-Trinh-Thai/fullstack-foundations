@@ -3,7 +3,7 @@ title: "Order Processing with a Queue"
 order: 13
 group: "Building Blocks in Practice"
 summary: "Turn a paid order into warehouse picks, invoices and emails through queues sized with real numbers, with timeouts, retries and a dead-letter runbook."
-minutes: 13
+minutes: 14
 level: intermediate
 status: ready
 learn:
@@ -21,11 +21,9 @@ learn:
     step: 8
 ---
 
-The shop has a paid order. Now the warehouse must pick it, a PDF invoice must be built, an email must go
-out and analytics must hear about it. This lesson builds that pipeline. The queue basics (acks, burst
-arithmetic, idempotent consumers, poison messages) are in [Message Queues](#/system-design/queues). Here
-we use them with the shop's numbers: **300 orders/s** on sale day, **40 API instances**, and a warehouse API
-that is the real limit.
+A shopper pays for order 1042. Now four things must happen: the warehouse must pick the items, a PDF invoice must be built, a confirmation email must go out, and analytics must hear about it. Doing all four inside the checkout request would make the shopper wait. So the API puts each job on a **queue** (a waiting line of messages) and **workers** (small programs that take one job at a time) do the work later.
+
+This lesson builds that pipeline with the shop's sale-day numbers: **300 orders/s**, **40 API instances**, and a warehouse API that is the real limit. The queue basics (acks, burst arithmetic, idempotent consumers, poison messages) are in [Message Queues](#/system-design/queues). Here you use them on one concrete pipeline.
 
 ## Four jobs per order
 <StepMeta short="Four jobs" kind="problem" />
@@ -49,13 +47,30 @@ that is the real limit.
   ]}
 />
 
-One queue is easy to build. It also ties every job to the speed of the slowest one. The PDF job runs
-for about 3 seconds, so 20 workers can finish only 20 ÷ 3 = **6.7 invoices a second**. At 10 orders/s
-(the busy hour) the PDFs arrive faster than that and take every worker.
+Why not put all four jobs on one queue? It is the simplest design, and it works until the jobs have different speeds. A PDF invoice takes about 3 seconds. A warehouse pick takes 0.2 seconds. Workers take jobs in arrival order, so a fast job that sits behind slow ones waits for them.
 
-The pick job needs 0.2 seconds, but it sits in the same line. The warehouse, the one team that is
-waiting on a human with a trolley, gets its orders late because of PDFs. The fix is not more workers.
-It is to stop mixing jobs with different speeds and different owners.
+Take the busy hour: 10 orders/s, so 10 PDFs/s arrive. 20 workers each finish one PDF per 3 seconds, which is 20 ÷ 3 = 6.7 PDFs/s of capacity. The queue grows by 10 − 6.7 = 3.3 PDFs every second.
+
+```ts
+const workers = 20;
+const pdfSeconds = 3;
+const pdfCapacity = workers / pdfSeconds; // PDFs finished per second
+const pdfArrivals = 10;                   // one per order, busy hour
+
+const growthPerSec = pdfArrivals - pdfCapacity;
+const backlog = growthPerSec * 600;       // after 10 minutes
+const waitSeconds = backlog / pdfCapacity;
+console.log(pdfCapacity.toFixed(1));
+console.log(Math.round(backlog), Math.round(waitSeconds));
+// 6.7
+// 2000 300
+```
+
+The first line prints `6.7`. The second prints `2000 300`: after 10 minutes, 2,000 invoices are ahead of the newest job, and clearing them takes 300 seconds. A pick that needs 0.2 seconds now waits 5 minutes. In the stage, the workers turn red and the pick is stuck in the same line as the PDFs.
+
+The warehouse is the team waiting on a person with a trolley, and it sees orders late because of invoices. More workers only hide the problem. The fix is to stop mixing jobs with different speeds and different owners.
+
+In plain words: one line is only as fast as its slowest job.
 
 ## A queue per job type
 <StepMeta short="Queue per job" kind="solution" />
@@ -80,12 +95,16 @@ It is to stop mixing jobs with different speeds and different owners.
   ]}
 />
 
-Make **one queue for each job type**. The pick queue is small and urgent. The invoice queue is slow and
-patient. Email talks to a provider with limits of its own. Analytics can wait or be shed.
+Give each job type its own queue. A slow job then slows only its own line. The stage shows one `order.paid` event becoming four messages, one per queue.
 
-Each queue gets what suits its job: a worker count, a concurrency cap, a retry schedule and an alarm
-threshold. The cost is four things to run and watch instead of one. That is a good deal, because each
-one now has a clear owner and a number that means something.
+Each queue gets settings that suit its job:
+
+- **Pick:** 0.2 s per job, urgent. Alarm when the oldest message is older than 2 minutes.
+- **Invoice:** 3 s per job, scaled on its own. It may lag 10 minutes and nobody notices.
+- **Email:** calls an email provider with limits of its own, so it has its own concurrency cap and retry schedule.
+- **Analytics:** lowest value. It is the first to be paused if the broker is under pressure.
+
+The cost is four things to run and watch instead of one. That is a good deal, because each queue now has a clear owner and an alarm number that means something for that job. With the invoice queue 10 minutes behind, the pick queue is still under 2 minutes.
 
 <Callout kind="rule">
   Split queues by speed, owner and failure behaviour. If a slow job can block a fast one, they need
@@ -114,9 +133,9 @@ one now has a clear owner and a number that means something.
   ]}
 />
 
-Keep the message small and stable. It carries a **message id** (for dedupe), a **type** and **version**
-(so consumers can change safely), the **order id** and a **created at** time. It does not carry the
-address or the items. The worker reads those from the orders db when it runs.
+What should a message contain? The tempting answer is the whole order, so the worker has everything it needs. The problem is size and age. A whole order with 3 items is about 5 KB. At 300 orders/s and 4 queues you publish 1,200 messages/s, which is 6 MB/s of mostly copied data. The copy also goes stale: if the shopper cancels while the message waits, the message still says "paid".
+
+Send an **envelope** instead: a small message that names the work and points at the data. It carries a **message id** (so a consumer can spot a duplicate), a **type** and **version** (so consumers can change safely), the **order id** and a **created at** time.
 
 ```json
 {
@@ -128,10 +147,7 @@ address or the items. The worker reads those from the orders db when it runs.
 }
 ```
 
-Ids, not whole orders, for two reasons. The queue holds 25 times fewer bytes, and the data the worker
-reads is current. A message that waited 20 minutes still reads today's order, including a cancel.
-The `messageId` is what the consumer records for dedupe, as in the
-[queues lesson](#/system-design/queues).
+This envelope is about 200 bytes. 1,200 messages/s × 200 B = 240 KB/s, 25 times fewer bytes than 6 MB/s. When the pick worker runs, it reads order 1042 from the orders db, as the stage shows, and sees the current address, the current items and any cancel. If the type is `order.paid` with a version it does not know, it sends the message to the dead-letter queue instead of guessing. The `messageId` is what the consumer records for dedupe, as in the [queues lesson](#/system-design/queues).
 
 ## Size the workers
 <StepMeta short="Size workers" kind="technique" />
@@ -150,18 +166,36 @@ The `messageId` is what the consumer records for dedupe, as in the
     { from: 'api', to: 'q', label: '300 picks/s', kind: 'event', note: 'Sale day: 300 orders/s for 10 minutes, one pick job each.', tag: { api: '300/s' } },
     { at: 'wk', note: 'In flight = rate x time = 300 x 0.4 s = 120 jobs at once. With 25% headroom that is about 150 workers.', tag: { wk: '150 needed' } },
     { from: 'wk', to: 'wh', label: 'create pick', note: 'But the warehouse API takes 100 req/s. At 0.4 s per call that is 100 x 0.4 = 40 workers. A 41st worker only gets rejected calls.', tag: { wh: 'limit 100/s' }, set: { wh: 'hot' } },
-    { at: 'wk', note: 'So we cap pick workers at 40. The limit comes from the downstream, not from the arithmetic of our own side.', tag: { wk: 'cap 40' }, set: { wk: 'active' } },
+    { at: 'wk', note: 'So cap the pick workers at 40. The limit comes from the downstream, not from the arithmetic on your own side.', tag: { wk: 'cap 40' }, set: { wk: 'active' } },
     { at: 'q', note: 'Backlog grows by 300 - 100 = 200/s for 600 s: 120,000 jobs. After the sale arrivals are 3/s, so it drains at 97/s in about 21 minutes.', tag: { q: '120,000 waiting' }, set: { q: 'hot' } },
   ]}
 />
 
-The sizing rule is rate × time = jobs in flight. At 300 picks/s and 0.4 s each, that is **120 in
-flight**, so about **150 workers** with some headroom. The queue lesson did the same sum for emails.
+How many workers does the pick queue need? Use the rule **jobs in flight = rate × time**. If 300 jobs arrive each second and each takes 0.4 seconds, then 300 × 0.4 = **120 jobs are running at any moment**. Add 25% headroom for bursts and you need about **150 workers**. The queue lesson did the same sum for emails.
 
-Then check the downstream. The warehouse API accepts **100 requests/s**. At 0.4 s a call, 100 × 0.4 =
-**40 workers** is the most it can use. More workers would only collect `429` errors and retries. So cap
-the pick workers at 40, and let the queue hold the rest: 200/s × 600 s = **120,000 jobs**, drained in
-about 21 minutes once arrivals fall to 3/s. Step 8 asks whether that is acceptable.
+Then check the downstream. The warehouse API accepts **100 requests/s**. At 0.4 s a call, one worker makes 2.5 calls/s, so 100 ÷ 2.5 = **40 workers** is the most it can use. A 41st worker would only collect `429 Too Many Requests` errors and retries. So the cap is the smaller number.
+
+```ts
+function workersNeeded(rate: number, seconds: number, headroom = 0.25) {
+  return Math.round(rate * seconds * (1 + headroom));
+}
+const downstreamCap = (limitPerSec: number, seconds: number) =>
+  Math.floor(limitPerSec * seconds);
+
+const needed = workersNeeded(300, 0.4);
+const cap = downstreamCap(100, 0.4);
+const workers = Math.min(needed, cap);
+const backlog = (300 - 100) * 600;   // jobs left waiting after 10 min
+const drainMinutes = backlog / (100 - 3) / 60;
+console.log(needed, cap, workers);
+console.log(backlog, Math.round(drainMinutes));
+// 150 40 40
+// 120000 21
+```
+
+The first line prints `150 40 40`: you need 150, the warehouse allows 40, so you run 40. The queue absorbs the difference. Arrivals exceed the 100/s the warehouse takes by 200/s for 600 s, which leaves **120,000 jobs** waiting. After the sale arrivals fall to 3/s, so the queue drains at 97/s and empties in about 21 minutes. Step 8 asks whether that wait is acceptable.
+
+In plain words: the number of workers comes from your own rate, but the limit comes from whoever you call.
 
 ## Ack timeout vs work time
 <StepMeta short="Ack timeout" kind="technique" />
@@ -184,14 +218,16 @@ about 21 minutes once arrivals fall to 3/s. Step 8 asks whether that is acceptab
   ]}
 />
 
-When a worker takes a job, the queue hides it until the worker acks or a timeout passes. Set the
-timeout to about **2 × the p99 work time**. The invoice job runs 3 s typically and 8 s at p99, so the
-timeout is 16 s.
+What happens when a worker takes a job and then dies? The queue must give the job to someone else. It does that with a timeout. When a worker takes a job, the queue **hides** it. If the worker sends an **ack** (an acknowledgement that the work is done) before the **ack timeout** passes, the queue deletes the job. If not, it assumes the worker died and delivers the job again.
 
-Too short and normal jobs are delivered twice, so you do work twice. Too long and a crashed worker's
-job sits hidden for minutes. For the rare long job, keep the timeout short and let the worker **extend** it
-while it is still alive: a heartbeat every 15 s adds 30 s. A dead worker stops sending it, and the job
-comes back soon.
+Pick the timeout from the job's slow case. A good rule is **2 × the p99 work time** (*p99* means 99 of 100 jobs are faster). The invoice job takes 3 s typically and 8 s at p99, so the timeout is 2 × 8 = **16 s**. That is long enough for the slow ones and short enough to notice a dead worker.
+
+Both mistakes cost something:
+
+- Too short, say 5 s: every normal 8 s job is delivered twice, and you do the work twice.
+- Too long, say 10 minutes: a crashed worker's job sits hidden for 10 minutes.
+
+The stage shows a third case. Order 1042 has 400 line items and its PDF takes 60 s, far past 16 s. Do not raise the timeout for everyone. Keep it at 16 s and let the worker **extend** it while it is alive: every 15 s it asks for 30 more seconds. A dead worker stops asking, so its job returns within 30 s. Without the extension, the queue hands the same job to worker 2 at 16 s, and you build the same PDF twice.
 
 ## Retries and the DLQ
 <StepMeta short="Retries, DLQ" kind="solution" />
@@ -216,13 +252,30 @@ comes back soon.
   ]}
 />
 
-Not every failure deserves a retry. A **503** or a timeout is transient, so retry with backoff: 10 s, 1
-min, 5 min, 30 min, and park the job after the **fifth attempt**. A **400** (bad SKU, missing order) will
-fail every time, so send it to the dead-letter queue straight away.
+What should happen when a job fails? It depends on why. A `503 Service Unavailable` or a timeout is **transient**: the warehouse API is busy and may recover. Retry it, but wait longer each time, which is called **backoff**. A `400 Bad Request` for an unknown SKU is **permanent**: it fails the same way every time. Retrying it five times only wastes 10 s + 1 min + 5 min + 30 min, about 36 minutes, before it fails anyway.
 
-The DLQ is useful only with a **runbook**. When the orders DLQ is not empty, an alarm fires. Someone
-inspects a message, finds the cause (a bad SKU in the catalogue, say), fixes it, and
-**redrives** the messages to the work queue. Because the consumer is idempotent, a redrive is safe.
+A **dead-letter queue** (DLQ) is a side queue where jobs that will not succeed are parked, so they stop blocking the line and a person can look at them.
+
+```ts
+const delaysSec = [10, 60, 300, 1800];
+const maxAttempts = 5;
+
+function nextStep(status: number, attempt: number) {
+  const permanent = status >= 400 && status < 500 && status !== 429;
+  if (permanent || attempt >= maxAttempts) return { to: 'dlq' };
+  return { to: 'retry', delaySec: delaysSec[attempt - 1] };
+}
+console.log(nextStep(503, 1));
+console.log(nextStep(400, 1));
+console.log(nextStep(503, 5));
+// { to: 'retry', delaySec: 10 }
+// { to: 'dlq' }
+// { to: 'dlq' }
+```
+
+`nextStep` takes the status code and which attempt just failed. A 503 on attempt 1 returns the job in 10 s. A 400 goes straight to the DLQ. A 503 on attempt 5 has used up its tries, so it parks too. The stage shows both paths.
+
+A DLQ helps only with a **runbook**, the written steps someone follows. Here there are three. An alarm fires when the orders DLQ is not empty. Someone inspects a message and finds the cause, such as a bad SKU in the catalogue. After the fix, they **redrive** the messages: move them back to the work queue. Redrive is safe because the consumer is idempotent, so a message that had half worked can run again.
 
 ## Order per order
 <StepMeta short="Order per order" kind="idea" />
@@ -247,13 +300,32 @@ inspects a message, finds the cause (a bad SKU in the catalogue, say), fixes it,
   ]}
 />
 
-Queues keep messages in order only loosely, and retries break the order completely. A job that is
-retried 10 s later can run after a `cancelled` event for the same order. Partitions per key
-(from the queues lesson) help when you can use them. Often you cannot.
+Can you rely on the queue to keep jobs in order? Only loosely, and retries break it completely. Take order 1042. Its pick job fails and is set to retry in 10 s. In those 10 s the shopper cancels. The retry then runs after the cancel, and a naive worker would pick an order that no longer exists. The retry and the cancel never met in the queue, so queue order tells the worker nothing.
 
-The robust answer is for the consumer to **read the order's state before it acts**. The order status is
-the source of truth: a pick only runs for `paid`, an invoice for `paid` or `shipped`. The queue carries the
-hint, and the database decides.
+[Partitions per key](#/system-design/queues) can help when your broker has them, but often you cannot use them. The robust answer is for the consumer to **read the order's state before it acts**. The order's row in the database is the source of truth: a pick runs only for `paid`, an invoice for `paid` or `shipped`. The queue carries a hint, and the database decides.
+
+```ts
+const runsWhen: Record<string, string[]> = {
+  pick: ['paid'],
+  invoice: ['paid', 'shipped'],
+};
+const shouldRun = (job: string, status: string) =>
+  runsWhen[job]?.includes(status) ?? false;
+console.log(shouldRun('pick', 'paid'));
+console.log(shouldRun('pick', 'cancelled'));
+// true
+// false
+```
+
+In the worker, `pool` is a `pg` Pool and `job` is the message. The guard is these lines, and it also protects against any other reorder:
+
+```ts
+const { rows } = await pool.query(
+  'SELECT status FROM orders WHERE id = $1', [job.orderId]);
+if (!shouldRun(job.type, rows[0]?.status)) return; // ack, do nothing
+```
+
+For order 1042 the status is `cancelled`, so `shouldRun` is false, the worker acks the job and does nothing. No pick goes out.
 
 ## Watch age, not length
 <StepMeta short="Watch age" kind="technique" />
@@ -273,17 +345,26 @@ hint, and the database decides.
     { from: 'q', to: 'al', label: 'oldest age', kind: 'data', note: 'The metric is the age of the oldest message. On sale day it passes 120 s when the backlog reaches 12,000, about a minute in.', tag: { al: '120 s' }, set: { al: 'hot' } },
     { from: 'al', to: 'wk', label: 'scale out?', kind: 'error', note: 'Autoscaling on age would add workers, but the cap of 40 already matches the warehouse limit. More workers would only get 429s.' },
     { from: 'wk', to: 'wh', label: 'batch of 10 picks', note: 'The real fix is a bulk endpoint: 10 orders per call. 300 orders/s becomes 30 calls/s, inside the 100/s limit, so the backlog does not form.', tag: { wh: '30 calls/s' }, set: { wh: 'good' } },
-    { at: 'q', note: 'If the warehouse cannot batch, state it honestly: the sale-day target is 30 minutes, the daily one 2 minutes. An SLO that cannot be met is just noise.', tag: { q: 'two targets' } },
+    { at: 'q', note: 'If the warehouse cannot batch, state it honestly: the sale-day target is 30 minutes, the daily one 2 minutes. An SLO that cannot be met is noise.', tag: { q: 'two targets' } },
   ]}
 />
 
-Queue length is a poor alarm. It means different things at different drain speeds. The number the
-warehouse cares about is **how long a job waits**, and that is the **age of the oldest message**.
+Which number should the alarm watch? Queue length sounds natural but means different things at different drain speeds. 5,000 waiting jobs at 100 jobs/s drain in 50 s, which is fine. The same 5,000 at 10 jobs/s take 500 s, which is not. What the warehouse cares about is **how long a job waits**, which is the **age of the oldest message**.
 
-Set the SLO in those terms: "the warehouse sees every order within 2 minutes". Alarm on age. Then ask
-what the alarm can do. When the limit is our own worker count, scale on age. When the limit is the
-downstream, as here, scaling does nothing. Batch **10 picks per call**: 300/s becomes 30 calls/s, and
-the backlog never forms. If that is not possible, set a looser sale-day target and say so.
+```ts
+const ageSeconds = (waiting: number, drainPerSec: number) =>
+  waiting / drainPerSec;
+console.log(ageSeconds(5000, 100), ageSeconds(5000, 10));
+console.log(ageSeconds(12000, 100));
+// 50 500
+// 120
+```
+
+The first line prints `50 500`. The second prints `120`: on sale day the backlog grows by 200/s, so it reaches 12,000 about a minute in, and the oldest message is then 120 s old. That crosses the 2-minute line.
+
+State the target as a **service level objective** (SLO): "the warehouse sees every order within 2 minutes". Alarm on age. Then ask what the alarm can do. If the limit is your own worker count, scale out when the age rises. Here the limit is the downstream: the cap of 40 workers already matches the warehouse, and more would only get `429`s.
+
+The real fix is a bulk endpoint. Batch **10 picks per call**: 300 orders/s becomes 30 calls/s, inside the 100/s limit, and the backlog never forms. If the warehouse cannot batch, say so honestly and set two targets, 30 minutes on sale day and 2 minutes on a normal day. An SLO you cannot meet is noise.
 
 ## Which broker
 <StepMeta short="Which broker" kind="idea" />
@@ -308,15 +389,13 @@ the backlog never forms. If that is not possible, set a looser sale-day target a
   ]}
 />
 
-The jobs, queues and numbers above hold on any broker. What changes is the config and the ops work.
+Everything so far holds on any broker: the jobs, the queues, the numbers. A **broker** is the server that stores the queues. What changes is the config and the ops work, meaning the running and watching.
 
-- [RabbitMQ](#/system-design/rabbitmq-background-jobs): routing keys, priorities, delayed retries, per-message acks.
-- [SQS](#/system-design/sqs-async-processing): a managed queue, with a visibility timeout, a built-in DLQ and redrive.
-- [Kafka](#/system-design/kafka-event-streaming): a replayable log for many readers. Its step 9 holds the full
-  choice between all three.
+- [RabbitMQ](#/system-design/rabbitmq-background-jobs): routing keys, priorities, delayed retries, per-message acks. A good home for task queues.
+- [SQS](#/system-design/sqs-async-processing): a managed queue on AWS with a visibility timeout, a built-in DLQ and redrive. No servers to run.
+- [Kafka](#/system-design/kafka-event-streaming): a log that many services read and replay. It is more than a job queue needs, unless several teams want the same events. Its step 9 holds the full choice between all three.
 
-For a shop already on AWS that wants no servers, start with SQS. For a team with routing needs, RabbitMQ.
-Reach for Kafka only when several consumers need the same history.
+For a shop already on AWS that wants no servers, start with SQS. For a team with routing needs, pick RabbitMQ. Reach for Kafka only when several consumers need the same history. Whichever you pick, the lessons stay: size by rate × time, cap by the downstream, retry transient errors, watch age.
 
 ## Recap
 <StepMeta short="Recap" kind="recap" />

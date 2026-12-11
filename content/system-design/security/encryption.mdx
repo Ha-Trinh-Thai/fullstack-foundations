@@ -2,7 +2,7 @@
 title: "Encryption & Secrets"
 order: 3
 summary: Keep data unreadable in transit and at rest, and keep keys and passwords out of code.
-minutes: 12
+minutes: 16
 level: intermediate
 status: ready
 learn:
@@ -24,9 +24,13 @@ A tiny invoicing app, **Ledgerly**, keeps its database password in a config file
 committed, a contractor clones the repo, and a nightly backup is copied to a shared bucket with
 open permissions. Nothing was hacked, and still every customer invoice is one `psql` command away.
 
-Encryption and secrets management are about making that kind of accident harmless: data is
-scrambled where it travels and where it sits, and the keys and passwords live somewhere that can
-count who asked for them.
+How do you make that kind of accident harmless? Two jobs. First, scramble the **data** where it
+travels and where it sits, so a copy is useless without a key. Second, keep the **keys and
+passwords** somewhere that can count who asked for them. *Encryption* means turning readable data
+(*plaintext*) into unreadable data (*ciphertext*) with a *key*, a secret number that only the
+right people hold. *Secrets management* is how you store and hand out those keys and passwords.
+
+Each step below adds one layer to Ledgerly, and the last two cases put them under pressure.
 
 ## A password in the repo
 <StepMeta short="Leaked secret" kind="problem" />
@@ -44,17 +48,34 @@ count who asked for them.
     { at: 'repo', note: 'The config file with the database password was committed.', set: { repo: 'hot' }, tag: { repo: 'password inside' } },
     { from: 'repo', to: 'st', label: 'git clone', kind: 'data', note: 'Every clone, fork, CI log and laptop backup copies it. A contractor now has it.' },
     { at: 'st', note: 'Git keeps history, so even a deleted line is still there.' },
-    { from: 'st', to: 'db', label: 'psql -U app', note: 'Nothing was hacked. The stranger just logs in.', set: { db: 'down' }, tag: { db: 'read by stranger' } },
+    { from: 'st', to: 'db', label: 'psql -U app', note: 'Nothing was hacked. The stranger logs in.', set: { db: 'down' }, tag: { db: 'read by stranger' } },
     { from: 'db', to: 'st', label: 'every invoice', kind: 'response', note: 'Treat a committed secret as public: replace it, do not hide the evidence.' },
   ]}
 />
 
-The password is in the repo, so it is in every clone, every fork, every CI log that printed the
-config and every laptop backup. The same goes for a backup file: whoever can read the file can read
-the data, unless the data inside it is encrypted.
+Why is a password in a repo already a leak, even if nobody has used it yet? Because a repo is
+copied by design. The password sits in every clone, every fork, every CI log that printed the
+config and every laptop backup. A backup file works the same way: whoever can read the file can
+read the data, unless the data inside it is encrypted.
 
-Two separate jobs come out of this. Protect **data** (what is stored and what travels), and protect
-the **keys and passwords** that unlock it.
+Deleting the line does not help either. Git keeps *history* (every earlier version of every file),
+so the old line is one command away. Run this on the contractor's copy:
+
+```bash
+git log -p -S'DB_PASSWORD' -- config/production.env
+```
+
+`-S` searches history for commits that added or removed that text. The output includes the commit
+that removed the line, with the password on a line starting with `-`. You can see why the stage
+treats the stranger's `psql -U app` as the easy part: the hard part, finding the password, took one
+command.
+
+Two separate jobs come out of this. Protect **data** (what is stored and what travels), and
+protect the **keys and passwords** that unlock it. The next steps do the first job, then the
+second.
+
+In plain words: once a secret has been written down somewhere you do not control, assume
+everyone can read it.
 
 <Callout kind="rule">
   A secret that touched a repo, a chat message or a log line is compromised. The fix is to replace
@@ -85,14 +106,40 @@ the **keys and passwords** that unlock it.
   ]}
 />
 
-**Encryption in transit** means TLS: the two ends agree on keys in a handshake, then everything
-after is encrypted and tamper-evident. The certificate lets the client check it is talking to the
-real server, not someone in the middle, but only if clients **verify the certificate and the name**
-(for PostgreSQL, `sslmode=verify-full`; plain `require` still allows a man in the middle).
+Browsers already use HTTPS. Is that enough? Look at the stage: Ledgerly has three links, browser
+to gateway, gateway to app, app to database. If only the first is encrypted, the other two carry
+invoices in plaintext across a network you share with other machines.
 
-Browsers get this by default over HTTPS. The mistake is stopping there. Internal links cross
-shared networks, other tenants' machines and misconfigured switches, so use TLS between services
-and to the database as well. Many teams add mutual TLS so both sides prove who they are.
+**Encryption in transit** means *TLS* (Transport Layer Security, the protocol under HTTPS). The two
+ends first run a *handshake*: they agree on keys without ever sending those keys across the
+wire. After it, everything is encrypted and tamper-evident, which means a changed byte is detected.
+The server also shows a *certificate*, a signed statement "this key belongs to this name". That is
+what lets the client tell the real server from someone in the middle, but only if the client
+**verifies the certificate and the name**. For PostgreSQL that is `sslmode=verify-full`; plain
+`require` encrypts but never checks who answered, so a man in the middle still gets through.
+
+Internal links cross shared networks, other tenants' machines and misconfigured switches, so use
+TLS on all three hops. In `pg` the app side looks like this (the file path is where your platform
+puts the certificate authority file, the list of signers you trust):
+
+```ts
+import { readFileSync } from 'node:fs';
+import { Pool } from 'pg';
+
+const pool = new Pool({
+  host: 'db.internal',
+  database: 'invoices',
+  ssl: {
+    ca: readFileSync('/etc/ssl/ledgerly-ca.pem', 'utf8'),
+    rejectUnauthorized: true, // verify the certificate and the name
+  },
+});
+```
+
+`rejectUnauthorized: true` is the point: it makes the handshake fail when the certificate is
+unsigned, expired or issued for another name. Setting it to `false` keeps the padlock and drops the
+protection. Many teams also add *mutual TLS*, where the server checks the client's certificate too,
+so both sides prove who they are.
 
 ## Certificates expire
 <StepMeta short="Cert expiry" kind="problem" />
@@ -117,12 +164,31 @@ and to the database as well. Many teams add mutual TLS so both sides prove who t
   ]}
 />
 
-Every certificate has an end date. When it passes, clients refuse the connection, and from the
-outside that looks exactly like an outage. Expired certificates are a classic cause of avoidable
-downtime, and the usual reason is a renewal someone did by hand.
+What goes wrong with a perfectly encrypted link? Every certificate has an end date. When it
+passes, clients refuse the connection, and from the outside that looks exactly like an outage. In
+the stage the front door works, but the app's certificate ended two days ago, so the gateway's
+handshake fails and the customer gets a 502 for a healthy app. The usual reason is a renewal
+someone did by hand and forgot.
 
-Short lifetimes help security (a stolen key stops working soon) but only if renewal is automatic.
-Issue, install and reload with no human in the loop, and monitor the days left as a metric.
+Short lifetimes help security (a stolen key stops working soon), but only if renewal is automatic.
+An *ACME* client (the protocol Let's Encrypt uses) or your cloud's certificate manager issues,
+installs and reloads with no human in the loop. Then watch the days left as a metric:
+
+```ts
+const day = 86_400_000; // milliseconds in a day
+
+function daysLeft(notAfter: string, now: string): number {
+  return Math.floor((Date.parse(notAfter) - Date.parse(now)) / day);
+}
+
+console.log(daysLeft('2026-12-31', '2026-12-10')); // 21
+console.log(daysLeft('2026-12-08', '2026-12-10')); // -2
+```
+
+The first call is a healthy certificate with 21 days left. The second is the stage's app
+certificate, two days past its end, so the result is negative. Alert when the number drops below
+about 14, well before a human would notice. A fixed alert threshold turns a surprise outage into a
+ticket.
 
 ## Encryption at rest
 <StepMeta short="At rest" kind="idea" />
@@ -146,13 +212,47 @@ Issue, install and reload with no human in the loop, and monitor the days left a
   ]}
 />
 
-**Encryption at rest** scrambles stored data: the disk, the database files, the object storage
-bucket, the backups. Turn it on everywhere; on managed databases and cloud storage it is usually a
-checkbox, and it costs little.
+If the disk is encrypted, is the data safe? From whom? *Encryption at rest* scrambles stored data:
+the disk, the database files, the object storage bucket, the backups. It protects against someone
+getting the **storage**: a stolen drive, a leaked snapshot, a bucket copied by mistake. In the
+stage the thief reads the raw files and sees only noise.
 
-Be clear about what it buys. It protects against someone getting the **storage** (a stolen drive,
-a leaked snapshot, a bucket copied by mistake). It does not protect against someone using the
-**application**, because the database decrypts transparently for any session that is allowed in.
+It does not protect against someone using the **application**. The app has a valid login, and the
+database decrypts transparently for any session it trusts, so a leaked app credential or a SQL
+injection gets the same rows in the clear. Here is the idea with real encryption, using one key
+and Node's built-in `crypto` (AES-256-GCM, a standard cipher that also detects tampering):
+
+```ts
+import { createCipheriv, createDecipheriv, randomBytes } from 'node:crypto';
+
+function seal(text: string, key: Buffer, iv: Buffer): Buffer {
+  const c = createCipheriv('aes-256-gcm', key, iv);
+  return Buffer.concat([c.update(text, 'utf8'), c.final(), c.getAuthTag()]);
+}
+function open(sealed: Buffer, key: Buffer, iv: Buffer): string {
+  const d = createDecipheriv('aes-256-gcm', key, iv);
+  d.setAuthTag(sealed.subarray(sealed.length - 16));
+  const body = sealed.subarray(0, sealed.length - 16);
+  return d.update(body).toString('utf8') + d.final('utf8');
+}
+```
+
+`seal` returns the ciphertext plus a 16-byte tag, and `open` refuses anything that was changed. The
+*iv* (initialisation vector) is a fresh random number used once per message. Now the stage's two
+readers:
+
+```ts
+const diskKey = randomBytes(32);
+const iv = randomBytes(12);
+const row = seal('invoice 1042: 2000 cents', diskKey, iv);
+console.log(row.length); // 40
+console.log(open(row, diskKey, iv)); // invoice 1042: 2000 cents
+open(row, randomBytes(32), iv); // throws: wrong key
+```
+
+The thief holds only `row`: 40 bytes of noise (24 bytes of text plus the 16-byte tag). The app
+holds `diskKey`, so it reads the invoice as normal. Same bytes, different outcome: the key is the
+whole difference. That is why access control and secrets handling matter as much as the encryption.
 
 <Callout kind="watch-out">
   Disk encryption does nothing against a leaked app credential or a SQL injection. That is why
@@ -180,13 +280,50 @@ a leaked snapshot, a bucket copied by mistake). It does not protect against some
   ]}
 />
 
-Encrypting 12 TB straight through a key service would be slow, and the master key must never
-leave it. So use two layers. A fresh **data key** encrypts each file (here, one per file: 4 million
-files, 4 million keys). The **master key** inside the key management service (KMS) encrypts, or
-**wraps**, only those small data keys.
+Now the files: 12 TB in a bucket. Encrypting all of it through a key service would be slow, and
+the master key must never leave that service. How do you get both speed and a protected key? Use
+two layers. A fresh **data key** encrypts each file, locally and fast. In the stage there is one per
+file: 4 million files, 4 million data keys. The **master key**, kept inside the key management
+service (*KMS*, a small audited service that does the cryptography for you), encrypts, or
+**wraps**, only those small data keys. A wrapped key is safe to store next to its file.
 
-To read a file, the app sends the wrapped key to the KMS, which unwraps it only if the caller is
-allowed. The big data never travels to the KMS, and the master key never travels out.
+To write, the app asks the KMS for a data key and gets it twice: in plain (use it now, then forget
+it) and wrapped (store it). To read, the app sends the wrapped key to the KMS, which unwraps it
+only if the caller is allowed. Here is a toy KMS. `seal` and `open` are from the last
+step; `masters` holds key versions by number, and in a real KMS it never leaves the service:
+
+```ts
+const masters = new Map<number, Buffer>([[1, randomBytes(32)]]);
+let current = 1;
+
+function wrap(dataKey: Buffer, version: number): Buffer {
+  const iv = randomBytes(12);
+  const c = createCipheriv('aes-256-gcm', masters.get(version)!, iv);
+  const body = Buffer.concat([c.update(dataKey), c.final()]);
+  return Buffer.concat([iv, c.getAuthTag(), body]); // 12 + 16 + 32 bytes
+}
+function unwrap(blob: Buffer, version: number): Buffer {
+  const key = masters.get(version)!;
+  const d = createDecipheriv('aes-256-gcm', key, blob.subarray(0, 12));
+  d.setAuthTag(blob.subarray(12, 28));
+  return Buffer.concat([d.update(blob.subarray(28)), d.final()]);
+}
+```
+
+`wrap` is the cipher from step 4 applied to a 32-byte key instead of a file. Its output is
+12 + 16 + 32 = 60 bytes, the "about 60 bytes" in step 6. The use is then:
+
+```ts
+const plain = randomBytes(32); // the data key: fresh, one per file
+const wrapped = wrap(plain, current); // 60 bytes, stored beside the file
+const iv = randomBytes(12);
+const file = seal('invoice 1042: 2000 cents', plain, iv);
+console.log(wrapped.length); // 60
+console.log(open(file, unwrap(wrapped, 1), iv)); // invoice 1042: 2000 cents
+```
+
+The big data (`file`) was encrypted in the app. Only 32 bytes of key went through `wrap`. After
+this, `plain` is thrown away: the file can be read again only by asking the KMS to `unwrap`.
 
 <Callout kind="insight">
   This pattern is called envelope encryption. The strong key stays in a small, audited place, and
@@ -215,10 +352,29 @@ allowed. The big data never travels to the KMS, and the master key never travels
   ]}
 />
 
-Keys should change on a schedule, and immediately after any suspicion. With envelope encryption,
-routine rotation adds a new master key version for new wraps, and old wraps still unwrap. When you
-must retire the old version (for example after a suspected leak), **re-wrap** each data key: unwrap
-with the old version, wrap with the new one. That is a few hundred megabytes, not a 12 TB rewrite.
+Keys should change on a schedule, and immediately after any suspicion. Does changing the master
+key mean re-encrypting 12 TB? No, and that is the payoff of the envelope. Routine rotation adds a
+new master key version for new wraps, and old wraps still unwrap with the old version. When you
+must retire the old version (for example after a suspected leak), **re-wrap** each data key:
+unwrap with the old version, wrap with the new one.
+
+The sizes in the stage show why this is cheap. 4 million wrapped keys at 60 bytes each is
+4,000,000 × 60 = 240 MB. The files are 12 TB, which is 12,000,000 MB, so re-encrypting them
+would move 50,000 times more data. Continuing the toy KMS from the last step (`masters`, `wrap`,
+`unwrap`, `plain`, `wrapped`, `file` and `iv` all come from there):
+
+```ts
+masters.set(2, randomBytes(32)); // a new master key version
+current = 2;
+
+const rewrapped = wrap(unwrap(wrapped, 1), 2); // old version in, new out
+console.log(open(file, unwrap(rewrapped, 2), iv)); // invoice 1042: 2000 cents
+console.log(rewrapped.equals(wrapped)); // false
+```
+
+The file is read with the same `file` bytes and the same `iv`: only the 60-byte wrapped key changed
+(`false` on the last line). Nothing touched the data. The plain key exists only inside `wrap(unwrap(...))`,
+which is the part a real KMS does on its side as a single `rewrap` call.
 
 Rotating a **data key** does mean re-encrypting that file, so do it per file when needed (for
 example when a customer leaves). Managed KMSs can rotate the master key automatically; turn it on
@@ -248,14 +404,33 @@ and keep old versions available for decrypting.
   ]}
 />
 
+Envelope encryption protects data, but something still has to hold the database password. Where?
 A **secrets manager** (a vault) stores passwords, API keys and certificates, encrypts them with a
-KMS and checks who is asking. The app proves its identity (a cloud role or workload identity, so
-there is no password to start with), fetches what it needs at startup or when it expires, and keeps
-it in memory.
+KMS and checks who is asking. The app proves its identity with a cloud role or *workload
+identity* (a name the platform gives the running instance), so there is no password to start
+with. It then fetches what it needs at startup, and keeps it in memory.
 
-Best of all is a **dynamic** credential: the manager creates a database user for this instance,
-valid for an hour, and the database removes it afterwards. A leak then expires by itself, and each
-instance has its own name in the audit log. Plain stored secrets still need rotation on a schedule.
+Best of all is a **dynamic** credential, the stage's one-hour lease: the manager creates a
+database user for this instance, valid for an hour, and the database removes it afterwards. A leak
+then expires by itself, and each instance has its own name in the audit log. Plain stored secrets
+still need rotation on a schedule. The code names the secret and never holds its value (`vault`
+here stands for your manager's client; it is not a real library):
+
+```ts
+const lease = await vault.issueDbUser({ role: 'invoice-app', ttlSeconds: 3600 });
+
+const pool = new Pool({
+  host: 'db.internal',
+  database: 'invoices',
+  user: lease.user, // for example app-7f3a, created for this instance
+  password: lease.password, // lives in memory only
+});
+```
+
+Read it top to bottom as the stage does. The first line authenticates with the instance's role and
+gets a user and password. The pool then connects with them. Nothing is in the repo, the image or
+the logs, so the contractor's clone from step 1 contains no password at all. After 3600 seconds the
+user is dropped.
 
 <Callout kind="remember">
   Passwords are a different case: never encrypt them. Store a salted hash from a slow algorithm
@@ -287,13 +462,30 @@ instance has its own name in the audit log. Plain stored secrets still need rota
   ]}
 />
 
-A key is only as safe as the list of who can use it. Give each service its own identity and only the
-permissions it needs: this app may decrypt invoices, the reporting job may not. Keep admin rights
-(create, rotate, delete keys) separate from usage rights.
+A key is only as safe as the list of who can use it. If every service can decrypt everything, one
+compromised service exposes everything. *Least privilege* means each service gets its own identity
+and only the permissions it needs: the invoice app may decrypt invoices, the reporting job may
+not. Keep admin rights (create, rotate, delete keys) separate from usage rights, because using a
+key and managing it are different jobs. A key policy states this:
+
+```json
+{
+  "Statement": [
+    { "Effect": "Allow", "Principal": "invoice-app",
+      "Action": ["kms:Decrypt"], "Resource": "key/invoices" },
+    { "Effect": "Allow", "Principal": "key-admins",
+      "Action": ["kms:RotateKey", "kms:DisableKey"], "Resource": "key/invoices" }
+  ]
+}
+```
+
+Anything not allowed is denied. The invoice app can decrypt and nothing else; the admins can rotate
+but cannot decrypt. The reporting worker is not listed, so its `Decrypt` call in the stage comes
+back `AccessDenied`.
 
 Every unwrap and every secret read should land in an **audit log** that the people who use the
-keys cannot edit. The log is what answers "who touched this, and when?" after an incident.
-
+keys cannot edit. The log is what answers "who touched this, and when?" after an incident, and
+it lets you alert on odd patterns, such as decrypts at 3 a.m.
 
 ## Case: a leaked API key
 <StepMeta short="Leaked key" kind="case" />
@@ -313,24 +505,30 @@ keys cannot edit. The log is what answers "who touched this, and when?" after an
   hops={[
     { at: 'repo', note: 'At 14:02 a developer pushes the key. Bots scrape new commits within minutes.', set: { repo: 'hot' }, tag: { repo: '14:02 pushed' } },
     { from: 'repo', to: 'st', label: 'scrape', kind: 'data', note: 'Within a few minutes a stranger has it.' },
-    { from: 'st', to: 'pr', label: 'POST /charges', note: 'From 14:04 the stranger spends on our account: 31 calls from an unknown address.' },
-    { from: 'pr', to: 'au', label: 'log every call', kind: 'event', note: 'The logs are how we later find the use.' },
+    { from: 'st', to: 'pr', label: 'POST /charges', note: 'From 14:04 the stranger spends on the shop\'s account: 31 calls from an unknown address.' },
+    { from: 'pr', to: 'au', label: 'log every call', kind: 'event', note: 'The logs are how the use is found later.' },
     { at: 'pr', note: 'At 14:15 the old key is revoked at the provider. Revoke first, accept a short outage, understand later.', tag: { pr: 'key revoked' } },
     { from: 'st', to: 'pr', label: 'POST /charges', kind: 'error', note: 'The stolen key no longer works.', set: { st: 'down' } },
     { from: 'v', to: 'app', label: 'new key', kind: 'response', note: 'At 14:20 a new key is in the secrets manager and the app reloads. Then remove it from code and turn on secret scanning.', set: { app: 'good' }, tag: { app: 'new key' } },
   ]}
 />
 
-A developer pushes a payment API key to a public repo at 14:02. Bots scrape new commits within
-minutes. The order of response matters.
+What do you do first when a key leaks? The order matters more than the speed of any single step.
+Here a developer pushes a payment API key to a public repo at 14:02. Bots scrape new commits
+within minutes, and by 14:04 a stranger is making calls: 31 of them from an unknown address.
 
-1. **Revoke** the key at the provider now. Do not wait to understand it first.
-2. **Rotate**: create a new key in the secrets manager and let the app reload it.
+1. **Revoke** the key at the provider now (14:15 in the stage). Do not wait to understand it first.
+   The stolen key stops working, even though that may cause a short outage.
+2. **Rotate**: create a new key in the secrets manager and let the app reload it (14:20).
 3. **Find the use**: search provider and audit logs for calls with the old key, from where, for what.
-4. **Clean up**: remove it from code, turn on secret scanning and push protection, then write down
-   how it got there.
+4. **Clean up**: remove it from code, turn on secret scanning and push protection (a check that
+   blocks a push containing something that looks like a key), then write down how it got there.
 
-Removing the commit is the last step, not the first, and it is never enough alone.
+Why revoke before you investigate? Every minute the key is live, the stranger can still spend.
+Understanding can wait until the damage has stopped. And removing the commit is the last step, not
+the first: the key is already copied, so deleting it from history alone protects nothing.
+
+In plain words: a leaked key is a burning building. Get people out, then work out how it started.
 
 ## Recap
 <StepMeta short="Recap" kind="recap" />
@@ -357,11 +555,17 @@ Removing the commit is the last step, not the first, and it is never enough alon
   ]}
 />
 
+Ledgerly's setup now answers each failure from the steps above. Follow one request through the
+stage.
+
 - **In transit**: TLS between every pair of services, with automated certificate renewal.
 - **At rest**: encrypt disks, databases and buckets; it stops stolen storage, not a compromised app.
 - **Keys**: envelope encryption, so a master key in a KMS wraps many data keys and rotates cheaply.
 - **Secrets**: a secrets manager, injected at runtime, short-lived where possible, never in code.
 - **Access**: least privilege and audit logs. When a key leaks: revoke, rotate, investigate.
+
+The numbers to keep: re-wrapping 4 million keys moves 240 MB where re-encrypting would move 12 TB,
+and a one-hour database lease means a leaked password has a lifetime of at most an hour.
 
 <Callout kind="remember">
   Use proven libraries and managed services for all of it. The strength of the system is in the key

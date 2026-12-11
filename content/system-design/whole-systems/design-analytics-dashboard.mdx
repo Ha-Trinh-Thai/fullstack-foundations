@@ -3,7 +3,7 @@ title: "Design an Analytics Dashboard"
 order: 8
 group: "Method & Case Studies"
 summary: "Give every seller a live dashboard of views, orders and revenue: ingest millions of events, pre-aggregate them, and draw each chart from a small table."
-minutes: 13
+minutes: 17
 level: advanced
 status: ready
 learn:
@@ -27,7 +27,7 @@ not slow down checkout for anyone.
 
 This lesson designs it with the method from [HLD & LLD](#/system-design/hld-lld). The stream ideas
 (windows, event time, watermarks) come from [Batch & Stream](#/system-design/batch-stream), and the
-event log from [Pub/Sub](#/system-design/pubsub). Here we put them to work for 50,000 sellers.
+event log from [Pub/Sub](#/system-design/pubsub). Here you put them to work for 50,000 sellers.
 
 ## Counting raw rows
 <StepMeta short="Raw rows" kind="problem" />
@@ -51,12 +51,29 @@ event log from [Pub/Sub](#/system-design/pubsub). Here we put them to work for 5
   ]}
 />
 
-The tempting design is to ask the orders database. It breaks for two reasons. Counting millions of rows
-**for every chart** is slow, and it shares disks and CPU with **checkout**. Also, views and add-to-cart
-clicks are not in the orders database at all.
+Why not ask the orders database? It already has the data, and a dashboard is only a few `SELECT`s.
+Try it for one chart: revenue per day for seller 42.
 
-The shape of the fix: write events to a separate path, add them up **as they arrive**, and let each
-chart read a small pre-computed table.
+```sql
+SELECT date_trunc('day', created_at) AS day,
+       count(*) AS orders,
+       sum(total_cents) AS revenue_cents
+FROM orders
+WHERE seller_id = 42 AND created_at > now() - interval '90 days'
+GROUP BY 1;
+```
+
+This query reads every order row of the seller in the last 90 days, and a busy seller has millions. It
+runs again for every chart and every open browser tab. Meanwhile shoppers place orders on the same
+database, and an `INSERT` waits behind these long scans for disk and CPU. In the stage, the database turns
+red, the insert slows, and shoppers get errors. Checkout, the thing that makes money, gets slower because
+sellers look at charts.
+
+There is a second problem: views and add-to-cart clicks are not in the orders database at all.
+
+In plain words: a read that scans millions of rows is too heavy to run on demand, next to the writes that
+earn money. The shape of the fix is to write events to a separate path, add them up **as they arrive**,
+and let each chart read a small pre-computed table.
 
 ## Requirements and estimate
 <StepMeta short="Estimate" kind="technique" />
@@ -78,13 +95,32 @@ chart read a small pre-computed table.
   ]}
 />
 
-The storefront emits **50 million events a day**. Over 100,000 seconds that is about 500 a second,
-and we plan for **5,000 a second at peak** (a sale). At about 300 bytes each, **15 GB a day**, or
-about 5.5 TB a year raw.
+How big is this system? Count before you design, using the method of
+[Napkin Math](#/system-design/napkin-math). An *event* here is one small record of something that
+happened: a view, an add-to-cart, an order or a refund.
 
-**Requirements:** a freshness of about **1 minute**, ranges from 1 hour to 1 year, and six metrics
-(views, add-to-cart, orders, revenue, conversion, unique visitors). Exact: each event counted once.
-Loose: a chart that is a minute late, or a unique-visitor count that is off by 1%.
+The storefront emits **50 million events a day**. A day is about 100,000 seconds, so the average is
+500 a second. A sale is a peak, and you plan for **5,000 a second**, 10 times the average. At about 300
+bytes each:
+
+```ts
+const eventsPerDay = 50_000_000;
+const avgPerSec = eventsPerDay / 100_000;
+const peakPerSec = avgPerSec * 10; // a sale
+const gbPerDay = (eventsPerDay * 300) / 1e9;
+const tbPerYear = (gbPerDay * 365) / 1000;
+console.log(avgPerSec, peakPerSec, gbPerDay, tbPerYear.toFixed(1));
+// 500 5000 15 5.5
+```
+
+It prints `500 5000 15 5.5`: 500 events a second on average, 5,000 at peak, 15 GB a day, and about 5.5 TB
+a year of raw events. That is small, so keeping the raw events is cheap.
+
+**Requirements:** a freshness of about **1 minute** (how stale a chart may be), ranges from 1 hour to 1
+year, and six metrics: views, add-to-cart, orders, revenue, conversion, unique visitors. Exact: each
+event counted once. Loose: a chart that is a minute late, or a unique-visitor count that is off by 1%. The
+hard part is not the bytes. It is answering a year-long chart in milliseconds, for 50,000 sellers, from
+data that never stops arriving.
 
 ## Ingestion
 <StepMeta short="Ingestion" kind="solution" />
@@ -107,13 +143,30 @@ Loose: a chart that is a minute late, or a unique-visitor count that is off by 1
   ]}
 />
 
-The browser and the services send events to a **collector**. It does three cheap things: **batch**
-(one request carries 20 events), **validate** (schema check, drop bots), and **append** to a Kafka
-topic keyed by **seller id**. It answers **202 Accepted** at once, so the page never waits.
+How do events get from a browser into the system without slowing the page? Through a **collector**: a
+small service whose only job is to take events in fast. It does three cheap things. It **batches** (one
+request carries 20 events, not one request per click). It **validates** (schema check, drop known bots).
+It **appends** the event to a Kafka topic keyed by **seller id**, so one seller's events stay in order in
+one partition.
+
+```http
+POST /collect
+Content-Type: application/json
+
+[ { "id": "e-77", "type": "view", "sellerId": 42, "productId": 1 },
+  { "id": "e-78", "type": "cart", "sellerId": 42, "productId": 1 } ]
+```
+
+The body is a batch of 2 events (the stage's batch is 20). The collector's reply is `202 Accepted`, which means
+*queued, not counted*. The page can move on at once, and if analytics is down the shop still sells.
 
 Between the collector and the readers there is a log, as in [Pub/Sub](#/system-design/pubsub). If the
-aggregator is down for an hour, events wait in the log. For brokers and partitions in detail, see
-[Event Streaming with Kafka](#/system-design/kafka-event-streaming).
+aggregator is down for an hour, events wait in the log until it returns. For brokers and partitions in
+detail, see [Event Streaming with Kafka](#/system-design/kafka-event-streaming).
+
+One risk is a *hot partition*, a partition that gets far more traffic than the others. A very large
+seller can cause one. The fix is to add a bucket number to the key, so that seller's events spread over
+several partitions, and to merge the counts later.
 
 ## Event design
 <StepMeta short="Event design" kind="technique" />
@@ -137,13 +190,46 @@ aggregator is down for an hour, events wait in the log. For brokers and partitio
   ]}
 />
 
-Every event carries an **event id**, an **event time** (when the click happened), an **ingest time**
-(when we got it) and a **schema version**. The version lets old and new events live in the same topic
-while the format changes.
+What must an event carry so the numbers stay right? Four things besides the seller id: an **event id**
+(a unique name), an **event time** (when the click happened), an **ingest time** (when the collector got
+it) and a **schema version**. The version lets old and new events live in the same topic while the format
+changes.
 
-At-least-once delivery means the same event can arrive twice. Counting twice is a wrong number on a
-seller's screen, so the aggregator **dedupes by event id** within a window. And it buckets by **event
-time**: a phone that comes online late files its click under the minute it was clicked.
+```json
+{
+  "id": "e-77",
+  "type": "view",
+  "sellerId": 42,
+  "eventTime": "2026-12-04T10:07:41Z",
+  "ingestTime": "2026-12-04T10:09:02Z",
+  "v": 2
+}
+```
+
+This phone clicked at 10:07:41 and was offline until 10:09:02. Now the catch: the log delivers *at least
+once*, so after a restart the aggregator can read this event again. Counting it twice shows a wrong number
+on the seller's screen, so the aggregator **dedupes by event id** (remembers ids it has seen) and buckets
+by **event time**.
+
+```ts
+type Ev = { id: string; eventTime: string };
+const seen = new Set<string>();
+const views = new Map<string, number>();
+
+function count(e: Ev) {
+  if (seen.has(e.id)) return; // duplicate: skip
+  seen.add(e.id);
+  const minute = e.eventTime.slice(0, 16);
+  views.set(minute, (views.get(minute) ?? 0) + 1);
+}
+const e77 = { id: 'e-77', eventTime: '2026-12-04T10:07:41Z' };
+count(e77);
+count(e77);
+console.log([...views]); // [ [ '2026-12-04T10:07', 1 ] ]
+```
+
+The event arrives twice but is counted once. `slice(0, 16)` cuts the time down to the minute, so the
+click is filed under 10:07, the minute it happened, not 10:09, the minute it arrived.
 
 ## Aggregate as it arrives
 <StepMeta short="Aggregate" kind="solution" />
@@ -166,13 +252,41 @@ time**: a phone that comes online late files its click under the minute it was c
   ]}
 />
 
-A **stream job** reads the topic and keeps a counter per seller, per minute, per metric. When a minute
-has closed (the watermark has passed), it **upserts** the row. 5,000 events a second turn into at most
-50,000 sellers × 1,440 minutes = **72 million rows a day** in the worst case, and far fewer in
-practice, since most sellers are quiet most minutes.
+How do you turn 5,000 events a second into numbers a chart can read? A **stream job** reads the topic and
+keeps one counter per seller, per minute, per metric, in memory. It writes a row when the minute is done.
+But when is a minute done? Late events are normal, so the job holds a minute open until a **watermark**,
+here 2 minutes past its end, and then closes it. (See Batch & Stream for windows and watermarks.)
 
-Write rows as an **idempotent upsert**, not a "+1". A restart then recounts the same minute and writes
-the same value. Idempotence is what makes the job safe to crash.
+```ts
+const watermarkMs = 2 * 60_000;
+function isClosed(minuteStart: string, nowIso: string): boolean {
+  const end = Date.parse(minuteStart) + 60_000;
+  return Date.parse(nowIso) >= end + watermarkMs;
+}
+console.log(isClosed('2026-12-04T10:07:00Z', '2026-12-04T10:09:30Z'));
+// false
+console.log(isClosed('2026-12-04T10:07:00Z', '2026-12-04T10:10:00Z'));
+// true
+```
+
+Minute 10:07 ends at 10:08. At 10:09:30 the watermark (10:10) has not passed, so it stays open and the
+late phone from the last step still counts. At 10:10:00 it closes.
+
+Then the job writes the row as an **upsert**: insert, or update if the row exists.
+
+```sql
+INSERT INTO rollup_minute (seller_id, minute, views)
+VALUES (42, '2026-12-04 10:07+00', 118)
+ON CONFLICT (seller_id, minute)
+DO UPDATE SET views = excluded.views;
+```
+
+The row stores the **value** 118, never "+1". If the job crashes and restarts from its last checkpoint, it
+recounts the same minute and writes 118 again. Nothing is counted twice. Idempotence, doing it twice
+equals doing it once, is what makes the job safe to crash. In the worst case there are 50,000 sellers
+× 1,440 minutes = **72 million rows a day**, and far fewer in practice, since most sellers are quiet most
+minutes. An event for a minute that already closed is rare: add it with an upsert that adds (and keeps the
+event id for dedupe), or drop it and let a later backfill fix it.
 
 ## Rollup tiers and storage
 <StepMeta short="Rollup tiers" kind="technique" />
@@ -197,14 +311,26 @@ the same value. Idempotence is what makes the job safe to crash.
   ]}
 />
 
-Detail costs more the longer you keep it, and nobody needs minute detail for last March. So there are
-**three tiers**: **minute** rows for 7 days, **hour** rows for 90 days, **day** rows forever. A job
-rolls minutes into hours and hours into days.
+Why keep more than one kind of row? Detail costs more the longer you keep it, and nobody needs minute
+detail for last March. So there are **three tiers**: **minute** rows for 7 days, **hour** rows for 90
+days, **day** rows forever. A *rollup job* adds up 60 minute rows into one hour row, and 24 hour rows into
+one day row. Count the rows with the stage's numbers:
 
-A **columnar store** (ClickHouse and similar) is made for this: it scans a few columns of many rows
-fast and compresses well. **Plain Postgres** works up to a few hundred million rollup rows, partitioned
-by day, and is one less system to run. Raw events stay in **object storage**, because they can always
-rebuild the rollups.
+```ts
+const sellers = 50_000;
+const hourRows = sellers * 24 * 90;
+const dayRows = sellers * 365;
+console.log(sellers * 1440, hourRows, dayRows);
+// 72000000 108000000 18250000
+```
+
+At most 72 million minute rows a day, 108 million hour rows for 90 days, and 18 million day rows for a
+year: small for a table. Minute rows expire after 7 days. Dropping whole old partitions is cheap, while
+deleting rows one by one is not.
+
+Where do the tiers live? A **columnar store** (ClickHouse and similar) is made for this: it scans a few
+columns of many rows fast and compresses well. **Plain Postgres** works up to a few hundred million rollup
+rows, partitioned by day, and is one less system to run. This is the minute table:
 
 ```sql
 CREATE TABLE rollup_minute (
@@ -214,6 +340,10 @@ CREATE TABLE rollup_minute (
   PRIMARY KEY (seller_id, minute)
 ) PARTITION BY RANGE (minute);
 ```
+
+`PARTITION BY RANGE (minute)` splits the table by time, which is what makes the 7-day drop cheap.
+`visitors_sketch` is explained in the next step. Raw events stay in cheap **object storage**, because they
+can always rebuild the rollups: the rollups are a cache of the log.
 
 ## Unique visitors
 <StepMeta short="Unique visitors" kind="idea" />
@@ -238,13 +368,32 @@ CREATE TABLE rollup_minute (
   ]}
 />
 
-Counts add. **Unique counts do not.** If 40 people came in minute 1, 35 in minute 2 and 30 in minute 3,
-the hour has fewer than 105 unique people, because many came back. So each rollup row stores a
-**HyperLogLog sketch**, which is a few KB and estimates how many distinct ids it has seen.
+Why can you add up views across minutes but not visitors? Say 40 different people came in minute 1, 35 in
+minute 2 and 30 in minute 3. Views add. Unique visitors do not, because the same shopper looks in minute 1
+and again in minute 2. A sum counts that person twice, and the error grows with the range. Here is the
+exact answer, with real ids:
 
-Sketches **merge**: the sketch for an hour is the union of its 60 minute sketches, and a repeat visitor
-changes nothing. The price is an error of about 1%. That is fine for a chart, and the wrong tool
-for billing.
+```ts
+const range = (a: number, b: number) =>
+  Array.from({ length: b - a + 1 }, (_, i) => a + i);
+const m1 = new Set(range(1, 40));
+const m2 = new Set(range(21, 55));
+const m3 = new Set([...range(1, 13), ...range(56, 72)]);
+const sum = m1.size + m2.size + m3.size;
+console.log(sum, new Set([...m1, ...m2, ...m3]).size);
+// 105 72
+```
+
+Adding the three counts gives 105. Merging the sets gives the truth, 72 different people. But storing
+every id costs one entry per visitor, which is too much for 50,000 sellers.
+
+So each rollup row stores a **HyperLogLog sketch** instead of a number. A sketch is a few KB and
+estimates how many distinct ids it has seen. Sketches **merge**: the sketch of the union is the merge of
+the sketches, and a repeat visitor changes nothing. The 60 minute sketches merge into the hour sketch.
+
+The price is an error of about 1%. That is fine for a "visitors" chart and the wrong tool for billing.
+
+In plain words: a sketch is a tiny summary you can combine, at the cost of a small, known error.
 
 ## Query and charts
 <StepMeta short="Query, charts" kind="technique" />
@@ -262,20 +411,49 @@ for billing.
   hops={[
     { from: 'se', to: 'qs', label: 'last 30 days', note: 'The dashboard asks for views per chart for a range and a time zone, for example the last 30 days in Hanoi time.' },
     { at: 'qs', note: 'Pick the finest tier that gives at most about 500 points. 30 days of minutes is 43,200 points, of hours is 720, of days is 30. So days it is, as 30 day rows for a UTC seller; a Hanoi seller gets 30 zone days summed from 720 hour rows. One hour uses minutes (60 points).', set: { qs: 'active' }, tag: { qs: 'day tier' } },
-    { from: 'qs', to: 'ca', label: 'cached?', kind: 'data', note: 'Charts are cached for 60 seconds, the freshness we promised anyway. 50,000 sellers refreshing in a loop do one query a minute each.' },
+    { from: 'qs', to: 'ca', label: 'cached?', kind: 'data', note: 'Charts are cached for 60 seconds, the freshness promised anyway. 50,000 sellers refreshing in a loop do one query a minute each.' },
     { from: 'ca', to: 'qs', label: 'miss', kind: 'response', note: 'Not cached yet.' },
     { from: 'qs', to: 'rt', label: 'SELECT hour rows', kind: 'data', note: 'The query reads 720 small hour rows, not millions. A day starts at local midnight, which differs between Hanoi and Berlin, so the 30 days come from hour rows grouped in the seller\'s zone (720 rows), not from UTC day rows.', set: { rt: 'good' } },
     { from: 'qs', to: 'se', label: '30 points', kind: 'response', note: 'The chart is drawn from a few hundred numbers at most. Hour rows are re-summed into zone days when the zone is not UTC, and sketches are merged, not added.', set: { se: 'good' } },
   ]}
 />
 
-A chart has at most **about 500 points**, so the query service picks the **finest tier that fits**: 1
-hour from minute rows (60 points), 20 days from hour rows (480), a year from day rows (365). A
-30-day chart reads **30 day rows** (or 720 hour rows in a non-UTC zone) instead of 43,200 minute rows.
+How does a chart read the numbers fast? A chart needs at most **about 500 points**, so the query service
+picks the **finest tier that fits**. Count the points a range would need in each tier:
 
-Charts are **cached for 60 seconds**. That matches the freshness promise, and 50,000 sellers hitting
-refresh turn into a trickle of queries. **Time zones** matter: a "day" starts at local midnight, so
-the service re-groups hour rows by the seller's zone, so a Hanoi seller's 30-day chart reads 720 hour rows; day rows serve only UTC sellers and long ranges.
+```ts
+const tiers = [['minute', 1], ['hour', 60], ['day', 1440]] as const;
+function pickTier(rangeMinutes: number): string {
+  for (const [name, size] of tiers) {
+    if (rangeMinutes / size <= 500) return name;
+  }
+  return 'day';
+}
+console.log(pickTier(60), pickTier(20 * 1440), pickTier(30 * 1440));
+// minute hour day
+```
+
+1 hour is 60 minute points. 20 days is 28,800 minutes (too many) but 480 hours, so `hour`. 30 days is
+43,200 minutes, 720 hours (still over 500) and 30 days, so `day`. A year is 365 day rows. A chart reads
+dozens or hundreds of small rows instead of millions.
+
+**Time zones** change the picture. A "day" starts at local midnight, which differs between Hanoi and
+Berlin, and a UTC day row does not line up with it. So for a non-UTC seller the service builds the days
+from hour rows:
+
+```sql
+SELECT date_trunc('day', hour AT TIME ZONE 'Asia/Ho_Chi_Minh') AS day,
+       sum(views) AS views
+FROM rollup_hour
+WHERE seller_id = 42 AND hour >= now() - interval '30 days'
+GROUP BY 1 ORDER BY 1;
+```
+
+This reads 720 hour rows and groups them into 30 Hanoi days. Day rows serve only UTC sellers and long
+ranges.
+
+Charts are also **cached for 60 seconds**, the freshness you promised anyway. 50,000 sellers refreshing
+in a loop become one query a minute each. Unique counts are never added: the service merges sketches.
 
 ## Corrections and backfill
 <StepMeta short="Backfill" kind="case" />
@@ -299,12 +477,35 @@ the service re-groups hour rows by the seller's zone, so a Hanoi seller's 30-day
   ]}
 />
 
-Sooner or later a counting bug ships. Because **raw events are kept**, the fix is a routine: deploy the
-fix, **recompute the affected range** from raw events, and **overwrite** the rollup rows. Overwrite,
-since each row is a value. Then rebuild the hour and day rows that cover the range.
+What do you do when a bug ships and the numbers are wrong? Because **raw events are kept**, the fix is a
+routine. In the stage a bug counted bot views from 14:00 to 17:00. First deploy the fix, so no new bad
+rows arrive. Then a **backfill job** re-reads only that range of raw events (3 hours of about 0.6 GB an
+hour, near 2 GB), recomputes with the fixed code, and **overwrites** the rollup rows. Then it rebuilds the
+hour and day rows that cover the range.
 
-**Corrections to business facts** work the other way. A **refund** is a new event with a negative
-amount, not an edit of last week's row. The log stays append-only, and the totals still add up.
+Why is overwriting safe? Each row is a value, not a "+1".
+
+```ts
+const rows = new Map([['14:00', 900]]); // inflated by bots
+const fixed = 700; // recomputed from raw events
+rows.set('14:00', fixed);
+rows.set('14:00', fixed); // run the backfill twice
+console.log(rows.get('14:00')); // 700
+```
+
+Setting 700 twice leaves 700. Adding 700 twice would give 1,400 on top of the bad 900, which is why
+backfill rows are values.
+
+**Corrections to business facts** work the other way. A **refund** is not an edit of last week's row. It
+arrives now, as a new event with a negative amount:
+
+```json
+{ "id": "e-9001", "type": "refund", "sellerId": 42,
+  "amountCents": -1500 }
+```
+
+The log stays append-only, history is never rewritten, and the totals still add up: an order of 4,000
+cents followed by this refund leaves revenue of 2,500.
 
 ## The design in one line
 <StepMeta short="Recap" kind="recap" />
@@ -331,9 +532,9 @@ amount, not an edit of last week's row. The log stays append-only, and the total
   ]}
 />
 
-**Ingest** without blocking, **dedupe** by event id, **aggregate** per minute with idempotent upserts,
-**tier** the rows by age, **sketch** the unique counts, **query** the tier that fits, and **keep raw
-events** to fix mistakes.
+Put the pieces in order. **Ingest** without blocking, **dedupe** by event id, **aggregate** per minute
+with idempotent upserts, **tier** the rows by age, **sketch** the unique counts, **query** the tier that
+fits, and **keep raw events** to fix mistakes.
 
 The costs are explicit: numbers up to a minute late, a unique count that is 1% off, a pipeline to run
 and monitor, and a separate store. In return, the checkout database never sees a chart query.

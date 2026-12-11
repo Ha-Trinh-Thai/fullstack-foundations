@@ -49,12 +49,21 @@ shop: which dependency matters most, what each one falls back to, and how you pr
   ]}
 />
 
-On sale day a product page needs recommendations, which most shoppers never click. When that service
-hangs, each page request waits the full 2 seconds timeout. At about **125 page requests a second per
-instance**, that needs 125 × 2 = **250 threads** and the instance has 200. Every thread is waiting.
+How can a feature that nobody clicks take checkout down? Through the threads. A *thread* is one worker that handles one request at a time, and an instance has a fixed number of them. A request that waits on a slow service keeps its thread busy and useless until the wait ends.
 
-Checkout runs on the same instances. It is healthy, but it now queues for a thread and fails. An
-optional feature has taken the money path down. This is the failure the rest of the lesson prevents.
+Take sale day. The shop API runs on 40 instances with 200 threads each. Peak is 5,000 product reads a second, so each instance gets 5,000 ÷ 40 = 125 a second. Each page asks recommendations for a shelf of suggestions. When that service hangs, every call waits the full 2 second timeout.
+
+```ts
+const pagesPerSecond = 5000 / 40; // per instance
+const timeoutSeconds = 2;
+const threadsNeeded = pagesPerSecond * timeoutSeconds;
+const threadsAvailable = 200;
+console.log(threadsNeeded, threadsAvailable); // 250 200
+```
+
+By Little's law (the busy workers equal the arrival rate times the time each one is held), 125 pages a second each holding a thread for 2 seconds need 250 threads, and the instance has 200. Every thread is waiting. The stage shows `200 of 200`.
+
+Checkout runs on the same instances. Its code is healthy, but it queues for a thread and fails with a 503. An optional feature has taken the money path down. This is the failure the rest of the lesson prevents.
 
 ## Rank the dependencies
 <StepMeta short="Rank them" kind="technique" />
@@ -79,14 +88,29 @@ optional feature has taken the money path down. This is the failure the rest of 
   ]}
 />
 
-Write down every call the shop makes to another service and give it a grade:
+Which calls deserve the most care? You cannot treat all of them alike: a shelf of suggestions and a card payment are not equally important. So grade every call the shop makes to another service by what a failure costs:
 
 - **Critical**: payments, inventory. No order without them.
 - **Important**: shipping rates, tax. The order can go ahead with a safe default.
 - **Optional**: recommendations, reviews, the "recently viewed" shelf.
 
-The grade sets everything else. Optional calls get a short timeout and a hidden fallback. Critical calls
-get the best monitoring and a human on call.
+The grade sets everything else. Write it down once, in code, so nobody argues about it during an incident.
+
+```ts
+type Grade = "critical" | "important" | "optional";
+const dependencies: Record<string, { grade: Grade; timeoutMs: number }> = {
+  payments:        { grade: "critical",  timeoutMs: 3000 },
+  inventory:       { grade: "critical",  timeoutMs: 1000 },
+  shippingRates:   { grade: "important", timeoutMs: 300 },
+  tax:             { grade: "important", timeoutMs: 300 },
+  recommendations: { grade: "optional",  timeoutMs: 100 },
+};
+for (const [name, d] of Object.entries(dependencies))
+  if (d.grade === "optional") console.log(name, d.timeoutMs);
+// recommendations 100
+```
+
+The timeouts are example values; the pattern is that the grade picks them. Optional calls get a short timeout and a hidden fallback: if it is slow, drop it, do not wait. Critical calls get the best monitoring, a second provider where the business can afford one, and a human on call.
 
 ## A fallback for each
 <StepMeta short="Fallbacks" kind="solution" />
@@ -112,12 +136,27 @@ get the best monitoring and a human on call.
   ]}
 />
 
-Every dependency needs an answer to "what do we do when this is gone?". Optional ones hide, important
-ones use a safe default, and a critical one gets an honest error. The rule that matters most: **never a
-fake success**. If payments is down, the shopper must know that the order is not placed.
+What does the shop do when a dependency is gone? Each one needs an answer decided in advance. A *fallback* is what the code does instead when the real call fails. Optional ones hide, important ones use a safe default, and a critical one gets an honest error.
 
-A fallback that talks to a second service is also a dependency, so give it its own timeout and breaker.
-A fallback that has never run is a guess, which is why step 9 runs them.
+The stage goes through four failures. Recommendations times out: hide the shelf (reviews fall back to the last cached copy, a few minutes old). Shipping rates return 5xx: a flat shipping rate, stated in the cart and corrected before dispatch if needed, because a wrong estimate beats a lost sale. Tax times out: the last known tax table, only where your finance team agrees it is safe. Payments times out: there is no safe default for taking money, so tell the shopper to try again and keep the cart.
+
+```ts
+async function withFallback<T>(call: () => Promise<T>, fallback: T) {
+  try {
+    return await call();
+  } catch {
+    return fallback;
+  }
+}
+const slowRecs = async (): Promise<string[]> => {
+  throw new Error("timeout");
+};
+withFallback(slowRecs, []).then((shelf) => console.log(shelf)); // []
+```
+
+It prints `[]`: the page renders with an empty shelf instead of failing. Payments gets no `withFallback`. Its error reaches the shopper as "try again", with the cart kept.
+
+The rule that matters most: **never a fake success**. If payments is down, the shopper must know the order is not placed. A fallback that talks to a second service is also a dependency, so give it its own timeout and breaker. A fallback that has never run is a guess, which is why step 9 runs them.
 
 ## Settings from traffic
 <StepMeta short="Settings" kind="technique" />
@@ -141,13 +180,19 @@ A fallback that has never run is a guess, which is why step 9 runs them.
   ]}
 />
 
-Thresholds only mean something if the dependency sees enough calls. Recommendations gets 125 calls a
-second per instance, so a time window of 10 seconds holds around 1,250 calls, and "at least 20 calls,
-open at 50% failures or slow calls over 1 second" is quick and stable.
+How do you pick the numbers for a breaker? First, what it is. A *circuit breaker* watches the calls to one dependency. While calls succeed it is **closed** and passes them through. When too many fail or run slow it **opens** and fails every call at once, with no wait, so threads come back and the fallback runs. After a pause it goes **half-open**: it lets a few *trial calls* through. If they succeed it closes, if not it waits again.
 
-Shipping rates is the opposite. Checkout runs about 10 orders a second in the busy hour, across 40
-instances, which is 0.25 calls a second per instance. A 10 second window holds 2 or 3 calls and never
-reaches the minimum. Use a **count-based window** (the last 20 calls) for low-traffic dependencies.
+The numbers only mean something if the dependency sees enough calls. A *window* is the stretch of recent calls the breaker judges. A *minimum* is how many calls it must see before it may open at all.
+
+```ts
+const callsPerSecond = (ordersPerSecond: number, instances: number) =>
+  ordersPerSecond / instances;
+const inWindow = (rate: number, seconds: number) => rate * seconds;
+console.log(inWindow(125, 10));                           // 1250
+console.log(inWindow(callsPerSecond(10, 40), 10));        // 2.5
+```
+
+Recommendations gets 125 calls a second per instance, so a 10 second window holds about 1,250 calls, far above a minimum of 20. "Open at 50% failures or slow calls over 1 second" is quick and stable. Shipping rates is the opposite. Checkout runs about 10 orders a second in the busy hour across 40 instances: 0.25 calls a second per instance. A 10 second window holds 2 or 3 calls and never reaches 20, so the breaker would never open. Use a **count-based window** (the last 20 calls) for low-traffic dependencies.
 
 ```yaml
 recommendations:
@@ -164,6 +209,8 @@ shippingRates:
   openFor: 30 s
   trialCalls: 3
 ```
+
+The stage plays the first block: slow calls cross the threshold, the breaker opens, 30 seconds later 3 trial calls close it. Few trial calls, so a recovering service is not flattened by the full load.
 
 ## Wrapper order
 <StepMeta short="Wrapper order" kind="technique" />
@@ -188,11 +235,29 @@ shippingRates:
   ]}
 />
 
-Order matters: **timeout inside retry inside breaker**. The timeout bounds each attempt. The retry
-absorbs a blip. The breaker looks at the final result and cuts off the whole thing when it keeps failing.
+Retries, timeouts and a breaker all guard one call. In what order do you stack them? Three words first. A *timeout* bounds one attempt. A *retry* tries again after a failure. A *budget* caps how many retries you may spend. The breaker should be the outermost layer: **timeout inside retry inside breaker**.
 
-Cap retries with a **budget**, say 10% of calls. Without it a dependency that is slightly sick gets 2 or 3
-times the load and falls over. See [retry storms](#/backend/dp-retry-circuit-breaker) for the arithmetic.
+Why that order? If the breaker is open, it must answer at once, before any retry or wait. And the breaker must see the *final* outcome of a call. In the stage, the first attempt hits its 300 ms timeout and the second succeeds. The shop got its rates, so the breaker should record one success. If it counted every attempt, it would see a failure, open too early and hide a dependency that is coping.
+
+```ts
+async function attempt(n: number) {
+  if (n === 1) throw new Error("timeout after 300 ms");
+  return "200 OK";
+}
+async function withRetry(max: number) {
+  for (let n = 1; ; n++) {
+    try { return await attempt(n); }
+    catch (e) { if (n === max) throw e; }
+  }
+}
+let successes = 0;
+withRetry(2).then((r) => { successes++; console.log(r, successes); });
+// 200 OK 1
+```
+
+It prints `200 OK 1`. `withRetry` hides the first failure, so the code that counts, outside it, sees one success.
+
+Cap the retries with a budget, say 10% of calls. Without one, a slightly sick dependency gets 2 or 3 times the load and falls over. At 0.25 calls a second per instance, 10% is one extra call every 40 seconds, not double the load. See [retry storms](#/backend/dp-retry-circuit-breaker) for the arithmetic.
 
 ## Per instance or shared
 <StepMeta short="Per instance" kind="idea" />
@@ -216,13 +281,18 @@ times the load and falls over. See [retry storms](#/backend/dp-retry-circuit-bre
   ]}
 />
 
-Do not share breaker state between instances unless you have to. Each instance counts its own calls,
-and at 125 calls a second every one of the 40 opens within about a second of a real outage. A shared
-state in Redis adds a dependency to the thing that exists to remove dependencies.
+Should the 40 instances share one breaker? Usually not. Each instance can count its own calls: at 125 calls a second, 20 calls take 20 ÷ 125 = 0.16 seconds, so every instance notices a real outage on its own.
 
-The exception is a low-traffic dependency such as shipping rates, where 0.25 calls a second per instance is too
-little data. And a service with several hosts needs **per-host** ejection, so one sick host does not
-open the breaker for all of them.
+```ts
+const callsPerSecond = 125;
+const minCalls = 20;
+const secondsToJudge = minCalls / callsPerSecond;
+console.log(secondsToJudge.toFixed(2)); // 0.16
+```
+
+All 40 instances open within about a second without talking to each other. A shared state in Redis would add a dependency to the thing that exists to remove dependencies.
+
+There are two exceptions. A low-traffic dependency such as shipping rates (0.25 calls a second per instance) gives each instance too little data. And a service with several hosts needs **per-host** tracking. In the stage, host A is sick and host B is fine. A breaker for "recommendations" as a whole opens on host A's failures and hides host B too, although one bad host should not remove the whole service. So track outcomes per host, or let a service mesh or load balancer eject the failing host (*outlier detection*). Host A is out, and host B takes the traffic.
 
 ## Bulkheads
 <StepMeta short="Bulkheads" kind="technique" />
@@ -247,12 +317,26 @@ open the breaker for all of them.
   ]}
 />
 
-A breaker reacts after the failure rate crosses a threshold. A **bulkhead** acts from the first
-slow call: it caps how many calls to one dependency can be in flight at once. Recommendations gets at
-most 20 of the 200 threads, so even in the seconds before the breaker opens, 180 stay free.
+What if the slow calls arrive faster than the breaker can react? A breaker needs failures to cross a threshold first, and that takes a few seconds, during which threads fill up. A **bulkhead** (named after the sealed compartments of a ship) acts from the first slow call. It caps how many calls to one dependency can be *in flight*, meaning started but not yet answered.
 
-Give every dependency its own cap, sized from normal use with some room: if payments normally has 5 calls in
-flight, a cap of 20 is plenty. The cap is a pool per dependency, so no slow one can take every thread.
+Recommendations gets at most 20 of the 200 threads. The 21st call is turned away in microseconds, so no thread waits and the page renders without the shelf.
+
+```ts
+let inFlight = 0;
+const limit = 20;
+function enter(): boolean {
+  if (inFlight >= limit) return false; // rejected at once
+  inFlight++;
+  return true;
+}
+let rejected = 0;
+for (let i = 0; i < 25; i++) if (!enter()) rejected++;
+console.log(inFlight, rejected); // 20 5
+```
+
+25 slow calls arrive and none finishes. 20 get in and 5 are rejected. In the stage, 180 threads stay free (10% for the optional feature, 90% for everything else), so the checkout request gets its thread.
+
+Give every dependency its own cap, sized from normal use with some room: if payments normally has 5 calls in flight, a cap of 20 is plenty. The cap is a pool per dependency, so no slow one can take every thread.
 
 ## Watch it
 <StepMeta short="Watch it" kind="technique" />
@@ -277,12 +361,21 @@ flight, a cap of 20 is plenty. The cap is a pool per dependency, so no slow one 
   ]}
 />
 
-A breaker that opens silently hides an outage. Emit every **state change** and the **fallback rate**
-per dependency. Page a human when a critical breaker opens (payments), file a ticket for an optional
-one (recommendations).
+How do you know a breaker opened? A breaker that opens silently hides an outage. Emit two things per dependency: every **state change** (closed to open and back), and the **fallback rate**, the share of calls answered by the fallback. A fallback rate of 40% means 40% of product pages are degraded.
 
-The fallback rate is the number to watch on a dashboard. A breaker that flaps every minute, or a
-fallback rate that stays above zero for days, means the dependency or the threshold needs fixing.
+What happens next depends on the grade from step 2. A critical breaker opening (payments) means money is not flowing, so a person is paged. Alert on the state, not on the error rate that follows. An optional one (recommendations) files a ticket for working hours. Paging for it teaches people to ignore pages.
+
+```yaml
+alerts:
+  - when: breaker_open{dependency="payments"}
+    action: page on-call
+  - when: breaker_open{dependency="recommendations"}
+    action: open ticket
+  - when: fallback_rate > 0 for 3 days
+    action: open ticket
+```
+
+This is a sketch, not a specific tool's syntax. The first rule pages, the second only files a ticket, and the third catches a breaker that flaps every minute or a fallback rate that stays above zero for days: the dependency or the threshold needs fixing.
 
 ## Game day
 <StepMeta short="Game day" kind="case" />
@@ -307,12 +400,24 @@ fallback rate that stays above zero for days, means the dependency or the thresh
   ]}
 />
 
-A fallback that has never run is a hope. Once a quarter, break the dependencies on purpose, in staging
-under realistic load, and write down what you expect before you start.
+How do you prove the fallbacks work? A fallback that has never run is a hope. Once a quarter, break the dependencies on purpose in staging under realistic load. This is a *game day*. Write down what you expect before you start, so a pass is a fact, not an impression.
 
-Two experiments cover most of the risk. **Kill the optional one**: pages must still load, with no
-thread pool filling. **Slow the critical one**: checkout must fail clearly and quickly, and the page must
-fire. Then remove the fault and check that the breakers close without anyone touching them.
+```yaml
+experiment: kill recommendations
+expect:
+  - product page p99 under 300 ms
+  - no thread pool fills
+experiment: add 2 s latency to payments
+expect:
+  - checkout fails clearly, cart kept, no order created
+  - on-call page fires within 1 minute
+afterwards: remove faults
+expect:
+  - breakers half-open after 30 s, then closed, no manual step
+  - fallback rate back to zero
+```
+
+The two experiments cover most of the risk. **Kill the optional one**: pages must still load, with no thread pool filling. **Slow the critical one**: checkout must fail clearly and quickly, and the page must fire. Then remove the fault: the breakers must close without anyone touching them. In the stage, each step has its pass condition on the matching hop.
 
 ## Recap
 <StepMeta short="Recap" kind="recap" />

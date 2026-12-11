@@ -21,10 +21,12 @@ learn:
 ---
 
 A cache or database split over several machines has to answer one question for every key: **which
-machine owns it?** The obvious answer works until the number of machines changes. This lesson
-fixes that.
+machine owns it?** The obvious answer works until the number of machines changes. Then it
+reshuffles almost everything, which is the pain the [Sharding](#/system-design/sharding) lesson
+ended on.
 
-We'll use a cache tier holding **1,000,000 keys**.
+You will use a cache tier holding **1,000,000 keys**. First you see the obvious rule fail, then
+you build a rule whose answer barely moves when a machine joins.
 
 ## The obvious way: hash mod N
 <StepMeta short="Hash mod N" kind="problem" />
@@ -49,11 +51,23 @@ We'll use a cache tier holding **1,000,000 keys**.
   ]}
 />
 
-The simplest rule hashes the key and takes the remainder: `node = hash(key) mod N`. With four nodes,
-a good hash spreads the keys evenly, about 250,000 each. Lookups are one line of code and need no
-table.
+How does a client know which of four cache nodes holds the key `cart:3`? The simplest rule needs no
+table. Run the key through a **hash function** (it turns any value into a big, scattered-looking
+number) and take the remainder after dividing by the node count: `node = hash(key) mod N`.
 
-The weakness is hiding in that `N`.
+With N = 4 nodes the remainder is 0, 1, 2 or 3, which picks one node. A good hash spreads the
+keys evenly, so each node holds 1,000,000 ÷ 4 = **250,000** keys, as the stage shows.
+
+```ts
+const nodes = ["A", "B", "C", "D"];
+function pickNode(hash: number): string {
+  return nodes[hash % nodes.length];
+}
+console.log(pickNode(7), pickNode(10)); // D C
+```
+
+A key whose hash is 7 gives 7 mod 4 = 3, which is node D. A hash of 10 gives 2, node C. Lookups are
+one line and need no table to store or keep in sync. The weakness hides in `nodes.length`, the `N`.
 
 ## Add one node, lose most of the cache
 <StepMeta short="Add a node" kind="problem" />
@@ -73,18 +87,31 @@ The weakness is hiding in that `N`.
   ]}
   hops={[
     { at: 'r', note: 'A fifth node E joins, so the router switches to hash(key) mod 5.', set: { n5: 'good' }, tag: { r: 'hash mod 5' } },
-    { at: 'r', note: 'A key stays only if h mod 4 equals h mod 5. Over each block of 20 hash values that is true for just 4 of them.', tag: { r: '80% move' } },
+    { at: 'r', note: 'A key stays only if h mod 4 equals h mod 5. Over each block of 20 hash values that is true for only 4 of them.', tag: { r: '80% move' } },
     { from: 'r', to: 'n5', label: 'moved keys', kind: 'data', note: 'So 20% stay and 80% move: 800,000 of the 1,000,000 keys now live on a different node.', tag: { n5: '200k keys' } },
     { at: 'n3', note: 'Keys do not only move to the new node. They are also shuffled between the old nodes, because every remainder changed.', set: { n3: 'hot' } },
     { at: 'n5', note: 'For a cache, every moved key is a miss on its next read. For a database shard, it is a data migration.', set: { n5: 'hot' }, tag: { n5: 'cold' } },
   ]}
 />
 
-Go from 4 nodes to 5. A key keeps its node only if `h mod 4` equals `h mod 5`. Over each block of 20
-hash values that happens for 4 of them, so **20% stay and 80% move**. In general, going from N to
-N+1 nodes moves about N/(N+1) of all keys: 80% here, 99% from 100 to 101.
+What happens when you add a fifth node because traffic grew? The formula becomes `hash mod 5`, and
+that changes the answer for most keys. A key keeps its node only if `h mod 4` equals `h mod 5`.
+Check 20 consecutive hash values:
 
-For a cache, each moved key is a miss. For a database shard, it is a data migration.
+```ts
+let stay = 0;
+for (let h = 0; h < 20; h++) if (h % 4 === h % 5) stay++;
+console.log(stay, 20 - stay); // 4 16
+```
+
+Only 0, 1, 2 and 3 agree, so 4 of 20 stay and 16 move: **20% stay, 80% move**. That is 800,000 of
+the 1,000,000 keys on a different node. In general, going from N to N+1 nodes moves about N/(N+1) of
+all keys: 80% here, 99% from 100 to 101. The numbers are a simplification, because real hashes
+are not consecutive, but the fraction holds.
+
+What does a move cost? For a cache, each moved key is a **miss** (the key is not found where the
+client now looks), so the next read goes to the database. For a database shard, it is a data
+migration.
 
 <Callout kind="watch-out">
   Adding one node should move about one node's worth of keys, 1/5 here. Hash mod N moves four
@@ -116,12 +143,29 @@ For a cache, each moved key is a miss. For a database shard, it is a data migrat
   ]}
 />
 
-Forget the remainder. Hash the **node names** and the **keys** into the same range, and bend the
-range into a circle, so the largest hash value sits next to zero. To find a key's owner, start at
-its spot and walk **clockwise** to the first node.
+Can you choose a rule where adding a node disturbs only a few keys? Yes, if a key's owner does not
+depend on how many nodes exist. Forget the remainder. Hash the **node names** and the **keys** into
+the same range, here 16 slots numbered 0 to 15, and bend the range into a circle, so slot 15 sits
+next to slot 0. This is the **hash ring**.
 
-A node now owns the stretch of ring (its arc) between the previous node and itself. The key to the
-placement is that it no longer depends on how many nodes there are, only on where each one sits.
+On the stage, A lands on slot 2, B on 6, C on 10 and D on 13. Key `k5` lands on slot 7. To find an
+owner, start at the key's slot and walk **clockwise** (toward higher numbers, wrapping at 15) to the
+first node. From 7 you pass empty slots 8 and 9, then hit slot 10: C owns `k5`.
+
+```ts
+type Ring = Record<string, number>;
+const ring: Ring = { A: 2, B: 6, C: 10, D: 13 };
+function owner(slot: number, nodes: Ring): string {
+  const sorted = Object.entries(nodes).sort((a, b) => a[1] - b[1]);
+  const next = sorted.find(([, pos]) => pos >= slot) ?? sorted[0];
+  return next[0];
+}
+console.log(owner(7, ring)); // C
+```
+
+`find` returns the first node at or after the slot. If none is (slot 14 or 15), `?? sorted[0]` wraps
+around to the lowest node, A. A node therefore owns the stretch of ring, its **arc**, between the
+previous node and itself.
 
 ## Adding a node moves one arc
 <StepMeta short="Join the ring" kind="technique" />
@@ -150,12 +194,25 @@ placement is that it no longer depends on how many nodes there are, only on wher
   ]}
 />
 
-Add node E at slot 8. It takes over the arc just before it, which used to belong to C. Only keys in
-that arc (here `k5`) move, and they move **from one node to the new node**. Nothing is shuffled
-between the others.
+Does the ring really move fewer keys? Add node E at slot 8, between B (6) and C (10). E takes over
+the arc just before it, slots 7 and 8, which used to belong to C. Run the same `owner` function
+with E added and count how many slots change hands:
 
-On average a join moves about **1/N of the keys**, which is the least any scheme can move. A node
-leaving works the same way in reverse: its arc passes to the next node clockwise.
+```ts
+const withE = { ...ring, E: 8 };
+console.log(owner(7, withE)); // E
+let moved = 0;
+for (let slot = 0; slot < 16; slot++)
+  if (owner(slot, ring) !== owner(slot, withE)) moved++;
+console.log(moved, "of 16 slots"); // 2 of 16 slots
+```
+
+`ring` is the four-node ring from the last step. Key `k5` (slot 7) now belongs to E. Only 2 of 16
+slots changed owner, 12.5%, and they all moved from one node, C, to the new node. Nothing is
+shuffled between A, B and D.
+
+On average a join moves about **1/N of the keys**, the least any scheme can move. Compare with hash
+mod N, which moved 4/5. A node leaving works in reverse: its arc passes to the next node clockwise.
 
 ## When the arcs are uneven
 <StepMeta short="Uneven arcs" kind="problem" />
@@ -181,9 +238,23 @@ leaving works the same way in reverse: its arc passes to the next node clockwise
   ]}
 />
 
-Hashing places points at random, and random points rarely split a circle evenly. With only four
-points, one node can easily own half the ring while another owns a sliver. It gets worse after a
-node leaves: its whole arc lands on a single neighbour.
+Is the ring always fair? No. Hashing places points at random, and random points rarely split a
+circle evenly. Say the four nodes land on slots 2, 3, 6 and 14. Count each node's arc, the slots
+from the previous node (exclusive) to itself:
+
+```ts
+const unlucky = { A: 2, B: 3, C: 6, D: 14 };
+const counts: Record<string, number> = {};
+for (let slot = 0; slot < 16; slot++) {
+  const n = owner(slot, unlucky);
+  counts[n] = (counts[n] ?? 0) + 1;
+}
+console.log(counts); // { A: 4, B: 1, C: 3, D: 8 }
+```
+
+This reuses `owner` from the ring step. D owns slots 7 to 14, **8 of 16, half the ring**, while B
+owns only slot 3, about 6%. With a fair split each of four nodes would own 25%. D runs hot and B is
+nearly idle. It gets worse when a node leaves: its whole arc lands on a single neighbour.
 
 ## Virtual nodes smooth it out
 <StepMeta short="Virtual nodes" kind="solution" />
@@ -210,15 +281,22 @@ node leaves: its whole arc lands on a single neighbour.
     { at: 'n1', note: 'Now A fails. Its three arcs each pass to the next point clockwise.', set: { n1: 'down', va2: 'down', va3: 'down' } },
     { from: 'n1', to: 'n2', label: 'arc 1', kind: 'data', note: 'The first arc goes to B.' },
     { from: 'va2', to: 'n3', label: 'arc 2', kind: 'data', note: 'The second goes to C.' },
-    { from: 'va3', to: 'n4', label: 'arc 3', kind: 'data', note: 'The third goes to D. The load scatters instead of crushing one neighbour; weighted nodes would simply get more points.' },
+    { from: 'va3', to: 'n4', label: 'arc 3', kind: 'data', note: 'The third goes to D. The load scatters instead of crushing one neighbour; weighted nodes would get more points.' },
   ]}
 />
 
-Give each physical node **many points** on the ring (virtual nodes, or vnodes) instead of one, for
-example by hashing `A#1`, `A#2`, `A#3`. Each point owns a small arc, and a node's share is the sum
-of its arcs, so the random errors average out. Three points per node gives 31% at worst here. Real
-systems use tens to hundreds per node, which keeps shares within a few percent (a common rule of
-thumb, not a guarantee).
+How do you even out random arcs without choosing positions by hand? Average more samples. Give each
+physical node **many points** on the ring instead of one. These are **virtual nodes**, or vnodes.
+You make them by hashing variations of the name: `A#1`, `A#2`, `A#3`. Each point owns a small arc,
+and a node's share is the sum of its arcs, so the random errors cancel out.
+
+On the stage each of the four nodes has 3 points (12 in all, only A's are drawn). The shares become
+A 25%, B 25%, C 31% and D 19%. The busiest node owns 31% instead of 50%. Real systems use tens to
+hundreds of points per node, which keeps shares within a few percent (a common rule of thumb, not a
+guarantee).
+
+Think of it as dealing cards: one card per player can be very unequal, a hand of 100 cards each is
+not.
 
 <Callout kind="insight">
   Vnodes also let you weight machines: a server with twice the memory gets twice the points and
@@ -252,13 +330,29 @@ thumb, not a guarantee).
   ]}
 />
 
-Stores such as Dynamo and Cassandra keep **R copies** of each key. The ring gives the placement for
-free: the owner is the first node clockwise, and the replicas are the **next R minus 1 distinct
-physical nodes** after it. With vnodes you skip points that belong to a machine already chosen,
-otherwise two copies could land on one box.
+How do you keep a second copy of a key without a separate placement scheme? The ring already
+gives you one. Stores such as Dynamo and Cassandra keep **R copies** of each key (R is the
+**replication factor**). The owner is the first node clockwise, and the other copies go to the
+**next R - 1 distinct physical nodes** after it.
 
-With R = 3 the data survives losing any two of those machines. Whether reads and writes stay
-available is then a quorum setting, covered in the replication lesson.
+```ts
+function replicas(slot: number, nodes: Ring, r: number) {
+  const sorted = Object.entries(nodes).sort((a, b) => a[1] - b[1]);
+  const start = sorted.findIndex(([, pos]) => pos >= slot);
+  const from = start === -1 ? 0 : start;
+  const n = sorted.length;
+  return Array.from({ length: r }, (_, i) => sorted[(from + i) % n][0]);
+}
+console.log(replicas(7, ring, 3)); // [ 'C', 'D', 'A' ]
+```
+
+`k5` (slot 7) is owned by C, then the walk continues to D and wraps to A. B sits behind `k5` and holds
+no copy. The `% n` is the node count and wraps the walk past the end. With R = 3 the data survives
+losing any two of those machines.
+
+With vnodes you must skip points whose machine is already in the list, otherwise two copies could
+land on one box. Whether reads and writes stay available is a quorum setting, covered in the
+replication lesson.
 
 ## Where you meet it
 <StepMeta short="In the wild" kind="idea" />
@@ -287,14 +381,21 @@ available is then a quorum setting, covered in the replication lesson.
   ]}
 />
 
-You find it in **distributed caches** (the client library hashes the key to pick a node),
-**Dynamo-style databases** (Cassandra spreads each node over many tokens) and **load balancers**
-that need the same client to reach the same backend.
+Where does a developer actually meet this? In three places. **Distributed caches**: the client
+library hashes the key and binary-searches the sorted ring for the next node. **Dynamo-style
+databases**: Cassandra spreads each node over many tokens (its name for ring points). **Load
+balancers** that need the same client to reach the same backend.
 
-Alternatives are worth knowing. **Rendezvous hashing** scores every node against the key and picks the
-highest: no ring to store, equally small moves on a join, but it costs O(N) per lookup. **Fixed
-slots**, as in Redis Cluster, split the key space into 16,384 slots and move whole slots between
-nodes, which is easy to reason about and to rebalance by hand.
+Two alternatives are worth knowing.
+
+- **Rendezvous hashing** scores every node against the key and picks the highest score. There is
+  no ring to store, and a join moves as few keys, but each lookup costs O(N) because it
+  scores every node.
+- **Fixed slots**, as in Redis Cluster, split the key space into 16,384 slots and move whole slots
+  between nodes. It is easy to reason about and to rebalance by hand.
+
+In plain words: a ring and fixed slots both give each key a stable home that changes little when
+the cluster grows. They differ in who keeps the map.
 
 ## Case: add a cache node under load
 <StepMeta short="Cache case" kind="case" />
@@ -324,14 +425,27 @@ nodes, which is easy to reason about and to rebalance by hand.
   ]}
 />
 
-The tier takes 20,000 req/s with a 95% hit rate, so the database sees only 1,000 req/s and can
-handle 6,000. Add node E with hash mod N and 80% of the keys move: about 81% of requests miss, or
-**16,200 req/s** into a database built for 6,000. That is a cache stampede.
+What does the difference look like under real traffic? The tier takes 20,000 requests/s with a 95%
+hit rate, so 5% miss and the database sees 1,000 req/s. It is built for 6,000. Now node E joins,
+cold (empty).
 
-On the ring only about 20% of keys move (assuming E lands a fair 1/5 share, which vnodes give), so the miss rate rises to roughly 24%: **4,800 req/s**,
-tolerable. The numbers are simplified (they ignore refilling as keys load). To go gentler still, give
-E few vnodes at first and raise them over time, and let one request per key refill the cache while
-the rest wait.
+```ts
+const rps = 20000, baseMiss = 0.05;
+function dbLoad(moved: number): number {
+  return Math.round(rps * (baseMiss + (1 - baseMiss) * moved));
+}
+console.log(dbLoad(0.8), dbLoad(0.2)); // 16200 4800
+```
+
+With hash mod N, 80% of keys move, and a moved key is a miss. The miss rate is 5% + 95% × 80% =
+81%, so **16,200 req/s** hit a database built for 6,000. That is a **cache stampede**, many
+requests missing at once and overwhelming the database.
+
+On the ring only about 20% of keys move (assuming E gets a fair 1/5 share, which vnodes give). The
+miss rate is 5% + 95% × 20% = 24%, so **4,800 req/s**, tolerable. The hit rate dips to 76%. The
+numbers are simplified: they ignore the cache refilling as keys load. To go gentler still, give E
+few vnodes at first and raise them over time, and let one request per key refill the cache while the
+rest wait.
 
 <Callout kind="rule">
   Add capacity in small steps while the cache is warm, never at the daily peak.
@@ -362,6 +476,9 @@ the rest wait.
     { at: 'n4', note: 'Virtual nodes even out arcs and weight big machines. Replicas are the next R distinct nodes.', set: { n4: 'good' } },
   ]}
 />
+
+The final stage puts both rules side by side: 80% of keys moving with hash mod N against about 20%
+with the ring, when the fifth node joins.
 
 - `hash mod N` is simple but remaps most keys whenever the node count changes.
 - A **ring** makes placement depend on where nodes sit, so a join or leave moves one arc, about 1/N.

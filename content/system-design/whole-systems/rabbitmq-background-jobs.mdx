@@ -21,10 +21,7 @@ learn:
     step: 8
 ---
 
-The shop runs its emails, PDF invoices and seller image resizes in the background. They started in a
-Postgres table, as in [Background Jobs](#/backend/background-jobs), and that was right for a long
-time. This lesson moves them to **RabbitMQ** and sets it up for the failures that matter. The idea of a
-queue is in [Message Queues](#/system-design/queues).
+The shop runs its emails, PDF invoices and seller image resizes in the background, so the shopper does not wait for them. These **background jobs** started in a Postgres table, as in [Background Jobs](#/backend/background-jobs), and that was the right choice for a long time. This lesson moves them to **RabbitMQ**, a *broker* (a server that stores queues and hands messages to workers), and sets it up for the failures that matter. The idea of a queue is in [Message Queues](#/system-design/queues).
 
 ## Outgrowing the jobs table
 <StepMeta short="Outgrow the table" kind="problem" />
@@ -47,13 +44,28 @@ queue is in [Message Queues](#/system-design/queues).
   ]}
 />
 
-The jobs table works until the load it creates is the problem. On sale day the shop makes about **2,000 jobs/s**.
-Each one costs three statements on the primary (claim, update, delete), so **6,000 statements/s** land
-next to checkout writes. Workers also keep polling when the table is empty.
+Why leave a design that works? Because of what it costs on sale day. The shop makes about **2,000 jobs/s**: orders, emails, invoices and image resizes. In a jobs table, each job takes three statements on the primary database: one to claim it, one to mark it done, one to delete it. That is 2,000 × 3 = **6,000 statements/s** on the same primary that takes the checkout writes.
 
-A broker **pushes** jobs to workers and keeps the load off Postgres. You pay in another system to run,
-and in a new failure mode: the order is saved but the job was never published. The fix for that is the
-[outbox](#/system-design/outbox-in-practice).
+The claim step is the busy one. The 200 workers poll the table with a query like this:
+
+```sql
+WITH next AS (
+  SELECT id FROM jobs
+  WHERE status = 'queued'
+  ORDER BY id
+  LIMIT 1
+  FOR UPDATE SKIP LOCKED
+)
+UPDATE jobs SET status = 'running'
+FROM next WHERE jobs.id = next.id
+RETURNING jobs.*;
+```
+
+`SKIP LOCKED` lets each worker take a different row without waiting for the others. It works, but the workers also run it when the table is empty, so the database keeps answering questions with no answer. In the stage, the orders db turns red, and then the `INSERT order` for checkout slows down because of invoice jobs.
+
+A broker **pushes** jobs to workers instead of having them poll, and it keeps the load off Postgres. You pay in another system to run and in a new failure mode: the order is saved but the job was never published. The [outbox](#/system-design/outbox-in-practice) fixes that.
+
+In plain words: the table is fine until the jobs hurt the thing they are meant to help.
 
 ## Exchanges, queues, bindings
 <StepMeta short="Exchanges" kind="idea" />
@@ -79,13 +91,19 @@ and in a new failure mode: the order is saved but the job was never published. T
   ]}
 />
 
-RabbitMQ splits publishing from storing. A producer sends a message to an **exchange** with a **routing
-key**. The exchange routes it by **bindings** to one or more queues. The shop uses one `topic` exchange called
-`jobs`, with keys such as `email.order-confirmed`, `pdf.invoice` and `image.resize`. A binding of `email.*`
-sends the first to the email queue.
+In a plain queue, a producer sends a message to a named queue. RabbitMQ adds a step in the middle, and it is worth knowing why. If the API names the email queue, then every new consumer (an audit log, say) means a change to the API.
 
-Why bother with the middle step? The API knows only the key. A new consumer, say an audit queue bound to
-`#`, needs a binding and no change to the API. That is the routing most plain queues lack.
+So a producer sends a message to an **exchange** with a **routing key**, a dotted label such as `email.order-confirmed`. The exchange compares the key with its **bindings**, which are rules that say "keys like this go to that queue". The shop uses one `topic` exchange called `jobs`. In a topic binding, `*` matches exactly one word and `#` matches any number of words.
+
+```ts
+await ch.assertExchange('jobs', 'topic', { durable: true });
+await ch.bindQueue('email', 'jobs', 'email.*');
+await ch.bindQueue('pdf', 'jobs', 'pdf.*');
+await ch.bindQueue('image', 'jobs', 'image.*');
+await ch.bindQueue('audit', 'jobs', '#'); // added later, API unchanged
+```
+
+`ch` is an `amqplib` channel. Follow the stage: `email.order-confirmed` matches `email.*`, so it lands in the email queue. `pdf.invoice` lands in the pdf queue, and `image.resize` in the image queue. The last line is the payoff. The audit queue is bound to `#`, so it gets a copy of all three jobs, and the API never learned that it exists.
 
 ## Durable by config
 <StepMeta short="Durable config" kind="technique" />
@@ -108,9 +126,11 @@ Why bother with the middle step? The API knows only the key. A new consumer, say
   ]}
 />
 
-Durability is three settings used together. Declare the queue as a **quorum queue** (copies on 3 nodes,
-agreed by Raft). Publish **persistent** messages. Use **publisher confirms**, so the API learns that
-the job is safely written before it tells the shopper "order placed".
+What happens to a queued job if the broker crashes? By default it can be lost. And a worse case: the API publishes, the broker crashes a moment later, and the API tells the shopper "order placed" for a job nobody has. Three settings used together close the gap.
+
+- A **quorum queue** keeps copies on 3 nodes and uses *Raft*, a voting protocol, to agree on each write. A write counts once 2 of 3 nodes have it.
+- A **persistent** message is written to disk, not kept only in memory.
+- A **publisher confirm** is a reply from the broker that says "this message is safely stored". Only then should the API move on.
 
 ```ts
 const ch = await conn.createConfirmChannel();
@@ -130,8 +150,7 @@ ch.publish('jobs', 'email.order-confirmed', Buffer.from(body),
   (err) => { if (err) republish(body); });
 ```
 
-The callback on `publish` is the confirm. An error means the broker did not take the job. The
-`x-delivery-limit` is used in step 6.
+`createConfirmChannel` turns on confirms. The callback on `publish` is the confirm: it receives an error if the broker did not take the job, and the code then republishes. A retry can create a duplicate, so workers must be idempotent. `x-delivery-limit` is used in step 6.
 
 ## Acks and prefetch
 <StepMeta short="Acks, prefetch" kind="technique" />
@@ -155,12 +174,35 @@ The callback on `publish` is the confirm. An error means the broker did not take
   ]}
 />
 
-Two settings per consumer. **Ack after the work**, never before: that is what makes a crash safe.
-**Prefetch** is how many unacked messages a worker may hold.
+How many jobs should a worker hold at once? An **ack** is a worker's message saying "this job is done, delete it". **Ack after the work**, never on receipt: then a crash before the ack returns the job to the queue. **Prefetch** is how many unacked messages a worker may hold.
 
-Match it to the job. For fast jobs (50 ms), a high prefetch such as 20 keeps the worker busy. For slow
-ones (5 s), use **1**: a worker holding 20 PDFs would take 100 s to get through them while other workers
-sit idle. Too low a prefetch wastes time on round trips. Too high hoards work.
+Both too low and too high cost something. Take email jobs of 50 ms and a 5 ms round trip to the broker. With prefetch 1 the worker finishes a job, acks, and waits for the next one, so it idles 5 ÷ 55 = 9% of the time. Take PDF jobs of 5 s. With prefetch 20 one worker grabs 20 × 5 = 100 s of work while its neighbours sit idle.
+
+```ts
+function idleShare(workMs: number, rttMs: number, prefetch: number) {
+  // prefetch 1 waits one round trip per job; more has the next ready
+  return prefetch === 1 ? rttMs / (workMs + rttMs) : 0;
+}
+const heldSeconds = (prefetch: number, jobSeconds: number) =>
+  prefetch * jobSeconds;
+console.log(idleShare(50, 5, 1).toFixed(2));
+console.log(idleShare(50, 5, 20).toFixed(2));
+console.log(heldSeconds(20, 5), heldSeconds(1, 5));
+// 0.09
+// 0.00
+// 100 5
+```
+
+Fast jobs want a high prefetch (20 for email) so the worker is never waiting. Slow jobs want **1**, so a worker takes the next PDF only when it finishes the last, and the work spreads over every worker. This is how you set it, with the ack after the work:
+
+```ts
+await ch.prefetch(20);
+await ch.consume('email', async (msg) => {
+  if (!msg) return;
+  await sendEmail(JSON.parse(msg.content.toString()));
+  ch.ack(msg); // after the email is sent
+});
+```
 
 ## Delayed retries
 <StepMeta short="Delayed retries" kind="solution" />
@@ -185,14 +227,36 @@ sit idle. Too low a prefetch wastes time on round trips. Too high hoards work.
   ]}
 />
 
-A failure should not come straight back. Make a **retry queue per delay**: 5 s, 60 s and 10 min. Each
-has a message TTL, **no consumers**, and a dead-letter exchange that points back at the work queue. A
-failed job is published to the next retry queue, sits there until the TTL expires, and returns to be
-tried again.
+When a job fails because a service is down, when should it run again? Not at once. If the email provider returns `503` and you requeue the job immediately, the same job loops and hammers a provider that is trying to recover. You want a delay, and RabbitMQ has no per-message delay.
 
-A counter in a header says which attempt this is, so the worker knows which queue comes next. The
-growing delays give the provider time to recover. Retrying right away would only add load to an
-already struggling system.
+The trick uses a queue timer. A **retry queue** has a message **TTL** (time to live, here 5 s), **no consumers**, and a dead-letter exchange that points back at the work queue. A message waits in it until the TTL ends, then RabbitMQ *dead-letters* it, meaning it moves it back to the email queue. Make one retry queue per delay: 5 s, 60 s and 10 min.
+
+```ts
+await ch.assertQueue('retry.5s', {
+  durable: true,
+  arguments: {
+    'x-message-ttl': 5000,
+    'x-dead-letter-exchange': '',          // default exchange
+    'x-dead-letter-routing-key': 'email',  // back to the work queue
+  },
+});
+```
+
+When the worker gets the `503`, it picks the next queue from a counter in a header:
+
+```ts
+const delays = ['retry.5s', 'retry.60s', 'retry.10m'];
+function retryLater(ch: any, msg: any, attempt: number) {
+  const queue = delays[Math.min(attempt, delays.length) - 1];
+  ch.sendToQueue(queue, msg.content, {
+    persistent: true,
+    headers: { attempt: attempt + 1 },
+  });
+  ch.ack(msg);
+}
+```
+
+Attempt 1 failed, so the job goes to `retry.5s` with `attempt: 2` and returns 5 s later. If attempt 2 fails, it waits 60 s, then 10 minutes. The growing delays give the provider time to recover.
 
 ## Poison messages
 <StepMeta short="Poison messages" kind="solution" />
@@ -217,13 +281,22 @@ already struggling system.
   ]}
 />
 
-Some messages will never work. Without a limit they loop for ever. Set a **`delivery-limit` of 5** on the
-quorum queue (the `x-delivery-limit` in the code above). After the fifth return, the message is
-dead-lettered to the **jobs.dlx** exchange and lands in a **parking-lot queue**.
+A **poison message** is one that can never succeed, such as an email job with a broken address. Waiting does not help. Without a limit, it returns to the queue and fails for ever, using a worker each time.
 
-The parking lot has no consumers. It has an **alarm** on "not empty" and a **replay tool**, a script
-that moves messages back after the cause is fixed. The retry queues of step 5 handle the temporary
-failures. The parking lot handles the ones that need a person.
+Put a **delivery limit** on the queue. RabbitMQ counts how often a message is returned. The `x-delivery-limit` of 5 from step 3 says: after 5 returns, stop delivering it and dead-letter it to the `jobs.dlx` exchange, which routes it to a **parking-lot queue**.
+
+```ts
+try {
+  await sendEmail(job);
+  ch.ack(msg);
+} catch {
+  ch.nack(msg, false, true); // back to the queue; RabbitMQ counts it
+}
+```
+
+The `nack` with `requeue` true is the return that RabbitMQ counts. The stage shows the count reaching 5 and the message moving to the parking lot.
+
+The parking lot has no consumers. It has an **alarm** on "not empty", because a poison message is a bug or bad data, not a transient fault, and a person must look. It also has a **replay tool**: a small script that moves messages back to the work queue after the cause is fixed. Idempotent workers make that safe. The retry queues of step 5 handle temporary failures, and the parking lot handles the ones that need a person.
 
 ## A node dies
 <StepMeta short="A node dies" kind="case" />
@@ -249,14 +322,11 @@ failures. The parking lot handles the ones that need a person.
   ]}
 />
 
-Quorum queues use **Raft**: while a majority of the 3 nodes is up (2 of 3), the queue works. Losing one
-node means a short election and then business as usual. Losing two means the queue stops accepting writes,
-by design, rather than losing data.
+What happens when one of the 3 brokers crashes in the middle of a job? A quorum queue has one **leader** node that takes the writes and two followers that hold copies. The stage follows job 1042. The API publishes it, the leader copies it to both followers, and the confirm goes back once 2 of 3 have it. A worker takes the job from node 1, and then node 1 crashes before the worker acks.
 
-The part that surprises people is the redelivery. A message that was delivered but not acked comes back,
-so the same job can run again after a failure. This is not a RabbitMQ fault. It is the cost of
-at-least-once delivery, and the reason every job needs a key that makes a repeat harmless (see
-[Idempotency](#/system-design/idempotency-end-to-end)).
+Nodes 2 and 3 are still 2 of 3, a *majority*, so they elect a new leader in a short election and the queue keeps accepting jobs. If two nodes die, the queue stops accepting writes. That is by design: it refuses to lose data.
+
+The part that surprises people is the redelivery. The worker's connection to node 1 was lost, so the unacked job 1042 comes back from node 2. The worker may already have sent the email before the crash. This is not a RabbitMQ fault. It is the cost of **at-least-once delivery**: a job is never lost, but it can run twice. That is why every job needs a key that makes a repeat harmless (see [Idempotency](#/system-design/idempotency-end-to-end)).
 
 ## Memory and disk alarms
 <StepMeta short="Alarms" kind="problem" />
@@ -281,13 +351,19 @@ at-least-once delivery, and the reason every job needs a key that makes a repeat
   ]}
 />
 
-A broker is a machine with memory and disk, and when it runs low it protects itself by **blocking
-publishers**. That is correct for the broker and dangerous for the shop. A memory or disk alarm blocks every
-publishing connection, so a stuck image queue can stall checkout.
+Can a low-value queue take down checkout? Yes. A broker is a machine with memory and disk, and when it runs low, it protects itself by **blocking publishers**. A memory or disk alarm blocks every publishing connection in the cluster, for all queues.
 
-Bound the damage. Give **low-value queues a length limit** with `reject-publish`: 50,000 messages of
-about 2 KB is 100 MB, and the API gets a nack it can handle. A separate connection only escapes per-connection flow control, not alarms, so also give the API a publish timeout (or an outbox).
-Watch the signals: queue depth, consumer count, memory and disk alarms.
+Follow the stage. A bad deploy stops the image workers. Sellers keep uploading, so the image queue grows until the memory alarm fires. Checkout publishes its email job through the same broker, so it blocks too, and shoppers see timeouts. One low-value queue has taken checkout down.
+
+Bound the damage by giving **low-value queues a length limit** with overflow set to `reject-publish`. 50,000 messages of about 2 KB is 100 MB, and when the queue is full the API gets a nack it can handle, shows the thumbnail later and carries on.
+
+```bash
+rabbitmqctl set_policy image-cap "^image$" \
+  '{"max-length": 50000, "overflow": "reject-publish"}' \
+  --apply-to queues
+```
+
+The policy matches the queue named `image`, and a rejected publish reaches the confirm callback from step 3 as an error. A separate connection only escapes per-connection flow control, not alarms, so also give the API a publish timeout (or use an outbox) so checkout never hangs. Watch four signals: queue depth, consumer count, and the memory and disk alarms.
 
 ## When it fits
 <StepMeta short="When it fits" kind="idea" />
@@ -311,12 +387,9 @@ Watch the signals: queue depth, consumer count, memory and disk alarms.
   ]}
 />
 
-RabbitMQ is a **task queue with smart routing**: priorities, delays, per-message acks, many queues
-from one exchange. It suits the shop's jobs well.
+RabbitMQ is a **task queue with smart routing**: routing keys, priorities (password resets before marketing), per-message TTLs, delays through queue timers, one ack per message and many queues from one exchange. A pool of workers shares a queue, and each job runs once, plus the odd retry. That suits the shop's jobs well.
 
-What it does not do is remember. Once a message is acked, it is gone. A new service that wants
-yesterday's orders needs a log, not a queue. The full choice between RabbitMQ, SQS and Kafka is step 9 of
-[Event Streaming with Kafka](#/system-design/kafka-event-streaming).
+What it does not do is remember. Once a message is acked, the broker deletes it. A new service that wants last week's orders cannot get them from here. It needs a *log* (an append-only history that readers can replay), not a queue. The full choice between RabbitMQ, SQS and Kafka is step 9 of [Event Streaming with Kafka](#/system-design/kafka-event-streaming).
 
 ## Recap
 <StepMeta short="Recap" kind="recap" />

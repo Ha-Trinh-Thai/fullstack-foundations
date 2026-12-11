@@ -2,7 +2,7 @@
 title: "SQL vs NoSQL"
 order: 1
 summary: "Pick a data model from the questions you must answer, not from the nouns in your product."
-minutes: 12
+minutes: 16
 level: intermediate
 status: ready
 learn:
@@ -20,9 +20,14 @@ learn:
     step: 9
 ---
 
-We'll build the data layer for **Encore**, a small concert-ticket shop. It has events, buyers,
-orders, a shopping cart, login sessions and a "what your friends are going to" feed. Those
-features don't all want the same kind of storage, and this lesson is about telling them apart.
+Where should each kind of data live? You will build the data layer for **Encore**, a small
+concert-ticket shop. It has events, buyers, orders, a shopping cart, login sessions and a "what
+your friends are going to" feed. Those features don't all want the same kind of storage, and this
+lesson is about telling them apart.
+
+**SQL** (relational) databases store rows in tables and are queried with the SQL language.
+**NoSQL** is a label for the other designs: key-value, document, wide-column and graph stores. You
+will meet each by the question it answers well, then pick stores for Encore.
 
 ## One pile of data
 <StepMeta short="One pile" kind="problem" />
@@ -45,12 +50,23 @@ features don't all want the same kind of storage, and this lesson is about telli
   ]}
 />
 
-A new product usually starts with **one database for everything**, and for a long time that is
-fine. The trouble comes when the records have very different needs.
+Why not use one database for everything? A new product usually starts that way, and for a long time
+that is fine. The trouble comes when the records have very different needs. Here are three of
+Encore's records, with what each one demands:
 
-An **order** must never be lost or half-written. A **cart** is thrown away after an hour. A
-**feed** takes thousands of small writes a second. Choosing a data model is choosing which of
-these needs wins.
+```json
+{ "record": "order", "id": "O1", "lives": "forever",
+  "rule": "never lost, never half-written" }
+{ "record": "cart", "id": "42", "lives": "1 hour",
+  "rule": "thrown away if abandoned" }
+{ "record": "feed item", "user": 42,
+  "rate": "thousands per second", "rule": "fast appends" }
+```
+
+An **order** must be exactly right. A **cart** is cheap and temporary. A **feed** is a flood of
+tiny writes. One engine tuned for strict rules is not tuned for raw speed or huge volume, and the
+other way round. On the stage all three land in the same database and it turns red: three needs
+compete for one engine. Choosing a data model is choosing which need wins.
 
 <Callout kind="insight">
   SQL and NoSQL aren't two teams. They are different shapes of storage, and each shape makes some
@@ -80,13 +96,40 @@ these needs wins.
   ]}
 />
 
-A relational database stores data in **tables** with a fixed **schema**: every row has the same
-typed columns. A **primary key** names a row, and a **foreign key** in another table points at
-it. Each fact is stored once.
+How does a relational database avoid storing Mia's name on every one of her orders? It splits the
+data into **tables** with a fixed **schema**: every row has the same typed columns. A **primary
+key** names one row. A **foreign key** is a column in another table that holds that name, so it
+points at the row. Each fact is stored once.
 
-To answer "who bought tickets for the rock show?" you **join** the tables: follow `orders.buyer_id`
-to `buyers`, and `orders.event_id` to `events`. SQL lets you ask almost any question across the
-tables, including ones you didn't plan for, and indexes keep the common ones fast.
+```sql
+CREATE TABLE buyers (id text PRIMARY KEY, name text NOT NULL);
+CREATE TABLE events (id text PRIMARY KEY, title text NOT NULL);
+CREATE TABLE orders (
+  id       text PRIMARY KEY,
+  buyer_id text NOT NULL REFERENCES buyers (id),
+  event_id text NOT NULL REFERENCES events (id)
+);
+```
+
+`REFERENCES` declares the foreign keys. The stage holds one row in each: buyer `B1` Mia, event `E7`
+Rock, order `O1` with `buyer_id = B1` and `event_id = E7`. The orders row holds only ids, not names.
+
+Now ask "who bought tickets for the rock show?". A **join** follows the foreign keys:
+
+```sql
+SELECT b.name, e.title
+FROM orders o
+JOIN buyers b ON b.id = o.buyer_id
+JOIN events e ON e.id = o.event_id
+WHERE o.event_id = 'E7';
+-- Mia | Rock
+```
+
+Read it in the stage's order: start from the `orders` rows for `E7`, follow `buyer_id` to find
+`Mia`, follow `event_id` to find `Rock`. SQL lets you ask almost any question across the tables,
+including ones you did not plan for, and indexes keep the common ones fast.
+
+In plain words: store each fact once, point to it by id, and join when you need the whole picture.
 
 <Callout kind="remember">
   Schema-on-write: the database rejects a row with a missing or mistyped column. That strictness
@@ -117,14 +160,60 @@ tables, including ones you didn't plan for, and indexes keep the common ones fas
   ]}
 />
 
-A **transaction** groups several changes into one all-or-nothing unit. **ACID** names what you get:
+What goes wrong when two buyers want the last two seats at the same time? Without protection, both
+could read "2 seats left", both subtract, and you sell four seats you do not have. A **transaction**
+groups several changes into one all-or-nothing unit, and **ACID** names what you get:
 
 - **Atomic**: both the stock update and the order insert happen, or neither does.
 - **Consistent**: rules such as "stock never below 0" always hold.
-- **Isolated**: two buyers racing don't see each other's half-done work (the default level is usually read committed, a weaker form than fully serial; the strictest level costs more).
+- **Isolated**: two buyers racing don't see each other's half-done work. The default level is
+  usually read committed, a weaker form than fully serial, and the strictest level costs more.
 - **Durable**: once committed, it survives a crash.
 
-For money and inventory this is gold. You never write code to clean up an order with no ticket.
+On the stage, buyer 1 gets the seats and buyer 2 is refused:
+
+```sql
+BEGIN;
+UPDATE stock SET seats_left = seats_left - 2
+ WHERE event_id = 'E7' AND seats_left >= 2;   -- matches a row only if 2 are left
+INSERT INTO orders (id, buyer_id, event_id) VALUES ('O1', 'B1', 'E7');
+COMMIT;
+```
+
+The `AND seats_left >= 2` condition is the stock rule, checked inside the database. Buyer 1's update
+matches a row, so seats go from 2 to 0 and the order is inserted. Buyer 2 runs the same statement
+after the commit, sees `0`, and the update matches no row. Your code checks that count:
+
+```ts
+type Result = { rowCount: number | null };
+type Client = {
+  query(sql: string, params?: unknown[]): Promise<Result>;
+};
+async function buySeats(
+  client: Client, orderId: string, seats: number,
+): Promise<number> {
+  await client.query('BEGIN');
+  const r = await client.query(
+    `UPDATE stock SET seats_left = seats_left - $1
+      WHERE event_id = $2 AND seats_left >= $1`,
+    [seats, 'E7'],
+  );
+  if (r.rowCount === 0) {
+    await client.query('ROLLBACK');
+    return 409; // sold out
+  }
+  await client.query(
+    'INSERT INTO orders (id, buyer_id, event_id) VALUES ($1, $2, $3)',
+    [orderId, 'B1', 'E7'],
+  );
+  await client.query('COMMIT');
+  return 201;
+}
+```
+
+`client` is one connection from a `pg` pool. The `rowCount === 0` branch is the second buyer's
+`409 sold out`. You never write code to clean up an order with no ticket, because the transaction
+never let one exist.
 
 ## The NoSQL families
 <StepMeta short="Four families" kind="idea" />
@@ -150,12 +239,41 @@ For money and inventory this is gold. You never write code to clean up an order 
   ]}
 />
 
-"NoSQL" is a label for several different designs:
+What do the other designs offer? "NoSQL" is a label for four different shapes. Each makes some
+questions cheap and others painful:
 
-- **Key-value** (Redis, DynamoDB used simply): look up a value by key, very fast. Good for sessions, carts, counters.
-- **Document** (MongoDB, Firestore): store a nested JSON object per key. Good when you read and write a whole object, like an event page with its lineup and prices.
-- **Wide-column** (Cassandra, Bigtable): rows grouped under a partition key and sorted within it. Good for huge write volumes read back in order, like feeds or time series.
-- **Graph** (Neo4j): nodes and edges. Good for "friends of friends who liked X", where the relationships are the question.
+- **Key-value** (Redis, DynamoDB with plain key lookups): look up a value by key, very fast. Good for
+  sessions, carts and counters.
+- **Document** (MongoDB, Firestore): store a nested JSON object per key. Good when you read and
+  write a whole object, like an event page with its lineup and prices.
+- **Wide-column** (Cassandra, Bigtable): rows grouped under a **partition key** and sorted inside
+  it. Good for huge write volumes read back in order, like feeds or time series.
+- **Graph** (Neo4j): nodes and edges. Good for "friends of friends who liked X", where the
+  relationships are the question.
+
+Two of them look like this for Encore. The event page is one document, read and written whole:
+
+```json
+{
+  "id": "E7",
+  "title": "Rock",
+  "venue": "Hall 3",
+  "lineup": ["The Foxes", "Night Owls"],
+  "prices": { "standard": 4500, "vip": 12000 }
+}
+```
+
+The cart is a key-value pair with an expiry of one hour (3,600 seconds):
+
+```bash
+redis-cli SET cart:42 '{"items":[{"event":"E7","qty":2}]}' EX 3600
+# OK
+redis-cli GET cart:42
+```
+
+With the document, the nested lineup comes back in one read, with no join. With the key, `GET
+cart:42` is the only way in, which is why it is so fast. Asking a key-value store "which carts hold
+E7?" is the painful question.
 
 ## Model the queries, not the nouns
 <StepMeta short="Access patterns" kind="technique" />
@@ -180,13 +298,37 @@ For money and inventory this is gold. You never write code to clean up an order 
   ]}
 />
 
-In a relational design you model the **nouns** (buyer, event, order) and let any query come later.
-In most NoSQL designs you start from the **queries** your product will run, and shape the data to
-answer each one directly, often copying data to do so.
+How do you choose between them for the same feature? In a relational design you model the **nouns**
+(buyer, event, order) and let any query come later. In most NoSQL designs you start from the
+**queries** your product will run, and shape the data to answer each one directly, often copying
+data to do so.
 
-"Show a user's latest 20 feed items" becomes a table keyed by `user_id` and sorted by time. One
-read, no join. The price: a query you didn't plan for, like "all items for event E7", may need
-another copy of the data, or a slow scan.
+Take "show a user's latest 20 feed items". On the relational shape it is a join, a subquery, a sort
+and a limit, every time:
+
+```sql
+SELECT o.id, e.title, o.created_at
+FROM orders o JOIN events e ON e.id = o.event_id
+WHERE o.buyer_id IN (SELECT friend_id FROM friends WHERE user_id = 42)
+ORDER BY o.created_at DESC LIMIT 20;
+```
+
+On a wide-column store (shown in Cassandra's CQL) you build a table that is the answer: keyed by
+`user_id` and sorted by time.
+
+```sql
+CREATE TABLE feed_by_user (
+  user_id int, created_at timestamp, text text,
+  PRIMARY KEY ((user_id), created_at)
+) WITH CLUSTERING ORDER BY (created_at DESC);
+
+SELECT * FROM feed_by_user WHERE user_id = 42 LIMIT 20;
+```
+
+`PRIMARY KEY ((user_id), created_at)` says: group rows by `user_id`, sort them by `created_at`,
+newest first. The newest 20 items sit side by side in one partition, so the `SELECT` is one read
+with no join. The price: a query nobody planned, such as "all items for event E7", may need another
+copy of the data or a slow scan.
 
 <Callout kind="rule">
   List your top queries and how often each runs, then pick the store. The nouns tell you almost
@@ -220,13 +362,34 @@ another copy of the data, or a slow scan.
   ]}
 />
 
-Many NoSQL stores were **built to partition**: the data is split by key across nodes from day one,
-and adding nodes adds capacity. Queries that stay inside one partition scale nearly linearly.
+How many machines does the feed need? Use the stage's numbers. The feed gets **40,000 writes per
+second**. One node takes about 5,000 writes a second, so 40,000 ÷ 5,000 = 8 nodes. Leave 30%
+headroom (run at 70% of capacity): 8 ÷ 0.7 is about 11.4, so **12 nodes**. Each then takes
+40,000 ÷ 12, about **3,300 writes a second**.
 
-Relational databases scale too. You can add read replicas, buy a bigger machine, or **shard** by
-key. Sharding is where the cost shows up: a join or transaction that spans shards needs extra
-coordination, or the application has to avoid it. Distributed SQL systems (such as Spanner or
-CockroachDB) hide much of that, at the price of added latency.
+```ts
+function nodesNeeded(writesPerSec: number, perNode = 5_000, headroom = 0.7): number {
+  return Math.ceil(writesPerSec / perNode / headroom);
+}
+function routeKey(key: string, nodes: number): number {
+  let h = 0;
+  for (const ch of key) h = (h * 31 + ch.charCodeAt(0)) >>> 0;
+  return h % nodes; // the node that owns this key
+}
+const n = nodesNeeded(40_000);
+console.log(n, Math.round(40_000 / n)); // 12 3333
+console.log(routeKey('user:42', n)); // 1
+```
+
+`nodesNeeded` is the arithmetic above. `routeKey` is the "route by key" box on the stage: it hashes
+the partition key and takes the remainder, so every write for `user:42` always lands on the same
+node. This is how many NoSQL stores were **built to partition** from day one: adding nodes adds
+capacity, and a query that stays inside one partition scales nearly linearly.
+
+Relational databases scale too. You can add read replicas, buy a bigger machine, or **shard** (split
+rows across servers by key). Sharding is where the cost shows up: a join or transaction that spans
+shards needs extra coordination, or the application has to avoid it. Distributed SQL systems such
+as Spanner or CockroachDB hide much of that, at the price of added latency.
 
 <Callout kind="watch-out">
   "SQL doesn't scale" is outdated. A single well-indexed SQL server handles a great deal. The honest
@@ -256,12 +419,38 @@ CockroachDB) hide much of that, at the price of added latency.
   ]}
 />
 
-A classic single-node SQL database gives strong consistency by default: after a commit, every
-reader sees it (though the default isolation is usually read committed, not fully serializable). Many NoSQL stores replicate across nodes and let you choose per request, trading
-freshness against latency and availability. Reading one replica is fast but may be slightly stale
-(**eventual consistency**); requiring a majority is fresher but slower.
+Will a reader always see the latest write? A classic single-node SQL database gives **strong
+consistency** by default: after a commit, every reader sees it. (The default isolation is usually
+read committed, not fully serializable.) Many NoSQL stores copy data to replicas and let you
+choose per request how fresh a read must be. Reading one replica is fast but may be slightly stale.
+That is **eventual consistency**: the copies agree, given a moment.
 
-This gap has narrowed. Many document and key-value stores now offer multi-item transactions, and
+The stage shows it. A write of `v2` goes to the leader and reaches replica 1 quickly. A read lands
+on replica 2 about 100 ms before the copy arrives and gets the old `v1`. A moment later the copies
+agree.
+
+```ts
+const leader = new Map([['seats', 'v1']]);
+const replica1 = new Map(leader);
+const replica2 = new Map(leader);
+
+leader.set('seats', 'v2');                      // write to the leader
+replica1.set('seats', leader.get('seats')!);    // replica 1 catches up fast
+console.log(replica2.get('seats'));             // v1: stale read
+replica2.set('seats', leader.get('seats')!);    // ~100 ms later
+console.log(replica2.get('seats'));             // v2
+```
+
+In a store like Cassandra you pick the trade per request. `ONE` waits for one replica (fast, maybe
+stale), `QUORUM` waits for a majority (slower, fresher):
+
+```sql
+CONSISTENCY ONE;
+SELECT * FROM feed_by_user WHERE user_id = 42 LIMIT 20;
+CONSISTENCY QUORUM;
+```
+
+The gap has narrowed. Many document and key-value stores now offer multi-item transactions, and
 replicated SQL setups often read from replicas that lag. So ask *per feature* what staleness is
 acceptable: a feed 100 ms behind is fine, a seat count is not.
 
@@ -287,11 +476,18 @@ acceptable: a feed 100 ms behind is fine, a seat count is not.
   ]}
 />
 
-Walk the features against their queries:
+So what does Encore use? Walk each feature against its queries:
 
-- **Orders and stock**: strict rules, reporting questions nobody has asked yet. Relational.
-- **Cart and session**: always fetched by one id, short-lived, tiny. Key-value with an expiry.
-- **Activity feed**: enormous writes, always "newest first for this user". Wide-column.
+```yaml
+orders:   { store: SQL,         why: strict rules, reports nobody has asked for yet }
+stock:    { store: SQL,         why: must never go below 0, needs transactions }
+cart:     { store: key-value,   why: fetched by one id, lives 1 hour, tiny }
+session:  { store: key-value,   why: fetched by one id, has an expiry }
+feed:     { store: wide-column, why: enormous writes, always newest first for one user }
+```
+
+Check the cart's size to be sure the key-value store will not struggle: about 200,000 carts × 2 KB
+is 400 MB, which a key-value store barely notices.
 
 The event page (a nested lineup, prices, venue) could be a JSON document, but a relational
 database with a JSON column handles it too. Start with what you already run.
@@ -326,14 +522,43 @@ database with a JSON column handles it too. Start with what you already run.
   ]}
 />
 
-Using the best store per job is called **polyglot persistence**. It lets each workload run on
-something built for it, but each store is one more thing to deploy, back up, secure, monitor and
-learn.
+What does using several stores cost you? Using the best store per job is called **polyglot
+persistence**. It lets each workload run on something built for it, but each store is one more thing
+to deploy, back up, secure, monitor and learn.
 
-The sharper cost is **consistency across stores**. You can't commit an order and a feed item in one
-transaction. A common fix: write the order, record an event in the same SQL transaction (an
-*outbox*), and let a worker publish it to the feed, retrying on failure. The feed is briefly behind,
-and you design for that.
+The sharper cost is **consistency across stores**. You cannot commit an order and a feed item in one
+transaction, because they live in different systems. A common fix is an *outbox*: write the order
+and a record of the news in the same SQL transaction, and let a worker publish it to the feed,
+retrying on failure.
+
+```sql
+BEGIN;
+INSERT INTO orders (id, buyer_id, event_id) VALUES ('O1', 'B1', 'E7');
+INSERT INTO outbox (topic, payload)
+VALUES ('order.created', '{"orderId":"O1","buyerId":"B1","eventId":"E7"}');
+COMMIT;
+```
+
+Both rows commit together or not at all, so there is never an order without its event. Now the
+worker, with the feed store down for the first attempt:
+
+```ts
+let feedUp = false;
+const outbox = [{ id: 1, payload: 'O1' }];
+async function relayOnce(): Promise<void> {
+  for (const row of [...outbox]) {
+    if (!feedUp) { console.log('feed down, keep row', row.id); return; }
+    console.log('delivered', row.payload);
+    outbox.splice(outbox.indexOf(row), 1); // remove only after success
+  }
+}
+await relayOnce(); // feed down, keep row 1
+feedUp = true;
+await relayOnce(); // delivered O1
+```
+
+The row is removed only after delivery, so a failure means the feed is briefly behind. You
+design for that. See [Transactions](#/system-design/transactions) for the full picture.
 
 <Callout kind="cost" title="One more store">
   Add a store only when the gain on a real workload beats the permanent work of running it and
@@ -363,7 +588,8 @@ and you design for that.
   ]}
 />
 
-The short version of the whole lesson:
+The healthy Encore setup on the stage uses four stores, one per workload, and each earned its place
+by a query.
 
 - **Relational**: tables, joins, a strict schema and ACID transactions. Best default when data is related, questions change, and correctness matters.
 - **Key-value**: get and put by key. Sessions, carts, counters, caches.
@@ -372,6 +598,8 @@ The short version of the whole lesson:
 - **Graph**: relationships are the query.
 - Choose from your **queries and consistency needs**, not from the nouns or from fashion.
 - Both sides have moved: SQL can shard, and many NoSQL stores offer transactions. Check the current guarantees of the exact product.
+
+Four stores is the ceiling, not the goal: the event page could stay in SQL with a JSON column.
 
 <Callout kind="remember">
   Write down the top queries, how often they run and how stale each answer may be. Then pick the

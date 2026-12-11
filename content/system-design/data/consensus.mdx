@@ -21,11 +21,13 @@ learn:
 ---
 
 Some facts must have exactly **one** answer across many machines: who the leader is, what the
-current configuration says, who holds a lock. Getting several machines to agree on one answer, even
-while some of them fail, is called **consensus**.
+current configuration says, who holds a lock. How do several machines settle on one answer when
+some of them are failing? That is **consensus**: getting machines to agree on one value, even while
+some of them crash and messages go missing.
 
-We'll follow a small cluster that decides who runs a nightly billing job. We'll build up a
-Raft-style protocol (Raft is a well-known consensus algorithm), and say where we simplify it.
+You follow a small cluster that decides which node runs a nightly billing job. You build up a
+Raft-style protocol (Raft is a well-known consensus algorithm) and see where this lesson
+simplifies it. The costs of keeping copies in step are in [CAP & Consistency](#/system-design/cap).
 
 ## Two leaders is one too many
 <StepMeta short="One answer" kind="problem" />
@@ -48,13 +50,17 @@ Raft-style protocol (Raft is a well-known consensus algorithm), and say where we
   ]}
 />
 
-A billing job must run on **one** node. So the three nodes elect a leader and everyone else stays
-idle. Now suppose a network hiccup makes n1 and n2 each conclude that the other is gone, and each
-crowns itself.
+Why not let every node run the billing job, or let each pick for itself? Because the job must run
+on **one** node. Run it on two and every customer is charged twice. So the three nodes elect a
+leader, and everyone else stays idle.
 
-Two leaders accept different writes and do the same work twice. This is called **split brain**.
-Whenever "exactly one" matters (one leader, one config, one lock holder), the machines need a way
-to agree that survives failures.
+Now watch the stage. A network hiccup makes n1 and n2 each conclude that the other is gone, so each
+crowns itself leader. The client sends tonight's billing job to n1, and then to n2. Both bill
+customers. This failure is called **split brain**: two nodes both believe they lead, and they accept
+different writes and do the same work twice.
+
+Billing is only one example. Whenever "exactly one" matters (one leader, one config, one lock
+holder), the machines need a way to agree that survives failures. The next steps build it.
 
 ## Why agreeing is hard
 <StepMeta short="Why hard" kind="problem" />
@@ -76,11 +82,15 @@ to agree that survives failures.
   ]}
 />
 
-Three things make this harder than it sounds. Messages can be **lost or delayed**. Nodes can
-**crash** and come back later. And there is **no shared clock** to say whose timeout fired first.
+Why can't n1 ask the others "are you alive?" and decide from the answers? Three facts get in
+the way. Messages can be **lost or delayed**. Nodes can **crash** and come back later. And there is
+**no shared clock**, so no node can say whose timeout fired first.
 
-The worst part is that a node cannot tell a crashed peer from a slow one, or from a network that
-dropped its messages. Any protocol has to stay correct no matter which one it is.
+The stage shows the worst consequence. n1 sends a heartbeat (a small "are you alive?" message) to
+n2 and n3. n2 has crashed and will never answer. n3 is healthy, but its reply is stuck on the
+network. n1 sees silence from both. One is dead and one is only slow, and from n1's seat they look
+identical. A node cannot tell a crashed peer from a slow one, or from a network that dropped its
+messages, so any protocol has to stay correct whichever one it is.
 
 <Callout kind="insight">
   Waiting for everyone is not an option, since one dead node would block the cluster forever.
@@ -110,15 +120,29 @@ dropped its messages. Any protocol has to stay correct no matter which one it is
   ]}
 />
 
-A **quorum** is a majority: more than half of the nodes. With 3 nodes that is 2, so the cluster
-tolerates **1** failure. With 5 nodes it is 3, so it tolerates **2**.
+If you cannot wait for everyone, how many answers are enough? A **quorum** is a majority: more
+than half of the nodes. The formula is the integer part of n / 2, plus 1.
 
-The key property: **any two majorities share at least one node**. So a decision made by one
-majority can never be missed by the next one, because at least one voter remembers it. That
-overlap is what stops two leaders from both being legitimate.
+```ts
+function majority(n: number): number {
+  return Math.floor(n / 2) + 1;
+}
 
-An even number of nodes adds nothing: 4 nodes need 3, so they still tolerate only 1 failure, same
-as 3.
+console.log(majority(3), majority(5), majority(4)); // 2 3 3
+console.log(5 - majority(5)); // 2
+```
+
+With 3 nodes the majority is 2, so the cluster tolerates **1** failure. With 5 nodes it is 3, so it
+tolerates 5 - 3 = **2** failures, which is the stage: n4 and n5 are down, and n1, n2 and n3 still
+form a majority of 3. An even size adds nothing. 4 nodes need 3, so they still tolerate only 1
+failure, the same as 3 nodes.
+
+The key property: **any two majorities share at least one node.** In 5 nodes, two groups of 3 hold
+3 + 3 = 6 seats, but only 5 nodes exist, so at least 6 - 5 = 1 node sits in both. A decision made by
+one majority is therefore remembered by that shared node when the next majority votes. Two
+conflicting leaders would each need a majority, and they cannot get one without sharing a node.
+
+In plain words: any two groups that are each bigger than half must have a member in common.
 
 ## Elect a leader with votes
 <StepMeta short="Election" kind="technique" />
@@ -144,12 +168,36 @@ as 3.
   ]}
 />
 
-Time is cut into numbered **terms**. The leader of term 1, n1, sends regular **heartbeats**. When
-n1 crashes the heartbeats stop. Each follower waits a slightly random time, and the first to give
-up, n3, becomes a **candidate**: it bumps the term to 2 and asks everyone for a vote.
+How does the cluster pick exactly one leader, and what stops two nodes from winning at once? It
+cuts time into numbered **terms**. The leader of term 1, n1, sends regular heartbeats. When n1
+crashes, the heartbeats stop. Each follower waits a slightly random time, so they do not all give
+up together. The first to give up, n3, becomes a **candidate**: it bumps the term to 2, votes for
+itself and asks everyone else for a vote.
 
-A node votes **at most once per term**, so two candidates cannot both collect a majority in the
-same term. n3 gets its own vote plus n2 and n4: 3 of 5, so it wins and starts sending heartbeats.
+The rule that makes this safe: a node votes **at most once per term**. Two candidates in the same
+term cannot both collect a majority, because every voter has only one vote.
+
+```ts
+type Peer = { id: string; term: number; votedIn: number };
+
+function requestVote(voter: Peer, candidateTerm: number): boolean {
+  if (candidateTerm <= voter.votedIn) return false; // one vote per term
+  voter.votedIn = candidateTerm;
+  return true;
+}
+
+const n2: Peer = { id: 'n2', term: 1, votedIn: 1 };
+const n4: Peer = { id: 'n4', term: 1, votedIn: 1 };
+let votes = 1; // n3 votes for itself
+for (const v of [n2, n4]) if (requestVote(v, 2)) votes++;
+console.log(votes, votes >= majority(5)); // 3 true
+console.log(requestVote(n2, 2)); // false
+```
+
+This reuses `majority` from the last step. n2 and n4 have not voted in term 2, so both say yes, and
+n3 holds 3 votes of 5. n5 is slow, but it is not needed. A second request for term 2 to n2 returns
+`false`, because n2 has already voted. n3 wins and starts sending heartbeats.
+
 (Simplified: real Raft also refuses to vote for a candidate whose log is behind its own.)
 
 ## Replicate and commit
@@ -177,14 +225,29 @@ same term. n3 gets its own vote plus n2 and n4: 3 of 5, so it wins and starts se
   ]}
 />
 
-Only the leader accepts writes. It adds the write to its **log**, sends it to the followers, and
-waits for acknowledgements. Once a **majority** (the leader counts itself) has the entry on disk,
-it is **committed**: the leader applies it and replies to the client.
+A leader exists. How does a write become something the cluster will never forget? The client sends
+the write to n3, because only the leader accepts writes. n3 adds it to its **log**, an ordered list
+of every change, and sends it to the followers.
 
-Heartbeats and log entries travel in the same kind of message, so a quiet leader still proves it
-is alive. Slow n5 and dead n1 don't block anything. Any later leader must have won votes from a
-majority, which overlaps this one, so it will see the committed write. (Simplified: Raft makes
-that overlap precise by comparing logs during votes.)
+The stage shows n2 and n4 acknowledging. Count the copies: the leader, n2 and n4 make 3, and 3 is a
+majority of 5. The entry is now **committed**, meaning it is safe: only now does the leader apply
+it and reply to the client. It does not wait for the slow n5, and the dead n1 blocks nothing.
+
+```ts
+function isCommitted(acks: number, clusterSize: number): boolean {
+  return acks >= majority(clusterSize);
+}
+
+console.log(isCommitted(3, 5), isCommitted(2, 5)); // true false
+```
+
+`acks` counts the leader itself. 3 of 5 passes, and 2 of 5 does not, which is exactly the problem
+the next step shows.
+
+Why is a committed write safe? Any later leader must have won votes from a majority, and that
+majority overlaps the one that stored the write. So the new leader sees it. Heartbeats and log
+entries travel in the same kind of message, so a quiet leader still proves it is alive.
+(Simplified: Raft makes the overlap precise by comparing logs during votes.)
 
 ## A leader cut off
 <StepMeta short="Partition" kind="case" />
@@ -211,13 +274,17 @@ that overlap precise by comparing logs during votes.)
   ]}
 />
 
-Now the failure that causes split brain. A partition cuts n3, still believing it leads term 2,
-away from three of its peers. n3 can only reach n4.
+What if the leader itself is the one that loses contact? This is the failure that causes split
+brain. A partition separates n3, which still believes it leads term 2, from n1, n2 and n5. It can
+reach only n4.
 
-The minority side **cannot commit**: n3 gets 2 acks and needs 3, so it keeps retrying and the
-client's write never succeeds. Meanwhile the majority side stops hearing n3's heartbeats, holds an
-election and picks n2 for **term 3**. Because a quorum is needed to win and to commit, only one
-side can make progress.
+Follow the write on the stage. The client sends it to n3. n3 appends it and reaches n4, so the
+entry has 2 copies. Its messages to n1 and n5 are lost. 2 of 5 is a minority, and the commit rule
+needs 3, so n3 keeps retrying and the client's write **never succeeds**.
+
+Meanwhile n1 (recovered), n2 and n5 stop hearing n3's heartbeats. They hold an election, and since
+they are 3 of 5, a majority, n2 wins **term 3**. Because winning and committing both need a quorum,
+only one side can make progress. The minority side is stuck, and nothing is lost or duplicated.
 
 ## Step down and fence
 <StepMeta short="Fencing" kind="solution" />
@@ -246,14 +313,32 @@ side can make progress.
   ]}
 />
 
-When the partition heals, n3's next message gets a reply carrying term 3. A node that sees a
-**higher term** immediately steps down to follower, and its uncommitted entries are replaced by
-the new leader's log if they conflict. Nothing that was committed is lost.
+The partition heals, and n3 still thinks it leads. How does the cluster get it to stop, and what if
+it has already started something? Take the first part. n2 replicates a write to a majority, and
+n3's next message gets a reply carrying **term 3**. A node that sees a **higher term** steps down
+to follower at once. Its uncommitted entries are replaced by the new leader's log if they
+conflict. Nothing that was committed is lost.
 
-One gap remains. A paused n3 might wake up and write to an outside system before it learns it was
-deposed. The fix is a **fencing token**: a number that only increases, here the term. The store
-keeps the highest token it has seen, so n3's write with token 2 bounces and n2's write with token
-3 goes through.
+One gap remains. A paused n3 might wake up and write to an outside system (here, a store) before it
+learns it was deposed. The fix is a **fencing token**: a number that only increases, here the term.
+The store remembers the highest token it has seen and rejects lower ones.
+
+```ts
+let highestToken = 3; // the store has already seen term 3
+
+function storeWrite(token: number): string {
+  if (token < highestToken) return 'rejected';
+  highestToken = token;
+  return 'accepted';
+}
+
+console.log(storeWrite(2)); // rejected (old leader n3)
+console.log(storeWrite(3)); // accepted (new leader n2)
+```
+
+n3 writes with token 2, its old term, and the store turns it away because 2 is below 3. n2's write
+with token 3 passes. The store needs no knowledge of the cluster: one comparison keeps a deposed
+leader out.
 
 <Callout kind="rule">
   Whenever a leader or lock holder writes to something outside the consensus group, attach a
@@ -283,14 +368,27 @@ keeps the highest token it has seen, so n3's write with token 2 bounces and n2's
   ]}
 />
 
-Every committed write costs **one round trip to a majority**. In one data centre that is about a
-millisecond. Spread across regions it is bounded by the speed of light: in our example the leader
-needs two follower acks, the closest is 1 ms away but the second is 70 ms away, so commits take
-about **70 ms**.
+Consensus is safe, but what does it cost per write? Every committed write needs **one round trip
+to a majority**. In one data centre that is about a millisecond. Across regions the speed of light
+sets the floor.
 
-Systems batch many writes into one round trip and pipeline them to hide some of this, but the
-floor stays. That's why consensus guards small, important data (leaders, config, locks, metadata)
-and not bulk traffic. (The latencies are round example numbers.)
+Take the stage: 5 nodes in 3 regions. The leader n3 and n4 are in region A, 1 ms apart. n1 and n2
+are in region B, 70 ms round trip. n5 is in region C, 140 ms away. The leader needs 3 copies,
+itself plus 2 acks. The closest ack is n4 at 1 ms, but the second is the first node in region B,
+at 70 ms.
+
+```ts
+const acksMs = [1, 70, 70, 140].sort((a, b) => a - b);
+const needed = majority(5) - 1; // the leader counts itself
+console.log(acksMs[needed - 1]); // 70
+```
+
+The leader needs 2 follower acks, so a commit takes as long as the second-fastest ack: **70 ms**.
+n5's 140 ms does not matter, and it catches up later.
+
+Systems batch many writes into one round trip and pipeline them to hide some of this, but the floor
+stays. That is why consensus guards small, important data (leaders, config, locks, metadata) and
+not bulk traffic. (The latencies are round example numbers.)
 
 ## Use one, don't write one
 <StepMeta short="In practice" kind="case" />
@@ -318,13 +416,19 @@ and not bulk traffic. (The latencies are round example numbers.)
   ]}
 />
 
-Most teams never implement consensus. They use a service built on it: **etcd**, **ZooKeeper** or
-**Consul** (etcd and Consul use Raft, ZooKeeper a similar protocol called ZAB) store configuration, elect leaders and hand out locks, typically on 3 or 5 nodes. Many
-distributed databases run consensus internally to keep copies of each data range in step.
+Should you now go and implement this? Almost never. Most teams use a service built on consensus:
+**etcd**, **ZooKeeper** or **Consul**. etcd and Consul use Raft, and ZooKeeper uses a similar
+protocol called ZAB. They store configuration, elect leaders and hand out locks, typically on 3 or
+5 nodes. Many distributed databases run consensus internally to keep the copies of each data range
+in step.
 
-Your app calls the service, for example "give me the billing lock", and the cluster's leader
-replicates that decision to a majority. Implementing the protocol yourself is a famous source of
-subtle bugs, so reach for a proven system and its client library.
+On the stage, app1 and app2 both ask the cluster for the billing lock at the same moment. Neither
+runs an election. The cluster's leader n2 replicates the decision first: n1 acks, and n2 plus n1 is
+2 of 3, a majority. Only then does n2 grant the lock to app1 and tell app2 to wait.
+
+Your code only calls the service ("give me the billing lock") and uses the answer. Implementing the
+protocol yourself is a famous source of subtle bugs, so reach for a proven system and its client
+library.
 
 <Callout kind="in-real-life">
   Keep the locked work idempotent and send a fencing token with its writes, because a lock holder
@@ -355,6 +459,10 @@ subtle bugs, so reach for a proven system and its client library.
     { from: 'n3', to: 'client', label: 'ok', kind: 'response', note: 'The client gets its answer.' },
   ]}
 />
+
+One last pass over the stage. The client sends a write to the leader, n3. n3 sends it to the four
+followers. n2 and n4 acknowledge, and with n3 that is 3 of 5, a majority, so the write commits and
+the client gets its answer. The cluster survives at most 5 - 3 = 2 failures.
 
 - Consensus makes machines agree on one leader, one config or one lock, despite lost messages and
   crashes.

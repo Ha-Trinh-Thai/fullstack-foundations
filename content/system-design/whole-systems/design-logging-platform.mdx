@@ -3,7 +3,7 @@ title: "Design a Logging Platform"
 order: 9
 group: "Method & Case Studies"
 summary: "Collect logs from every shop service at a million lines a second, find any line in seconds, and keep a year of them without paying for a year of fast disks."
-minutes: 13
+minutes: 17
 level: advanced
 status: ready
 learn:
@@ -50,12 +50,27 @@ them, using the method from [HLD & LLD](#/system-design/hld-lld).
   ]}
 />
 
-Reading logs on the machine that wrote them works for one server. With **2,000 containers** it fails
-three ways: you cannot search that many boxes, nothing joins one request across services, and a
-container that dies or is replaced **takes its logs with it**, usually just when you need them.
+What is wrong with leaving logs on the machine that wrote them? Nothing, for one server: you connect and
+search the file. Try the same with 2,000 containers.
 
-The platform's first job is to move every line off the host within seconds, to one place that can be
-searched.
+```bash
+# the engineer's night: one container at a time
+for host in $(cat hosts.txt); do
+  ssh "$host" grep 9f2c1a7e /var/log/shop.log
+done
+```
+
+The loop visits 2,000 boxes. At about a minute each, that is 2,000 minutes, over 33 hours, to find one
+request. And a request that crossed four services needs four such searches, with the order rebuilt by
+hand. In the stage the third container was replaced by the autoscaler an hour ago: its disk, and every
+line on it, went with it, and the `ssh` has nothing to connect to.
+
+So per-host logs fail three ways. They do not scale in **search** (too many boxes), in **time** (nothing
+joins lines across services) and in **safety** (a dead host takes its evidence with it, usually just when
+you need it).
+
+In plain words: the platform's first job is to move every line off the host within seconds, to one place
+that can be searched.
 
 ## Requirements and estimate
 <StepMeta short="Estimate" kind="technique" />
@@ -77,13 +92,31 @@ searched.
   ]}
 />
 
-**Estimate:** about **300,000 lines a second** on average, **1 million at peak**, 500 bytes each. That
-is 150 MB/s on average and 500 MB/s at peak, so about **13 TB a day** raw. Compressed about 10 to 1, it is
-**1.3 TB a day** and **475 TB a year**.
+How big is the pipe and the disk? Start from two assumptions, as in [Napkin Math](#/system-design/napkin-math):
+**300,000 lines a second** on average and **1 million at peak** (a sale day, or an incident when every
+service logs errors), at 500 bytes a line.
 
-**Requirements:** search the last 7 days in **seconds**; keep **1 year** for audit; never drop errors
-or audit lines; survive a burst of 3 times the average. Loose: a line may appear 5 seconds late, and a
-debug line may be dropped under pressure.
+```ts
+const linesPerSec = 300_000;
+const bytesPerLine = 500;
+const mbPerSec = (linesPerSec * bytesPerLine) / 1e6;
+const peakMbPerSec = (1_000_000 * bytesPerLine) / 1e6;
+const rawTbPerDay = Math.round((mbPerSec * 86_400) / 1e6);
+const compressedTb = rawTbPerDay / 10; // text compresses about 10 to 1
+console.log(mbPerSec, peakMbPerSec, rawTbPerDay, compressedTb);
+console.log(Math.round(compressedTb * 365));
+// 150 500 13 1.3
+// 475
+```
+
+The first line prints `150 500 13 1.3`: 150 MB/s on average, 500 MB/s at peak, 13 TB a day raw and
+1.3 TB a day once compressed. Size the pipe for 500, not 150. The second line prints 475: 1.3 TB × 365 is
+about **475 TB a year**.
+
+**Requirements:** search the last 7 days in **seconds**; keep **1 year** for audit; never drop errors or
+audit lines; survive a burst of 3 times the average. Loose: a line may appear 5 seconds late, and a debug
+line may be dropped under pressure. A year on fast disks would cost far too much, which is why later
+steps use tiers.
 
 ## Shipping
 <StepMeta short="Shipping" kind="solution" />
@@ -107,14 +140,9 @@ debug line may be dropped under pressure.
   ]}
 />
 
-An **agent on each host** tails the container's stdout. Services only print; they do not call the
-platform. The agent **adds labels** (host, pod), **batches** (about 1 MB or 1 second) and **compresses**,
-so 150 lines a second per container become a few requests. Lines are **structured JSON** with service,
-level and **trace id**.
-
-When the network drops, the agent **buffers on local disk** and replays, remembering how far it has
-read. A short outage then costs delay, not data. A line written just before a host dies can still
-be lost, which is the price of shipping asynchronously.
+How do lines leave the host without ever breaking checkout? An **agent**, a small program on each host,
+tails the container's stdout (the stream a program prints to). The service writes one JSON line and does
+nothing more, so a logging outage cannot break checkout. This is one line as the agent sees it:
 
 ```json
 {
@@ -126,6 +154,28 @@ be lost, which is the price of shipping asynchronously.
   "order_id": 481920
 }
 ```
+
+Lines are **structured**: fields, not free text. The `trace_id` is what joins one request across
+services, and you will use it in step 6. The agent adds host and pod labels, **batches** lines and
+**compresses** them. A container writes 300,000 ÷ 2,000 = 150 lines a second, which would be 150 tiny
+requests without batching.
+
+```ts
+function shouldFlush(bufferedBytes: number, msSinceFlush: number) {
+  return bufferedBytes >= 1_000_000 || msSinceFlush >= 1000;
+}
+const perSecondBytes = 150 * 500; // one container, one second
+console.log(perSecondBytes, shouldFlush(perSecondBytes, 1000));
+// 75000 true
+```
+
+One container fills 75,000 bytes a second, far under 1 MB, so the 1-second timer flushes: one request a
+second instead of 150. A busy host with many containers hits the 1 MB limit first.
+
+When the network drops, the agent **buffers on local disk** and replays the batches oldest first,
+remembering how far it has read. A 3-minute outage then costs delay, not data. A restart may repeat a few
+lines. A line written just before a host dies can still be lost, which is the price of shipping
+asynchronously.
 
 ## A buffer in front
 <StepMeta short="A buffer" kind="technique" />
@@ -148,13 +198,32 @@ be lost, which is the price of shipping asynchronously.
   ]}
 />
 
-Put **Kafka** between the agents and the indexers. The topic is partitioned by **service**, so one
-service's lines keep their order, and a hot service can be spread over more partitions. The log
-**absorbs bursts**: agents write fast, and indexers read at the pace they can keep up.
+What if the indexers, the programs that make lines searchable, slow down or go down? Put **Kafka**, a
+durable log (see [Event Streaming with Kafka](#/system-design/kafka-event-streaming)), between the agents
+and the indexers. The topic is partitioned by **service**, so one service's lines keep their order, and a
+hot service can be spread over more partitions.
 
-It also absorbs **indexer outages**. With **24 hours of retention** as a replay buffer, an hour of
-downtime is a backlog to drain, not a hole in the data. Brokers, partitions and lag are covered in
-[Event Streaming with Kafka](#/system-design/kafka-event-streaming).
+Why does a log help? Writing to a log is cheap and sequential, so it **absorbs bursts**: agents write
+fast, and indexers *pull* at the pace they can keep up. A slow indexer lags instead of collapsing under a
+push. It also absorbs **outages**. The topic keeps **24 hours** of lines as a replay buffer. Work out what
+an hour of downtime costs, in the stage's units (MB/s as the lines were before compression):
+
+```ts
+const inflowMBps = 150;
+const readMBps = 200;
+const backlogGB = (inflowMBps * 3600) / 1000; // 1 hour down
+const spareMBps = readMBps - inflowMBps;
+const catchUpHours = (backlogGB * 1000) / spareMBps / 3600;
+console.log(backlogGB, catchUpHours);
+// 540 3
+```
+
+During the hour the agents keep sending, so 540 GB piles up in the topic. When the indexers return they
+read 200 MB/s while 150 MB/s still arrives, so they gain 50 MB/s and drain the backlog in 3 hours, faster
+than real time but not instant. Meanwhile no line was lost.
+
+The disk for the buffer is small next to that: about 1.3 TB of compressed lines a day, times 3 replicas,
+near 4 TB.
 
 ## What to index
 <StepMeta short="What to index" kind="idea" />
@@ -178,14 +247,28 @@ downtime is a backlog to drain, not a hole in the data. Brokers, partitions and 
   ]}
 />
 
-Searching 13 TB a day for a word needs an **index**, but what you index decides the bill. A
-**full-text index** (every word) answers almost any query in seconds and is expensive: the index grows
-to about the size of the data and every line costs CPU to index. **Labels-only indexing** keeps a tiny
-index over service, level and time, stores lines in **compressed chunks**, and **scans** the chunks
-that match. Ingest is cheap and search is slower.
+What do you index, so a search is fast without the index costing more than the logs? An **index** is a
+lookup structure that finds lines without reading all of them. What you put in it decides the bill.
 
-Neither wins everywhere. Most investigations start from a service, a time and a level, which labels
-serve well. Use the full index only where the hunt is truly free-text, and keep it to the hot tier.
+A **full-text index** covers every word. It answers almost any query in a second or less, even for a rare
+id that appears in one line out of a billion. But the index grows to about the size of the data, and every
+line costs CPU to index. **Labels-only indexing** indexes only service, level and time, stores lines in
+**compressed chunks**, and **scans** the chunks that match a query. The index is tiny and ingest is cheap,
+but a word search across everything is slower.
+
+```ts
+const hotDataTb = 1.3 * 7; // 7 days of compressed lines
+const fullTextTb = hotDataTb * 2; // data plus an index as big as the data
+console.log(hotDataTb.toFixed(1), fullTextTb.toFixed(1));
+// 9.1 18.2
+```
+
+For the 7-day hot tier, full-text doubles the disk, from 9.1 TB to 18.2 TB, while a label index adds a
+small fraction of that. A query like service `checkout`, level `error`, last hour finds a few chunks by
+label and scans only those, which is fast for narrow labels.
+
+Neither wins everywhere. Most investigations start from a service, a time and a level, which labels serve
+well and cheaply. Use the full index only where the hunt is truly free-text, and keep it to the hot tier.
 
 ## Hot storage and queries
 <StepMeta short="Hot storage" kind="technique" />
@@ -209,13 +292,42 @@ serve well. Use the full index only where the hunt is truly free-text, and keep 
   ]}
 />
 
-Each **partition covers one day**, so a query over the last two hours reads one partition, not
-the whole 9 TB hot tier (7 days × 1.3 TB). Time is the filter that is on almost every query, and it is
-free when storage is organized by it.
+How does a search stay quick over terabytes? Organize storage by time, since almost every query has a
+time range. Each **partition**, a separately stored slice, covers one day. The engineer asks for checkout
+errors from the last 2 hours:
 
-The most useful lookup is by **trace id**: one id, every line of the request from every service. It is
-an indexed field in both designs, so the engineer from the start can answer "what happened to this
-order" in one query instead of six `ssh` sessions.
+```http
+GET /logs?service=checkout&level=error&since=2h
+```
+
+```ts
+const day = (ms: number) => new Date(ms).toISOString().slice(0, 10);
+function partitions(nowIso: string, hours: number): string[] {
+  const now = Date.parse(nowIso);
+  const keys = new Set<string>();
+  for (let t = now - hours * 3_600_000; t <= now; t += 3_600_000) {
+    keys.add(day(t));
+  }
+  return [...keys];
+}
+console.log(partitions('2026-12-04T02:03:00Z', 2));
+console.log(partitions('2026-12-04T02:03:00Z', 7 * 24).length);
+// [ '2026-12-04' ]
+// 8
+```
+
+At 02:03 the last 2 hours fall inside today, so the query reads one partition and skips the 6 days
+before it: a small fraction of the 9 TB hot tier (7 days × 1.3 TB). A 7-day range reaches back into 8
+partitions, because the first day is only partly in range. Time is on almost every query, so it is free
+when storage is organized by it.
+
+Results come back newest first, with a limit. Nobody reads a million lines, so cap the result and ask the
+engineer to narrow it. The stage's answer is 412 lines.
+
+The most useful lookup is by **trace id**: `GET /logs?trace_id=9f2c1a7e&since=7d`. It has no service or
+level to narrow it, so it fans out to the partitions in range. That is why `trace_id` is an indexed field
+in both designs. The engineer from the start answers "what happened to this order" in one query instead
+of six `ssh` sessions.
 
 ## Retention tiers
 <StepMeta short="Retention tiers" kind="technique" />
@@ -238,13 +350,46 @@ order" in one query instead of six `ssh` sessions.
   ]}
 />
 
-Value falls with age, so cost should fall with it. **Hot:** 7 days on fast disks with the full
-index, 9 TB, where nearly all searches go. **Warm:** days 8 to 30, 30 TB on cheaper disks. **Cold:**
-object storage for the rest of the year, about 435 TB, searched slowly for audits.
+Why keep a year of logs on fast disks when almost nobody searches last March? Value falls with age, so
+cost should fall with it. The platform sorts partitions into three **tiers** by age:
 
-The total is about **475 TB** a year compressed. Retention is **delete by dropping whole days**, which
-is a cheap metadata change, so a rule like "keep 365 days" is a daily job and not a rewrite. If the
-law asks for deletion of one user's lines, plan for it separately: avoid personal data in logs.
+```yaml
+tiers:
+  - name: hot
+    maxAgeDays: 7
+    storage: fast disks, full index
+  - name: warm
+    maxAgeDays: 30
+    storage: cheaper disks
+  - name: cold
+    maxAgeDays: 365
+    storage: object storage
+```
+
+A daily job moves each partition to the tier its age belongs to and deletes the ones past 365. Check the
+sizes with 1.3 TB a day:
+
+```ts
+function tierFor(ageDays: number): string {
+  if (ageDays <= 7) return 'hot';
+  if (ageDays <= 30) return 'warm';
+  if (ageDays <= 365) return 'cold';
+  return 'drop';
+}
+console.log([3, 8, 31, 366].map(tierFor));
+console.log([7, 23, 335].map((d) => (d * 1.3).toFixed(1)));
+// [ 'hot', 'warm', 'cold', 'drop' ]
+// [ '9.1', '29.9', '435.5' ]
+```
+
+A 3-day-old partition is hot, day 8 moves to warm, day 31 to cold, and day 366 is dropped. The tiers hold
+7, 23 and 335 days: about 9 TB hot, 30 TB warm and about 435 TB cold (7 × 1.3 is 9.1, 23 × 1.3 is 29.9,
+335 × 1.3 is 435.5), roughly 475 TB in all. Object storage costs a
+fraction of disks, and an audit query on cold data may take minutes, which is fine.
+
+Retention is **delete by dropping whole days**, a cheap metadata change, where deleting lines one by one
+means rewriting terabytes. If the law asks for deletion of one user's lines, plan for it separately: keep
+personal data out of logs.
 
 ## Overload
 <StepMeta short="Overload" kind="technique" />
@@ -267,14 +412,43 @@ law asks for deletion of one user's lines, plan for it separately: avoid persona
   ]}
 />
 
-When volume exceeds capacity, choose what to lose before the system chooses for you. **Drop debug
-first**, then **sample info** (keep 1 in 10, but keep every line of a trace that has an error), and
-**never drop errors or audit lines**. An evidence log that loses errors under stress is useless exactly
-when stress happens.
+What do you do when more lines arrive than the platform can take? Choose what to lose before the system
+chooses for you. Not all lines are equal: a debug line is for a developer, an error is a failed request,
+and an audit line is a legal record. So the agent applies rules in order. **Drop debug first.** Then
+**sample info**, which means keeping a share: here 1 in 10, but always every line of a trace that already
+holds an error. **Never drop errors or audit lines.**
 
-Add **per-team quotas**, for example 20,000 lines a second each. A quota is a fairness rule, so
-one service's mistake does not become everyone's outage. Over quota means sampled harder, with the
-team told, not silence.
+```ts
+type Line = { level: string; traceHasError: boolean; slot: number };
+function keep(l: Line, underPressure: boolean): boolean {
+  if (l.level === 'error' || l.level === 'audit') return true;
+  if (!underPressure) return true;
+  if (l.level === 'debug') return false;
+  return l.traceHasError || l.slot % 10 === 0; // keep 1 in 10
+}
+const info = { level: 'info', traceHasError: false };
+console.log(keep({ ...info, slot: 3 }, true));
+console.log(keep({ ...info, slot: 20 }, true));
+console.log(keep({ level: 'debug', traceHasError: false, slot: 0 }, true));
+// false
+// true
+// false
+```
+
+`slot` stands for a counter or a hash of the trace id. Under pressure, an info line in slot 3 is dropped
+and one in slot 20 is kept, so 1 in 10 survives. A debug line is dropped whatever its slot. An evidence
+log that loses errors under stress is useless exactly when stress happens.
+
+The second protection is a **quota**: a limit per team, a fairness rule so that one service's mistake does
+not become everyone's outage.
+
+```yaml
+quotas:
+  checkout: 20000 # lines per second
+  search: 20000
+```
+
+Over quota means sampled harder, with the team told, not silence.
 
 ## A noisy deploy
 <StepMeta short="Noisy deploy" kind="case" />
@@ -294,19 +468,45 @@ team told, not silence.
     { from: 'ck', to: 'ag', label: '200k lines/s', kind: 'error', note: 'A release leaves a debug flag on in checkout. Its 20,000 lines a second jump tenfold to 200,000, two thirds of the whole platform\'s 300,000 lines a second average.', set: { ck: 'hot' }, tag: { ck: '10x' } },
     { from: 'ot', to: 'ag', label: 'normal', note: 'The other services keep sending as normal.' },
     { at: 'ag', note: 'The checkout quota trips at 20,000 lines a second. The agent samples checkout\'s info lines and drops its debug lines. Errors still pass.', set: { ag: 'hot' }, tag: { ag: 'quota hit' } },
-    { from: 'ag', to: 'kf', label: 'about 60k/s', kind: 'data', note: 'What gets through is still more than usual, and the topic absorbs it. Indexers lag a little, then recover, so searches are a few seconds late, not broken.', set: { kf: 'good' }, tag: { kf: 'lag 20 s' } },
+    { from: 'ag', to: 'kf', label: 'about 60k/s', kind: 'data', note: 'What gets through is still more than usual, and the topic absorbs it. Indexers lag a little, then recover, so searches are about 20 seconds late, not broken.', set: { kf: 'good' }, tag: { kf: 'lag 20 s' } },
     { from: 'ag', to: 'al', label: 'over quota', kind: 'event', note: 'The checkout team gets an alert: over quota since 14:02, 10x its baseline, started at the 14:00 release. That points straight at the cause.', set: { al: 'good' } },
     { at: 'ck', note: 'They roll back the flag. Volume returns to 20,000 and the quota clears. Nobody else even noticed.', set: { ck: 'good' }, tag: { ck: 'rolled back' } },
   ]}
 />
 
-At 14:00 a release leaves a debug flag on and **checkout logs 10 times more**. In a platform with no
-limits this would fill the pipe and slow search for every team during the incident. Here the quota
-trips, the agent samples checkout's lines, the **Kafka buffer absorbs** what still arrives, and the
-other services barely notice.
+Walk through a bad night. At 14:00 a release leaves a debug flag on, and checkout's logging jumps tenfold.
 
-The **alert** goes to the checkout team, not to the platform team, and names the release time. The
-platform kept working, and the team that made the noise fixes it.
+```ts
+const baseline = 20_000; // checkout lines per second
+const afterRelease = baseline * 10;
+const platformAvg = 300_000;
+console.log(afterRelease, Math.round((afterRelease / platformAvg) * 100));
+// 200000 67
+```
+
+Checkout now writes 200,000 lines a second, 67% (two thirds) of the platform's whole 300,000 average. In
+a platform with no limits this would fill the pipe and slow search for every team during the incident.
+
+Here the quota trips at 20,000 lines a second. The agent samples checkout's info lines and drops its debug
+lines, and errors still pass. What gets through is still more than usual (the stage assumes an example mix of
+all of checkout's errors plus sampled info, about 60,000 lines a second; the quota is a soft limit,
+so the sampling rate rises instead of lines being cut off), but the Kafka buffer absorbs it. The
+indexers lag by about 20 seconds, then recover, so searches are late by that much, not broken. The other services barely notice.
+
+The **alert** goes to the checkout team, not to the platform team, and names the cause:
+
+```json
+{
+  "alert": "log quota exceeded",
+  "team": "checkout",
+  "since": "14:02",
+  "ratio": "10x baseline",
+  "lastDeploy": "14:00"
+}
+```
+
+The deploy time points straight at the release. The team rolls back the flag, volume returns to 20,000,
+and the quota clears. The platform kept working, and the team that made the noise fixed it.
 
 ## The design in one line
 <StepMeta short="Recap" kind="recap" />
@@ -331,8 +531,8 @@ platform kept working, and the team that made the noise fixes it.
   ]}
 />
 
-**Ship** off the host at once, **buffer** in a log, **index** what the questions need, **tier** by
-age with whole-day deletes, and **protect** the platform with drop rules and quotas.
+Put the pieces in order. **Ship** off the host at once, **buffer** in a log, **index** what the questions
+need, **tier** by age with whole-day deletes, and **protect** the platform with drop rules and quotas.
 
 The costs are explicit: a few seconds of delay, slower search on cold data, a choice between index cost
 and search speed, and sampling that makes info lines incomplete. In return a year of logs costs a

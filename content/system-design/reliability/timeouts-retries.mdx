@@ -2,7 +2,7 @@
 title: "Timeouts & Retries"
 order: 3
 summary: "Fail fast on slow calls, retry only what is safe, and stop one sick dependency from taking everything down."
-minutes: 12
+minutes: 18
 level: intermediate
 status: ready
 learn:
@@ -20,12 +20,9 @@ learn:
     step: 7
 ---
 
-One slow service can take down a whole site that is otherwise healthy. Nothing crashes. A call
-just takes longer than anyone planned for, and the callers quietly pile up behind it.
+One slow service can take down a whole site that is otherwise healthy. Nothing crashes. A call takes longer than anyone planned for, and the callers quietly pile up behind it.
 
-We'll follow a shop's product page. The **product API** shows a product and calls a **reviews
-service** for the stars and comments. By the end you'll know how to make that call fail fast, try
-again safely, and stop hurting a service that is already struggling.
+You follow a shop's product page. The **product API** shows a product and calls a **reviews service** for the stars and comments. A *timeout* is the longest you are willing to wait for an answer, a *retry* is trying a failed call again, and a *dependency* is any service your code calls. By the end you know how to make the reviews call fail fast, try again safely, and stop hurting a service that is already struggling.
 
 ## A call that never gives up
 <StepMeta short="No timeout" kind="problem" />
@@ -51,13 +48,21 @@ again safely, and stop hurting a service that is already struggling.
   ]}
 />
 
-The reviews service gets sick and starts answering in **30 seconds** instead of 50 milliseconds. The
-product API has no timeout, so every request holds a thread while it waits.
+What goes wrong when a call has no timeout? The caller waits for as long as the other side takes, and it holds a thread (one unit of work the server can run at a time) the whole while.
 
-Count the requests in flight: **arrivals per second × time each one waits**. Normally that's
-200 × 0.05 = 10. Now it's 200 × 30 = 6,000, but the API only has **200 threads**. They are all taken
-within a second, and from then on the API can't answer anything, including the pages that never
-needed reviews.
+The product API has **200 threads**, and each request needs one until it is answered. Count the requests in flight: **arrivals per second × seconds each one waits**. This is the rule to remember, and it is a one-line function:
+
+```ts
+const threads = 200;
+const inFlight = (reqPerSec: number, waitSec: number) =>
+  reqPerSec * waitSec;
+
+console.log(inFlight(200, 0.05)); // 10
+console.log(inFlight(200, 30)); // 6000
+console.log(inFlight(200, 30) > threads); // true
+```
+
+Healthy, reviews answers in 50 ms: 200 × 0.05 = 10 threads busy, with 190 to spare. Now reviews gets sick and takes **30 seconds**: 200 × 30 = 6,000 threads wanted, and only 200 exist. They are all taken within a second. From then on the API cannot answer anything, including product pages that never needed reviews, and the gateway returns 504 (gateway timeout).
 
 <Callout kind="watch-out">
   The sick service didn't take the API down. The waiting did. Slow is more dangerous than dead,
@@ -87,16 +92,39 @@ needed reviews.
   ]}
 />
 
-Measure how long the call **normally** takes. Say the median (p50) is 40 ms and the 99th percentile
-(p99) is 200 ms. Set the timeout a little above p99, here **300 ms**. That leaves room for a normal
-slow request but cuts off the hopeless ones.
+How long should the API wait for reviews? Long enough for a normal answer, and not a moment longer. So start from what "normal" looks like.
 
-Now the worst case is bounded: 200 × 0.3 = **60 threads** busy, out of 200. A user gets an error
-or a fallback in 300 ms instead of hanging.
+A *percentile* is the value that a share of requests stay under. Say reviews has a median (p50) of 40 ms and a 99th percentile (p99) of 200 ms: half of the calls finish in 40 ms, and 99 in 100 finish in 200 ms. Set the timeout a little above p99, here **300 ms** (one and a half times p99). That leaves room for a slow but healthy request and cuts off the hopeless ones.
 
-The choice is a trade. Too long and you're back to piling up. Too short and you cancel healthy
-requests and make extra work. A timeout needs to be set on **every** network call, including
-connect and read, because most libraries default to none, or to minutes.
+In code, `AbortSignal.timeout` cancels a `fetch` after a delay. This sample starts a stand-in reviews server that answers after 1 second:
+
+```ts
+import { createServer } from "node:http";
+
+// A stand-in for the sick reviews service: it answers after 1 second.
+const reviews = createServer((_req, res) => {
+  setTimeout(() => res.end("[]"), 1000);
+});
+
+reviews.listen(0, async () => {
+  const { port } = reviews.address() as { port: number };
+  const started = Date.now();
+  try {
+    await fetch(`http://localhost:${port}/reviews/9`, {
+      signal: AbortSignal.timeout(300), // give up after 300 ms
+    });
+  } catch (err) {
+    console.log((err as Error).name); // TimeoutError
+    console.log(Date.now() - started >= 300); // true
+  }
+  reviews.closeAllConnections();
+  reviews.close();
+});
+```
+
+The call is abandoned after 300 ms and throws a `TimeoutError`, instead of waiting the full second. Apply that to the stage: the worst case is now 200 × 0.3 = **60 threads** busy out of 200, so the API stays up. Users get a page without reviews, or an error, in 300 ms instead of hanging.
+
+The choice is a trade. Too long and you pile up again. Too short and you cancel healthy requests and cause extra work. Set a timeout on **every** network call, for connecting and for reading, because many libraries default to none, or to minutes.
 
 ## Pass a deadline down the chain
 <StepMeta short="Deadlines" kind="technique" />
@@ -121,12 +149,34 @@ connect and read, because most libraries default to none, or to minutes.
   ]}
 />
 
-A single timeout per call isn't enough. If the gateway allows 1 second but the API then waits 300 ms
-three times in a row for slow dependencies, the user has long since left, and the work is wasted.
+One timeout per call is not enough. Suppose the gateway allows a user 1 second, but the API waits 300 ms on one dependency, then 300 ms on another, then 300 ms on a third. The user has long left after the first second, and the rest of the work is wasted.
 
-Instead the caller sets a **deadline**, and every hop passes down what's left (usually as a header
-or request context). Each hop spends some time, subtracts it, and uses `min(own timeout, time left)`
-for its next call. A hop with nothing left doesn't start the work at all.
+So the caller sets a **deadline** (a point in time by which the answer is no longer useful), and every hop passes down what is left. It travels as a header or as part of the request context:
+
+```http
+GET /reviews/9 HTTP/1.1
+X-Time-Left-Ms: 800
+```
+
+`X-Time-Left-Ms` is a made-up name for the example; gRPC, for one, builds this idea in. Each hop spends some time, subtracts it, and uses `min(own timeout, time left)` for its next call:
+
+```ts
+const ownTimeoutMs = 300;
+let leftMs = 1000; // the deadline the user's call arrived with
+
+function callNext(spentMs: number, label: string): number {
+  leftMs -= spentMs;
+  const timeout = Math.min(ownTimeoutMs, leftMs); // not past the deadline
+  console.log(`${label}: ${leftMs} ms left, timeout ${timeout}`);
+  return timeout;
+}
+
+callNext(50, "gateway -> api");
+callNext(150, "api -> reviews");
+callNext(100, "reviews -> db");
+```
+
+This prints 950, 800 and 700 ms left, which are the numbers on the stage, and the timeout is 300 each time because 300 is smaller than what is left. If the API had spent 850 ms before calling reviews, only 150 would be left, and the timeout would shrink to `min(300, 150)` = 150 ms. A hop with nothing left does not start the work at all.
 
 <Callout kind="rule">
   Timeouts get shorter as you go down the call chain. The deepest service should never be working
@@ -149,25 +199,45 @@ for its next call. A hop with nothing left doesn't start the work at all.
   ]}
   hops={[
     { from: 'api', to: 'rev', label: 'GET /reviews', note: 'Reading reviews is idempotent: doing it twice is harmless.' },
-    { from: 'rev', to: 'api', label: '503', kind: 'error', note: 'A transient failure: a dropped connection or a restart. Trying again often just works.', tag: { rev: 'safe to retry' } },
+    { from: 'rev', to: 'api', label: '503', kind: 'error', note: 'A transient failure: a dropped connection or a restart. Trying again often works.', tag: { rev: 'safe to retry' } },
     { from: 'api', to: 'rev', label: 'retry GET', note: '400 or 404 will not change, so those are never retried.', tag: { api: '2 retries' } },
     { from: 'rev', to: 'api', label: '200', kind: 'response', note: 'The retry worked.', set: { rev: 'good' } },
     { from: 'api', to: 'pay', label: 'charge, key abc123', note: 'Charging a card is not idempotent. The client sends a unique key and reuses it on every attempt.' },
-    { from: 'pay', to: 'api', label: 'timeout', kind: 'error', note: 'A timeout does not mean the work failed, only that we did not hear back. The charge actually went through.' },
+    { from: 'pay', to: 'api', label: 'timeout', kind: 'error', note: 'A timeout does not mean the work failed, only that no reply came back. The charge actually went through.' },
     { from: 'api', to: 'pay', label: 'retry, key abc123', note: 'Same key on the retry.' },
     { from: 'pay', to: 'api', label: 'stored result', kind: 'response', note: 'The server remembers the result for that key and returns it instead of charging again.', tag: { pay: 'charged once' }, set: { pay: 'good' } },
   ]}
 />
 
-Many failures are **transient**: a dropped connection, a server restarting, a brief 503. Trying
-again often just works. Failures like 400 or 404 won't change, so those aren't retried.
+Should the API try the call again when it fails? Sometimes. Many failures are **transient**: a dropped connection, a server restarting, a brief 503. Trying again often works. Failures like 400 (bad request) or 404 (not found) will not change, so they are never retried.
 
-The danger is the retry that did happen the first time. A timeout doesn't mean the work failed, only
-that you didn't hear back. Reading reviews is **idempotent** (doing it twice is harmless). Charging a
-card is not.
+The danger is the failure that did not fail. A timeout does not mean the work failed, only that you did not hear back. On the stage the charge went through, and the answer got lost. A retry would charge the card twice. A call is **idempotent** if doing it twice has the same effect as doing it once. Reading reviews is idempotent. Charging a card is not.
 
-For writes, send an **idempotency key**: a unique id the client reuses on every attempt. The server
-remembers the result for that key and returns it instead of doing the work again.
+```ts
+function shouldRetry(method: string, status: number, hasKey: boolean) {
+  const transient = status === 503 || status === 502 || status === 504;
+  if (!transient) return false; // 400 and 404 will not change
+  const safe = method === "GET" || hasKey; // reads, or writes with a key
+  return safe;
+}
+
+console.log(shouldRetry("GET", 503, false)); // true
+console.log(shouldRetry("GET", 404, false)); // false
+console.log(shouldRetry("POST", 503, false)); // false
+console.log(shouldRetry("POST", 503, true)); // true
+```
+
+A `GET` that got a 503 is retried. A 404 is not. A `POST` is only retried when it carries an **idempotency key**, a unique id the client reuses on every attempt:
+
+```http
+POST /charges HTTP/1.1
+Idempotency-Key: abc123
+Content-Type: application/json
+
+{"orderId": 7, "amountCents": 2000}
+```
+
+The first attempt and the retry both send `abc123`. The payments service remembers the result for that key and returns it instead of charging again: charged once.
 
 ## Backoff and jitter
 <StepMeta short="Backoff" kind="technique" />
@@ -193,12 +263,44 @@ remembers the result for that key and returns it instead of doing the work again
   ]}
 />
 
-Retrying instantly just hits the struggling service again. So wait first, and **wait longer after
-each failure**: 100 ms, then 200, then 400, and so on, up to a cap. That's **exponential backoff**.
+How long should the API wait before it retries? Retrying instantly hits a struggling service again at the worst moment. So wait first, and **wait longer after each failure**: 100 ms, then 200, then 400, up to a cap. That is **exponential backoff** (the wait doubles each time).
 
-Backoff alone has a flaw. If 1,000 clients all fail at the same moment, they all retry at 100 ms,
-then all at 300 ms: synchronised waves of 1,000. **Jitter** fixes this by waiting a random time
-inside the window. The same 1,000 clients now retry spread over 0–100 ms, about 10 per millisecond.
+Backoff alone has a flaw. If 1,000 clients all fail at the same moment, they all retry at 100 ms, then all again at 300 ms: synchronised waves of 1,000. **Jitter** fixes it by waiting a random time inside the window. This version is "full jitter", where the wait is `random(0, min(cap, base × 2^n))`:
+
+```ts
+const sleep = (ms: number) => new Promise((r) => setTimeout(r, ms));
+
+async function withRetry<T>(
+  call: () => Promise<T>, rand = Math.random,
+) {
+  const waits: number[] = [];
+  for (let attempt = 0; ; attempt++) {
+    try {
+      return { value: await call(), waits };
+    } catch (err) {
+      if (attempt === 2) throw err; // 3 tries, then give up
+      const window = Math.min(5000, 100 * 2 ** attempt); // 100, 200, ...
+      const wait = Math.round(rand() * window); // full jitter
+      waits.push(wait);
+      await sleep(wait);
+    }
+  }
+}
+```
+
+Run it against a call that fails twice and then works, with `rand` fixed at 0.5 so the output is repeatable:
+
+```ts
+let calls = 0;
+const flaky = async () => {
+  if (++calls < 3) throw new Error("503");
+  return "reviews";
+};
+withRetry(flaky, () => 0.5).then((r) => console.log(r.value, r.waits));
+// reviews [ 50, 100 ]
+```
+
+Try 1 fails, it waits half of 100 ms (50), try 2 fails, it waits half of 200 ms (100), and try 3 succeeds. On the stage the third try is the last. If it failed too, the error would reach the caller: always **cap the number of tries**. In production leave `rand` as `Math.random`: 1,000 clients then spread over 0 to 100 ms, about 10 per millisecond.
 
 <Callout kind="remember">
   Backoff says how long to wait. Jitter says "not all at once". Use both, and always cap the number
@@ -229,17 +331,37 @@ inside the window. The same 1,000 clients now retry spread over 0–100 ms, abou
   ]}
 />
 
-Every layer in this chain retries up to 3 times. When the database slows, reviews makes 3 tries and
-then reports one failure. The API sees that one failure per call, but makes 3 tries of its own, and the
-gateway does the same: 3 × 3 × 3 = **27 calls** reach the database for one user click. That is the
-worst case, with every call failing.
+If retries are good, are more retries better? No. Every layer in the chain can retry, and the tries multiply. Say the gateway, the API and reviews each try up to 3 times against the layer below. When the database slows, reviews makes 3 tries and reports one failure. The API sees one failure per call, but makes 3 tries of its own, and the gateway does the same: 3 × 3 × 3 = **27 calls** reach the database for one user click. That is the worst case, with every call failing.
 
-At 200 req/s that's **5,400 req/s** hitting a database that can do about 300. The retries meant to
-mask a small blip turn it into an outage, and keep it down. This is a **retry storm**.
+At 200 req/s that is 200 × 27 = **5,400 req/s** at a database that handles about 300. The retries that were meant to hide a small blip turn it into an outage and keep it down. This is a **retry storm**.
 
-Fix it in two ways. Retry in **one layer**, usually the one closest to the failing call, and have the
-others fail straight through. And use a **retry budget**: retries may add at most about 10% to the
-traffic, so 200 req/s can grow to at most 220.
+Two fixes work together. First, retry in **one layer**, usually the one closest to the failing call, and let the others fail straight through. Second, a **retry budget**: retries may add at most about 10% to the traffic.
+
+```ts
+class RetryBudget {
+  private requests = 0;
+  private retries = 0;
+  constructor(private ratio = 0.1) {}
+  onRequest() { this.requests++; }
+  canRetry(): boolean {
+    if (this.retries >= this.requests * this.ratio) return false;
+    this.retries++;
+    return true;
+  }
+}
+```
+
+Feed it the stage's 200 requests, all failing, and ask for a retry for each:
+
+```ts
+const budget = new RetryBudget();
+for (let i = 0; i < 200; i++) budget.onRequest();
+let retried = 0;
+for (let i = 0; i < 200; i++) if (budget.canRetry()) retried++;
+console.log(retried, 200 + retried); // 20 220
+```
+
+Only 20 of the 200 retries are allowed, so traffic grows from 200 to 220 req/s, not to 5,400. Without the budget the same loop would approve all 200 and double the load.
 
 ## Open the circuit
 <StepMeta short="Circuit breaker" kind="technique" />
@@ -265,14 +387,52 @@ traffic, so 200 req/s can grow to at most 220.
   ]}
 />
 
-A timeout stops one request waiting. A **circuit breaker** (normally a library inside the API, drawn here as its own box so you can see it) stops the next thousand from even
-trying. It watches recent calls, and when too many fail (here, at least 20 calls in 10 seconds with
-half failing) it **opens**: calls fail immediately, in about a millisecond, without touching the
-dependency.
+A timeout stops one request from waiting. What stops the next thousand from even trying? A **circuit breaker**, named after the switch in your fuse box. It sits in front of a dependency (normally as a library inside the API; the stage draws it as its own box so you can see it) and watches recent calls. It has three states:
 
-That does two things. Callers get their answer fast and keep their threads free, and the sick
-service gets **room to recover** instead of 200 req/s of fresh work. After 30 seconds the breaker goes
-**half-open** and lets a few probe calls through. If they succeed it closes. If not, it opens again.
+- **Closed:** calls pass through and failures are counted.
+- **Open:** too many failed, so calls fail at once without touching the dependency.
+- **Half-open:** after a pause, a few probe calls go through to test it.
+
+```ts
+class Breaker {
+  private state = "closed"; // closed, open or half-open
+  private calls = 0;
+  private failures = 0;
+  private openedAt = 0;
+  async call<T>(fn: () => Promise<T>, nowMs: number): Promise<T> {
+    if (this.state === "open") {
+      if (nowMs - this.openedAt < 30_000) throw new Error("open");
+      this.state = "half-open"; // 30 s passed: let a probe through
+    }
+    this.calls++;
+    try {
+      const value = await fn();
+      if (this.state === "half-open") this.state = "closed";
+      return value;
+    } catch (err) {
+      this.failures++;
+      const bad = this.calls >= 20 && this.failures / this.calls >= 0.5;
+      if (this.state === "half-open" || bad) {
+        [this.state, this.openedAt] = ["open", nowMs];
+      }
+      throw err;
+    }
+  }
+}
+```
+
+The trip rule is the line with `bad`: at least 20 calls and at least half failing. (A real breaker counts only the last 10 seconds, and lets 3 probes through instead of 1. This one is simplified.) Drive it with 20 failing calls, then a probe after 30 seconds. `breaker` is a `new Breaker()`, and `reviews` always throws a 503. `outcome(t)` calls
+
+```ts
+for (let i = 0; i < 20; i++) await outcome(i * 100); // 20 failures
+console.log(await outcome(2500)); // open
+console.log(await outcome(33_000)); // 503
+console.log(await outcome(33_100)); // open
+```
+
+Run inside an async function, `outcome(t)` calls `breaker.call(reviews, t)` and returns the error message. After the 20th failure the breaker is open, so the call at 2.5 s fails at once and never reaches reviews. At 33 s the pause is over, so one probe goes through, fails with 503, and the breaker opens again for another 30 s.
+
+That does two things. Callers get their answer in about a millisecond and keep their threads free, and the sick service gets **room to recover** instead of 200 req/s of fresh work.
 
 ## Degrade, and keep pools apart
 <StepMeta short="Fallback, bulkhead" kind="solution" />
@@ -300,14 +460,55 @@ service gets **room to recover** instead of 200 req/s of fresh work. After 30 se
   ]}
 />
 
-When the breaker is open you still owe the user a page. Give a **fallback**: reviews from a cache,
-even if an hour old, or a default such as "reviews unavailable right now". The page is a bit worse
-and still works. That's graceful degradation.
+The breaker is open and reviews calls fail in a millisecond. What does the user see? Still a product page, if you planned for it. A **fallback** is a cheaper answer you give when the real one is not available: reviews from a cache (even an hour old), or a default such as "reviews unavailable right now". The page is a bit worse and still works. That is *graceful degradation*.
 
-A **bulkhead** is the ship's idea: sealed compartments, so one leak doesn't sink the whole hull.
-Here every dependency gets its **own** pool of threads or connections (40 for reviews, 100 for
-payments, 60 for everything else). A slow reviews service can fill its 40 and no more, so checkout
-keeps its 100.
+```ts
+const cache = new Map<number, string[]>([[9, ["4 stars: sturdy mug"]]]);
+
+async function reviewsFor(
+  productId: number, fetchLive: () => Promise<string[]>,
+) {
+  try {
+    const live = await fetchLive();
+    cache.set(productId, live); // keep the last good answer
+    return live;
+  } catch {
+    return cache.get(productId) ?? []; // stale beats an error page
+  }
+}
+
+const failing = async (): Promise<string[]> => {
+  throw new Error("open");
+};
+reviewsFor(9, failing).then(console.log); // [ '4 stars: sturdy mug' ]
+```
+
+The live call throws (the open breaker), so `reviewsFor` returns product 9's cached reviews instead. Each success refreshes the cache.
+
+The second idea is a **bulkhead**, from ships: sealed compartments, so one leak does not sink the hull. Here every dependency gets its **own** pool of threads: 40 for reviews, 100 for payments and 60 for everything else, 200 in all.
+
+```ts
+class Pool {
+  private busy = 0;
+  constructor(readonly size: number) {}
+  tryAcquire(): boolean {
+    if (this.busy >= this.size) return false;
+    this.busy++;
+    return true;
+  }
+}
+
+const pools = {
+  reviews: new Pool(40), payments: new Pool(100), other: new Pool(60),
+};
+
+let stuck = 0;
+for (let i = 0; i < 50; i++) if (pools.reviews.tryAcquire()) stuck++;
+console.log(stuck); // 40
+console.log(pools.payments.tryAcquire()); // true
+```
+
+Fifty calls hang on slow reviews. Only 40 get a thread and the other 10 are refused, so slow reviews can fill its 40 and no more. The payments pool is untouched: checkout still has its 100.
 
 <Callout kind="insight">
   Choose fallbacks per feature. Stale reviews are fine. A stale price or stock count at checkout may
@@ -341,17 +542,28 @@ keeps its 100.
   ]}
 />
 
-During a sale at 14:00 the reviews database starts to crawl, with p99 going from 200 ms to 8 s.
-Without protection that's 200 × 8 = 1,600 requests in flight against 200 threads, and the whole shop
-stalls in the first second.
+Now put it all together on a bad day. During a sale at 14:00 the reviews database starts to crawl, and p99 goes from 200 ms to 8 s. With no protection, in flight = 200 × 8 = 1,600 requests against 200 threads, and the whole shop stalls within the first second.
 
-With everything in place, each call is cut off at **300 ms**, and only one layer retries with
-jittered backoff inside a 10% budget. Within moments the breaker opens, and the API serves cached
-reviews. Reviews gets its room, and checkout never notices. Every 30 seconds three probes test
-reviews, until at 14:06 they pass and the breaker closes.
+With the pieces in place, each call is cut off at **300 ms**, and one layer retries with jittered backoff inside a 10% budget. Within seconds the breaker opens, and the API serves cached reviews. Reviews gets its room, and checkout never notices. Every 30 seconds three probes test reviews, until at 14:06 they pass and the breaker closes. In config, the rules for the reviews call might read like this (the format is illustrative):
 
-Shoppers saw slightly old reviews for about six minutes, and nothing else. The sick service was
-never pushed over by its own callers.
+```yaml
+reviews:
+  timeout_ms: 300
+  retry:
+    layer: product-api        # only here, not in gateway or reviews
+    max_tries: 3
+    backoff: full-jitter
+    budget: 0.10              # retries add at most 10% traffic
+  breaker:
+    min_calls: 20
+    failure_ratio: 0.5
+    open_for_s: 30
+    probes: 3
+  pool_threads: 40
+  fallback: cached_reviews
+```
+
+Each key is one idea from this lesson, and each number comes from the earlier steps. Shoppers saw slightly old reviews for about six minutes, and nothing else. The sick service was never pushed over by its own callers.
 
 ## Recap
 <StepMeta short="Recap" kind="recap" />
@@ -378,6 +590,8 @@ never pushed over by its own callers.
     { from: 'api', to: 'pay', label: 'charge', note: 'Payments has its own pool, so a slow dependency cannot take every thread.', tag: { pay: 'own pool' }, set: { pay: 'good' } },
   ]}
 />
+
+The full chain, with every protection on. The gateway gives each request a deadline. Only one layer retries, with backoff and jitter inside a 10% budget. The call to reviews goes through a breaker and is cut off at 300 ms. If it fails, a cached answer takes its place. Payments has its own pool, so a slow dependency cannot take every thread.
 
 - **Timeout** every call, a bit above p99; in-flight work is rate × wait.
 - **Deadline**: pass the remaining time down, and stop work nobody is waiting for.

@@ -21,10 +21,10 @@ learn:
 ---
 
 A customer adds a pair of shoes to the cart, clicks "checkout", and sees an **empty cart**. Or
-worse, a login page. Nothing crashed. The site simply has more than one server, and the one that
+worse, a login page. Nothing crashed. The site has more than one server, and the one that
 answered didn't know who they were.
 
-We'll follow one small shop through the bug, three fixes, and what they mean for scaling and
+You will follow one small shop through the bug, three fixes, and what they mean for scaling and
 deploys.
 
 ## The empty cart
@@ -59,6 +59,16 @@ memory. It hands her a cookie with a random session id.
 Her next click goes through the load balancer, which sends it to server 2. Server 2 has never seen
 that session id. As far as it knows, Maya is a stranger.
 
+The cookie is the only thing that travels with her:
+
+```http
+HTTP/1.1 200 OK
+Set-Cookie: sid=abc123; HttpOnly; Secure
+```
+
+The browser sends `sid=abc123` back on every request. The id is a key. What it points to,
+the name and the cart, sits in server 1's memory.
+
 ## Why it happens
 <StepMeta short="Local state" kind="idea" />
 
@@ -90,6 +100,17 @@ local disk. It is only visible to that one machine.
 With a single server this is invisible, because every request lands there. Add a second one and the
 problem appears. With three servers and a balancer that picks evenly, a request reaches the server
 holding the session only **1 time in 3**, so about 2 in 3 look broken.
+
+```ts
+const servers = [new Map<string, string>(), new Map<string, string>(), new Map<string, string>()];
+servers[0].set('abc123', 'Maya'); // the login happened on server 1
+
+const answers = servers.map((s) => s.get('abc123') ?? 'stranger');
+console.log(answers.join(', ')); // Maya, stranger, stranger
+```
+
+Each `Map` is one server's private memory. Looking up the same session id on all three shows the
+1-in-3 problem: only the first knows Maya.
 
 ## Pin the user: sticky sessions
 <StepMeta short="Sticky sessions" kind="technique" />
@@ -196,6 +217,17 @@ request. The cost is one extra network call per request (about **1 ms** inside a
 a new dependency you must keep alive. Run it replicated, and decide how long sessions live so it
 doesn't grow forever.
 
+```ts
+const shared = new Map<string, string>(); // stands in for Redis
+shared.set('abc123', 'Maya');
+
+console.log(shared.get('abc123')); // Maya, whichever server asks
+```
+
+It reuses the session id from step 2, but now one `Map` is shared by every server. In real
+Redis the same idea is `SET session:abc123 ... EX 1800`, where `EX 1800` makes the key expire after
+30 minutes, which answers the "doesn't grow forever" worry.
+
 <Callout kind="watch-out">
   The state didn't disappear, it moved. The session store is now the single thing every request
   needs, so it must be as reliable as your database.
@@ -228,8 +260,44 @@ doesn't grow forever.
 
 The other route: **don't store the session at all**. At login the server issues a token (for
 example a JWT) holding `user = Maya, role = shopper, expires = 15 min`, signed with a secret key.
-Maya's browser sends it on every request. Any server with the key can check the signature (simplification: this is a shared HMAC secret; asymmetric keys let servers verify without being able to issue tokens) and trust
-the contents, with no lookup.
+Maya's browser sends it on every request. Any server with the key can check the signature and trust
+the contents, with no lookup. (This sketch uses one shared HMAC secret. With asymmetric keys,
+servers can verify tokens without being able to issue them.)
+
+```ts
+import { createHmac } from 'node:crypto';
+
+const secret = 'demo-secret';
+const sign = (body: string) =>
+  createHmac('sha256', secret).update(body).digest('hex');
+
+const exp = Date.now() + 15 * 60_000;
+const body = JSON.stringify({ user: 'Maya', role: 'shopper', exp });
+const token = `${Buffer.from(body).toString('base64url')}.${sign(body)}`;
+```
+
+The token is the payload plus a signature of it. Anyone can read the payload, because base64 is
+not encryption, but only a holder of `secret` can produce a matching signature.
+
+```ts
+function verify(t: string): { user: string } | null {
+  const [b64, sig] = t.split('.');
+  const raw = Buffer.from(b64, 'base64url').toString();
+  const ok = sig === sign(raw) && JSON.parse(raw).exp > Date.now();
+  return ok ? JSON.parse(raw) : null;
+}
+
+const forged = JSON.stringify({ user: 'Maya', role: 'admin', exp });
+const fake = `${Buffer.from(forged).toString('base64url')}.${token.split('.')[1]}`;
+
+console.log(verify(token)?.user); // Maya
+console.log(verify(fake)); // null
+```
+
+`verify` recomputes the signature and checks the expiry, with no lookup anywhere. `fake` keeps the
+old signature but claims `role: 'admin'`, so the recomputed signature no longer matches and
+`verify` returns `null`. (Production code compares signatures in
+constant time with `timingSafeEqual`.) The snippet reuses `sign` and `token` from above.
 
 Trade-offs matter here. The token rides on **every request**, so keep it small (a cart of 50 items
 does not belong in it). Contents are signed, not hidden, so don't put secrets in. And because no

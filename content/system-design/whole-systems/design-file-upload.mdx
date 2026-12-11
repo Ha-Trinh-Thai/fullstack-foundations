@@ -3,7 +3,7 @@ title: "Design a File Upload Service"
 order: 7
 group: "Method & Case Studies"
 summary: "Let sellers upload product photos and videos up to 5 GB, resume after a dropped connection, and keep malicious files away from shoppers."
-minutes: 13
+minutes: 17
 level: advanced
 status: ready
 learn:
@@ -26,8 +26,9 @@ train goes into a tunnel. What should happen next, and what should the shop do w
 make?
 
 [Files & Media](#/system-design/files) covers where the bytes live: object storage, direct upload, a
-CDN. This lesson does not repeat that. It designs the **upload protocol** and the **security** around
-it, with the method from [HLD & LLD](#/system-design/hld-lld). The cast is the shop's 50,000 sellers.
+CDN. This lesson does not repeat that. It designs the **upload protocol** (the calls a client and a
+server make to move a big file) and the **security** around it, with the method from
+[HLD & LLD](#/system-design/hld-lld). The cast is the shop's 50,000 sellers.
 
 ## Through the API server
 <StepMeta short="Through the API" kind="problem" />
@@ -50,12 +51,32 @@ it, with the method from [HLD & LLD](#/system-design/hld-lld). The cast is the s
   ]}
 />
 
-The first version is easy to build: the seller posts the file to the shop API, and the API stores it.
-It fails in two ways. It **ties up app servers**: a 5 GB upload on a 20 Mbit/s link holds a worker for
-about 35 minutes, and the 40 API instances also serve product pages. And it is **all or nothing**: a
-drop at 4.9 GB means sending 4.9 GB again.
+What goes wrong if the seller posts the file to the shop API, and the API stores it? That is the
+first design anyone builds, and the stage shows both of its failures.
 
-We want the API to hand out permission and let the seller send bytes to the object store in pieces.
+The first is that it **ties up app servers**. A *worker* is one slot in the API that handles one request
+at a time. A 5 GB upload on a 20 Mbit/s home link is 40,000 megabits, and 40,000 ÷ 20 = 2,000 seconds,
+about 33 minutes of pure transfer and about 35 with protocol overhead. For that whole time one worker
+waits on the seller's slow link. The 40 API instances also serve product pages, so a few hundred sellers
+uploading at once would take workers away from shoppers.
+
+The second is that it is **all or nothing**. The server commits the file only when the last byte
+arrives. A drop at 4.9 GB leaves nothing behind, and the seller sends 4.9 GB again.
+
+```ts
+// `bucket` is an object-storage client; `app` is the Express app.
+app.put('/files/:id', async (req, res) => {
+  await bucket.putObject(req.params.id, req); // every byte flows through here
+  res.sendStatus(201); // only reached if the whole body arrived
+});
+```
+
+Walk through the handler. `putObject` streams the request body into the bucket, so this worker is busy
+until the last byte. If the connection dies at 4.9 GB, the line throws, `201` is never sent, and the
+bucket discards the partial file. The API copied 4.9 GB and has nothing to show for it.
+
+In plain words: the API is a middleman that adds cost and no value. The fix is to let the seller send
+pieces straight to storage, and keep only the permission step in the API.
 
 ## Requirements and estimate
 <StepMeta short="Estimate" kind="technique" />
@@ -77,12 +98,28 @@ We want the API to hand out permission and let the seller send bytes to the obje
   ]}
 />
 
-**Functional:** sellers upload product photos and videos, resume after a failure, and can see a
-status per file. Invoices and tax documents are **private**.
+What does this service have to do, and how big is the job? Pin that down before choosing a design.
 
-**Estimate:** 50,000 sellers send **200,000 uploads a day**, mostly photos near **5 MB**. That is
-200,000 × 5 MB = **1 TB a day** and only about 2 uploads a second on average. Videos reach **5 GB**.
-The load is not the request rate. It is a few huge transfers and a lot of untrusted bytes.
+**Functional** requirements are what the service does: sellers upload product photos and videos, resume
+after a failure, and can see a status per file. Invoices and tax documents are **private**, meaning only
+their owner may read them. **Non-functional** requirements are how well it does it: a video up to 5 GB, an
+upload that survives a dropped connection, and no file that can harm a shopper.
+
+The estimate uses the stage's numbers. 50,000 sellers send **200,000 uploads a day**, mostly photos near
+5 MB.
+
+```ts
+const uploadsPerDay = 200_000;
+const photoMb = 5;
+const perSecond = uploadsPerDay / 100_000; // one day is about 10^5 seconds
+const tbPerDay = (uploadsPerDay * photoMb) / 1_000_000; // MB to TB
+console.log(perSecond, tbPerDay, tbPerDay * 365);
+// 2 1 365
+```
+
+It prints `2 1 365`: about 2 uploads a second, 1 TB a day, and 365 TB a year before extra copies. Two
+uploads a second is nothing for a server. The load is not the request rate. It is a few huge transfers
+and a lot of bytes from strangers.
 
 <Callout kind="rule">
   Say what must be exact: an accepted file is never lost, and no file is shown to shoppers before it
@@ -111,15 +148,27 @@ The load is not the request rate. It is a few huge transfers and a lot of untrus
   ]}
 />
 
-Five calls make the whole protocol:
+What calls does a client need to move a 5 GB file in pieces? Five make the whole protocol. The service
+holds only small requests, and the bucket (the object store) takes the large ones.
 
 - **Create** takes name, size, type and checksum, and returns an upload id and a part size.
-- **Part URLs** returns presigned URLs for the parts the client asks for.
-- **Complete** takes the part list (number plus ETag) and joins the parts.
+- **Part URLs** returns presigned URLs for the parts the client asks for. A *presigned URL* is a link to
+  the bucket that carries a signature, so the bucket accepts it without a login.
+- **Complete** takes the part list (number plus ETag, the bucket's fingerprint of each part) and joins
+  the parts into one object.
 - **Abort** discards the parts.
 - **Status** shows `uploading`, `scanning`, `ready` or `rejected`.
 
-The service holds only small requests. Its answer to create is the load-bearing piece:
+The first call is the one that carries the decisions. This is the request for a 5 GB video, then the
+`201 Created` answer (the answer is the load-bearing piece):
+
+```http
+POST /uploads
+Content-Type: application/json
+
+{ "name": "mug-demo.mp4", "size": 5368709120,
+  "type": "video/mp4", "sha256": "9b71d2..." }
+```
 
 ```json
 {
@@ -130,6 +179,11 @@ The service holds only small requests. Its answer to create is the load-bearing 
   "expiresIn": 900
 }
 ```
+
+The service checked the seller and chose the `key`, so the client has no say over where bytes land. It
+opened a multipart upload in the bucket and saved the id in its own row. `partSize` is 8 MB and `parts`
+is 640, which the next step explains. `expiresIn` is 900 seconds: the presigned URLs die after 15
+minutes, and the client asks for fresh ones as it goes.
 
 ## Chunks and resume
 <StepMeta short="Chunks, resume" kind="solution" />
@@ -149,17 +203,38 @@ The service holds only small requests. Its answer to create is the load-bearing 
     { from: 'se', to: 'bk', label: 'part 213', kind: 'error', note: 'The train enters the tunnel. Parts in flight are lost, but the 212 stored parts stay in the bucket.', set: { se: 'down' } },
     { from: 'se', to: 'up', label: 'resume?', note: 'Hours later the app reopens. It asks the service for the upload by id, so the seller does not need the device state.', set: { se: 'normal' } },
     { from: 'up', to: 'bk', label: 'list parts', kind: 'data', note: 'The service asks the bucket which parts it holds. The bucket is the source of truth, not the client\'s memory.' },
-    { from: 'up', to: 'se', label: 'have 1-212', kind: 'response', note: 'The client sends parts 213 to 640 only. A presigned URL that expired is simply requested again.', tag: { se: '428 left' } },
+    { from: 'up', to: 'se', label: 'have 1-212', kind: 'response', note: 'The client sends parts 213 to 640 only. A presigned URL that expired is requested again.', tag: { se: '428 left' } },
   ]}
 />
 
-The part size is a trade. A 5 GB file in **8 MB parts** is 640 parts: small enough that a failed part
-costs a few seconds, large enough that the 640 requests are cheap. The client sends **4 parts in
-parallel** and attaches a checksum to each, so a damaged part is caught at once.
+How do you survive a dropped connection, and why 8 MB parts? Cut the file into fixed-size *parts* and
+send each as its own request. A failed part is retried alone.
 
-**Resume** never trusts the client. After a drop the service asks the bucket which parts it has and
-the client sends only the missing ones. If the upload id is gone or aborted, the client starts a new
-upload. Storage rules limit the part count, so the part size grows for very large files.
+The part size is a trade. A 5 GB file (5,120 MB, since the sizes here are binary) in **8 MB parts** is
+5,120 ÷ 8 = 640 parts: small enough that a failed part costs a few seconds, large enough that 640 requests
+are cheap. The client sends **4 parts in parallel**, which uses the seller's link better than one
+stream, and attaches a checksum to each part, so a damaged one is caught at once.
+
+**Resume** never trusts the client. The stage drops the connection after part 212. The app reopens hours
+later, asks the service for the upload by id, and the service asks the bucket which parts it holds. The
+bucket is the source of truth, not the phone's memory.
+
+```ts
+const partSize = 8 * 1024 * 1024;
+const fileSize = 5 * 1024 ** 3;
+const total = Math.ceil(fileSize / partSize);
+const stored = new Set(Array.from({ length: 212 }, (_, i) => i + 1));
+
+const missing: number[] = [];
+for (let n = 1; n <= total; n++) if (!stored.has(n)) missing.push(n);
+console.log(total, missing.length, missing[0]);
+// 640 428 213
+```
+
+`stored` stands for the list the bucket returns. The loop keeps every part number the bucket lacks. It
+prints `640 428 213`: 640 parts, 428 left, starting at part 213. The client sends only those, and a
+presigned URL that expired is requested again. If the upload id is gone or aborted, the client
+starts a new upload. Storage services cap the part count, so for very large files the part size grows.
 
 ## Where files land
 <StepMeta short="Where files land" kind="technique" />
@@ -181,13 +256,43 @@ upload. Storage rules limit the part count, so the part size grows for very larg
   ]}
 />
 
-Files land in a **private quarantine bucket**, and their keys are **made by the server**: a random id,
-never the seller's file name. The name goes into the metadata row as plain data, and is encoded when
-shown. This kills path tricks and name collisions in one move.
+Where do the finished bytes go, and what stops a bad file from reaching shoppers? Into a **private
+quarantine bucket**: a bucket that nobody can read from outside, so an unchecked file is never reachable.
 
-The metadata row has a **state**: `uploading`, `scanning`, `ready`, `rejected`. Only `ready` files are
-served. A **lifecycle rule** aborts incomplete multipart uploads after **7 days**; without one,
-abandoned parts keep costing money forever.
+Their keys are **made by the server**: a random id such as `q/7c1e9d02`, never the seller's file name.
+Why? A name like `../../x` is a path trick, and one with a script tag in it is an attack when a page
+prints it. The name goes into the metadata row as plain data and is encoded when shown. Random keys also
+mean two sellers who both upload `photo.jpg` never collide.
+
+The metadata row holds one **state** per file, and readers use the state, not the bucket listing. Only
+`ready` files are served.
+
+```sql
+CREATE TABLE uploads (
+  upload_id text PRIMARY KEY,
+  key text NOT NULL UNIQUE,
+  seller_id bigint NOT NULL,
+  file_name text NOT NULL,
+  state text NOT NULL DEFAULT 'uploading'
+    CHECK (state IN ('uploading', 'scanning', 'ready', 'rejected'))
+);
+```
+
+The `CHECK` makes any other state impossible to store. `file_name` is a column, never part of
+`key`. The second piece is a **lifecycle rule**, a bucket setting that cleans up by itself. Without one,
+parts of uploads that never finished keep costing money forever, and no listing shows them.
+
+```json
+{ "Rules": [{
+  "ID": "abort-stale-uploads",
+  "Status": "Enabled",
+  "Filter": { "Prefix": "" },
+  "AbortIncompleteMultipartUpload": { "DaysAfterInitiation": 7 }
+}] }
+```
+
+This rule tells the bucket to abort any multipart upload still open 7 days after it started and free its
+parts.
 
 ## Who may upload what
 <StepMeta short="Who may upload" kind="technique" />
@@ -211,13 +316,36 @@ abandoned parts keep costing money forever.
   ]}
 />
 
-A presigned URL is a **bearer ticket**: whoever holds it can use it. So the rules are in the service
-that signs it. Check the login, the seller's quota and the declared size at **create**. Sign URLs for
-**one key** that expire in **15 minutes**; the client asks for fresh ones as it goes.
+Who may upload what, and where is that decided? A presigned URL is a **bearer ticket**: whoever holds
+it can use it. The bucket checks the signature and nothing else. It knows nothing about sellers or
+quotas, so every rule must run in the service that signs the URL, at **create**.
 
-The declared size is a claim. At **complete** the service reads the real size from the bucket, and
-deletes and rejects an object that is larger than declared or over quota. **Per-seller quotas** keep one
-account from filling the bucket.
+At create the service checks the login, the seller's quota (a daily byte allowance, for example 50 GB for
+a new seller) and the declared size. It then signs URLs for **one key** that expire in **15 minutes**, so
+a leaked URL cannot overwrite another seller's file.
+
+The declared size is only a claim: the client can lie at create. So at **complete** the service reads the
+real size from the bucket.
+
+```ts
+const GB = 1024 ** 3;
+const maxFile = 5 * GB;
+const dailyQuota = 50 * GB;
+
+function canCreate(usedToday: number, declared: number): string {
+  if (declared > maxFile) return 'too big';
+  if (usedToday + declared > dailyQuota) return 'over quota';
+  return 'ok';
+}
+console.log(canCreate(10 * GB, 3 * GB)); // ok
+console.log(canCreate(49 * GB, 3 * GB)); // over quota
+console.log(canCreate(0, 6 * GB)); // too big
+```
+
+The stage's seller creates a 3 GB upload. With 10 GB used, 10 + 3 is under 50, so it prints `ok` and URLs
+are signed. With 49 GB used, 49 + 3 is over 50, so it prints `over quota` before any byte moves. A 6 GB
+file is `too big` whatever the quota. At complete, a real size over the declared size or the quota means
+the object is deleted and the row marked `rejected`. Quotas count real bytes.
 
 ## What is inside
 <StepMeta short="What is inside" kind="solution" />
@@ -242,13 +370,30 @@ account from filling the bucket.
   ]}
 />
 
-Never trust the **file name, extension or Content-Type**: the client chose all three. Read the first
-bytes (the **magic bytes**) and compare with the claimed type. Run a **malware scan**, and treat it as
-one layer, since it only knows known threats.
+Is the file really what the seller said it is? Never trust the **file name, extension or Content-Type**:
+the client chose all three. A scan worker reads the file from quarantine and checks the first bytes,
+called the **magic bytes**, against the claimed type. A JPEG starts with `FF D8 FF`. A Windows program
+starts with `MZ`.
 
-For images, **re-encode**. Decode the pixels and write a new file. Location data is dropped, hidden
-payloads inside metadata go away, and a **polyglot** file that is a valid image and a valid script
-at once stops being one. A failed check marks the row `rejected`. Never "fix it and serve it anyway".
+```ts
+const jpeg = [0xff, 0xd8, 0xff];
+const looksLikeJpeg = (b: Uint8Array) => jpeg.every((x, i) => b[i] === x);
+
+console.log(looksLikeJpeg(Uint8Array.from([0xff, 0xd8, 0xff, 0xe0])));
+// true
+console.log(looksLikeJpeg(Uint8Array.from([0x4d, 0x5a, 0x90, 0x00])));
+// false: starts with MZ
+```
+
+The first call is a real JPEG and prints `true`. The second is a file named `photo.jpg` whose bytes
+start with `MZ`: it prints `false`, so the file is rejected whatever its extension says.
+
+Two more layers follow, as the stage shows. A **malware scan** is one layer, not the whole defence,
+because it only knows threats that have been seen before. For images, **re-encode**: decode the pixels
+and write a new file. Location data (GPS) is dropped, hidden payloads inside metadata go away, and a
+**polyglot** file, one that is valid as an image and as a script at once, stops being one. Only the clean
+copy reaches the public bucket. A failed check marks the row `rejected`. Never "fix it and serve it
+anyway".
 
 ## Processing pipeline
 <StepMeta short="Pipeline" kind="technique" />
@@ -274,20 +419,45 @@ at once stops being one. A failed check marks the row `rejected`. Never "fix it 
   ]}
 />
 
-Completing an upload publishes an **upload-complete event** to a [queue](#/system-design/queues).
-Workers run in order: **scan**, then **thumbnails or transcode**, then **copy to the public bucket**, then
-**mark ready**. Each step can fail and retry alone, and each can scale on its own, because video
-transcodes are minutes of work and thumbnails are milliseconds.
+Scanning, thumbnails and transcoding take seconds to minutes. Where does that work run? Not inside the
+complete request. Complete publishes an **upload-complete event** to a [queue](#/system-design/queues)
+and returns at once. Workers then run in order: **scan**, **thumbnails or transcode**, **copy to the
+public bucket**, **mark ready**. Each step can fail, retry and scale on its own, because a video
+transcode is minutes of work and a thumbnail is milliseconds. Scanning goes first, because thumbnails of
+an unchecked file are wasted work.
 
-The queue may deliver an event twice, so make each step **idempotent by upload id**: write outputs to
-keys built from the id and set the state with a conditional update. A repeat does the same work and ends
-in the same place.
+There is a catch. A queue delivers *at least once*, so the same event can arrive twice, for example after
+a worker crashes before it acknowledges. Each step must be **idempotent by upload id**: doing it twice
+ends in the same place as doing it once. The last step shows how. It sets the state with a conditional
+update.
+
+```sql
+UPDATE uploads
+SET state = 'ready'
+WHERE upload_id = 'up_8f3a' AND state = 'scanning';
+```
+
+```ts
+const state = new Map([['up_8f3a', 'scanning']]);
+function markReady(id: string): string {
+  if (state.get(id) !== 'scanning') return 'skipped';
+  state.set(id, 'ready');
+  return 'ready';
+}
+console.log(markReady('up_8f3a')); // ready
+console.log(markReady('up_8f3a')); // skipped
+```
+
+The `WHERE ... AND state = 'scanning'` clause is the guard, and the code mirrors it. The first event moves
+the row to `ready`. The duplicate finds the state already changed, does nothing and prints `skipped`.
+Output files work the same way: they are written to keys built from the upload id, so a repeat
+overwrites with identical bytes.
 
 ## Serving safely
 <StepMeta short="Serving safely" kind="case" />
 
 <Flow
-  label="A shopper's browser loads an image from a separate user-content domain through a CDN with our own Content-Type; a seller's invoice is fetched through a short-lived signed URL from the API"
+  label="A shopper's browser loads an image from a separate user-content domain through a CDN with its own Content-Type; a seller's invoice is fetched through a short-lived signed URL from the API"
   w={24}
   h={10}
   nodes={[
@@ -300,20 +470,44 @@ in the same place.
   hops={[
     { from: 'sh', to: 'cdn', label: 'GET photo', note: 'Product images load from a separate domain, for example a user-content domain. A script that slips through runs there, with no cookies or login of the main shop.' },
     { from: 'cdn', to: 'pb', label: 'miss', kind: 'data', note: 'On a miss the CDN reads the clean copy from the public bucket.' },
-    { from: 'cdn', to: 'sh', label: 'image + headers', kind: 'response', note: 'We set our own Content-Type from the checked type, and X-Content-Type-Options nosniff, so the browser never guesses. Files that should download get Content-Disposition attachment.', set: { cdn: 'good' }, tag: { cdn: 'nosniff' } },
+    { from: 'cdn', to: 'sh', label: 'image + headers', kind: 'response', note: 'The CDN sets its own Content-Type from the checked type, and X-Content-Type-Options nosniff, so the browser never guesses. Files that should download get Content-Disposition attachment.', set: { cdn: 'good' }, tag: { cdn: 'nosniff' } },
     { from: 'sh', to: 'api', label: 'open invoice', note: 'An invoice is private. There is no public URL for it, only a request that the API authorizes as this seller.' },
     { from: 'api', to: 'pv', label: 'sign GET', kind: 'data', note: 'After the check the API signs a URL for that one key. It lives a few minutes, so a forwarded link soon stops working.', tag: { api: 'signed, 5 min' } },
     { from: 'api', to: 'sh', label: 'signed URL', kind: 'response', note: 'The browser downloads straight from the private bucket, so the API never carries the bytes in this direction either.', set: { pv: 'good' } },
   ]}
 />
 
-Serving is the last place to go wrong. User content lives on a **separate domain**, so a script
-hidden in a file cannot read the main shop's cookies. We send our **own `Content-Type`**, taken from
-the checked type, plus `nosniff`, so the browser does not guess a file is HTML. Anything that should
-download gets `Content-Disposition: attachment`. The CDN caches clean public files.
+The last place to go wrong is the moment a shopper's browser opens the file. Three habits make it safe.
 
-**Private files** (invoices) have no public URL. The API checks that the seller owns the invoice and
-returns a **signed GET URL** valid for a few minutes. The bytes still go straight from the bucket.
+First, serve user content from a **separate domain**. A script that hides in a file then runs there,
+without the cookies or login of the main shop, so it cannot read them. Second, send your **own
+`Content-Type`**, taken from the type you checked, plus `nosniff`. *Sniffing* is the browser guessing a
+type from the bytes. Without `nosniff`, a file you meant as an image could be run as HTML. Anything that
+should download gets `Content-Disposition: attachment`. The CDN caches the clean public files.
+
+```http
+GET /q/7c1e9d02
+
+HTTP/1.1 200 OK
+Content-Type: image/jpeg
+X-Content-Type-Options: nosniff
+```
+
+The response type comes from your records, not from the seller. A request to the user-content domain
+carries no shop cookies.
+
+**Private files** (invoices) have no public URL. The seller asks the API, which checks that this seller
+owns the invoice, then signs a GET URL for that one key.
+
+```json
+{
+  "url": "https://invoices-bucket.example/q/55ab01?X-Expires=300&X-Signature=c4e1",
+  "expiresIn": 300
+}
+```
+
+`expiresIn` is 300 seconds, the stage's 5 minutes, so a forwarded link soon stops working. The browser
+downloads straight from the private bucket, so the API carries no bytes in this direction either.
 
 ## The design in one line
 <StepMeta short="Recap" kind="recap" />
@@ -333,18 +527,19 @@ returns a **signed GET URL** valid for a few minutes. The bytes still go straigh
     { from: 'se', to: 'up', label: 'create', note: 'Authorize once, at create: login, quota, size.' },
     { from: 'se', to: 'qb', label: 'parts', kind: 'data', note: 'Parts of 8 MB go straight to a private bucket, 4 at a time, and resume by asking the bucket which parts it has.' },
     { from: 'qb', to: 'sc', label: 'complete', kind: 'event', note: 'Complete queues the work. Never trust name, extension or Content-Type: check bytes, scan, re-encode.', set: { sc: 'active' } },
-    { from: 'sc', to: 'cdn', label: 'clean copy', kind: 'data', note: 'Only the clean copy is published. It is served from a separate domain with our own headers.', set: { cdn: 'good' } },
+    { from: 'sc', to: 'cdn', label: 'clean copy', kind: 'data', note: 'Only the clean copy is published. It is served from a separate domain with its own headers.', set: { cdn: 'good' } },
     { from: 'cdn', to: 'se', label: 'ready', kind: 'event', note: 'The state becomes ready and the seller sees the product page.' },
   ]}
 />
 
-**Upload** by parts, directly to a private bucket. **Resume** by asking the bucket. **Authorize** where
-the URLs are signed. **Check** the real bytes, not the claim. **Serve** from a separate domain with
-our own headers, and keep invoices behind short-lived signed links.
+Put the pieces in order. **Upload** by parts, directly to a private bucket. **Resume** by asking the
+bucket which parts it holds. **Authorize** where the URLs are signed. **Check** the real bytes, not the
+claim. **Serve** from a separate domain with your own headers, and keep invoices behind short-lived signed
+links.
 
-The costs are explicit: a state machine per file, a delay between upload and visible (scan and
-transcode time), a lifecycle rule to keep tidy, and a scan that only catches known threats. For the
-queue behind it, see [Order Processing with a Queue](#/system-design/queue-order-processing).
+The costs are explicit: a state machine per file, a delay between upload and visible (scan and transcode
+time), a lifecycle rule to keep tidy, and a scan that only catches known threats. For the queue behind it,
+see [Order Processing with a Queue](#/system-design/queue-order-processing).
 
 <Callout kind="remember">
   A file upload service is two problems: move big files without tying up servers, and never trust

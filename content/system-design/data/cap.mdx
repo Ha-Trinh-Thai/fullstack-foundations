@@ -20,12 +20,14 @@ learn:
     step: 7
 ---
 
-Two copies of the same data are easy to keep equal while the wire between them works. This lesson
-is about the day it doesn't, and about the quieter price you pay for "equal" on every other day.
+Two copies of the same data are easy to keep equal while the wire between them works. What happens
+on the day the wire breaks? And what do you pay to keep the copies equal on all the other days?
+This lesson answers both.
 
-We'll follow a shared team wallet with **100 credits**, stored as one replica in Frankfurt and one
-in Singapore. A round trip between the two takes about **160 ms** (a round number); inside one
-data centre it's about **2 ms**.
+You follow a shared team wallet that holds **100 credits**. One *replica* (a full copy of the data
+on its own machine) sits in Frankfurt and one in Singapore. A round trip between the two takes
+about **160 ms**, a round number. Inside one data centre it takes about **2 ms**. Replication
+itself is covered in [Replication](#/system-design/replication).
 
 ## The cable gets cut
 <StepMeta short="Partition" kind="problem" />
@@ -51,16 +53,38 @@ data centre it's about **2 ms**.
   ]}
 />
 
-A **network partition** means some nodes can't talk to others, though every machine is still
-running. A cut cable, a bad router config or a congested link all look the same from the inside:
-messages stop arriving, and you can't tell "slow" from "gone".
+What goes wrong when the same data lives in two places and the link between them fails? Start
+with the failure itself. A **network partition** means some nodes cannot talk to others, though
+every machine is still running. A cut cable, a bad router config and a congested link all look the
+same from the inside: messages stop arriving, and a node cannot tell "slow" from "gone".
 
-Ana spends 80 credits in Frankfurt. Singapore never hears about it. Now Ben, next to the Singapore
-replica, wants to spend 80 too. **What should Singapore do?**
+Follow the numbers on the stage. Both replicas start at 100. Ana spends 80 in Frankfurt, so the
+Frankfurt replica says 100 - 80 = **20**. Frankfurt tries to copy the new balance to Singapore,
+but the message is lost. Singapore still says **100**.
+
+```ts
+type Replica = { name: string; credits: number };
+const eu: Replica = { name: 'EU', credits: 100 };
+const sg: Replica = { name: 'SG', credits: 100 };
+
+function spend(r: Replica, amount: number): void {
+  r.credits -= amount;
+}
+
+spend(eu, 80); // Ana spends in Frankfurt
+// the copy to Singapore is lost: the link is cut
+console.log(eu.credits, sg.credits); // 20 100
+```
+
+`spend` changes only the replica it is given, and nothing in the code copies the change to the
+other one. That gap is the partition. The next two steps reuse `Replica` and `spend`.
+
+Now Ben, sitting next to the Singapore replica, wants to spend 80 too. Singapore sees 100, so the
+request looks fine. **What should it do?**
 
 <Callout kind="insight">
-  The problem only exists because there are two copies. One copy can't disagree with itself, and it
-  can't be partitioned from itself either.
+  The problem only exists because there are two copies. One copy cannot disagree with itself, and
+  it cannot be partitioned from itself either.
 </Callout>
 
 ## Refuse: the CP choice
@@ -90,13 +114,35 @@ replica, wants to spend 80 too. **What should Singapore do?**
   ]}
 />
 
-The **CP** choice: if a replica can't be sure it's up to date, it **refuses the request** (an
-error or a timeout). Nobody ever sees the wrong balance, and nobody can overspend.
+If Singapore cannot be sure its balance is current, the safest answer is no. This is the **CP**
+choice: pick **C**onsistency (never show a wrong balance) over **A**vailability (always answer)
+when the network is partitioned. The replica **refuses the request**, as an error or a timeout.
 
-The price is that some users get errors until the partition heals. Note that "some". A well-built
-CP system with three replicas keeps serving on the side that still has a **majority** (2 of 3).
-Only the minority side refuses. With just two replicas there is no majority, so one side has to
-give way (or you accept both refusing).
+Replay the stage. Ana's spend of 80 still succeeds in Frankfurt, which leaves 20. The copy to
+Singapore is lost. Ben asks Singapore to spend 80. Singapore cannot prove it has the latest
+balance, so it refuses instead of guessing.
+
+```ts
+function spendCp(r: Replica, amount: number, linkUp: boolean): string {
+  if (!linkUp) return 'refused'; // cannot confirm the latest balance
+  spend(r, amount);
+  return 'ok';
+}
+
+console.log(spendCp(sg, 80, false)); // refused
+console.log(sg.credits); // 100
+```
+
+This reuses `Replica` and `spend` from the last step. The first line of `spendCp` is the whole
+choice: with the link down, nothing is written and Ben gets an error. Nobody can overspend,
+because the wallet still says 100 and Ana's 80 is the only spend that happened.
+
+The price is that some users get errors until the partition heals. Note the word "some". A
+well-built CP system with three replicas keeps serving on the side that still holds a **majority**
+(2 of 3 copies). Only the minority side refuses. With only two replicas there is no majority, so
+one side has to give way, or you accept that both refuse.
+
+In plain words: CP prefers an honest "I cannot tell right now" to a confident wrong answer.
 
 ## Answer anyway: the AP choice
 <StepMeta short="AP: answer" kind="idea" />
@@ -123,16 +169,34 @@ give way (or you accept both refusing).
   ]}
 />
 
-The **AP** choice: every replica keeps answering using what it has. Ben's spend succeeds, and
-every user gets a response.
+What if refusing is worse than being wrong for a while? The **AP** choice picks **A**vailability:
+every replica keeps answering with whatever it has, even when it cannot reach the others.
 
-The price is that the copies **diverge**. Both replicas now say 20, but the real total is
-100 - 80 - 80 = **-60**. When the cable comes back you have to detect the conflict and repair it
-(refund someone, merge, or pick a winner), and the user already saw a "success".
+On the stage, Ana spends 80 in Frankfurt and sees 20. Ben spends 80 in Singapore. That replica
+still sees 100, so it says yes. Every user gets a success response.
+
+```ts
+const sg2: Replica = { name: 'SG', credits: 100 };
+
+function spendAp(r: Replica, amount: number): string {
+  spend(r, amount); // answer with what this replica has
+  return 'ok';
+}
+
+console.log(spendAp(sg2, 80)); // ok
+console.log(100 - 80 - 80); // -60
+```
+
+`spendAp` has no check at all, which is the point. It prints `ok`, and the replica says 20.
+Frankfurt also says 20. The real total, though, is 100 - 80 - 80 = **-60**. The copies have
+*diverged*, meaning each holds a different version of the truth.
+
+When the cable comes back you must detect the conflict and repair it: refund someone, merge the
+two histories, or pick a winner. Meanwhile the user already saw "success".
 
 <Callout kind="watch-out">
-  AP doesn't mean "wrong". It means "may be stale or in conflict for a while". For a like counter
-  that's invisible. For a wallet it's money.
+  AP does not mean "wrong". It means "may be stale or in conflict for a while". For a like counter
+  that is invisible. For a wallet it is money.
 </Callout>
 
 ## Why "pick 2 of 3" misleads
@@ -160,20 +224,24 @@ The price is that the copies **diverge**. Both replicas now say 20, but the real
   ]}
 />
 
-"Consistency, Availability, Partition tolerance: pick any two" is a catchy slogan, and a bad
-model. Four corrections:
+You may have met the slogan "Consistency, Availability, Partition tolerance: pick any two". It is
+catchy, and it suggests a menu of three designs. Why does it mislead? Look at the stage: the link
+works again, Ana spends 80, the update reaches Singapore, and Ben reads 20. This system is both
+consistent and available. Nothing was given up. Four corrections follow.
 
-- **Partitions aren't optional.** Networks fail whether or not you planned for it, so "CA" isn't a
-  menu item for a distributed system (a single-node database is "CA" only because it isn't
-  distributed).
-- **It's a choice during a partition**, not a permanent label. With no partition you can have both.
-- **It's per operation.** One system can refuse spends (CP) and still answer like counts (AP).
-- **The words are narrow.** The theorem's C is *linearizability*, not the C in ACID. Its A means
-  every non-failed node answers every request, which is stricter than "99.99% uptime".
+- **Partitions are not optional.** Networks fail whether or not you planned for it, so "CA" is not
+  a menu item for a distributed system. (A single-node database is "CA" only because it is not
+  distributed.)
+- **It is a choice during a partition**, not a permanent label. With no partition you can have
+  both.
+- **It is per operation.** One system can refuse spends (CP) and still answer like counts (AP).
+- **The words are narrow.** The theorem's C is *linearizability*, defined in the spectrum step
+  below. It is not the C in ACID. Its A means every non-failed node answers every request, which is
+  stricter than "99.99% uptime".
 
 <Callout kind="remember">
   CAP: when the network splits, either refuse some requests (consistency) or answer them all and
-  risk disagreement (availability). That's the whole theorem.
+  risk disagreement (availability). That is the whole theorem.
 </Callout>
 
 ## PACELC: the price when nothing is broken
@@ -194,7 +262,7 @@ model. Four corrections:
     { id: 'ben', label: 'Ben', x: 19.5, y: 6.5, w: 3.5, h: 2, kind: 'client' },
   ]}
   hops={[
-    { from: 'ana', to: 'eu', label: 'write', note: 'Ana writes. This time we wait for Singapore to have the data before saying done.', tag: { eu: 'leader' } },
+    { from: 'ana', to: 'eu', label: 'write', note: 'Ana writes. This time the write waits for Singapore to have the data before saying done.', tag: { eu: 'leader' } },
     { from: 'eu', to: 'sg', label: 'replicate', kind: 'data', note: 'The leader copies the write across the world. One way is about 80 ms.' },
     { from: 'sg', to: 'eu', label: 'ack', kind: 'response', note: 'The acknowledgement comes back: a full round trip of about 160 ms.' },
     { from: 'eu', to: 'ana', label: 'done, 162 ms', kind: 'response', note: '2 ms local + 160 ms to Singapore and back = about 162 ms. The copies agree.', tag: { ana: 'sync 162 ms' } },
@@ -204,14 +272,32 @@ model. Four corrections:
   ]}
 />
 
-Partitions are rare. Slow links are every day. **PACELC** says it in one line: if there's a
-**P**artition, choose **A** or **C**; **E**lse (normal operation), choose **L**atency or
-**C**onsistency.
+Partitions are rare. What do you pay on a normal day, when every link works? Even then, keeping two
+copies equal takes time. **PACELC** says it in one line: if there is a **P**artition, choose **A**
+or **C**; **E**lse (normal operation), choose **L**atency or **C**onsistency.
 
-To make sure Singapore has Ana's write before saying "done", Frankfurt waits for it:
-2 ms + 160 ms, about **162 ms** (one round trip, a simplification). To answer in **2 ms**, it
-replies first and replicates afterwards, and for a moment (or if Frankfurt dies right then) the
-copies differ. So even a healthy system trades speed for agreement on every write.
+Take the stage's numbers. A *synchronous* write waits until Singapore has the data before it says
+"done". The leader's own work takes 2 ms, and the round trip to Singapore adds 160 ms, so Ana waits
+2 + 160 = **162 ms**. (One round trip is a simplification.) An *asynchronous* write replies first
+and copies afterwards, so Ana waits **2 ms**.
+
+```ts
+const rtt = 160; // Frankfurt to Singapore and back, ms
+const local = 2; // work inside one data centre, ms
+
+function writeMs(sync: boolean): number {
+  return sync ? local + rtt : local;
+}
+
+console.log(writeMs(true), writeMs(false)); // 162 2
+```
+
+Both writes go to the same place. The only difference is whether the reply waits for the far
+replica. The fast version has a catch: for a moment, or for good if Frankfurt dies right then, the
+copies differ. So even a healthy system trades speed for agreement on every write, 162 ms against
+2 ms here.
+
+In plain words: "wait for the far copy" costs a whole round trip, every time.
 
 ## The consistency spectrum
 <StepMeta short="Spectrum" kind="technique" />
@@ -241,13 +327,26 @@ copies differ. So even a healthy system trades speed for agreement on every writ
   ]}
 />
 
-"Consistent" isn't one thing. Roughly strongest to weakest (the two session guarantees in the middle don't imply each other, and causal implies both):
+"Consistent" is not one thing. Between "every read is perfectly fresh" and "reads may be stale"
+sit several guarantees, and each one costs a different amount. A *linearizable* system behaves as
+if there were only one copy. Weaker levels let a replica lag, and in return they answer faster.
 
-- **Linearizable:** every read sees the latest completed write, as if there were one copy. Costs a trip to a leader or quorum (about 162 ms from Singapore here), and the minority side can't answer in a partition.
-- **Causal:** if B was caused by A (a reply to a comment), nobody sees B without A. Costs dependency metadata, not a global round trip. It can stay available in a partition, as long as a client keeps reaching a replica that has its past writes.
-- **Read-your-writes:** you always see your own updates. Cheap: send your reads to a replica that has your write, or carry a version token. You can still miss other people's.
+The stage lists five levels from strongest to weakest, and shows the price. Ben reads from the
+nearby Singapore replica in about **2 ms**, and gets 20, but the value may be behind. To get the
+strongest guarantee he must read from the leader in Frankfurt, which takes about **162 ms**
+(2 ms local plus the 160 ms round trip).
+
+Two of the middle levels are *session* guarantees (they promise something to one user). They do
+not imply each other, and causal implies both. Roughly strongest to weakest:
+
+- **Linearizable:** every read sees the latest completed write, as if there were one copy. It costs a trip to a leader or quorum (about 162 ms from Singapore here), and the minority side cannot answer in a partition.
+- **Causal:** if B was caused by A (a reply to a comment), nobody sees B without A. It costs dependency metadata, not a global round trip. It can stay available in a partition, as long as a client keeps reaching a replica that has its past writes.
+- **Read-your-writes:** you always see your own updates. It is cheap: send your reads to a replica that has your write, or carry a version token. You can still miss other people's updates.
 - **Monotonic reads:** time never runs backwards for you. Pin a session to one replica, or send the last version seen. Otherwise a refresh can show older data than before.
-- **Eventual:** if writes stop, all copies converge. Cheapest and always available, but says nothing about what you read in the meantime.
+- **Eventual:** if writes stop, all copies converge. It is the cheapest and always available, but says nothing about what you read in the meantime.
+
+In plain words: the weaker the promise, the closer the copy you can read from, and the faster the
+answer.
 
 ## Choosing per feature
 <StepMeta short="Per feature" kind="case" />
@@ -270,11 +369,16 @@ copies differ. So even a healthy system trades speed for agreement on every writ
   ]}
 />
 
-The right question per feature is: **what does a wrong or missing answer cost, versus an error?**
+So which level does each feature of your app need? Ask one question per feature: **what does a
+wrong or missing answer cost, compared with an error?** The stage asks it of three features of one
+app, and gets three different answers.
 
-- **Wallet balance and spends:** an overspend is real money, and a "try again" is mild. **CP**, linearizable, spends go through a leader or quorum.
-- **Like counts:** a stale count is harmless and an error on a like button is annoying. **AP**, eventual.
-- **Shopping cart:** a refused "add to cart" is a lost sale. **AP**, and merge carts afterwards.
+- **Wallet balance and spends:** an overspend is real money, while a "try again" is mild. Choose **CP** and read linearizably: spends go through a leader or quorum, and a replica that is unsure refuses.
+- **Like counts:** nobody notices 1,204 versus 1,210, but an error on a like button is annoying. Choose **AP** with eventual consistency, and answer from the nearest replica.
+- **Shopping cart:** a refused "add to cart" is a lost sale. Choose **AP**, never refuse an add, and merge the carts afterwards. The next step shows how.
+
+The same system therefore refuses one request and answers the next. That is what "per operation"
+means in practice: the choice lives in each feature's code, not in the database's label.
 
 ## When AP copies disagree
 <StepMeta short="Resolving" kind="solution" />
@@ -302,16 +406,34 @@ The right question per feature is: **what does a wrong or missing answer cost, v
   ]}
 />
 
-During the partition Ana added a kettle and tea in Frankfurt while Ben added a mug in Singapore. Now
-the copies conflict. The easy rule is **last-write-wins (LWW)**: keep whichever write has the later
-timestamp. It's simple and it silently **throws data away**: the whole losing cart is dropped.
-Worse, clocks on different machines drift, so "later" may not be later at all.
+An AP system accepted writes on both sides, so the copies now conflict. How do you decide what the
+right answer is? The stage has Ana add a kettle and tea in Frankfurt while Ben adds a mug in
+Singapore, so Frankfurt holds 2 items and Singapore holds 1.
 
-Better is a **merge** that matches what the data means. A cart can be a *set*, and the union of
-two sets loses nothing (kettle, tea, mug: 3 items). A like counter can keep one count per replica
-and add them: 1,204 + 893 = **2,097**. Data types built so any order of merges gives the same
-answer are called **CRDTs**. They fit counters, sets and some text, but not "balance never below
-zero", which needs coordination (back to CP).
+The easy rule is **last-write-wins (LWW)**: keep whichever write has the later timestamp. It is
+simple, and it silently **throws data away**, because the whole losing cart is dropped (1 or 2
+items). Worse, clocks on different machines drift, so "later" may not be later at all.
+
+Better is a **merge** that matches what the data means. A cart can be a *set*, and the union of two
+sets loses nothing. A like counter can keep one count per replica and add them.
+
+```ts
+const cartEu = new Set(['kettle', 'tea']);
+const cartSg = new Set(['mug']);
+const merged = new Set([...cartEu, ...cartSg]);
+console.log(merged.size); // 3
+
+const likes = { eu: 1204, sg: 893 };
+console.log(likes.eu + likes.sg); // 2097
+```
+
+The cart merge keeps kettle, tea and mug: 2 + 1 = 3 items. The counter keeps one number per
+replica, so each replica only ever increases its own, and the total is 1,204 + 893 = **2,097**.
+Neither merge depends on the order the replicas swap data in.
+
+Data types built so that any order of merges gives the same answer are called **CRDTs**
+(conflict-free replicated data types). They fit counters, sets and some text, but not "balance
+never below zero", which needs coordination, and that takes you back to CP.
 
 ## Recap
 <StepMeta short="Recap" kind="recap" />
@@ -338,8 +460,12 @@ zero", which needs coordination (back to CP).
   ]}
 />
 
-- A **partition** isn't optional. When it happens, each operation either **refuses** (CP) or **answers and may diverge** (AP).
-- "Pick 2 of 3" is wrong: the choice is only during a partition, and it can differ per feature.
+The stage ends where it began: the cable is cut. Ana's like is answered locally, because a like
+needs no agreement. Ben's spend of 80 is refused, because a spend needs the latest balance. One
+system made two different choices.
+
+- A **partition** is not optional. When it happens, each operation either **refuses** (CP) or **answers and may diverge** (AP).
+- "Pick 2 of 3" is wrong: the choice only exists during a partition, and it can differ per feature.
 - **PACELC:** else, you trade **latency** against **consistency**, about 162 ms versus 2 ms here.
 - Consistency is a spectrum: linearizable, causal, read-your-writes, monotonic, eventual. Stronger costs more round trips and availability.
-- For AP data, don't use blind **last-write-wins**; merge (sets, per-replica counters, CRDTs) or fall back to coordination.
+- For AP data, do not use blind **last-write-wins**; merge (sets, per-replica counters, CRDTs) or fall back to coordination.

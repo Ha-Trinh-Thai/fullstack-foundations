@@ -2,7 +2,7 @@
 title: "Service Discovery"
 order: 2
 summary: "How services find healthy instances of each other when addresses keep changing."
-minutes: 12
+minutes: 14
 level: intermediate
 status: ready
 learn:
@@ -21,10 +21,12 @@ learn:
 ---
 
 A service that calls another service needs an address to call. In a small system you paste it into
-a config file and forget about it. In a system where instances are started, replaced and scaled all
-day, that address is a moving target, and **service discovery** is how callers keep up.
+a config file and forget about it. In a system where instances (running copies of a service) are
+started, replaced and scaled all day, that address is a moving target. **Service discovery** is how
+callers keep up: a way to find out, at call time, where a healthy copy of a service lives right now.
 
-We'll follow an `orders` service that has to call an `inventory` service with several instances.
+You'll follow an `orders` service that has to call an `inventory` service with several instances.
+Each step fixes a problem the previous one leaves behind.
 
 ## Addresses that go stale
 <StepMeta short="Stale address" kind="problem" />
@@ -47,12 +49,23 @@ We'll follow an `orders` service that has to call an `inventory` service with se
   ]}
 />
 
-The first version of `orders` has the inventory address in its config: `10.0.4.17`. It works until
-that machine is replaced. A deploy, a crash or the autoscaler hands out **a new IP**, and every
-caller still points at the old one.
+How does `orders` know where `inventory` is? The first version has the answer written into its
+config:
 
-Editing config files by hand cannot keep up. With 6 deploys a day and 3 instances each, that is
-18 address changes a day, and each one is a chance for an outage.
+```yaml
+inventory:
+  url: http://10.0.4.17:8080
+```
+
+An *IP address* such as `10.0.4.17` identifies one machine on the network. It works until that
+machine is replaced. A deploy, a crash or the *autoscaler* (the system that adds and removes
+instances with the load) starts a new instance, and the new one gets **a new IP**. Every caller still
+points at the old one.
+
+The stage shows the result. `orders` calls `10.0.4.17`, nothing listens there, and the call ends in a
+timeout, while inventory 2 and 3 sit idle and healthy. You could edit the config, but count the
+changes: 6 deploys a day × 3 instances each = **18 address changes a day**. Each is a chance for an
+outage, and hand edits cannot keep up.
 
 ## A registry of who is alive
 <StepMeta short="Registry" kind="idea" />
@@ -77,12 +90,34 @@ Editing config files by hand cannot keep up. With 6 deploys a day and 3 instance
   ]}
 />
 
-Instead of baking addresses into config, add a **service registry**: a small, highly available
-store that maps a service name (`inventory`) to the addresses of its **healthy** instances.
+If addresses keep changing, what should `orders` hold on to instead? A name. A **service registry**
+is a small, highly available store that maps a service name (`inventory`) to the addresses of its
+**healthy** instances. When an instance starts, it *registers*: it tells the registry its name and
+address. Callers ask the registry for the list.
 
-When an instance **starts**, it registers its name and address. Callers ask the registry for the
-list instead of reading a file. The dead instance disappears from the list and the replacement
-shows up in it, without anyone touching `orders`.
+Here is a minimal registry in code. It runs as written:
+
+```ts
+class Registry {
+  private entries = new Map<string, string[]>();
+  register(name: string, addr: string) {
+    this.entries.set(name, [...(this.entries.get(name) ?? []), addr]);
+  }
+  lookup(name: string): string[] {
+    return this.entries.get(name) ?? [];
+  }
+}
+const reg = new Registry();
+for (const n of [21, 22, 23]) reg.register('inventory', `10.0.4.${n}:8080`);
+console.log(reg.lookup('inventory'));
+// [ '10.0.4.21:8080', '10.0.4.22:8080', '10.0.4.23:8080' ]
+```
+
+Three instances start and each calls `register`. `orders` calls `lookup('inventory')` and gets all
+three addresses, with no config edit. The dead `10.0.4.17` is not in the list, and its replacement is.
+
+One gap remains: this registry only ever adds. If an instance crashes, its address stays in the list
+forever. The next step fixes that.
 
 ## Heartbeats and TTL
 <StepMeta short="Heartbeat" kind="technique" />
@@ -107,13 +142,56 @@ shows up in it, without anyone touching `orders`.
   ]}
 />
 
-A registry that only ever adds entries would fill up with dead instances. So an entry has a
-**time to live (TTL)**: the instance must keep renewing it with a **heartbeat**, a tiny periodic
-message.
+How does the registry find out that an instance died? A crashed process cannot announce it. So an
+entry has a **time to live (TTL)**: a deadline after which the entry no longer counts. The instance
+renews it by sending a **heartbeat**, a tiny message every few seconds that means "still here". If
+the beats stop, the entry expires.
 
-Say the heartbeat is every **5 s** and the registry evicts after **3 missed beats**. A crashed
-instance stops beating, and 3 × 5 s = **15 s** later it is removed. A clean shutdown does better:
-the instance **deregisters** itself on the way out, so it leaves at once.
+Say the heartbeat is every **5 s** and the registry evicts after **3 missed beats**. Then the TTL is
+3 × 5 s = **15 s**. Here is the same registry with a TTL and two new methods:
+
+```ts
+type Entry = { addr: string; lastBeat: number };
+
+class Registry {
+  private entries = new Map<string, Entry[]>();
+  constructor(private ttlS: number) {}
+  register(name: string, addr: string, now: number) {
+    const list = this.entries.get(name) ?? [];
+    this.entries.set(name, [...list, { addr, lastBeat: now }]);
+  }
+  heartbeat(name: string, addr: string, now: number) {
+    const e = this.entries.get(name)?.find((x) => x.addr === addr);
+    if (e) e.lastBeat = now;
+  }
+  deregister(name: string, addr: string) {
+    const list = this.entries.get(name) ?? [];
+    this.entries.set(name, list.filter((x) => x.addr !== addr));
+  }
+  lookup(name: string, now: number): string[] {
+    return (this.entries.get(name) ?? [])
+      .filter((x) => now - x.lastBeat < this.ttlS)
+      .map((x) => x.addr);
+  }
+}
+```
+
+`now` is the time in seconds, passed in so the example is easy to follow. `lookup` hides any entry
+whose last beat is 15 s old or more. Replay the stage: three instances register at t = 0, instances 1
+and 2 beat at 5 s and 10 s, and instance 3 crashes and never beats.
+
+```ts
+const reg = new Registry(15);
+const addrs = ['10.0.4.21:8080', '10.0.4.22:8080', '10.0.4.23:8080'];
+for (const a of addrs) reg.register('inventory', a, 0);
+for (const t of [5, 10]) for (const a of addrs.slice(0, 2)) reg.heartbeat('inventory', a, t);
+console.log(reg.lookup('inventory', 14).length); // 3
+console.log(reg.lookup('inventory', 15).length); // 2
+```
+
+At 14 s instance 3 has been silent for 14 s, still under the TTL, so all 3 are listed. At 15 s it has
+been silent for 15 s, so only 2 remain. A clean shutdown does better: the instance calls
+`deregister` on the way out and leaves the list at once.
 
 <Callout kind="insight">
   The three events are register on start, heartbeat while alive, deregister on stop. The TTL is the
@@ -144,12 +222,34 @@ the instance **deregisters** itself on the way out, so it leaves at once.
   ]}
 />
 
-In **client-side discovery**, the caller does everything. It asks the registry for the list, keeps
-it in a local **cache** (so it is not one extra network call per request), and chooses an
-instance itself.
+Who picks which instance gets a request? In **client-side discovery**, the caller does everything.
+It asks the registry for the list, keeps it in a local **cache** (a saved copy, so it is not one
+extra network call per request) and chooses an instance itself, for example by *round robin*
+(taking the instances in turn).
+
+```ts
+function makeClient(reg: Registry, name: string, cacheS: number) {
+  let list: string[] = [];
+  let fetchedAt = -Infinity;
+  let next = 0;
+  const get = (now: number) => {
+    if (now - fetchedAt >= cacheS) {
+      list = reg.lookup(name, now);
+      fetchedAt = now;
+    }
+    return list;
+  };
+  return { get, pick: (now: number) => get(now)[next++ % get(now).length] };
+}
+```
+
+This uses the `Registry` from step 3. `get` returns the cached list and calls the registry only when
+the copy is 10 s old (`cacheS`). `pick` takes the next address in turn. With three live instances,
+calls at t = 0, 1, 2 and 3 go to instance 1, 2, 3 and 1 again, all from one lookup.
 
 The upside is no extra hop and full control over the choice. The downside is that every client, in
-every language, needs this logic, and every client has its own cache that can go stale.
+every language, needs this logic, and every client has its own cache that can go stale. Step 8 shows
+how stale.
 
 ## Server-side discovery
 <StepMeta short="Server-side" kind="technique" />
@@ -175,11 +275,29 @@ every language, needs this logic, and every client has its own cache that can go
   ]}
 />
 
-In **server-side discovery**, the caller talks to one fixed address, a **load balancer** or proxy.
-That proxy watches the registry (or runs the health checks itself) and forwards each request to a
-healthy instance.
+Can the callers stay ignorant of all this? In **server-side discovery**, `orders` talks to one fixed
+address, a **load balancer** or proxy (a machine that forwards each request to one of several
+instances). That proxy watches the registry, or runs health checks itself, and forwards each request
+to a healthy instance.
 
-Clients become trivial, and policy lives in one place. The price is an extra network hop and one
+```ts
+function makeBalancer(reg: Registry, name: string) {
+  let next = 0;
+  return (now: number) => {
+    const live = reg.lookup(name, now);
+    return live[next++ % live.length];
+  };
+}
+const lb = makeBalancer(reg, 'inventory');
+console.log([1, 2, 3, 4].map((t) => lb(t).slice(-7)).join(' '));
+// 21:8080 22:8080 23:8080 21:8080
+```
+
+This reuses `reg` from step 3, with all three instances alive. `orders` only ever calls `lb(t)`. It
+never sees the list. The balancer asks the registry on every call, so there is no cache in the
+client, and policy (which instance, when to skip one) lives in one place.
+
+The price: 2 network hops per call (orders to balancer, balancer to instance) instead of 1, and one
 more component that must itself be highly available.
 
 ## DNS as a registry
@@ -206,12 +324,24 @@ more component that must itself be highly available.
   ]}
 />
 
-The most widely supported registry is **DNS**. Every language and tool can resolve
-`inventory.internal`, and the answer can list several IPs.
+What if you do not want to run a registry or write client code at all? Use **DNS**, the system that
+turns a name into IP addresses. Every language and tool can resolve `inventory.internal`, and an
+answer can list several IPs. The registry feeds DNS, so the name always lists the live instances.
 
-The catch is **caching**. Each answer carries a TTL, say 30 s, and resolvers, operating systems and
-some runtimes cache it, sometimes for longer than the TTL says. A dead IP can linger well past the
-moment you removed it. Dropping the TTL shortens that lag but raises the load on the DNS server.
+```bash
+dig inventory.internal +noall +answer
+# inventory.internal.  30  IN  A  10.0.4.21
+# inventory.internal.  30  IN  A  10.0.4.22
+# inventory.internal.  30  IN  A  10.0.4.23
+```
+
+This is the shape of an answer, not real output from your machine. Each line carries a TTL, here 30
+seconds, which tells the asker how long it may reuse the answer. Resolvers, operating systems and
+some runtimes cache it, sometimes for longer than the TTL says.
+
+That is the catch. Remove instance 3 now and a caller that asked 1 second ago keeps calling it for up
+to 29 more seconds, or longer. Dropping the TTL shortens the lag but raises the load on the DNS
+server. In plain words: DNS is a hint with an expiry date, not a live view.
 
 <Callout kind="watch-out">
   DNS is a hint with an expiry date, not a live view. Pair it with retries, and know which of your
@@ -243,13 +373,43 @@ moment you removed it. Dropping the TTL shortens that lag but raises the load on
   ]}
 />
 
-Most teams today do not run a registry by hand. Orchestrators build discovery in. In
-**Kubernetes**, a `Service` gets a stable DNS name and a **virtual IP**, and the platform keeps its
-list of ready pods up to date, using the pods' readiness checks as the health signal.
+Most teams today do not run a registry by hand, because orchestrators (platforms that start, stop
+and watch your containers) build discovery in. In **Kubernetes**, a `Service` gets a stable DNS name
+and a **virtual IP**, and the platform keeps its list of ready pods (a pod is one running instance)
+up to date. The health signal is each pod's *readiness check*.
+
+```yaml
+apiVersion: v1
+kind: Service
+metadata:
+  name: inventory
+spec:
+  selector:
+    app: inventory
+  ports:
+    - port: 80
+      targetPort: 8080
+```
+
+This Service claims every pod labelled `app: inventory`, and `orders` calls `http://inventory`. The
+pods report their health through a probe in their own spec:
+
+```yaml
+readinessProbe:
+  httpGet:
+    path: /healthz
+    port: 8080
+  periodSeconds: 5
+  failureThreshold: 3
+```
+
+Every 5 s the platform calls `/healthz`. After 3 failures in a row (15 s, the same arithmetic as step 3) the pod
+leaves the Service's list, and `orders` never notices. Registration, heartbeat and eviction all
+happen for you.
 
 A **service mesh** goes one step further: a small **sidecar proxy** next to each instance handles
 discovery, load balancing, retries and TLS, so application code does none of it. That is
-client-side discovery moved out of your code into a sidecar proxy that a control plane keeps up to date.
+client-side discovery moved out of your code, with a control plane keeping the proxies up to date.
 
 ## When entries go stale
 <StepMeta short="Stale entries" kind="problem" />
@@ -274,17 +434,42 @@ client-side discovery moved out of your code into a sidecar proxy that a control
   ]}
 />
 
-No discovery system is instantaneous. Say `inventory` takes 100 req/s over 3 instances and one
-crashes right after a heartbeat. The registry only notices after **15 s** (3 missed beats of 5 s),
-and a client that cached the list just before that can keep it for another **10 s**: about
-**25 s** in the worst case. A simplification: this ignores the network delay of each step.
+How wrong can the list be? No discovery system is instantaneous. Take `inventory` serving 100 req/s
+over 3 instances. Instance 2 crashes right after a heartbeat. The registry only notices after **15 s**
+(3 missed beats of 5 s). A client that cached the list just before that can keep it for another
+**10 s**. Worst case: **25 s** of a dead address in the list. (A simplification: this ignores the
+network delay of each step.)
 
-Until the entry expires, one request in three goes to a dead instance, roughly **33 req/s**. So
-discovery is never enough alone. Callers need **timeouts and retries**: when a call fails, mark
+Replay it with the code from steps 3 and 4:
+
+```ts
+const reg = new Registry(15);
+const addrs = ['10.0.4.21:8080', '10.0.4.22:8080', '10.0.4.23:8080'];
+for (const a of addrs) reg.register('inventory', a, 0);
+for (const t of [5, 10]) for (const a of [addrs[0], addrs[2]]) reg.heartbeat('inventory', a, t);
+const client = makeClient(reg, 'inventory', 10);
+client.get(14.9); // fills the cache just before the eviction
+for (const t of [15, 20, 24, 25]) {
+  console.log(t, client.get(t).includes(addrs[1]) ? 'dead one still listed' : 'clean');
+}
+// 15 dead one still listed
+// 20 dead one still listed
+// 24 dead one still listed
+// 25 clean
+```
+
+Instance 2 never beats after t = 0. The registry drops it at 15 s, but the client's copy was fetched
+at 14.9 s and is reused until 24.9 s, so the dead address is served until 24 s and gone by 25 s: the
+25 s bound. Until then one request in three goes to it: 100 ÷ 3 ≈ **33 req/s** fail.
+
+So discovery is never enough alone. Callers need **timeouts and retries**: when a call fails, mark
 that instance as bad for a while and retry on another one. Only retry operations that are safe to
 repeat.
 
-Two more cautions. A heartbeat only says the process is alive, so pair it with active health checks that test real behaviour. And if the registry is cut off from the fleet, it may think everyone died and evict healthy instances, so good registries have a self-preservation mode that stops mass eviction.
+Two more cautions. A heartbeat only says the process is alive, so pair it with active health checks
+that test real behaviour. And if the registry is cut off from the fleet, it may think everyone died
+and evict healthy instances, so good registries have a self-preservation mode that stops mass
+eviction.
 
 ## Case: a rolling deploy
 <StepMeta short="Rolling deploy" kind="case" />
@@ -309,7 +494,9 @@ Two more cautions. A heartbeat only says the process is alive, so pair it with a
   ]}
 />
 
-Discovery is what makes a **rolling deploy** invisible. For each old instance, in turn:
+Can you replace every instance without a single failed request? Yes, if you respect the order that
+discovery imposes. A **rolling deploy** replaces instances one at a time. For each old instance, in
+turn:
 
 1. Start a new one and wait until its health check passes (about 10 s).
 2. Let it **register**, so callers can find it.
@@ -317,8 +504,31 @@ Discovery is what makes a **rolling deploy** invisible. For each old instance, i
 4. **Drain**: keep it running for 15 s, longer than the 10 s client cache, so callers with a stale
    list and in-flight requests still succeed. Then stop it.
 
-The order matters: capacity never drops below 3 serving instances, and an instance leaves the list
-before it leaves the network. Three rounds of about 25 s is roughly 75 s, with **zero errors**, provided every caller's cache or DNS TTL is shorter than the 15 s drain. A 30 s DNS TTL would break that.
+Run the sequence against the registry from step 3:
+
+```ts
+const reg = new Registry(1e9); // no expiry: only register and deregister matter here
+const olds = ['10.0.4.21:8080', '10.0.4.22:8080', '10.0.4.23:8080'];
+olds.forEach((a) => reg.register('inventory', a, 0));
+let t = 0;
+let minServing = 3;
+for (const [i, old] of olds.entries()) {
+  t += 10; // the new instance starts and passes its health check
+  reg.register('inventory', `10.0.5.${i + 1}:8080`, t);
+  reg.deregister('inventory', old);
+  minServing = Math.min(minServing, reg.lookup('inventory', t).length);
+  t += 15; // the old one drains before it stops
+}
+console.log(`min serving ${minServing}, total ${t} s`);
+// min serving 3, total 75 s
+```
+
+Each round takes 10 + 15 = 25 s, so three rounds take about **75 s**, and the list never holds fewer
+than **3** serving instances, so there are **zero errors**. The order matters: an instance leaves the
+list before it leaves the network.
+
+This holds only if every caller's cache or DNS TTL is shorter than the 15 s drain. A 30 s DNS TTL
+would break it: callers would still call an instance that has already stopped.
 
 ## Recap
 <StepMeta short="Recap" kind="recap" />
@@ -342,6 +552,9 @@ before it leaves the network. Three rounds of about 25 s is roughly 75 s, with *
     { from: 'o', to: ['i1', 'i2', 'i3'], label: 'GET /stock', note: 'Retry on another instance when a call fails, and drain on deploys.', set: { i1: 'good', i2: 'good', i3: 'good' }, tag: { o: '0 errors' } },
   ]}
 />
+
+In plain words: callers should hold a **name**, not an address, and something has to keep the name's
+list honest.
 
 - **Hard-coded addresses** break whenever instances change. Use a name and a **registry**.
 - Entries are kept honest by **register, heartbeat with TTL, deregister**.
