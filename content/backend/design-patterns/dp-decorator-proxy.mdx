@@ -23,7 +23,7 @@ learn:
 
 The last lesson wrapped an object to change its **shape**. This one wraps an object and keeps the
 shape **exactly the same**, so the caller cannot tell the wrapper from the real thing. That one trick
-answers a constant backend question: how do I add caching, logging, timing or retries to this
+answers a constant backend question: how do you add caching, logging, timing or retries to a
 repository without editing it, and without copying the same lines into every method?
 
 Two structural patterns use the trick. A **Decorator** adds behaviour and always passes the call
@@ -56,14 +56,44 @@ Watch what each box adds on the way in, and on the way back out.
   ]}
 />
 
-Each of these concerns is reasonable on its own. Caching saves the database (Caching & Background
-Jobs), timing feeds the metrics and logging feeds the traces (Testing & Observability), and retries
-smooth over a dropped connection (Server Runtime). The trouble is **where** they were written:
-inside every method of every repository.
+Why is a repository method that should be four lines of SQL forty lines long? Because every concern
+the shop cares about got written inside it. Here is `findById`, trimmed, in the shape the stage shows:
+
+```ts
+async findById(id: string): Promise<Product | null> {
+  const started = performance.now();
+  logger.info({ id }, 'findById');
+  const hit = await redis.get(`product:${id}`);
+  if (hit) return JSON.parse(hit);
+  for (let attempt = 1; ; attempt++) {
+    try {
+      const sql = 'SELECT * FROM products WHERE id = $1';
+      const { rows } = await pool.query(sql, [id]);
+      const json = JSON.stringify(rows[0]);
+      await redis.set(`product:${id}`, json, 'EX', 60);
+      metrics.timing('findById', performance.now() - started);
+      return rows[0] ?? null;
+    } catch (err) {
+      if (attempt === 3) throw err;
+    }
+  }
+}
+```
+
+In this trimmed copy the query is the two lines in the middle (the stage's full version has four SQL lines among forty). The rest is logging, a cache check, a retry loop, a cache
+write and a timer. `UserRepo.findById` has its own copy, edited since. When the retry rule got a
+bug fix in `ProductRepo`, `UserRepo` kept the old one, which still retries a failed `INSERT` and
+creates duplicates.
+
+Each concern is reasonable on its own. Caching saves the database (Caching & Background Jobs),
+timing feeds the metrics and logging feeds the traces (Testing & Observability), and retries smooth
+over a dropped connection (Server Runtime). The trouble is **where** they were written: inside every
+method of every repository.
 
 They are **cross-cutting** concerns: they apply to many methods in the same way, and they have
-nothing to do with what each method is for. Mixed into the method, they hide the four lines that
-matter, drift apart in every copy, and make the SQL hard to test alone.
+nothing to do with what each method is for. Mixed into the method, they hide the lines that matter,
+drift apart in every copy, and make the SQL hard to test alone, since a test needs a cache, a logger
+and fake timers just to check one query.
 
 ## A decorator wraps and forwards
 <StepMeta short="Decorator" kind="idea" />
@@ -89,29 +119,47 @@ matter, drift apart in every copy, and make the SQL hard to test alone.
   ]}
 />
 
+How do you add a cache to `findById` without opening the repository? You put a second object in
+front of it that looks the same.
+
 A **Decorator** implements the same interface as the object it wraps, holds that object, and
 forwards every call to it, doing a little extra before or after. Because the interface is the same,
 the caller is unchanged and the wrapped object is unchanged.
 
 ```ts
-export interface ProductRepo { findById(id: string): Promise<Product | null> }
+export interface ProductRepo {
+  findById(id: string): Promise<Product | null>;
+}
 
 export class CachedProductRepo implements ProductRepo {
-  constructor(private inner: ProductRepo, private redis: Redis, private ttlSec = 60) {}
+  constructor(
+    private inner: ProductRepo,
+    private redis: Redis,
+    private ttlSec = 60,
+  ) {}
 
   async findById(id: string): Promise<Product | null> {
-    const hit = await this.redis.get(`product:${id}`);
+    const key = `product:${id}`;
+    const hit = await this.redis.get(key);
     if (hit) return JSON.parse(hit) as Product;
     const product = await this.inner.findById(id);
-    if (product) await this.redis.set(`product:${id}`, JSON.stringify(product), 'EX', this.ttlSec);
+    if (product) {
+      const json = JSON.stringify(product);
+      await this.redis.set(key, json, 'EX', this.ttlSec);
+    }
     return product;
   }
 }
 ```
 
+Follow the stage's first call, `findById(42)`. Redis has nothing under `product:42`, so the decorator
+forwards to the inner repository, which runs its SQL and returns the product. The decorator stores
+it for 60 seconds and returns it. The second `findById(42)` finds the key and never reaches the
+inner object; with a counting fake underneath, the SQL runs once for two calls.
+
 This is the cache-aside pattern from Caching & Background Jobs, moved into its own class. Note the
 constructor takes a `ProductRepo`, not a `PgProductRepo`: the decorator can wrap anything with that
-interface, including another decorator.
+interface, including another decorator, which is the next step.
 
 ## Stacking decorators
 <StepMeta short="Stacking" kind="technique" />
@@ -140,12 +188,53 @@ interface, including another decorator.
   ]}
 />
 
-Because every decorator is a `ProductRepo`, they nest. Each one does a single job, and the stack is
-assembled in one place at startup, next to the singletons and factories from the first lesson:
-`new Logged(new Timed(new Cached(new Retrying(new PgProductRepo(pool)), redis), metrics), logger)`.
+Can you add logging and retries the same way, and what happens when you add all of them? Because
+every decorator is a `ProductRepo`, they nest like boxes. Two more, each with one job:
 
-A call goes **in** through the layers from the outside, and the result comes **out** in reverse.
-Each layer sees only its neighbour, so each can be tested with a fake inner `ProductRepo` and one
+```ts
+export class LoggedProductRepo implements ProductRepo {
+  constructor(private inner: ProductRepo, private log: Logger) {}
+
+  async findById(id: string): Promise<Product | null> {
+    try {
+      const product = await this.inner.findById(id);
+      this.log.info({ id }, 'findById ok');
+      return product;
+    } catch (err) {
+      this.log.error({ id, err }, 'findById failed');
+      throw err;
+    }
+  }
+}
+```
+
+```ts
+export class RetryingProductRepo implements ProductRepo {
+  constructor(private inner: ProductRepo, private attempts = 3) {}
+
+  async findById(id: string): Promise<Product | null> {
+    for (let i = 1; ; i++) {
+      try {
+        return await this.inner.findById(id);
+      } catch (err) {
+        if (i >= this.attempts) throw err;
+      }
+    }
+  }
+}
+```
+
+The stage shows them without the `ProductRepo` suffix, next to `Cached` from the last step and a
+`Timed` layer that starts a clock and calls `metrics.timing` when the call returns. `main.ts`
+assembles the stack once, at startup, next to the singletons and factories from the first lesson:
+`new Logged(new Timed(new Cached(new Retrying(new PgProductRepo(pool)), redis), metrics), logger)`,
+with the suffixes dropped to fit.
+
+A call goes **in** through the layers from the outside, and the result comes **out** in reverse. In
+the stage, `findById(42)` passes Logged, Timed and Cached, which misses, and reaches Retrying. Attempt
+1 hits a dropped connection, and only Retrying sees that error. It tries again, attempt 2 succeeds,
+and on the way out Cached stores the product, Timed records 41 ms and Logged writes one line. Each
+layer sees only its neighbour, so each can be tested with a fake inner `ProductRepo` and one
 assertion.
 
 The cost is in the reading. A stack trace now passes through four wrapper classes, and "where does
@@ -180,11 +269,34 @@ and keep the assembly in one file.
   ]}
 />
 
-Each layer sees what the layers **inside** it do, and nothing of the layers outside. So the same
-four decorators give different results in a different order:
+If all four decorators are there, does it matter which one wraps which? Yes, and the stage shows how
+it goes wrong. The rule behind it: each layer sees what the layers **inside** it do, and nothing of
+the layers outside.
 
-- **Logging outside retry** logs one line per call (with the attempt count); inside, one line per
-  attempt, including failures that were later recovered.
+Take just `Logged` and `Retrying` from the last step and build them in both orders:
+
+```ts
+const bad = new RetryingProductRepo(new LoggedProductRepo(pg, log));
+const good = new LoggedProductRepo(new RetryingProductRepo(pg), log);
+```
+
+Now make the database fail twice during a failover and succeed on the third attempt. This is what
+each stack writes, exactly as a fake logger records it:
+
+```text
+bad (Retrying outside)      good (Logged outside)
+error findById failed       info  findById ok
+error findById failed
+info  findById ok
+```
+
+In `bad`, `Logged` sits inside, so it sees each attempt separately and writes an error line for
+both failures. The caller got a product, but the error log shows two errors and an alert that
+watches errors fires for nothing. In `good`, `Logged` sits outside and sees one call that worked:
+one line per call. The same four decorators give different results in a different order:
+
+- **Logging outside retry** logs one line per call; inside, one line per attempt, including
+  failures that were later recovered.
 - **Timing outside the cache** measures what callers feel, cache hits included; inside, it measures
   the database only. Both can be right, but the dashboard must say which.
 - **Caching outside retry** never retries a cache hit; retry outside the cache would re-read Redis on
@@ -219,25 +331,38 @@ four decorators give different results in a different order:
   ]}
 />
 
-When the interface is a single function, a decorator is a function that takes that function and
-returns another with the same type. `fetch` is the classic case:
+Not everything is a class. When the thing you decorate is a single function, such as `fetch` to call
+a carrier's shipping API, is a whole class overkill? A decorator then becomes a function that takes
+a function and returns another one with the same type.
 
 ```ts
 type Fetch = typeof fetch;
 
 export const withTimeout = (inner: Fetch, ms: number): Fetch =>
-  (url, init) => inner(url, { ...init, signal: AbortSignal.timeout(ms) });
+  (url, init) =>
+    inner(url, { ...init, signal: AbortSignal.timeout(ms) });
 
-export const withRetry = (inner: Fetch, attempts = 3): Fetch => async (url, init) => {
-  for (let i = 1; ; i++) {
-    const res = await inner(url, init).catch((e) => (i < attempts ? null : Promise.reject(e)));
-    if (res && (res.status < 500 || i >= attempts)) return res;
-    await new Promise((r) => setTimeout(r, 100 * 2 ** i)); // backoff: 200, 400 ms
-  }
-};
+export const withRetry = (inner: Fetch, attempts = 3): Fetch =>
+  async (url, init) => {
+    for (let i = 1; ; i++) {
+      const res = await inner(url, init).catch((e) =>
+        i < attempts ? null : Promise.reject(e));
+      if (res && (res.status < 500 || i >= attempts)) return res;
+      const wait = 100 * 2 ** i; // 200 ms, then 400 ms
+      await new Promise((r) => setTimeout(r, wait));
+    }
+  };
 
 export const httpClient: Fetch = withRetry(withTimeout(fetch, 2000), 3);
 ```
+
+`withTimeout` adds an abort signal: if the carrier has not answered after `ms` milliseconds, the
+request is cancelled and `fetch` rejects. `withRetry` calls the function it wraps and tries again
+when the call rejects or answers with a 5xx status. It waits `100 * 2 ** i` ms after attempt `i`: 200
+ms, then 400 ms (this is called backoff, waiting longer each time). In the stage, attempt 1 is
+aborted at 2 s, `withRetry` waits 200 ms, and attempt 2 gets a fresh 2 s and returns the rates. The
+service never saw the first failure. With a fake `fetch` that answers 503 once and then 200, the
+call returns 200 after two attempts.
 
 The order is visible in the last line: retry is outside, so **each attempt** gets its own 2 s
 timeout. With timeout outside, the 2 s would cover all three attempts together. Both are useful;
@@ -267,8 +392,36 @@ choose on purpose.
   ]}
 />
 
+What if the problem is not extra behaviour but a subject that is expensive to have around? The shop
+renders invoice PDFs with a headless browser (a browser with no window, driven by code). Launching
+it takes 2 s and 150 MB, and most requests never need an invoice. If you launch it at startup, every
+deploy pays for it.
+
 A **Proxy** has the same interface as its subject too, but its job is not to add behaviour around
-every call. It **controls access** to one subject: whether the call happens, when, and where.
+every call. It **controls access** to one subject: whether the call happens, when, and where. This
+one creates the subject on first use:
+
+```ts
+export interface PdfRenderer {
+  render(order: Order): Promise<Buffer>;
+}
+
+export class LazyPdfRenderer implements PdfRenderer {
+  private real: Promise<PdfRenderer> | null = null;
+
+  render(order: Order): Promise<Buffer> {
+    this.real ??= ChromePdfRenderer.launch();
+    return this.real.then((r) => r.render(order));
+  }
+}
+```
+
+At startup `real` is `null`, which is why the server boots in 300 ms. The first `render` call
+launches the browser and stores the **promise**, not the finished object, so two invoice requests
+that arrive together share one launch. Every later call skips straight to `r.render(order)`. In a
+run with two simultaneous requests, the launch happens once.
+
+There are three common kinds of proxy:
 
 - **Virtual (lazy) proxy**: creates an expensive subject on first use, like the lazy pool in the
   first lesson, but invisible to the caller. ORMs use it for relations loaded on first access.
@@ -303,30 +456,61 @@ so warm the subject up at startup if that first request matters.
   ]}
 />
 
-A protection proxy keeps authorization (the Auth module's "who may do what") out of the repository
-while making sure no caller can skip it. It still belongs **behind** the route's own checks, not
-instead of them; it is a second, central line.
-
-Writing a proxy class means forwarding every method by hand. JavaScript has a built-in `Proxy` that
-intercepts **every** property access on an object, so one function can wrap them all:
+Who is allowed to delete an order? You could check the role in every route and hope no route forgets
+it. A **protection proxy** puts the check in front of the repository itself, so no caller can skip
+it. It is built per request, with the current user:
 
 ```ts
-export function traced<T extends object>(target: T, name: string, log: Logger): T {
+export interface OrderRepo {
+  delete(orderId: string): Promise<void>;
+}
+
+export class GuardedOrderRepo implements OrderRepo {
+  constructor(private inner: OrderRepo, private user: User) {}
+
+  async delete(orderId: string): Promise<void> {
+    if (this.user.role !== 'admin') throw new Forbidden('admins only');
+    return this.inner.delete(orderId);
+  }
+}
+```
+
+In the stage a customer calls `delete(order 9)`: the role is `customer`, so the proxy throws
+`Forbidden`, which the route maps to 403, and `PgOrderRepo` is never touched. An admin makes the
+same call, the proxy forwards it, and the repository deletes the row. The repository knows nothing
+about roles. This keeps authorization (the Auth module's "who may do what") in one place. It still
+belongs **behind** the route's own checks, not instead of them; it is a second, central line.
+
+Writing a proxy class means forwarding every method by hand. JavaScript has a built-in `Proxy` that
+intercepts **every** property access on an object, so one function can wrap all of them:
+
+```ts
+export function traced<T extends object>(
+  target: T, name: string, log: Logger,
+): T {
   return new Proxy(target, {
     get(obj, prop, receiver) {
       const value = Reflect.get(obj, prop, receiver);
       if (typeof value !== 'function') return value;
       return async (...args: unknown[]) => {
         const start = performance.now();
-        try { return await value.apply(obj, args); }
-        finally { log.info({ call: `${name}.${String(prop)}`, ms: performance.now() - start }); }
+        try {
+          return await value.apply(obj, args);
+        } finally {
+          const ms = performance.now() - start;
+          log.info({ call: `${name}.${String(prop)}`, ms }, 'call');
+        }
       };
     },
   });
 }
 
-const orders = traced(new PgOrderRepo(pool), 'orders', logger); // every method timed
+const orders = traced(new PgOrderRepo(pool), 'orders', logger);
 ```
+
+The `get` trap runs when you read `orders.delete`. For a function it returns a wrapper that times the
+call and logs an object with `call: 'orders.delete'` and the elapsed `ms`, then returns the real
+result. Every method of `PgOrderRepo` is timed with no per-method code.
 
 Despite the name, this `traced` is a **decorator**: it adds timing and always forwards. The language
 feature is called Proxy because it can intercept anything, which is also how libraries build
@@ -356,8 +540,10 @@ definition", and here turns sync methods async; prefer explicit classes for code
   ]}
 />
 
-Both patterns wrap an object behind its own interface. The difference is **intent**, and it shows in
-how they are used:
+The two patterns look the same in a diagram, so how do you choose? Both wrap an object behind its
+own interface. The difference is **intent**, and it shows in how they are used. In the stage, `Cached`
+always forwards, sooner or later, and the extra work also happens on the way back. `Guarded` first
+decides whether the call goes through at all.
 
 | | Decorator | Proxy |
 |---|---|---|
@@ -367,8 +553,8 @@ how they are used:
 | Typical use | cache, log, time, retry | lazy load, permission check, remote call |
 
 Use them for concerns that apply the same way to many methods. Do **not** use them to hide business
-rules ("orders over €1,000 need approval" belongs in the service, where readers will look for it),
-and do not stack ten layers where two would do.
+rules ("orders over 1,000 pounds need approval" belongs in the service, where readers will look for
+it), and do not stack ten layers where two would do.
 
 - A decorator implements the same interface, holds the inner object and forwards with something extra.
 - Decorators stack; the order decides what each layer sees, so write it down.

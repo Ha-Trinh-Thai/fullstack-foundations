@@ -26,8 +26,9 @@ cannot delete it and start again. This lesson is about changing the **schema** (
 columns, types and constraints) of one live Postgres database, from the developer's side: how the
 changes are written, how they run, and how to keep the shop answering requests while they do.
 
-The questions: how does every copy of the database end up with the same shape, what happens when a
-change fails halfway, and which harmless-looking `ALTER TABLE` can stall the whole API?
+Three questions run through the steps. How does every copy of the database end up with the same
+shape? What happens when a change fails halfway? And which harmless-looking `ALTER TABLE` can stall
+the whole API?
 
 import { screen } from '/src/diagram/iso';
 
@@ -53,17 +54,20 @@ export const node = (id, label, col, row, status) => {
   <Note title="Drift">Each copy was changed by hand, at different times. Nobody knows which shape is right.</Note>
 </Scene>
 
-The shop runs at least three copies of its database: one on each developer's laptop, one for
-staging or CI, and production. The code expects a certain shape. If one laptop has the new
-`products.active` column, staging does not, and somebody once typed an `ALTER TABLE` straight into
-the production console, the three have **drifted** apart. Code that passes tests on one copy breaks
-on another, and nobody can rebuild production's shape from scratch.
+Why can the same code work on your laptop and fail in production? Because the shop runs at least
+three copies of its database: one on each developer's laptop, one for staging or CI, and
+production. The code expects one shape. Look at the stage. The laptop has migration `004`, which
+adds the `products.active` column. Staging stops at `003`. Production was changed by hand: somebody
+typed an `ALTER TABLE` into its console and nobody wrote it down. The three copies have **drifted**
+apart. A query that reads `products.active` passes its tests on the laptop and crashes on staging,
+and nobody can rebuild production's shape from scratch.
 
 The fix is to treat the schema like code: **schema as code**. Every change is a file in the
 repository, reviewed in a pull request like any other change, and applied to every copy by the same
-program in the same order. Then the shape of any database is simply "the files up to number N".
+program in the same order. Then the shape of any database is the files up to number N: laptop at
+`004`, staging at `003`, and production gets rebuilt from the same files.
 
-Nobody edits production by hand any more. If a change is needed, it is a new file.
+In plain words: nobody edits production by hand any more. If a change is needed, it is a new file.
 
 ## Numbered migration files
 <StepMeta short="Migration files" kind="technique" />
@@ -80,22 +84,30 @@ A **migration** is one small, ordered change to the schema, stored as a file. Th
 a `migrations/` folder, named so that sorting by name gives the order they must run in:
 `001_products.sql`, `002_users_orders.sql`, `003_order_items.sql`, and now a new one.
 
+The new file, `004`, is one statement:
+
 ```sql
 -- migrations/004_products_active.sql
 ALTER TABLE products ADD COLUMN active boolean NOT NULL DEFAULT true;
+```
 
--- the runner's own table, created on its first run
+How does the program know which files a given database already has? The database tells it. A
+bookkeeping table, often called `schema_migrations`, holds one row per migration that has run. The
+runner creates it on its first run:
+
+```sql
 CREATE TABLE schema_migrations (
-  version    text PRIMARY KEY,                    -- e.g. '003_order_items'
+  version    text PRIMARY KEY,
   applied_at timestamptz NOT NULL DEFAULT now()
 );
 SELECT version FROM schema_migrations ORDER BY version;
 -- 001_products | 002_users_orders | 003_order_items
 ```
 
-How does the program know which files a given database already has? The database tells it. A
-bookkeeping table, often called `schema_migrations`, holds one row per migration that has run.
-Compare the folder with the table and the difference is the **pending** list: here, only `004`.
+Walk through it. The first statement makes a table with one row per applied file. The `SELECT` reads
+back the three versions that already ran (the comment shows them, as the stage's schema version
+`003` does). The folder holds four files, so the difference is the **pending** list: here, only
+`004`.
 
 Some tools use a timestamp instead of a counter (`20261203_1015_products_active`), so two people on
 different branches cannot both create a `004`. The idea is the same. Tools such as Flyway,
@@ -114,16 +126,27 @@ node-pg-migrate, Knex or Prisma Migrate all work this way, with their own table 
   <Note title="Apply and record together">The change and its schema_migrations row commit in the same transaction.</Note>
 </Scene>
 
-The **migration runner** is a small program, usually one command such as `npm run migrate`. It does
-the same thing every time:
+Who applies `004` to staging? The **migration runner**, a small program, usually one command such
+as `npm run migrate`. It does the same thing every time:
 
 1. Read the versions in `schema_migrations`, and list the files in the folder.
 2. For each pending file, in order: `BEGIN`, run the file, insert its version, `COMMIT`.
 3. If a file fails, `ROLLBACK` and stop. Later files depend on earlier ones, so it never skips ahead.
 
-The second point relies on a Postgres strength: **DDL is transactional**. `CREATE TABLE` and `ALTER TABLE`
-roll back like an `INSERT` does, so a file that fails on its third statement leaves no trace of the
-first two, and no row in `schema_migrations`. Fix it and run again. (MySQL, by contrast, commits
+For `004`, the runner sends this to Postgres, in order. Postgres adds the column, then adds the
+version row, and only the `COMMIT` makes both visible (the stage's schema version moves to `004`):
+
+```sql
+BEGIN;
+ALTER TABLE products ADD COLUMN active boolean NOT NULL DEFAULT true;
+INSERT INTO schema_migrations (version) VALUES ('004_products_active');
+COMMIT;
+```
+
+The change and its record share one transaction, so a database can never hold the column without
+the row, or the row without the column. This relies on a Postgres strength: **DDL is transactional**. DDL (data definition language) is
+the `CREATE` and `ALTER` family of statements. They roll back like an `INSERT` does, so a file that fails on its third statement leaves no trace of
+the first two, and no row in `schema_migrations`. Fix it and run again. (MySQL, by contrast, commits
 most DDL statements implicitly, so a half-applied file can stay half-applied.) A few Postgres
 commands refuse to run inside a transaction block at all, `CREATE INDEX CONCURRENTLY` being the one
 you will meet; runners let you mark such a file to run without one.
@@ -179,13 +202,15 @@ runs. Run a third time and nothing is pending: running the runner twice is harml
   <Note title="Undo by adding">A down migration can drop a column, but it cannot bring back the values it held.</Note>
 </Scene>
 
-Many tools let each migration have two halves: **up** applies the change and **down** reverses it,
-so `004` down would be `ALTER TABLE products DROP COLUMN active`. Down migrations are handy on your
-laptop while you are still shaping a change.
+What do you do when `004` turns out to be a mistake? Many tools let each migration have two
+halves: **up** applies the change and **down** reverses it, so `004` down is
+`ALTER TABLE products DROP COLUMN active`. Down migrations are handy on your laptop while you are
+still shaping a change.
 
-In production they are less useful than they look. Down for "drop column" cannot restore the values
-that column held, and by the time you want to undo, real orders may already depend on the new
-shape. So many teams **roll forward**: if `004` was a mistake, write `005` that corrects it, and
+In production they are less useful than they look. Suppose staff have been setting `active = false`
+on retired products for a week. The down file drops the column, and those values are gone for good
+(the stage's orange block, tagged data lost). By the time you want to undo, real orders may also
+depend on the new shape. So many teams **roll forward**: if `004` was a mistake, write `005` that corrects it, and
 send it through the same review and runner as everything else. History only grows.
 
 <Callout kind="rule" title="Never edit a migration that already ran">Once a file has run anywhere others depend on, its version is recorded and the runner will never run it again. Editing it changes nothing in those databases, while fresh databases get the new text: the copies drift apart silently. Some tools store a checksum of each file and refuse to continue when one changes. Fix mistakes with a new file.</Callout>
@@ -205,20 +230,31 @@ anywhere.
   <Note title="First in line blocks the rest">The ALTER waits for the long SELECT, and every new query waits behind the ALTER.</Note>
 </Scene>
 
-Most forms of `ALTER TABLE` take an **ACCESS EXCLUSIVE** lock on the table: while it is held, no
-other query can even read the table. For an instant change that is fine; the lock lasts
-milliseconds. The surprise is what happens *before* the lock is granted.
+Can a one-millisecond schema change take the shop down? Yes. A **lock** is Postgres making a
+query wait its turn on a table. Most forms of `ALTER TABLE` take an **ACCESS EXCLUSIVE** lock, the
+strongest kind: while it is held, no other query can even read the table. For an instant change
+that is fine, because the lock lasts milliseconds. The surprise is what happens *before* the lock
+is granted.
 
-Say a report query has been reading `orders` for two minutes. The migration's `ALTER TABLE orders`
-must wait for it. Postgres queues lock requests: a new request that conflicts with one already
-waiting lines up behind it, and ACCESS EXCLUSIVE conflicts with everything. So every query that
-arrives after the `ALTER`, including the shop's ordinary `SELECT`s and `INSERT`s, queues **behind**
-the waiting `ALTER`, even though they would not conflict with the report. A one-millisecond change has stopped all order
-traffic for two minutes.
+Say a report query has been reading `orders` for two minutes (the stage's raised `long SELECT`).
+The migration's `ALTER TABLE orders` must wait for it. Postgres queues lock requests: a new request
+that conflicts with one already waiting lines up behind it, and ACCESS EXCLUSIVE conflicts with
+everything. So every query that arrives after the `ALTER`, such as the shop's ordinary `SELECT` and
+`INSERT` on `orders`, queues **behind** the waiting `ALTER`, even though those queries would not
+conflict with the report. The stage shows 4 queries waiting. A one-millisecond change has stopped
+all order traffic for up to two minutes.
 
-The guard is `lock_timeout`. With `SET lock_timeout = '3s'` at the top of the migration, the `ALTER`
-gives up after waiting three seconds, the transaction rolls back, the queue drains, and you retry
-later. A failed migration is far cheaper than a stalled API. (`statement_timeout` limits how long a
+The guard is `lock_timeout`:
+
+```sql
+SET lock_timeout = '3s';
+ALTER TABLE orders ADD COLUMN note text;
+-- ERROR: canceling statement due to lock timeout
+```
+
+If the report still runs after 3 seconds, the `ALTER` gives up and reports the error on the last
+line. The transaction rolls back, the queue drains, and the runner stops so you can retry later.
+A failed migration is far cheaper than a stalled API. (`statement_timeout` limits how long a
 statement may *run*; `lock_timeout` limits how long it may *wait* for a lock.) The transactions
 lesson covered row locks; here the point is that most DDL takes the strongest table lock.
 
@@ -238,8 +274,10 @@ lesson covered row locks; here the point is that most DDL takes the strongest ta
   <Note title="What the lock is held for">Green ones only touch the catalog. Orange ones read or rewrite every row while holding the lock.</Note>
 </Scene>
 
-The lock matters most when it is held for a long time, and that depends on whether Postgres has to
-visit every row. In current Postgres:
+Which changes are safe to run on a busy table? The lock matters most when it is held for a long
+time, and that depends on whether Postgres has to visit every row. The stage splits the cases in
+two. Green blocks only touch the **catalog** (the tables where Postgres keeps its own list of
+columns and rules). Orange blocks read or rewrite every row. In current Postgres:
 
 - **Adding a nullable column**, or one with a **non-volatile default** (`DEFAULT true`, or even
   `now()`, evaluated once so every existing row gets the same value), only updates the catalog, so it is instant even on a huge table. Before Postgres 11 a default
@@ -264,8 +302,11 @@ ALTER TABLE orders ADD CONSTRAINT orders_status_known
 ALTER TABLE orders VALIDATE CONSTRAINT orders_status_known;
 ```
 
-Two files, because a transaction keeps its locks until it commits: validating inside `005` would
-hold the strong lock from the `ADD` during the whole scan.
+Walk through it. File `005` takes the strong lock only to record the rule in the catalog, and `NOT
+VALID` means it does not read old rows. From then on, every new `INSERT` and `UPDATE` on `orders`
+is checked. File `006` then reads every old row under a lighter lock that lets normal reads and
+writes continue. They are two files because a transaction keeps its locks until it commits:
+validating inside `005` would hold the strong lock from the `ADD` during the whole scan.
 
 ## Renaming with expand and contract
 <StepMeta short="Expand, contract" kind="case" />
@@ -282,12 +323,14 @@ hold the strong lock from the `ADD` during the whole scan.
   <Note title="Both shapes at once">During a deploy, old and new app versions share one database, so both columns must work.</Note>
 </Scene>
 
-`order_items.price_cents` is easy to confuse with `products.price_cents`, so the team wants it named
-`unit_price_cents`. `ALTER TABLE ... RENAME COLUMN` is instant, but the app servers still running
-the previous version would fail on their next insert. During a deploy, old and new code run side
-by side against the same database, so every intermediate shape must work for both. The System
-Design lesson **CI/CD & Deployments** shows this from the pipeline's side; here are the files and releases a
-developer writes:
+How do you rename a column while the shop is running? `order_items.price_cents` is easy to confuse
+with `products.price_cents`, so the team wants it named `unit_price_cents`. `ALTER TABLE ... RENAME
+COLUMN` is instant, but the app servers still running the previous version would fail on their next
+insert. During a deploy, old and new code run side by side against the same database (the stage's
+`app v1` and `app v2` share one `order_items`), so every intermediate shape must work for both. The
+**expand and contract** pattern does that: first add the new shape (expand), move over, then remove
+the old one (contract). The System Design lesson **CI/CD & Deployments** shows this from the
+pipeline's side; here are the files and releases a developer writes:
 
 1. **Expand.** Migration: add `unit_price_cents`, nullable. Old code ignores it.
 2. Release **app v2**, which writes both columns and still reads the old one.
@@ -298,8 +341,11 @@ developer writes:
 5. Migration: drop `NOT NULL` from the old column, then release **app v4**, which stops writing it.
 6. **Contract.** Migration: drop `price_cents`.
 
-Six small steps instead of one rename, and each one can be deployed, watched and stopped on its
-own. Only the last one throws anything away.
+Take one row, order 101's Mug line, `price_cents = 800`. After the backfill, `unit_price_cents` is
+also 800. App v2 writes 800 to both columns for a new line, v3 reads only the new one, and the old
+column is dropped at the end. At every moment, every running app version finds the column it
+needs. That is six small steps instead of one rename, and each one can be deployed, watched and
+stopped on its own. Only the last one throws anything away.
 
 ## Backfilling in batches
 <StepMeta short="Backfill" kind="technique" />
@@ -314,7 +360,7 @@ own. Only the last one throws anything away.
   <Note title="Small and often">Each batch commits on its own, so row locks are brief and progress survives a crash.</Note>
 </Scene>
 
-Filling the new column for existing rows looks like one line:
+How do you fill a new column for rows that already exist? It looks like one line:
 `UPDATE order_items SET unit_price_cents = price_cents`. On a few rows it is. On millions, that one
 statement is one huge transaction: it locks every row it touches until the end, so any checkout
 that updates an old line waits; it writes a new version of every row at once; and if it fails at 90%,
@@ -338,7 +384,10 @@ export async function backfillUnitPrice() {
 }
 ```
 
-Postgres has no `LIMIT` on `UPDATE`, so the subquery picks the batch. Run the backfill as a script
+Each pass of the loop does this. The subquery picks up to 1,000 order lines whose
+`unit_price_cents` is still `NULL`, the `UPDATE` copies their price, and `rowCount` says how many
+rows changed. When it is 0, the loop breaks. Between passes it sleeps 200 ms, so checkouts get
+their turn. Postgres has no `LIMIT` on `UPDATE`, so the subquery picks the batch. Run the backfill as a script
 or a background job, not inside a migration file, which would wrap it in one transaction again.
 It is safe to stop and restart, because it only picks rows still `NULL`. On a very large table,
 walk the primary key in ranges instead, so each batch does not search for the remaining `NULL`s

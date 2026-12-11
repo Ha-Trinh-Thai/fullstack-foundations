@@ -56,14 +56,26 @@ which direction.
   ]}
 />
 
-A **fat controller** is a route handler that does everything: HTTP parsing, permission checks,
-business rules, SQL, emails, the response. It is the natural result of adding "just one more line"
-to the place where the request arrives.
+Why is the first version of almost every route so hard to change later? Because it does everything in one place. Here is `POST /orders` in its natural first shape:
 
-Three things go wrong. The rules cannot be **reused**: a CLI, a queue worker or a second endpoint
-cannot call a function that needs `req` and `res`. They cannot be **tested** without HTTP and a real
-database. And they cannot be **read**: the coupon rule hides between a `JSON.parse` and an `INSERT`,
-so reviewers miss it, and so do the people changing it.
+```ts
+router.post('/orders', async (req, res) => {
+  const { sku, qty, coupon } = req.body;                  // HTTP
+  const { rows } = await pool.query(                      // SQL
+    'SELECT stock FROM products WHERE sku = $1', [sku]);
+  if ((rows[0]?.stock ?? 0) < qty) return res.status(409).end();   // rule
+  const total = await priceWithCoupon(sku, qty, coupon);  // rule
+  await pool.query('INSERT INTO orders ...', [req.user.id, total]); // SQL
+  await mailer.send(req.user.email, 'Your receipt');      // email
+  res.status(201).json({ total });                        // HTTP
+});
+```
+
+This is shortened; on the stage the handler is 180 lines. Each comment names a different concern, and all of them live in one function. That is a **fat controller**: a route handler that does everything (HTTP parsing, permission checks, business rules, SQL, emails, the response). It is the natural result of adding "just one more line" to the place where the request arrives.
+
+Three things go wrong. The rules cannot be **reused**: a CLI, a queue worker or a second endpoint cannot call a function that needs `req` and `res`. On the stage, a CSV import job has to create orders too, so it copies the rules, and the two copies start to drift. The rules cannot be **tested** without HTTP and a real database. And they cannot be **read**: the coupon rule hides between a `JSON.parse` and an `INSERT`, so reviewers miss it, and so do the people changing it.
+
+In plain words: when one function does everything, nothing in it can be used, tested or read on its own.
 
 ## Three layers
 <StepMeta short="Three layers" kind="idea" />
@@ -96,16 +108,35 @@ so reviewers miss it, and so do the people changing it.
   ]}
 />
 
-**Layered architecture** splits the code into horizontal layers, each with one kind of job:
+How do you keep the rules reusable? You give each kind of work its own home. **Layered architecture** splits the code into horizontal layers, each with one kind of job:
 
-- **Controller** (presentation, the HTTP layer): routes, parsing, validation of shape, auth context,
-  status codes, response bodies.
-- **Service** (business or application layer): use cases such as "place an order" or "refund an
-  order", the rules they enforce, and the order of steps.
+- **Controller** (presentation, the HTTP layer): routes, parsing, validation of shape, auth context, status codes, response bodies.
+- **Service** (business or application layer): use cases such as "place an order" or "refund an order", the rules they enforce, and the order of steps.
 - **Repository** (data access layer): queries, inserts, mapping between rows and objects.
 
-A request travels **down** through the layers and the answer travels back **up**. Each layer only
-needs to understand its own job and the interface of the layer beneath it.
+A request travels **down** through the layers and the answer travels back **up**. Each layer only needs to understand its own job and the interface of the layer beneath it. The same `POST /orders` as a stack of three small pieces:
+
+```ts
+// controller: HTTP in, a call down, HTTP out
+router.post('/orders', async (req, res) => {
+  const order = await orders.placeOrder(req.user.id, req.body);
+  res.status(201).json(order);
+});
+
+// service: the rules, then a call down
+async placeOrder(userId: string, input: CreateOrderInput) {
+  // ...check stock and coupon...
+  return this.repo.save(userId, input);
+}
+
+// repository: the only place with SQL
+async save(userId: string, input: CreateOrderInput) {
+  const { rows } = await this.db.query('INSERT INTO orders ...', [userId]);
+  return toOrder(rows[0]);
+}
+```
+
+Follow the stage. The client's request reaches `OrderController`, which has already parsed the body. It calls `placeOrder(input)` with plain data: no `req`, no `res`, so the service could be called from anywhere. The service applies the rules, then asks the repository to save the order, in terms of orders, not tables. Only the repository runs the `INSERT`. The `Order` goes back up one layer at a time, and only the controller turns it into `201 Created`.
 
 ## What goes where
 <StepMeta short="What goes where" kind="technique" />
@@ -137,32 +168,53 @@ needs to understand its own job and the interface of the layer beneath it.
   ]}
 />
 
-The test for "where does this line go?" is **what would have to change** if something else changed.
-If it changes when the API changes (a field name, a status code), it belongs in the controller. If
-it changes when the business changes (a new coupon rule), it belongs in the service. If it changes
-when the schema changes (a renamed column), it belongs in the repository.
+When you write a new line, how do you know which layer it belongs in? Ask **what would have to change** if something else changed. If it changes when the API changes (a field name, a status code), it belongs in the controller. If it changes when the business changes (a new coupon rule), it belongs in the service. If it changes when the schema changes (a renamed column), it belongs in the repository.
+
+Take the stage's case: someone orders 2 of a product that has just sold out. Here are the controller and the service. `OutOfStockError` is a **domain error**, an error named in business words, not HTTP words:
 
 ```ts
+class OutOfStockError extends Error {
+  constructor(sku: string) { super(`${sku} is out of stock`); }
+}
+
 // controller: HTTP in, HTTP out
 router.post('/orders', async (req, res) => {
   const input = CreateOrderBody.parse(req.body);
-  try { res.status(201).json(toOrderDto(await orders.placeOrder(req.user.id, input))); }
-  catch (e) { if (e instanceof OutOfStockError) return res.status(409).json({ error: e.message }); throw e; }
+  try {
+    const order = await orders.placeOrder(req.user.id, input);
+    res.status(201).json(toOrderDto(order));
+  } catch (e) {
+    if (e instanceof OutOfStockError) {
+      return res.status(409).json({ error: e.message });
+    }
+    throw e;
+  }
 });
 
 // service: rules and steps, no req or res, no SQL
 async placeOrder(userId: string, input: CreateOrderInput): Promise<Order> {
   const stock = await this.repo.stockFor(input.sku);
   if (stock < input.qty) throw new OutOfStockError(input.sku);
-  return this.repo.save(Order.create(userId, input));
+  return this.repo.save(userId, input);
 }
-// repository: SQL only
-async stockFor(sku: string) { return (await this.db.query('SELECT stock FROM products WHERE sku = $1', [sku])).rows[0]?.stock ?? 0; }
 ```
 
-Errors follow the same rule. The repository throws data errors, the service throws **domain errors**
-(`OutOfStockError`, `OrderAlreadyPaidError`), and the controller (or the error middleware from the
-Chain of Responsibility lesson) maps them to status codes.
+And the repository, which answers with a plain number, not a row and not a driver object:
+
+```ts
+class PgOrderRepository implements OrderRepository {
+  constructor(private db: Pool) {}
+  async stockFor(sku: string) {
+    const { rows } = await this.db.query(
+      'SELECT stock FROM products WHERE sku = $1', [sku]);
+    return rows[0]?.stock ?? 0;
+  }
+}
+```
+
+The path follows the stage. `stockFor` returns 0, so `0 < 2` and the service throws `OutOfStockError`. It says what broke in its own words and has no idea what HTTP is. Only the controller knows that "out of stock" means `409 Conflict`; a CLI would print a message instead.
+
+Errors follow the same rule everywhere. The repository throws data errors, the service throws domain errors (`OutOfStockError`, `OrderAlreadyPaidError`), and the controller (or the error middleware from the Chain of Responsibility lesson) maps them to status codes.
 
 ## Only call downward
 <StepMeta short="Direction" kind="technique" />
@@ -193,13 +245,28 @@ Chain of Responsibility lesson) maps them to status codes.
   ]}
 />
 
-The rule that makes layers work is about **dependencies**: a layer may import and call the layer
-directly below it, and never the layer above. Two kinds of violation are common.
+Can a layer call any other layer it likes? No. The rule that makes layers work is about **dependencies**: a layer may import and call the layer directly below it, and never the layer above. Two kinds of violation are common.
 
-**Skipping down** (controller → repository) bypasses whatever rules the service enforces. It looks
-harmless for "a simple update" and it is how invalid states get into the database. **Reaching up**
-(a repository throwing `HttpError`, a service importing Express types or reading `req`) ties lower
-layers to one particular caller, so they can no longer be reused.
+**Skipping down** (controller to repository) bypasses whatever rules the service enforces. Take the rule "a shipped order cannot be cancelled". It lives in the service, and the admin screen wants to "just set a status":
+
+```ts
+// OrderService: the rule lives here
+async cancel(orderId: number) {
+  const order = await this.repo.findById(orderId);
+  if (order.status === 'shipped') throw new CannotCancelError(orderId);
+  await this.repo.save({ ...order, status: 'cancelled' });
+}
+
+// AdminController: skips the service, so the rule never runs
+router.post('/admin/orders/:id/cancel', async (req, res) => {
+  await orderRepo.setStatus(Number(req.params.id), 'cancelled');
+  res.status(204).end();
+});
+```
+
+`OrderController` calls `cancel(42)` correctly, and the service checks the status before it saves. The admin route goes straight to the repository, so even for a shipped order the status becomes `cancelled`, and no refund is triggered. It looks harmless for "a simple update", and it is how invalid states get into the database.
+
+**Reaching up** is subtler: a repository throwing `HttpError(404)`, or a service importing Express types or reading `req`. The lower layer has now learned about its caller. The CSV job and a CLI have no HTTP at all, so they can no longer use it.
 
 <Callout kind="rule">Lower layers never import from higher ones. A quick check: the service and repository folders should have no `import ... from 'express'` at all. Some teams enforce it with a lint rule such as `eslint-plugin-boundaries` or `dependency-cruiser`.</Callout>
 
@@ -234,16 +301,20 @@ layers to one particular caller, so they can no longer be reused.
   ]}
 />
 
-Each boundary has its own shape of data. A **DTO** (data transfer object) is a plain object shaped
-for one boundary: the request body coming in, the JSON going out. The domain object in the middle
-is shaped for the rules. Mapping at both edges keeps them independent.
+What shape of data should travel between layers? Not the same one everywhere. Each boundary has its own. A **DTO** (data transfer object) is a plain object shaped for one boundary: the request body coming in, the JSON going out. The **domain object** in the middle is shaped for the rules. Mapping at both edges keeps them independent.
+
+Postgres returns a row in its own shape (`user_id`, `total_cents`, `internal_note`). The repository maps it to a domain `Order`, and the controller maps that to a public DTO:
 
 ```ts
-type OrderRow = { id: string; user_id: string; total_cents: number; internal_note: string | null; created_at: Date };
+type OrderRow = { id: string; user_id: string; total_cents: number;
+  internal_note: string | null; created_at: Date };
+type Order = { id: string; userId: string; totalCents: number;
+  note: string | null; createdAt: Date };
 
 // repository: row -> domain
 const toOrder = (r: OrderRow): Order => ({
-  id: r.id, userId: r.user_id, totalCents: r.total_cents, note: r.internal_note, createdAt: r.created_at,
+  id: r.id, userId: r.user_id, totalCents: r.total_cents,
+  note: r.internal_note, createdAt: r.created_at,
 });
 
 // controller: domain -> response DTO, only what the client may see
@@ -254,9 +325,16 @@ const toOrderDto = (o: Order) => ({
 });
 ```
 
-Without the second mapping, `res.json(row)` sends every column, including the internal note and,
-one day, a column that should never have left the database. Without the first, every layer knows the
-table's column names, and a rename touches the whole codebase.
+Run it on the stage's order 42, a row for 3 Pens at 200 cents each:
+
+```ts
+const row: OrderRow = { id: '42', user_id: '7', total_cents: 600,
+  internal_note: 'VIP', created_at: new Date('2026-11-03T10:00:00Z') };
+console.log(toOrderDto(toOrder(row)));
+// { id: '42', total: '6.00', createdAt: '2026-11-03T10:00:00.000Z' }
+```
+
+`user_id` became `userId` at the repository, and the `internal_note` stopped at the controller: it never appears in the output. Without the second mapping, `res.json(row)` sends every column, including the internal note and, one day, a column that should never have left the database. Without the first, every layer knows the table's column names, and a rename touches the whole codebase. The controller picks only the public fields, so a new column can no longer leak into the API by accident.
 
 ## Testing one layer at a time
 <StepMeta short="Testing" kind="technique" />
@@ -281,13 +359,32 @@ table's column names, and a rename touches the whole codebase.
   ]}
 />
 
-Layers line up with the test pyramid from Testing & Observability. **Services** get fast unit tests
-with a fake repository, so every business rule can be checked with no database. **Repositories** get
-a few integration tests against a real Postgres, because SQL is exactly what a fake cannot check.
-**Controllers** get request tests (Supertest) with a fake service, checking status codes and DTOs.
+Why do layers make tests faster? Because a layer that receives its neighbour as an argument can be handed a stand-in. A **fake** is a simple working replacement kept in memory. Here is a fake `OrderRepository` and a service test, using the stage's numbers (stock 3, quantity 5). `OrderService`, `OutOfStockError` and the `OrderRepository` interface are from step 3, and `test` and `expect` are Vitest's:
 
-This only works if the service **receives** its repository instead of importing a global one: the
-lesson on Singletons showed why. Dependency Injection, later in this group, turns that into a habit.
+```ts
+class FakeOrderRepo implements OrderRepository {
+  stock = new Map<string, number>();
+  async stockFor(sku: string) { return this.stock.get(sku) ?? 0; }
+  async save(userId: string, input: CreateOrderInput): Promise<Order> {
+    return { id: '42', userId, totalCents: input.qty * 200, note: null,
+      createdAt: new Date() };
+  }
+}
+
+test('rejects an order above the stock', async () => {
+  const repo = new FakeOrderRepo();
+  repo.stock.set('pen', 3);                       // the fake's "database"
+  const service = new OrderService(repo);
+  await expect(service.placeOrder('7', { sku: 'pen', qty: 5 }))
+    .rejects.toThrow(OutOfStockError);
+});
+```
+
+The test builds `OrderService` with the fake in its constructor. The service asks `stockFor('pen')` as usual and cannot tell the fake from the real thing. The fake answers 3 from its `Map`, `3 < 5`, and the service throws `OutOfStockError`: the test passes, in under a millisecond, with Postgres untouched.
+
+Layers line up with the test pyramid from Testing & Observability. **Services** get fast unit tests with a fake repository, so every business rule can be checked with no database. **Repositories** get a few integration tests against a real Postgres, once, because SQL is exactly what a fake cannot check. **Controllers** get request tests (Supertest) with a fake service, checking status codes and DTOs.
+
+This only works if the service **receives** its repository instead of importing a global one: the lesson on Singletons showed why. Dependency Injection, later in this group, turns that into a habit.
 
 ## When layers become ceremony
 <StepMeta short="Ceremony" kind="problem" />
@@ -318,15 +415,25 @@ lesson on Singletons showed why. Dependency Injection, later in this group, turn
   ]}
 />
 
-Layers protect **rules**. Where there are no rules, they are ceremony: pass-through services that
-forward every call, DTOs identical to the domain object, interfaces with a single implementation and
-no test that needs a fake. Signs you have too many: most service methods are one line, and every
-small change touches every layer.
+Is every feature worth three layers? No. Layers protect **rules**. Where there are no rules, they are ceremony: code that exists only because the pattern says so. Look at the shop's `GET /tags`, which lists product tags with no rules, no permissions and no state:
 
-Common relaxations: let simple **read** endpoints go from controller to a query function directly
-(the write side keeps its service, an idea CQRS develops later); group code **by feature**
-(`orders/` holding its controller, service and repository) rather than by layer, so a change stays in
-one folder; and skip the repository interface until a second implementation or a test needs it.
+```ts
+class TagService {
+  constructor(private repo: TagRepository) {}
+  listTags() { return this.repo.listTags(); }   // no decision is made here
+}
+
+// the relaxed version: a read endpoint goes straight to a query function
+router.get('/tags', async (_req, res) => {
+  res.json(await tagQueries.list());
+});
+```
+
+`TagService.listTags()` is one line that forwards to the repository. Adding one field to a tag, say a colour, now means editing a DTO, a controller, a service, a repository and four tests. The layers cost more than they protect.
+
+Signs you have too many: most service methods are one line, DTOs are identical to the domain object, interfaces have a single implementation and no test that needs a fake, and every small change touches every layer.
+
+Common relaxations: let simple **read** endpoints go from controller to a query function directly (the write side keeps its service, an idea CQRS develops later); group code **by feature** (`orders/` holding its controller, service and repository) rather than by layer, so a change stays in one folder; and skip the repository interface until a second implementation or a test needs it.
 
 <Callout kind="insight">Layering is a budget, not a law. Spend it where the business rules are, and keep thin features thin.</Callout>
 
@@ -360,9 +467,23 @@ one folder; and skip the repository interface until a second implementation or a
   ]}
 />
 
-**Layers** fit services with real business rules and more than one way in (HTTP, jobs, CLI), or a
-team big enough that "where does this go?" needs one answer. They cost files, indirection and
-mapping code, which is wasted on thin CRUD.
+What do layers buy you in the end? One copy of the rules, reachable from every way into the service. On the stage, an HTTP controller and the CSV import job call the very same method:
+
+```ts
+// entry point 1: HTTP
+router.post('/orders', async (req, res) => {
+  res.status(201).json(await orders.placeOrder(req.user.id, req.body));
+});
+
+// entry point 2: the CSV import job, no HTTP at all
+for (const row of parseCsv(file)) {
+  await orders.placeOrder(importUserId, row);
+}
+```
+
+Both end in `OrderService.placeOrder`, which saves through the repository, so only the repository touches SQL. The stock check and the coupon rule exist once. Compare with the fat controller of step 1, where the job had to copy them.
+
+**Layers** fit services with real business rules and more than one way in (HTTP, jobs, CLI), or a team big enough that "where does this go?" needs one answer. They cost files, indirection and mapping code, which is wasted on thin CRUD.
 
 - Controller: HTTP in and out. Service: rules and use cases. Repository: SQL and mapping.
 - Each layer calls only the one directly below; dependencies point down.
@@ -370,5 +491,4 @@ mapping code, which is wasted on thin CRUD.
 - DTOs at the edges keep columns and API fields independent.
 - Pass-through layers are ceremony: relax the rules where there are no rules to protect.
 
-The next lesson zooms in on the bottom layer: the Repository, and the Unit of Work that commits
-several of its changes as one transaction.
+The next lesson zooms in on the bottom layer: the Repository, and the Unit of Work that commits several of its changes as one transaction.

@@ -28,7 +28,7 @@ inside the process, then in a shared cache that every worker can see.
 The System Design lesson **Caching** already covers the big picture: hit-rate arithmetic, the
 layers from browser to shared cache, LRU in general, and how stampedes and cold caches hurt a
 fleet. **Headers & Cookies** covered HTTP caching (`Cache-Control`, `ETag`, `304`), and **Content
-Delivery** covers CDNs. Here we stay inside one service and write the code, including the bugs
+Delivery** covers CDNs. Here you stay inside one service and write the code, including the bugs
 that code tends to have.
 
 ## Measure first
@@ -46,8 +46,8 @@ that code tends to have.
   <Note title="Same answer">The product list changes a few times a day and is read 400 times a second.</Note>
 </Scene>
 
-A cache adds code, memory and a new way to be wrong (old data). So before writing one, check that
-it would pay off. The shop's metrics (Metrics & Tracing, later in this track, shows how to collect them) say:
+Should you add a cache? A cache adds code, memory and a new way to be wrong (old data), so check
+that it would pay off first. The shop's metrics (Metrics & Tracing, later in this track, shows how to collect them) say:
 
 - `GET /products` is the busiest route, about **400 requests per second** at peak.
 - Its median time is **28 ms**, and **25 ms** of that is the `pool.query` call. The catalogue has
@@ -58,6 +58,11 @@ That is the shape a cache likes: **read often, changes rarely, expensive to buil
 everyone who asks**. Compare `GET /orders`, which is different for every user and changes on every
 checkout: a poor candidate. If a slow query is the real problem, first try the fix from Indexes; a
 cache hides a slow query, it does not repair it.
+
+The arithmetic shows the prize. 400 requests per second at 25 ms of query time each is 10 seconds
+of Postgres work every second, so about ten queries are always running. If 95% of requests hit a
+cache, only 20 queries per second reach Postgres, which matches the second stage (the 95% is the
+stage's assumed hit ratio).
 
 Decide up front what you will watch afterwards: the **hit ratio** (hits divided by lookups), the
 route's latency, and Postgres queries per second. Two counters in the cache code are enough.
@@ -81,8 +86,8 @@ route's latency, and Postgres queries per second. Two counters in the cache code
   <Note title="No network hop">A Map lookup takes well under a microsecond. Only misses reach Postgres.</Note>
 </Scene>
 
-The pattern is **cache-aside**: the handler looks in the cache, and on a miss it does the real
-work and stores the result. The simplest cache is a `Map` in the process, with an expiry time
+How does a handler use a cache without slowing the first request? The pattern is **cache-aside**:
+the handler looks in the cache, and on a miss it does the real work and stores the result. The simplest cache is a `Map` in the process, with an expiry time
 stored next to each value:
 
 ```ts
@@ -103,9 +108,15 @@ app.get('/products', async (req, res) => {
 });
 ```
 
+Walk through two requests to `GET /products?limit=20`. The first finds no entry under
+`products:limit=20`, so `cached` calls `load()`, which runs the query (25 ms), stores the rows
+with `expiresAt` 30 seconds ahead and returns them. The second, 5 seconds later, finds an entry
+whose `expiresAt` is still in the future and returns the stored rows at once, with no I/O. The line
+that matters is the `hit.expiresAt > Date.now()` check: it is the whole TTL.
+
 The `Map` lives in the Node process's heap, so a hit costs no I/O at all and never touches the
-event loop's waiting machinery: the handler returns almost at once. With a **30 second** TTL and a
-handful of distinct keys, Postgres sees a few list queries per second instead of 400.
+event loop's waiting machinery. With a **30 second** TTL and a handful of distinct keys, Postgres
+sees a few list queries per second instead of 400.
 
 Two details already matter. If `load()` throws, nothing is stored, so a failure is not remembered
 (more in step 9). And the value in the cache is the **same object** every hit returns: if any code
@@ -128,7 +139,8 @@ Treat cached values as read-only, or copy them.
   <Note title="Missing input">The key orders has no user in it, so whoever asks first fills it for everyone.</Note>
 </Scene>
 
-A cached answer is correct only for the exact question that produced it. So the key must contain
+What goes wrong when two different questions share one key? A cached answer is correct only for
+the exact question that produced it. So the key must contain
 **every input that changes the output**:
 
 - **Query parameters.** `limit`, the page cursor from Pagination, sort order, filters, search
@@ -160,7 +172,11 @@ Postgres inside its transaction, as in Transactions, even if the list page showe
   <Note title="Stale window">The Mug's price changed at 15 s; the list showed the old price until the entry expired at 30 s.</Note>
 </Scene>
 
-The TTL (time to live) is a promise about staleness: **no answer is older than this**. Choosing it
+How old may an answer be? The TTL (time to live) is a promise about staleness: **no answer is
+older than this**. Follow the stage's timeline with a 30 s TTL: at 0 s the list is a miss and
+is cached with the Mug at 800; at 15 s an admin raises the Mug's price, but nothing touches the
+cache; at 20 s a reader gets a hit and sees the old 800, a stale answer; at 31 s the entry has
+expired, the read misses and the new price appears. The worst case is the full 30 seconds. Choosing it
 is a product question, not a technical one. Ask "how long may a reader see the old value?":
 
 - A product list where a new price shows up within 30 seconds: TTL 30 s is fine.
@@ -242,7 +258,9 @@ app.patch('/products/:id', async (req, res) => {
 });
 ```
 
-Old keys are never read again and simply age out (and, as Caching explained, deleting or
+Walk through one `PATCH`: the `UPDATE` finishes (the `await` returns), `productsVersion` goes from
+1 to 2, and the next `GET /products` builds `products:v2:limit=20`, which misses and loads the new
+price. Old keys are never read again and simply age out (and, as Caching explained, deleting or
 abandoning a key beats writing the new value into it, which two racing writers can get wrong).
 
 ## Bounded size and LRU
@@ -255,10 +273,10 @@ abandoning a key beats writing the new value into it, which two racing writers c
   <Tiles w={2} id="many" x={4} y={4} values={['limit=1', 'limit=2', 'limit=3', 'cursor=a91f', '…']} highlight={[0, 1, 2, 3, 4]} />
   <Link from="api" to="map" packets />
   <Tag for="map" tone="hot">growing</Tag>
-  <Note title="Nothing leaves">Our Map checks expiry only on read. Keys that are never read again stay in the heap forever.</Note>
+  <Note title="Nothing leaves">This Map checks expiry only on read. Keys that are never read again stay in the heap forever.</Note>
 </Scene>
 
-The `Map` from step 2 has a slow leak. It removes nothing: an expired entry sits in the heap until
+Can a cache fill the whole heap? The `Map` from step 2 has a slow leak. It removes nothing: an expired entry sits in the heap until
 the same key is read again, and most keys never are. Every distinct cursor, search term or `limit`
 value adds one. A crawler walking every page, or someone looping `?q=a`, `?q=b`, can grow the
 heap until the process runs out of memory and restarts, losing the whole cache with it.
@@ -300,8 +318,9 @@ traffic change, the cache may be too small for the set of keys people actually r
   <Note title="Four copies">The PATCH landed on worker 2. Workers 1, 3 and 4 still serve the old price until their TTL ends.</Note>
 </Scene>
 
-Processes & Threads ran the shop as **four cluster workers**, and separate processes share no
-memory. So there are now four `Map`s, each filled separately (four misses per key), each holding
+What happens to the cache when the shop runs more than one process? Processes & Threads ran the
+shop as **four cluster workers**, and separate processes share no memory. So there are now four
+`Map`s, each filled separately (four misses per key), each holding
 its own copy, and each with its own `productsVersion`. The PATCH lands on one worker, which bumps
 its version; the other three keep serving the old price for up to a TTL. Restart a worker and its
 cache starts cold.
@@ -327,6 +346,10 @@ async function cachedShared<T>(key: string, ttlSec: number, load: () => Promise<
 // read with redis.get('products:version'), bump with redis.incr('products:version')
 ```
 
+Walk through a hit: `redis.get` sends one request over the network and waits (the `await`), the
+server answers with a string, and `JSON.parse` turns it back into rows. On a miss, `load()` runs
+once and `SET ... EX` stores the rows with an expiry, so every worker sees them.
+
 The price: a hit is now a **network round trip** (a few hundred microseconds in the same data
 centre) plus `JSON.parse`, not a pointer lookup; a large value costs real CPU to serialise. Dates
 come back as strings. And the cache is now a server that can be down: wrap the calls so a failed
@@ -348,8 +371,9 @@ small in-process LRU with a short TTL (a few seconds) in front of the shared cac
   <Note title="Share the work">The first miss starts the query; every other miss awaits the same promise.</Note>
 </Scene>
 
-At the moment a hot key expires, every request in flight misses at once, and each one runs the
-same expensive query: the **stampede** (thundering herd) from Caching. Our `cached()` function has
+What if a thousand readers arrive at the moment a popular entry expires? At that moment every
+request in flight misses at once, and each one runs the
+same expensive query: the **stampede** (thundering herd) from Caching. The `cached()` function above has
 exactly this flaw, because two requests that miss together each call `load()`.
 
 The in-process fix is short, because a promise can be awaited by any number of callers. Keep a
@@ -383,7 +407,8 @@ document.querySelector('#share').onclick = () => burst(true);
 console.log('simulated: pick a button');`}
 />
 
-This coalesces within one process; with four workers the database sees at most four queries per
+In the demo, 50 requests that miss the same key within 300 ms print 50 queries without
+coalescing and 1 with it. This coalesces within one process; with four workers the database sees at most four queries per
 expiry, which is usually fine. (Across many machines a short lock in the shared cache, `SET` with
 `NX` and `EX`, lets one loader win; the rest wait or serve the old value.) Two more tools:
 
@@ -412,8 +437,8 @@ A cache stores whatever you give it, including mistakes:
 
 - **Do not cache failures by accident.** A common pattern catches the error and returns an empty
   list "so the page still renders", and `cached()` stores that empty list for 30 seconds. The shop
-  now shows no products long after Postgres recovered. Let errors throw past the cache, as our
-  `cached()` and the coalescing `finally` do, and decide on fallbacks outside it.
+  now shows no products long after Postgres recovered. Let errors throw past the cache, as the
+  `cached()` function and the coalescing `finally` do, and decide on fallbacks outside it.
 - **Do cache real negatives, briefly.** `GET /products/9999` for a product that does not exist
   costs a query every time; a bot can repeat it all day. Storing "not found" for a few seconds
   (**negative caching**) protects Postgres, as long as creating that product deletes the key.

@@ -81,16 +81,22 @@ export const phases = (s) => (
   <Note title="Mostly waiting">A typical request spends milliseconds of CPU and far longer waiting on Postgres or the network.</Note>
 </Scene>
 
-Picture a busy minute for the shop: hundreds of open connections, some loading products, some
-placing orders, a few logging in. Node gives them all **the same thread**. As Concurrency Models
-showed, that works because a handler like `GET /products` barely computes: it sends one query
-through the `pg` Pool and spends almost the whole request waiting, and a thread that never sits in
-that wait can keep hundreds of requests in flight.
+How can one thread serve hundreds of customers? Picture a busy minute for the shop: hundreds of
+open connections, some loading products, some placing orders, a few logging in. Node gives them
+all **the same thread**. As Concurrency Models showed, that works because a handler like
+`GET /products` barely computes: it sends one query through the `pg` Pool and spends almost the
+whole request waiting.
 
-So the deal Node offers is simple: **your JavaScript never waits, but it must also never take
-long**. Each `await` hands the thread back. Everything in this lesson is about who does the
-waiting instead, in what order the callbacks come back, and what happens when some code breaks the
-deal.
+Take assumed numbers: 2 ms of JavaScript, then 25 ms waiting on Postgres. The thread is busy for
+2 ms of every 27, so while one request waits it can start about 12 others. At 2 ms of CPU each,
+one thread can finish up to 500 such requests a second, as long as none of them hogs it.
+
+So the deal Node offers is: **your JavaScript never waits, but it must also never take long**.
+Each `await` hands the thread back. Everything in this lesson is about who does the waiting
+instead, in what order the callbacks come back, and what happens when some code breaks the deal.
+
+In plain words: one cook, many pots. The cook never stands and watches a pot; a timer rings when
+one needs attention.
 
 ## Who does the waiting
 <StepMeta short="libuv + kernel" kind="idea" />
@@ -115,10 +121,18 @@ have long been able to watch thousands of sockets at once. libuv uses the best t
 the kernel which sockets are readable or writable, sleeping until at least one is or a timer
 falls due.
 
-When the kernel answers, libuv runs the matching callbacks on the JS thread: bytes arrived on Ana's
-connection, so the HTTP parser runs; Postgres replied, so the promise from `pool.query` resolves
-and the `await` in the handler continues. No extra thread exists per connection. An idle Node
-server with a thousand open keep-alive connections is a single thread asleep in one system call.
+Follow one `GET /products` from Ana through the stage, in order:
+
+1. Her request bytes reach the kernel, which marks her socket readable.
+2. libuv's call returns and it runs the callback on the JS thread: the HTTP parser runs and
+   Express calls the handler.
+3. The handler calls `pool.query`, which writes to a Postgres socket, and `await` hands the thread
+   back. Nothing runs for this request now.
+4. Postgres replies. The kernel marks that socket readable, libuv runs the callback, the promise
+   resolves and the handler continues with `res.json(...)`.
+
+No extra thread exists per connection. An idle Node server with a thousand open keep-alive
+connections is a single thread asleep in one system call.
 
 This is the same split the browser has, where the browser waits on timers and `fetch` for the
 engine. In Node, libuv and the kernel play that role.
@@ -139,8 +153,9 @@ engine. In Node, libuv and the kernel play that role.
   <Note title="A fixed pool">Four logins hash at once. The fifth login, a file read and a DNS lookup all wait for a free thread.</Note>
 </Scene>
 
-Not everything has a kernel API that can be watched like a socket. Reading a file, resolving a name
-through the system resolver, or burning CPU on a hash are blocking jobs at heart. For those, libuv
+What about work with nothing to watch? Reading a file, resolving a name through the system
+resolver, or burning CPU on a hash are blocking jobs at heart: no kernel call says "ready" for
+them the way it does for a socket. For those, libuv
 keeps a **thread pool**: a few background threads that run the blocking work and post the result
 back to the loop. The Node docs list the built-in users:
 
@@ -161,6 +176,10 @@ environment when the process starts, for example `UV_THREADPOOL_SIZE=8 node serv
 Network sockets **never** touch this pool. They go through epoll, kqueue or IOCP as in the last
 step, so ten thousand slow clients cost no pool threads at all.
 
+On the stage, four logins hold all four threads. Say each Argon2id hash takes 100 ms (an
+assumption). The fifth login, the `readFile` and the `dns.lookup` all start only after a thread
+frees up at 100 ms, so each finishes at least 100 ms later than it would on an idle pool.
+
 <Callout kind="watch-out" title="Unrelated work queues together">
 A burst of logins can fill all four threads with Argon2id. Then a `readFile`, a gzip and the
 `dns.lookup` behind a new Postgres connection wait their turn too, and requests that never hash a
@@ -177,8 +196,9 @@ past that, threads only take turns on the same cores.
   <Note title="Since Node 20.3">libuv 1.45 moved timers to after poll in each turn; they also run once before the first turn.</Note>
 </Scene>
 
-The browser loop picks "one task, then microtasks, maybe render". Node's loop instead walks through
-fixed **phases**, each with its own queue of callbacks:
+In what order does Node run callbacks that are ready at the same time? The browser loop picks "one
+task, then microtasks, maybe render". Node's loop instead walks through fixed **phases** (the
+stops of one turn), each with its own queue of callbacks:
 
 - **pending callbacks**: a few I/O callbacks that libuv deferred from the previous turn, such as
   some TCP errors.
@@ -193,6 +213,9 @@ fixed **phases**, each with its own queue of callbacks:
 notes that since libuv 1.45.0, shipped with Node 20.3, timers run **after** poll in each turn, with
 one extra timers pass before the loop first starts. In a circle the difference rarely matters, but
 it explains the next two steps.
+
+In plain words: a turn is a lap around five stops. At each stop the loop empties that stop's
+queue, then moves on.
 
 How long does poll wait? Until the next timer is due, not at all if `setImmediate` work is waiting,
 and forever if nothing else is scheduled. When nothing at all keeps the loop alive (no server
@@ -210,6 +233,7 @@ listening, no timers, no pending I/O), the loop ends and so does the process.
   <Note title="After each callback">Drain nextTick, then promises, and repeat until both are empty. Only then does the loop move on.</Note>
 </Scene>
 
+Where do promises and `process.nextTick` fit among the phases? They do not wait for a phase.
 Inside a phase, Node runs one callback, then empties two queues before the next callback (since
 Node 11 this holds even between two timers in the same phase):
 
@@ -224,8 +248,23 @@ never runs.
 One twist: the order depends on the module format. In CommonJS, nextTicks win. In an **ES module**,
 top-level code already runs inside the microtask drain, so promise callbacks queued there come
 first. The Node docs therefore suggest `queueMicrotask()` for most code, and keeping `nextTick` for
-the rare "after this function returns, before anything else" case. Try the puzzle in this
-**simulation**: plain arrays stand in for Node's queues, because a browser frame cannot run Node.
+the rare "after this function returns, before anything else" case. Here is the
+demo's script (without the `log` helper, so `console.log` replaces it) run in real Node 22 as a
+CommonJS file. It printed:
+
+```text
+sync
+nextTick
+promise
+timeout
+immediate
+```
+
+`sync` comes first because the main script finishes before anything queued runs. Then the
+nextTick queue empties, then the promise queue. `timeout` and `immediate` come last, and on other
+runs they can swap places (next step). Saved as an ES module (`.mjs`), the same lines printed
+`sync`, `promise`, `nextTick`, as described above. Try the puzzle in this **simulation**: plain
+arrays stand in for Node's queues, because a browser frame cannot run Node.
 
 <Demo
   height={250}
@@ -270,8 +309,9 @@ console.log('simulated: pick a case to see the print order');`}
   <Note title="Fixed order">From an I/O callback the loop always reaches check before timers.</Note>
 </Scene>
 
-The demo's two CommonJS buttons differ only in which of `timeout` and `immediate` prints first, and
-real Node does the same. Node turns a 0 ms delay into 1 ms. Before the first turn, libuv runs due
+Both `setTimeout(fn, 0)` and `setImmediate(fn)` mean "soon", so which runs first? The demo's two
+CommonJS buttons differ only in which of `timeout` and `immediate` prints first, and real Node
+does the same. Node turns a 0 ms delay into 1 ms. Before the first turn, libuv runs due
 timers once; whether 1 ms has passed by then depends on how fast the process started. So in the
 main module the order is **not deterministic**. Inside an I/O callback it is:
 
@@ -289,8 +329,19 @@ readFile('package.json', () => {
 });
 ```
 
-The callback runs in poll. The next phase is check, so the immediate fires in this turn, while the
-timer waits for the timers phase. Practical meaning: `setImmediate(fn)` says "after the I/O that is
+Run as an ES module (a `.mjs` file) next to a `package.json`, this printed the same
+four lines in six runs in a row:
+
+```text
+immediate
+timeout
+immediate in I/O
+timeout in I/O
+```
+
+The first two lines can swap on a slower start; the last two cannot. The `readFile` callback runs
+in poll. The next phase is check, so `immediate in I/O` fires in this turn, while the timer waits
+for the timers phase. Practical meaning: `setImmediate(fn)` says "after the I/O that is
 ready now", which makes it the right tool for yielding the thread in the middle of long work (step
 9). `setTimeout(fn, 0)` says "in at least a millisecond" and is the wrong tool for that.
 
@@ -307,13 +358,16 @@ ready now", which makes it the right tool for yielding the thread in the middle 
   <Note title="Everyone waits">While one handler computes, no callback runs: not other requests, not timers, not database replies.</Note>
 </Scene>
 
-The deal from step 1 breaks the moment a callback **computes for long**, as the CSV export in
-Concurrency Models did. In loop terms: while it runs, the loop cannot reach poll, so requests queue
+What happens when one callback does not give the thread back? The deal from step 1 breaks the
+moment a callback **computes for long**, as the CSV export in Concurrency Models did. In loop
+terms: while it runs, the loop cannot reach poll, so requests queue
 in the kernel, finished queries sit unread, timers fire late, and the load balancer's health check
 times out. Three classic ways in:
 
 - **Synchronous crypto.** `crypto.pbkdf2Sync` with 600,000 rounds takes a few hundred milliseconds
-  of pure CPU on the JS thread. Ten logins a second and the shop does nothing else.
+  of pure CPU on the JS thread. At 300 ms each (the stage's figure), ten logins a second would
+  need 3,000 ms of CPU every second, which one thread does not have, so requests pile up. Even
+  one login makes the `GET /products` behind it wait 300 ms.
 - **A huge body.** `JSON.parse` and `JSON.stringify` are synchronous. A 50 MB order export parsed in
   one call freezes every other user for the duration.
 - **A catastrophic regex.** A pattern with nested quantifiers, such as `^(\w+\s?)*$`, can backtrack
@@ -363,8 +417,8 @@ console.log('a stand-in request arrives every 100 ms');`}
   <Note title="Two numbers">Delay: how late the loop gets to things. Utilization: how much of the time it is busy at all.</Note>
 </Scene>
 
-CPU percentage alone hides this problem: a process with one busy thread on an 8-core machine reads
-as 12% CPU. Node's `perf_hooks` module measures the loop itself:
+How do you notice a blocked loop? CPU percentage alone hides it: a process with one busy thread on
+an 8-core machine reads as 12% CPU. Node's `perf_hooks` module measures the loop itself:
 
 ```ts
 import { monitorEventLoopDelay, performance } from 'node:perf_hooks';
@@ -382,6 +436,10 @@ setInterval(() => {
   delay.reset();
 }, 10_000).unref();
 ```
+
+The code samples every 20 ms and, every 10 seconds, logs the slowest 1% of delays and the busy
+share, then resets the histogram. A line such as `loop delay p99 310.0 ms, utilization 0.98`
+matches the stage.
 
 **Event loop delay** is how late a timer fires compared with when it should. A healthy API stays in
 the low milliseconds; hundreds means some callback is hogging the thread. **Event loop
@@ -408,10 +466,11 @@ both numbers instead of logging them, as Metrics & Tracing shows.
   <Note title="Rule of thumb">Wait on the loop; compute somewhere else, or in small slices.</Note>
 </Scene>
 
-Four fixes, from the cheapest up:
+If the loop must never be blocked, where does heavy work go? Four fixes, from the cheapest up:
 
 **1. Use the async API.** Most blocking calls have an async twin that runs on the thread pool. Say
-the shop imported old accounts hashed with PBKDF2:
+the shop imported old accounts hashed with PBKDF2 (`password` and `user` come from the login
+handler):
 
 ```ts
 import { pbkdf2, pbkdf2Sync, timingSafeEqual } from 'node:crypto';
@@ -425,6 +484,11 @@ const slow = pbkdf2Sync(password, user.salt, 600_000, 32, 'sha256');
 const hash = await pbkdf2Async(password, user.salt, 600_000, 32, 'sha256');
 const ok = timingSafeEqual(hash, user.hash);
 ```
+
+The first call computes on the JS thread for about 300 ms and nothing else runs. The second hands
+the same work to a pool thread and returns control at the `await`, so `GET /products` keeps
+answering and the p99 on the stage can fall to 12 ms. `timingSafeEqual` compares the hashes in
+constant time.
 
 Same for files (`fs/promises`, never `readFileSync` in a handler) and compression. Cap body sizes
 too: `express.json()` already rejects bodies over 100 kB unless you raise its `limit`, and a big

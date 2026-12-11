@@ -21,15 +21,17 @@ learn:
     step: 8
 ---
 
-When an order is placed, the shop API does two things: it **saves** the order in Postgres, and it
-**tells** the rest of the system, by publishing an `OrderPlaced` event to a message broker. The
-email worker sends the confirmation, inventory reserves stock, analytics counts the sale. Observer
-& Domain Events showed this inside one process; CQRS & Event Sourcing used events to feed read
-models. Now the events cross a network.
+When an order is placed, the shop API does two things. It **saves** the order in Postgres, and it
+**tells** the rest of the system by publishing an `OrderPlaced` event to a message broker (a server
+such as RabbitMQ or Kafka that holds messages until other programs read them). The email worker
+sends the confirmation, inventory reserves stock, analytics counts the sale. Observer & Domain
+Events showed events inside one process, and CQRS & Event Sourcing used them to feed read models.
+Here the events cross a network.
 
-Two systems, two writes, and no transaction that spans both. The last lesson's retries cannot help:
-the danger is not a failing call but a **crash between two calls that both succeed**. The
-**Transactional Outbox** closes that gap with one table and one small worker.
+That means two systems, two writes, and no transaction that spans both. The retries from the last
+lesson cannot help, because nothing fails: the danger is a **crash between two calls that both
+would have succeeded**. The **Transactional Outbox** closes that gap with one table and one small
+worker. You follow order 42 through every step.
 
 ## The dual write
 <StepMeta short="Dual write" kind="problem" />
@@ -54,18 +56,26 @@ the danger is not a failing call but a **crash between two calls that both succe
   ]}
 />
 
-The code looks innocent:
+Here is the code that causes it. It looks harmless:
 
-`await orders.insert(order); await broker.publish('OrderPlaced', order);`
+```ts
+await orders.insert(order);              // 1. Postgres commits
+await broker.publish('OrderPlaced', order); // 2. the broker receives
+```
 
-Two lines, two **separate systems**. Postgres commits the first; the broker receives the second.
-Anything that stops the process between them (a crash, a deploy, an out-of-memory kill, the broker
-being unreachable for a minute) leaves the database saying "order placed" and the rest of the
-system never hearing about it.
+Line 1 talks to Postgres. Line 2 talks to the broker. They are **separate systems**, and nothing
+ties them together. Say a deploy sends `SIGKILL` right after line 1 returns. Order 42 is committed
+and visible on the customer's account page, but line 2 never runs. The broker never hears about
+it, and the process that knew it was supposed to publish is gone. A broker that is unreachable for
+a minute does the same damage without any crash.
 
-This is the **dual write** problem: one action has to update two systems, and nothing makes the two
-updates succeed or fail together. It is rare per request, but a shop handles a lot of requests, and
-"rare" times "a lot" is "every week".
+This is the **dual write** problem: one action must update two systems, and nothing makes the two
+updates succeed or fail together. Assume a crash window of 1 request in 10,000 (an invented figure
+for illustration) and 5,000 orders a day. That is one silently orphaned order every two days. Rare
+per request, regular per week.
+
+In plain words: two separate writes can be cut in half by a crash, and the half that is missing is
+invisible.
 
 ## Publishing first is no better
 <StepMeta short="Publish first?" kind="problem" />
@@ -91,14 +101,22 @@ updates succeed or fail together. It is rare per request, but a shop handles a l
   ]}
 />
 
-Publishing first just inverts the bug: now the event can exist for a change that never happened.
-Publishing **inside** the open transaction is no better: the broker is not part of the transaction,
-so a rollback cannot take the message back, and every slow publish holds row locks for longer.
+Order 42 again, with the two lines swapped: publish first, then commit. This only inverts the bug.
+The email worker receives `OrderPlaced 42` and starts the confirmation while the order transaction
+is still open. If the commit then fails (a constraint, a deadlock, a database failover), the
+transaction rolls back and order 42 never existed, but the customer already has the email.
 
-The textbook fix for "two systems, one commit" is a **distributed transaction** (two-phase commit,
-XA). Most brokers do not support it, cloud services rarely do, and it couples the availability of
-both systems: when either one is down, nothing commits. In practice the answer is to stop writing
-to two systems at once.
+Publishing **inside** the open transaction does not fix it either. The broker is not part of the
+transaction, so a rollback cannot take the message back. Every slow publish also keeps your row
+locks held for longer.
+
+The textbook cure for "two systems, one commit" is a **distributed transaction** (two-phase commit,
+also called XA): a coordinator asks both systems to prepare and then tells both to commit. Most
+brokers do not support it, cloud services rarely do, and it ties the availability of both systems
+together: if either one is down, nothing commits. So the practical answer is to stop writing to two
+systems at once.
+
+In plain words: no order of the two writes is safe, because the window between them always exists.
 
 ## The outbox table
 <StepMeta short="Outbox table" kind="solution" />
@@ -125,32 +143,39 @@ to two systems at once.
 
 The **Transactional Outbox** turns the dual write into a single write. The event becomes a row in
 an `outbox` table in the **same database**, inserted in the **same transaction** as the change. A
-database transaction is atomic, so the order and its event now commit together or not at all.
+transaction is atomic, so order 42 and its event commit together or not at all. The handler does
+not talk to the broker.
 
-The table is plain: `id bigserial`, `aggregate_id` (the order), `type`, `payload jsonb`,
-`created_at`, and `sent_at` (null until published). The handler only adds one insert:
+The table is plain: `id bigserial`, `aggregate_id` (the order the event is about), `type`,
+`payload jsonb`, `created_at`, and `sent_at` (null until the event is published). The handler adds
+one insert. It uses the `inTransaction(pool, work)` helper from Repository & Unit of Work, which
+sends `BEGIN`, runs `work`, then sends `COMMIT`, or `ROLLBACK` if `work` throws:
 
 ```ts
-const client = await pool.connect();
-try {
-  await client.query('BEGIN');
-  const { rows: [order] } = await client.query(
-    'INSERT INTO orders (user_id, total_cents) VALUES ($1, $2) RETURNING id', [userId, total]);
-  await client.query(
-    'INSERT INTO outbox (aggregate_id, type, payload) VALUES ($1, $2, $3)',
-    [order.id, 'OrderPlaced', JSON.stringify({ orderId: order.id, userId, total })]);
-  await client.query('COMMIT');
-} catch (err) {
-  await client.query('ROLLBACK');
-  throw err;
-} finally {
-  client.release();
-}
+const order = await inTransaction(pool, async (tx) => {
+  const { rows: [created] } = await tx.query(
+    `INSERT INTO orders (user_id, total_cents)
+     VALUES ($1, $2) RETURNING id`, [userId, total]);
+  await tx.query(
+    `INSERT INTO outbox (aggregate_id, type, payload)
+     VALUES ($1, $2, $3)`,
+    [created.id, 'OrderPlaced',
+     JSON.stringify({ orderId: created.id, userId, total })]);
+  return created;
+});
 ```
 
-With Repository & Unit of Work from earlier in the module, this hides nicely: the unit of work
-collects the domain events raised during the use case and writes them to the outbox just before it
-commits.
+Walk through it in order. The first query inserts the order and returns its new id, 42. The second
+query stores the event as a row, using that id. Neither query has committed yet: when `work`
+returns, the helper sends `COMMIT` and both rows become durable at once. If anything throws before
+that, the helper sends `ROLLBACK` and neither row exists. `userId` and `total` come from the
+request, as in the earlier handlers.
+
+With the unit of work, this hides nicely: it collects the domain events a use case raises and
+writes them to the outbox just before it commits.
+
+In plain words: the event is saved as ordinary data next to the order, so it survives anything the
+order survives.
 
 ## The relay
 <StepMeta short="Relay" kind="technique" />
@@ -175,31 +200,45 @@ commits.
   ]}
 />
 
-Something now has to move rows from the outbox to the broker. The simplest **relay** (or
-**poller**) is a loop in a worker process, like the job workers from Caching & Background Jobs:
+The event is safe, but it still has to reach the broker. A **relay** (also called a **poller**) is
+a loop in a worker process, like the job workers from Caching & Background Jobs, that moves rows
+from the outbox to the broker. Every 500 ms it runs `relayOnce`. `pool`, `broker` and `logger` are
+the shared objects from earlier lessons:
 
 ```ts
 async function relayOnce() {
-  const client = await pool.connect();
-  try {
-    await client.query('BEGIN');
-    const { rows } = await client.query(`SELECT id, type, payload FROM outbox
-      WHERE sent_at IS NULL ORDER BY id LIMIT 100 FOR UPDATE SKIP LOCKED`);
-    for (const row of rows) await broker.publish(row.type, row.payload, { messageId: String(row.id) });
-    await client.query('UPDATE outbox SET sent_at = now() WHERE id = ANY($1)', [rows.map((r) => r.id)]);
-    await client.query('COMMIT');
-  } catch (err) {
-    await client.query('ROLLBACK');
-    throw err;
-  } finally { client.release(); }
+  await inTransaction(pool, async (tx) => {
+    const { rows } = await tx.query(
+      `SELECT id, type, payload FROM outbox
+       WHERE sent_at IS NULL ORDER BY id
+       LIMIT 100 FOR UPDATE SKIP LOCKED`);
+    for (const row of rows) {
+      await broker.publish(row.type, row.payload,
+        { messageId: String(row.id) });
+    }
+    await tx.query(
+      'UPDATE outbox SET sent_at = now() WHERE id = ANY($1)',
+      [rows.map((r) => r.id)]);
+  });
 }
-setInterval(() => relayOnce().catch((err) => logger.error(err)), 500);
+setInterval(() => relayOnce().catch((e) => logger.error(e)), 500);
 ```
 
-`FOR UPDATE SKIP LOCKED` is what lets you run two or three relays safely: each one locks a batch,
-and the others skip locked rows instead of queueing behind them or publishing the same ones. A
-partial index on `outbox (id) WHERE sent_at IS NULL` keeps the query fast however many sent rows
-pile up.
+Read it top to bottom. The `SELECT` takes up to 100 unsent rows, oldest first, and **locks** them
+until the transaction ends. The loop publishes each row and waits for the broker's confirmation.
+Only then does the `UPDATE` mark the whole batch sent, and the commit releases the locks. If
+`publish` throws, nothing is marked and the next tick retries the same rows.
+
+`FOR UPDATE SKIP LOCKED` is what lets you run two or three relays safely. Each one locks its own
+batch, and the others skip locked rows instead of queueing behind them or publishing the same
+ones. A partial index on `outbox (id) WHERE sent_at IS NULL` keeps the query fast however many
+sent rows pile up.
+
+The price is delay. An event leaves up to one poll interval after the commit, so a 500 ms loop adds
+at most half a second.
+
+In plain words: the relay is a courier that checks the outbox every half second and does not tick a
+row off until the broker has signed for it.
 
 ## Sent twice
 <StepMeta short="At-least-once" kind="problem" />
@@ -225,15 +264,23 @@ pile up.
   ]}
 />
 
-The relay has its own small dual write: **publish**, then **mark sent**. A crash between them
-cannot lose the event (the row stays pending), but it can send it **again**. The same happens when
-the broker's confirm is lost, or a consumer crashes before acknowledging a message and the broker
-redelivers it.
+The relay has a small dual write of its own: **publish**, then **mark sent**. Walk through the
+crash in the stage. The relay locks the row for order 42 and publishes it, and the broker confirms.
+Then the relay dies before its `UPDATE`. Its transaction rolls back, the lock disappears, and
+`sent_at` is still null. After the restart the relay finds the same row and publishes it again.
+The email worker has now received `OrderPlaced 42` twice.
 
-This is a trade you make on purpose. "At-most-once" (mark first, publish second) can lose events;
-"exactly-once delivery" across a network does not exist. The outbox chooses **at-least-once**, and
-moves the last part of the problem to the consumer: processing the same message twice must have
-the effect of processing it once.
+The event cannot be lost, because the row stays pending until a publish is confirmed. It can only
+be **sent again**. The same thing happens when the broker's confirmation is lost on the way back,
+or when a consumer crashes before acknowledging a message and the broker redelivers it.
+
+You choose this on purpose. **At-most-once** delivery (mark sent first, publish second) can lose
+events. **Exactly-once** delivery across a network does not exist, because the sender can never
+know whether a lost reply meant "done" or "not done". The outbox picks **at-least-once**: every
+event arrives, some arrive more than once. That moves the last part of the problem to the consumer,
+which must make processing a message twice have the effect of processing it once.
+
+In plain words: you would rather get the same email job twice than never.
 
 ## The inbox: idempotent consumers
 <StepMeta short="Inbox" kind="technique" />
@@ -259,27 +306,41 @@ the effect of processing it once.
   ]}
 />
 
-An **inbox** (or processed-messages) table makes any consumer idempotent. Record the message id
-with a unique constraint **in the same transaction** as the work the message causes; a duplicate
-hits the constraint and is skipped:
+An operation is **idempotent** when doing it twice has the same effect as doing it once. An
+**inbox** (or processed-messages) table makes any consumer idempotent. It records each message id
+under a unique constraint, **in the same transaction** as the work the message causes. A duplicate
+hits the constraint and is skipped. The ids are the ones the relay set as `messageId`: the outbox
+row id, 1017 in the stage.
 
 ```ts
-export async function onOrderPlaced(msg: { id: string; payload: { orderId: number } }) {
-  await inTransaction(async (tx) => {
+export async function onOrderPlaced(
+  msg: { id: string; payload: { orderId: number } },
+) {
+  await inTransaction(pool, async (tx) => {
     const { rowCount } = await tx.query(
-      'INSERT INTO processed_messages (consumer, message_id) VALUES ($1, $2) ON CONFLICT DO NOTHING',
+      `INSERT INTO processed_messages (consumer, message_id)
+       VALUES ($1, $2) ON CONFLICT DO NOTHING`,
       ['email', msg.id]);
     if (rowCount === 0) return; // a redelivery: already handled
-    await tx.query('INSERT INTO email_jobs (order_id, template) VALUES ($1, $2)',
+    await tx.query(
+      'INSERT INTO email_jobs (order_id, template) VALUES ($1, $2)',
       [msg.payload.orderId, 'order-confirmation']);
   });
 }
 ```
 
-The worker does not send the email inside the transaction: it writes an **email job**, and the job
-sends it with the provider's idempotency key from the last lesson. Some effects are idempotent on
-their own (`UPDATE orders SET status = 'paid' WHERE id = $1`), and then the inbox is optional.
-Keep processed ids for longer than the broker could ever redeliver, then prune them.
+Trace both deliveries. The first time, message 1017 is new, so the insert adds one row
+(`rowCount` is 1) and the function goes on to write the email job. Both rows commit together, and
+then the worker acknowledges the message. The duplicate from the relay crash finds the id already
+there: `ON CONFLICT DO NOTHING` adds 0 rows, `rowCount` is 0, and the function returns. The worker
+acknowledges it and does nothing else. There is still exactly one email job.
+
+The worker does not send the email inside the transaction. It writes an **email job**, and the job
+sends the email using the provider's idempotency key from the last lesson. Some effects are
+idempotent on their own (`UPDATE orders SET status = 'paid' WHERE id = $1`), and then the inbox is
+optional. Keep processed ids for longer than the broker could ever redeliver, then prune them.
+
+In plain words: at-least-once delivery plus an inbox gives an exactly-once effect.
 
 ## Change data capture
 <StepMeta short="CDC" kind="technique" />
@@ -307,13 +368,21 @@ Keep processed ids for longer than the broker could ever redeliver, then prune t
 
 Polling works, but it queries the database all day and adds up to one poll interval of delay.
 **Change data capture (CDC)** reads changes from the database's own log instead. Postgres writes
-every committed change to its **write-ahead log**; tools like **Debezium** subscribe to that log
-through a replication slot and stream the outbox inserts to Kafka.
+every committed change to its **write-ahead log** (WAL), in commit order, before it touches the
+tables. Replicas follow that log to stay in sync. A tool such as **Debezium** can subscribe to it
+through a logical replication slot, like a replica would, and stream the outbox inserts to Kafka.
+
+In the stage, the API does not change: one transaction writes order 42 and its outbox row. Debezium
+sees the insert in the WAL, its outbox event router turns the row into a message keyed by
+`aggregate_id`, and it publishes to Kafka. It records how far in the WAL it got. After a crash it
+resumes from that saved position, so a few events may arrive twice. That is still at-least-once,
+so you keep the inbox.
 
 The trade-off is operational. Polling needs nothing but your own code. CDC needs Kafka Connect and
-Debezium to run, and a stopped connector makes Postgres **keep** WAL for its slot until the disk
-fills, so it needs monitoring. In return you get low latency, no polling load, and an outbox you
-can delete from right after inserting (Debezium already read the insert from the log).
+Debezium running, and a stopped connector makes Postgres **keep** WAL for its slot until the disk
+fills, so it needs monitoring. In return you get latency in milliseconds, no polling load, and an
+outbox you can delete from right after inserting, because Debezium already read the insert from the
+log.
 
 <Callout kind="in-real-life">Debezium ships an "outbox event router" for exactly this table shape. Managed options exist too: many cloud Postgres services expose logical replication, and some teams use Postgres `LISTEN/NOTIFY` to wake the poller instead of a fixed interval.</Callout>
 
@@ -341,18 +410,24 @@ can delete from right after inserting (Debezium already read the insert from the
   ]}
 />
 
-**Ordering.** Consumers usually care about order **per entity**: `OrderPaid` must not overtake
-`OrderPlaced` for the same order, while two different orders do not care. Publish with the
-aggregate id as the message key (a Kafka partition key, a RabbitMQ consistent-hash exchange) and
-have consumers check a version number. Do not rely on `bigserial` ids for strict commit order
-across concurrent transactions: a transaction can take id 17 and commit after id 18. CDC, which
-reads in commit order, avoids that gap.
+Three loose ends make an outbox safe to run for years.
 
-**Cleanup.** Delete sent rows after a few days, in small batches, or partition the table by day
-and drop old partitions, which is instant and leaves no bloat.
+**Ordering.** Consumers care about order **per entity**. `OrderPaid` must not overtake
+`OrderPlaced` for order 42, while two different orders do not care about each other. Publish with
+the aggregate id as the message key (a Kafka partition key, or a RabbitMQ consistent-hash
+exchange). Events with the same key land on the same partition, and one consumer reads a partition
+at a time, so order 42's events are handled in order while other orders run in parallel. As a
+safety net, have consumers store a version per order and ignore an older event. Note that several relays using `SKIP LOCKED` can publish `OrderPlaced` 42 and `OrderPaid` 42 out of order, because each relay locks a different batch. Use a single relay, shard relays by `hash(aggregate_id)`, or rely on that consumer version check. Do not trust
+`bigserial` ids as strict commit order across concurrent transactions: a transaction can take id 17
+and commit after id 18, so a poller may see 18 first. CDC reads in commit order and avoids that gap.
 
-**Lag.** The health of an outbox is one number: the age of the oldest unsent row. Graph it next to
-the breaker states from the last lesson.
+**Cleanup.** Sent rows pile up forever unless something removes them. Delete rows older than a few
+days in small batches, or partition the table by day and drop old partitions, which is instant and
+leaves no bloat.
+
+**Lag.** The health of an outbox is one number: the age of the oldest unsent row. If it grows, the
+relay is stuck, and events are late but still not lost. Graph it next to the breaker states from
+the last lesson.
 
 Use the outbox whenever a database change must reliably produce a message for another process.
 Skip it when the event is a nice-to-have (a cache invalidation that also expires on its own), or

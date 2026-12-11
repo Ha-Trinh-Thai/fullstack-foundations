@@ -61,12 +61,30 @@ means for an event.
   ]}
 />
 
-Checkout started by saving the order. Then it learned to send the receipt, then to commit stock,
-then to call analytics. Each step was one line. Together they mean that checkout:
+Why can a broken analytics counter stop a customer from paying? Because checkout calls it. Here is
+the checkout function the stage shows, after three features were added one at a time:
+
+```ts
+export async function placeOrder(cmd: PlaceOrder): Promise<Order> {
+  const order = await orders.insertPaid(cmd);
+  await mailer.sendReceipt(cmd.userId, order.id);
+  await inventory.commitReservation(order.id);
+  await analytics.track('sale', {
+    orderId: order.id, cents: order.totalCents,
+  });
+  return order;
+}
+```
+
+Each line was one small change. Together they mean that checkout:
 
 - **imports** every module that cares about orders, so it changes whenever any of them does;
 - **waits** for all of them, so the slowest one sets the response time;
 - **fails** when any of them fails, even when the order itself succeeded.
+
+The stage's last two hops show the damage. The order is saved and paid, then `analytics.track` times
+out. The error bubbles out of `placeOrder`, the route replies 500, and the customer, who sees an
+error for an order that is already paid, clicks Pay again.
 
 The core job (save the order, take the money) and the reactions to it have very different
 importance. A failed analytics call should be logged, not shown to the customer.
@@ -97,9 +115,44 @@ importance. A failed analytics call should be logged, not shown to the customer.
   ]}
 />
 
+How can checkout announce "an order was placed" without naming who cares? It hands the news to a
+middleman that keeps a list.
+
 **Observer** has two roles. The **subject** keeps a list of observers and notifies them all when
 something happens. **Observers** register themselves with the subject and get called with the
-details. The subject depends only on the shape of the notification, never on the observers.
+details. The subject depends only on the shape of the notification, never on the observers. The
+smallest version is a dozen lines:
+
+```ts
+export type OrderPlaced = {
+  orderId: string; userId: string; totalCents: number; at: Date;
+};
+type Listener<E> = (event: E) => void;
+
+export class Subject<E> {
+  private listeners: Listener<E>[] = [];
+
+  on(listener: Listener<E>): void {
+    this.listeners.push(listener);
+  }
+
+  emit(event: E): void {
+    for (const listener of this.listeners) listener(event);
+  }
+}
+```
+
+Use it like the stage does. At startup, email and analytics register: `subject.on(e => ...)` once
+each. When checkout calls `emit` with an order of 2000 cents (a Mug and a Cap), the subject calls
+both in turn, and this is what the two listeners print:
+
+```text
+email: receipt for o1
+analytics: sale of 2000
+```
+
+When loyalty arrives, it calls `on` itself and checkout is not edited. The next `emit` reaches all
+three. Adding a reaction means adding a subscriber.
 
 A **domain event** is that notification with a business meaning: a small, immutable record of
 something that already happened, named in the past tense. `OrderPlaced` carries the order id, the
@@ -132,29 +185,59 @@ checkout points at nothing.
   ]}
 />
 
-Node ships the subject ready-made: `EventEmitter` from `node:events`. With a type map, TypeScript
-checks both the event name and its payload:
+Do you have to write the subject yourself? No: Node ships one, `EventEmitter` from `node:events`.
+With a type map, TypeScript checks both the event name and its payload. This registers two listeners
+and emits once (`mailer` and `inventory` are the shop's modules, and `OrderPlaced` is the type from
+the last step):
 
 ```ts
 import { EventEmitter } from 'node:events';
 
-export type OrderPlaced = { orderId: string; userId: string; totalCents: number; at: Date };
 export type DomainEvents = { OrderPlaced: [OrderPlaced] };
 export const domainEvents = new EventEmitter<DomainEvents>();
 
 // email/listeners.ts
-domainEvents.on('OrderPlaced', (e) => mailer.sendReceipt(e.userId, e.orderId));
+domainEvents.on('OrderPlaced', (e) =>
+  mailer.sendReceipt(e.userId, e.orderId));
 // inventory/listeners.ts
-domainEvents.on('OrderPlaced', (e) => inventory.commitReservation(e.orderId));
+domainEvents.on('OrderPlaced', (e) =>
+  inventory.commitReservation(e.orderId));
 
 // checkout.ts, after the order is saved
-domainEvents.emit('OrderPlaced', { orderId: order.id, userId, totalCents: order.totalCents, at: new Date() });
+domainEvents.emit('OrderPlaced', {
+  orderId: order.id,
+  userId,
+  totalCents: order.totalCents,
+  at: new Date(),
+});
 ```
 
-Two facts about `EventEmitter` surprise people. It is **synchronous**: `emit` runs every listener
-before it returns, so a slow synchronous listener slows checkout down. And it **does not await**: an
-`async` listener runs until its first `await`, then `emit` moves on and ignores the promise. Both
-matter in the next step.
+Two facts about `EventEmitter` surprise people, and the stage shows both. It is **synchronous**:
+`emit` runs every listener, in the order they registered, before it returns. And it **does not
+await**: an `async` listener runs until its first `await`, then `emit` moves on and ignores the
+promise. A tiny test makes this visible (`em` is a second emitter like `domainEvents`). The email
+listener logs, waits 10 ms and logs again, and the stock listener is plain. The comments at the end
+are what it prints:
+
+```ts
+em.on('OrderPlaced', async () => {
+  console.log('email: start');
+  await sleep(10);
+  console.log('email: sent');
+});
+em.on('OrderPlaced', () => console.log('stock: committed'));
+console.log('before emit');
+em.emit('OrderPlaced', event);
+console.log('after emit');
+// before emit
+// email: start
+// stock: committed
+// after emit
+// email: sent
+```
+
+The email listener started first but is still waiting when `emit` returns, and a slow synchronous
+listener would delay everything after it, including checkout. Both facts matter in the next step.
 
 <Callout kind="watch-out">Listener files must be imported at startup, or they never subscribe. Import them all from one `listeners/index.ts` in `main.ts`, as with the registry in the first lesson.</Callout>
 
@@ -183,9 +266,14 @@ matter in the next step.
   ]}
 />
 
+What happens to the order if a listener has a bug? The stage replays it. Analytics registered first
+and throws a `TypeError` because a field is missing from its payload mapping.
+
 One listener's bug must not become checkout's bug, and it must not stop the listeners after it.
-With a bare `EventEmitter`, a synchronous `throw` does both. An async listener that rejects is
-worse: nobody handles the promise, and since Node 15 an unhandled rejection **crashes the process**.
+With a bare `EventEmitter`, a synchronous `throw` does both: `emit` does not catch, so the error
+comes out of `emit()` into checkout, and email, registered second, never runs. An async listener that
+rejects is worse: nobody handles the promise, and since Node 15 an unhandled rejection **crashes the
+process**.
 
 So never call `on` directly. Subscribe through a helper that isolates each handler:
 
@@ -199,12 +287,19 @@ export function subscribe<K extends keyof DomainEvents>(
     Promise.resolve()
       .then(() => handler(e))
       .catch((err) => {
-        log.error({ err, event: name, handler: handlerName }, 'event handler failed');
+        const ctx = { event: name, handler: handlerName };
+        log.error({ err, ...ctx }, 'event handler failed');
         metrics.increment('event_handler_errors', { handler: handlerName });
       });
   });
 }
 ```
+
+Walk through it. `Promise.resolve().then(() => handler(e))` runs the handler inside a promise, so a
+`throw` and a rejected promise both end up in `.catch`, which writes one log line and bumps a
+counter named after the handler. With `subscribe('OrderPlaced', 'analytics', ...)` throwing and
+`subscribe('OrderPlaced', 'email', ...)` after it, a test run still delivers the email, logs
+`event handler failed` once and returns from `emit` without an error.
 
 `Promise.resolve().then` also moves the handler off checkout's call stack: `emit` returns at once
 and handlers run right after, so a slow listener no longer delays the response. Name every handler,
@@ -234,17 +329,56 @@ so the log says which one failed (Testing & Observability).
   ]}
 />
 
-Emitting events in order does not mean handling them in order. Once handlers are async, two events
-for the same order run **at the same time**, and the one that waits less finishes first.
+Events are emitted in order, so are they also handled in order? Not once handlers are async. The
+stage shows an `OrderPlaced`, then an `OrderCancelled` 100 ms later, for the same order.
+
+The stock handler for `OrderPlaced` waits 300 ms on a slow warehouse lookup. The `OrderCancelled`
+handler has nothing to wait for. Reduced to its core:
+
+```ts
+const stock = { committed: false };
+
+async function onPlaced() {
+  await sleep(300);              // slow warehouse lookup
+  stock.committed = true;
+  console.log('commit stock');
+}
+function onCancelled() {
+  stock.committed = false;
+  console.log('release stock');
+}
+
+void onPlaced();
+await sleep(100);
+onCancelled();
+```
+
+Run inside an async function, this prints `release stock`, then `commit stock`, and `stock.committed` ends as `true`:
+the cancelled order holds stock forever. The two handlers ran **at the same time**, and the one that
+waited less finished first.
 
 Three rules keep this from biting:
 
 - **Do not depend on listener order.** Registration order is an accident of import order. If B
   needs A's result, B should react to an event A emits.
-- **Make handlers check the current state**, not the event alone: "commit stock if the order is
-  still placed", in one SQL statement with a `WHERE status = 'placed'`.
+- **Make handlers check the current state**, not the event alone, in one SQL statement.
 - **Serialize per entity when it matters**: a per-order queue or a row lock (the Databases module's
   `SELECT … FOR UPDATE`) makes the second handler wait for the first.
+
+For the stage's case, the stock handler commits only a reservation that is still held. The
+`reservations` table is an assumption for this example:
+
+```ts
+const res = await pool.query(
+  `UPDATE reservations SET status = 'committed'
+    WHERE order_id = $1 AND status = 'held'`,
+  [e.orderId],
+);
+// res.rowCount === 0: the cancel got there first, so do nothing
+```
+
+The cancel handler sets the same row to `released`. If it ran first, the late commit matches no row
+and changes nothing.
 
 ## Inside the transaction or after commit
 <StepMeta short="Transactions" kind="technique" />
@@ -270,12 +404,16 @@ Three rules keep this from biting:
   ]}
 />
 
-An event says something **happened**. If it is emitted before the transaction commits and the
-transaction then rolls back, it was a lie: the customer gets a receipt for an order that does not
-exist. So split handlers in two kinds:
+When should the event be emitted: before the order is saved for good, or after? An event says
+something **happened**. If it is emitted before the transaction commits and the transaction then
+rolls back, it was a lie: the customer gets a receipt for an order that does not exist. A
+**transaction** groups several SQL statements so they all succeed or all roll back (the Databases
+module covers it).
+
+So split handlers in two kinds:
 
 - **Inside the transaction**: changes to your own tables that must be atomic with the order. Run
-  them with the same `pg` client, or simply call them directly; they are part of the operation.
+  them with the same `pg` client, or call them directly; they are part of the operation.
 - **After commit**: everything else (email, analytics, cache busting, other services).
 
 ```ts
@@ -284,20 +422,27 @@ export async function placeOrder(cmd: PlaceOrder): Promise<Order> {
   try {
     await client.query('BEGIN');
     const order = await insertOrder(client, cmd);
-    await reserveStock(client, order); // must succeed or fail with the order
+    await reserveStock(client, order); // same client
     await client.query('COMMIT');
-    domainEvents.emit('OrderPlaced', toEvent(order)); // only after the data is durable
+    domainEvents.emit('OrderPlaced', toEvent(order)); // data is durable
     return order;
   } catch (err) {
     await client.query('ROLLBACK');
     throw err;
-  } finally { client.release(); }
+  } finally {
+    client.release();
+  }
 }
 ```
 
+`reserveStock` uses the same `client`, so if its `UPDATE` fails the `ROLLBACK` removes the order
+too. The email handler is subscribed through `subscribe`, so it only hears `OrderPlaced` after
+`COMMIT` returns. A rolled-back order never emits.
+
 This is correct, but not complete. A crash, deploy or out-of-memory kill between `COMMIT` and
-`emit` loses the event for good, and nothing will ever notice. For a receipt that may be
-acceptable; for "charge the card" or "ship the parcel" it is not.
+`emit` loses the event for good, and nothing will ever notice: the order exists and the email is
+never sent, because the event lived only in memory. For a receipt that may be acceptable; for
+"charge the card" or "ship the parcel" it is not.
 
 <Callout kind="remember">The fix is to save the event in the same transaction as the order and publish it afterwards from the table. That is the Transactional Outbox, later in this module.</Callout>
 
@@ -328,8 +473,10 @@ acceptable; for "charge the card" or "ship the parcel" it is not.
   ]}
 />
 
-`EventEmitter` is an in-memory list of functions. That is its strength (no infrastructure, no
-network, typed) and its limit:
+Can the analytics team's service, running on another machine, listen to an `EventEmitter`? No.
+`EventEmitter` is an in-memory list of functions, which is its strength (no infrastructure, no
+network, typed) and its limit. A **broker** is a separate server (RabbitMQ, Kafka, SQS) that stores
+messages until the services that subscribed take them.
 
 | | In-process emitter | Broker (RabbitMQ, Kafka, SQS…) |
 |---|---|---|
@@ -337,6 +484,28 @@ network, typed) and its limit:
 | Survives a crash | no | yes, until acknowledged |
 | Delivery | once, immediately | at least once, maybe later |
 | Cost | none | a system to run, idempotent handlers |
+
+The stage uses both. The cache listener in the same process hears `OrderPlaced` through the emitter.
+The email service and analytics get it through the broker, each with its own copy. Email
+**acknowledges** (confirms it handled the message). Analytics crashes before it does, so the broker
+still has the message and delivers it again after the restart. That is **at-least-once** delivery,
+and it means the same event can arrive twice, so a handler must be **idempotent**: running it twice
+leaves the same result as running it once.
+
+Here the analytics handler records a sale keyed by the order id. The `sales_facts` table is an
+assumption for this example, with a unique constraint on `order_id`:
+
+```ts
+subscribe('OrderPlaced', 'analytics', async (e) => {
+  await pool.query(
+    `INSERT INTO sales_facts (order_id, cents) VALUES ($1, $2)
+     ON CONFLICT (order_id) DO NOTHING`,
+    [e.orderId, e.totalCents],
+  );
+});
+```
+
+Delivered twice, the second insert hits the conflict and does nothing, so the sale is counted once.
 
 Start in-process for reactions inside one service: it is the same Observer pattern, and moving to
 a broker later only changes how `subscribe` and `emit` are implemented. Move a reaction to a broker
@@ -368,6 +537,11 @@ the same crash window as the last step, which is exactly what the Outbox closes.
     { at: 'em', note: 'Decoupled and resilient, at a price: the flow of the feature is no longer readable in one function.', tag: { em: '3 handlers' } },
   ]}
 />
+
+So when are events the right tool? The stage ends where the lesson began, with the problem solved.
+Checkout commits the order, emits `OrderPlaced` and replies 201 before any reaction has finished.
+Three wrapped handlers run on their own, and when analytics fails it is logged and counted while
+email and loyalty carry on.
 
 Use **domain events** when one fact triggers several reactions that are **secondary** to it:
 receipts, counters, notifications, cache busting. Checkout stays about checkout, new reactions are

@@ -3,7 +3,7 @@ title: "Retry & Circuit Breaker"
 order: 1
 group: "Reliability Patterns"
 summary: "Surviving a flaky dependency without making the outage worse."
-minutes: 21
+minutes: 22
 level: intermediate
 status: ready
 learn:
@@ -22,16 +22,16 @@ learn:
 ---
 
 The classic patterns shaped objects, and the architecture patterns shaped the service. This last
-group, **Reliability Patterns**, is about what happens at the edges of the shop API: the moments it
-talks to something it does not control. The payment provider, the email API, the inventory
-service, even Postgres: every one of them sits across a network, and networks drop packets,
-restart servers and slow down at the worst possible time.
+group, **Reliability Patterns**, is about the edges of the shop API: the moments it talks to
+something it does not control. The payment provider, the email API, the inventory service, even
+Postgres: each one sits across a network, and networks drop packets, restart servers and slow down
+at the worst possible time.
 
-The naive answers are "just try again" and "just wait longer". Both are how a small blip in one
-dependency becomes an outage of the whole shop. This lesson builds the grown-up versions:
-**timeouts** first, then **retries** with backoff and jitter, kept in check by budgets and
-idempotency keys, and finally the **circuit breaker**, which stops calling a dependency that is
-clearly down.
+The naive answers are "try again" and "wait longer". Both are how a small blip in one dependency
+becomes an outage of the whole shop. This lesson builds the grown-up versions. **Timeouts** come
+first. Then **retries** with backoff and jitter, kept in check by budgets and idempotency keys.
+Last comes the **circuit breaker**, which stops calling a dependency that is clearly down. The
+running example is `charge()`, the call from checkout to the payments API.
 
 ## Calls that fail
 <StepMeta short="Flaky calls" kind="problem" />
@@ -48,22 +48,36 @@ clearly down.
   hops={[
     { from: 'c', to: 'co', label: 'POST /checkout', note: 'A customer pays for order 42. Checkout cannot finish without asking the payment provider.' },
     { from: 'co', to: 'pay', label: 'charge()', note: 'Most days this takes 300 ms and nobody thinks about it.' },
-    { from: 'pay', to: 'co', label: '503', kind: 'error', note: 'Sometimes it fails fast: a 503 while the provider deploys. That is the easy case: we know it failed.' },
+    { from: 'pay', to: 'co', label: '503', kind: 'error', note: 'Sometimes it fails fast: a 503 while the provider deploys. That is the easy case: you know it failed.' },
     { from: 'co', to: 'pay', label: 'charge()', note: 'Sometimes it does neither. The request goes out and no answer comes back.', tag: { pay: 'no reply' }, set: { pay: 'hot' } },
     { at: 'co', note: 'Without a timeout, checkout just waits. Each waiting request holds a socket, memory and maybe a DB connection.', tag: { co: '200 waiting' }, set: { co: 'hot' } },
-    { from: 'co', to: 'c', label: '504', kind: 'error', note: 'After a minute the load balancer gives up for us. The customer sees an error anyway, and the server spent a minute producing it.', set: { co: 'down' } },
+    { from: 'co', to: 'c', label: '504', kind: 'error', note: 'After a minute the load balancer gives up for you. The customer sees an error anyway, and the server spent a minute producing it.', set: { co: 'down' } },
   ]}
 />
 
-A remote call can end in three ways: it **succeeds**, it **fails fast** (connection refused, a
-`503`), or it **hangs** (a slow server, a dropped packet, a full queue on the other side). The
-third is the dangerous one. A fast failure costs a few milliseconds; a hang costs everything the
-request is holding, for as long as it hangs.
+What can go wrong when checkout asks the payment provider to charge a card? A remote call can end
+in three ways.
 
-In the Server Runtime module we saw that one Node process serves thousands of requests at once
-because waiting is cheap. Cheap is not free: a few hundred requests stuck on a silent provider
-still pin sockets and pool connections, and soon the endpoints that never touch payments slow down
-too. A slow dependency is worse than a dead one.
+- It **succeeds**. On most days this takes about 300 ms and nobody thinks about it.
+- It **fails fast**: connection refused, or a `503` while the provider deploys. A fast failure costs
+  a few milliseconds, and you know the call failed.
+- It **hangs**: a slow server, a dropped packet, a full queue on the other side. No answer ever
+  comes.
+
+The third is the dangerous one, because a hang costs everything the request is holding, for as long
+as it hangs. Take the stage: with no timeout, checkout waits, and the load balancer in front of it
+gives up after a minute and returns a `504`. In that minute each stuck request keeps a socket, some
+memory and often a database connection. The `pg` pool has 10 connections by default, so ten stuck
+requests are enough to make every other endpoint that needs the database queue up behind them. On
+the stage, 200 requests are waiting.
+
+The Server Runtime module showed that one Node process serves thousands of requests at once because
+waiting is cheap. Cheap is not free. A few hundred requests stuck on a silent provider pin sockets
+and pool connections, and soon the endpoints that never touch payments slow down too. A slow
+dependency is worse than a dead one.
+
+In plain words: an error you receive quickly is a problem you can handle; silence is the one that
+takes the shop down.
 
 ## Timeouts first
 <StepMeta short="Timeouts" kind="technique" />
@@ -84,14 +98,15 @@ too. A slow dependency is worse than a dead one.
     { from: 'inv', to: 'co', label: 'ok, 200 ms', kind: 'response', note: 'Inventory answers quickly.', tag: { co: '2.8 s left' }, set: { inv: 'good' } },
     { from: 'co', to: 'pay', label: 'charge(), max 2 s', note: 'Payments gets at most 2 seconds, less if the budget is lower.' },
     { at: 'pay', note: 'The provider hangs. This time nobody waits forever.', tag: { pay: 'no reply' }, set: { pay: 'hot' } },
-    { from: 'pay', to: 'co', label: 'AbortError', kind: 'error', note: 'At 2 s the signal aborts the fetch and frees the socket. A hang has become an ordinary error.', tag: { co: '0.8 s left' } },
+    { from: 'pay', to: 'co', label: 'TimeoutError', kind: 'error', note: 'At 2 s the signal aborts the fetch and frees the socket. A hang has become an ordinary error.', tag: { co: '0.8 s left' } },
     { from: 'co', to: 'c', label: '503, try again', kind: 'response', note: 'The customer gets a fast, honest answer instead of a spinner. Retries and breakers can only work with errors, so timeouts come first.' },
   ]}
 />
 
-A **timeout** turns "no answer" into a clear failure you can handle. Node's `fetch` will wait
-minutes for a response by default, and `pg` waits forever for a free connection unless you set
-`connectionTimeoutMillis`. Set every limit explicitly:
+How long should checkout wait? A **timeout** turns "no answer" into a clear failure you can handle.
+Node's `fetch` waits for minutes by default, and `pg` waits forever for a free connection unless you
+set `connectionTimeoutMillis`. Set every limit explicitly. The stage gives the whole request one
+budget of 3 seconds and each call its own cap:
 
 ```ts
 export async function charge(orderId: string, cents: number, deadline: AbortSignal) {
@@ -104,15 +119,37 @@ export async function charge(orderId: string, cents: number, deadline: AbortSign
   if (!res.ok) throw new HttpError(res.status, res.headers.get('retry-after'));
   return res.json();
 }
-
-const deadline = AbortSignal.timeout(3000); // in the route: one budget for the whole request
-await reserveStock(order, deadline);
-await charge(order.id, order.totalCents, deadline);
 ```
 
-Pick the number from data, not hope: a little above the dependency's p99 latency (Testing &
-Observability showed how to read those percentiles). And pass the **deadline** down, so a call deep
-in the request never outlives the request that started it.
+`AbortSignal.timeout(2000)` is this call's own cap. `AbortSignal.any` combines it with the request's
+`deadline`, so the fetch is aborted at whichever comes first. `PAY_URL` is the provider's base URL
+from config, and `HttpError` (an error that carries the status) is defined in the next step. The
+route creates the deadline once and passes it down:
+
+```ts
+app.post('/checkout', async (req, res) => {
+  const deadline = AbortSignal.timeout(3000); // one budget for the whole request
+  try {
+    await reserveStock(order, deadline); // inventory answers in 200 ms: 2.8 s left
+    await charge(order.id, order.totalCents, deadline); // capped at 2 s
+    res.status(201).json({ ok: true });
+  } catch (err) {
+    if ((err as Error).name === 'TimeoutError') {
+      return res.status(503).json({ error: 'payments is slow, try again' });
+    }
+    throw err;
+  }
+});
+```
+
+Follow the numbers on the stage. Inventory takes 200 ms, leaving 2.8 s. Payments gets the smaller of
+its 2 s cap and the 2.8 s left, so 2 s. It hangs, the signal fires at 2 s, and 0.8 s remain, which is
+enough to send the customer a fast `503`. In Node, an aborted `fetch` rejects with a
+`TimeoutError` (checked on Node 22), so that is the name to test for.
+
+Pick each number from data, not hope: a little above the dependency's p99 latency (Testing &
+Observability showed how to read percentiles). And pass the **deadline** down, so a call deep in
+the request never outlives the request that started it.
 
 ## What to retry
 <StepMeta short="Retryable?" kind="idea" />
@@ -138,16 +175,41 @@ in the request never outlives the request that started it.
   ]}
 />
 
-A retry only helps when the failure is **transient**: the same request, sent again a little later,
-could succeed. Sort errors into two buckets before you write a single loop.
+Once failures are fast, should checkout simply try again? Only sometimes. A retry helps when the
+failure is **transient**: the same request, sent again a little later, could succeed. A permanent
+failure gives the same answer every time, so retrying it wastes time. Sort errors into two buckets
+before you write a loop. The stage walks three responses from one charge:
 
-**Worth retrying:** connection refused or reset, a timeout, `502`, `503`, `504`, and `429` (after
-the wait its `Retry-After` header asks for). In Postgres, a serialization failure (`40001`) or a
-deadlock (`40P01`) means "run the whole transaction again".
+**Worth retrying:** connection refused or reset, a timeout, `502`, `503`, `504`, and `429` (after the
+wait its `Retry-After` header asks for). In Postgres, a serialization failure (`40001`) or a deadlock
+(`40P01`) means "run the whole transaction again".
 
-**Never retrying:** `400`, `401`, `403`, `404`, `409`, `422`, and business answers such as a
-declined card or an out-of-stock item. The request itself is wrong, or the answer is a real "no".
-Retrying it wastes time, and for a declined card may even trip the bank's fraud checks.
+**Never retrying:** `400`, `401`, `403`, `404`, `409`, `422`, and business answers such as a declined
+card or an out-of-stock item. The request itself is wrong, or the answer is a real "no". Retrying it
+wastes time, and for a declined card may even trip the bank's fraud checks.
+
+```ts
+export class HttpError extends Error {
+  constructor(public status: number, public retryAfter: string | null = null) {
+    super(`HTTP ${status}`);
+  }
+}
+
+export function isRetryable(err: unknown): boolean {
+  if (err instanceof HttpError) return [429, 502, 503, 504].includes(err.status);
+  const name = (err as Error).name;
+  return name === 'TimeoutError' || name === 'TypeError'; // timed out, or fetch could not connect
+}
+
+export function retryAfterMs(err: unknown): number | undefined {
+  if (err instanceof HttpError && err.retryAfter) return Number(err.retryAfter) * 1000;
+}
+```
+
+On the stage, the `503` and the `429` pass `isRetryable`, and the `402` does not. `retryAfterMs`
+turns the `429`'s `Retry-After: 2` into 2000 ms, so the wrapper waits as told instead of using its own
+timer. It reads only the form with a number of seconds; the header may also hold a date. For
+connection failures, `fetch` throws a `TypeError` (its message is `fetch failed`).
 
 <Callout kind="watch-out">A timeout on a `POST` does not mean "it failed". It means "I do not know". The charge may have gone through and only the reply was lost. Retrying it is safe only with an idempotency key (step 6).</Callout>
 
@@ -175,36 +237,65 @@ Retrying it wastes time, and for a declined card may even trip the bank's fraud 
   ]}
 />
 
-Retrying **immediately** hammers a server that is already struggling. Retrying after a **fixed**
-delay is barely better: every client that failed together comes back together, in synchronized
-waves. Two ideas fix that:
+How long should the wrapper wait between attempts? Retrying **immediately** hammers a server that is
+already struggling. Retrying after a **fixed** delay is barely better: every client that failed
+together comes back together, in synchronized waves. On the stage, three API instances fail at the
+same instant, and with a fixed 1 s delay they would all return at the same instant. Two ideas fix
+that:
 
-- **Exponential backoff**: the wait grows with each attempt (200 ms, 400 ms, 800 ms...), up to a cap.
-- **Jitter**: the actual wait is random, up to that growing limit ("full jitter"), so clients drift apart.
+- **Exponential backoff**: the wait limit grows with each attempt (200 ms, 400 ms, 800 ms...), up to a cap.
+- **Jitter**: the actual wait is random between 0 and that limit ("full jitter"), so clients drift apart.
 
 ```ts
-export async function withRetry<T>(call: (attempt: number) => Promise<T>, max = 4): Promise<T> {
+const sleepReal = (ms: number) => new Promise((r) => setTimeout(r, ms));
+
+export async function withRetry<T>(
+  call: (attempt: number) => Promise<T>,
+  { max = 4, sleep = sleepReal, random = Math.random } = {},
+): Promise<T> {
   for (let attempt = 1; ; attempt++) {
     try {
       return await call(attempt);
     } catch (err) {
       if (attempt >= max || !isRetryable(err)) throw err;
-      const cap = Math.min(5000, 100 * 2 ** attempt);          // 200, 400, 800 ms... at most 5 s
-      const wait = retryAfterMs(err) ?? Math.random() * cap;   // the server's hint, or full jitter
-      await new Promise((resolve) => setTimeout(resolve, wait));
+      const cap = Math.min(5000, 100 * 2 ** attempt); // 200, 400, 800 ms... at most 5 s
+      const wait = retryAfterMs(err) ?? random() * cap; // the server's hint, or full jitter
+      await sleep(wait);
     }
   }
 }
 ```
 
-Keep `max` small (3 or 4 attempts in total) and make the whole thing respect the request's
-deadline: no point starting attempt 3 if only 100 ms are left.
+`isRetryable` and `retryAfterMs` are from step 3. After attempt 1 the wait is a random number
+between 0 and 200 ms, after attempt 2 between 0 and 400 ms, after attempt 3 between 0 and 800 ms.
+`sleep` and `random` are parameters only so a test can replace them. Pass a fake `random` that
+always returns 0.5 and a `sleep` that records its argument, and you can watch the waits:
+
+```ts
+const waits: number[] = [];
+const opts = { sleep: async (ms: number) => { waits.push(ms); }, random: () => 0.5 };
+
+const ok = async (n: number) => { if (n < 3) throw new HttpError(503); return 'ch_9'; };
+console.log(await withRetry(ok, opts), waits); // ch_9 [ 100, 200 ]
+
+waits.length = 0;
+const replies = [new HttpError(503), new HttpError(429, '2'), new HttpError(402)];
+await withRetry(async (n) => { throw replies[n - 1]; }, opts)
+  .catch((e) => console.log(e.message, waits)); // HTTP 402 [ 100, 2000 ]
+```
+
+The first call fails twice with `503` and succeeds on attempt 3, after waits of 100 ms and 200 ms.
+The second replays the stage from step 3: a `503` (waits 100 ms), a `429` with `Retry-After: 2` (waits
+2000 ms, ignoring jitter), then the `402`, which is not retryable and is thrown at once. With 4
+attempts the three waits add up to at most 200 + 400 + 800 = 1,400 ms, about 700 ms on average.
+That is why `max` stays small (3 or 4 attempts in total), and why the whole loop must respect the
+request's deadline: there is no point starting attempt 3 if only 100 ms are left.
 
 ## Retry storms
 <StepMeta short="Retry storms" kind="problem" />
 
 <Flow
-  label="The browser, the gateway and the shop API each retry three times, so one click becomes 27 calls to payments"
+  label="The browser, the gateway and the shop API each make up to 3 attempts, so one click becomes 27 calls to payments"
   w={24}
   h={9}
   nodes={[
@@ -215,26 +306,54 @@ deadline: no point starting attempt 3 if only 100 ms are left.
   ]}
   hops={[
     { at: 'pay', note: 'Payments is slow, not dead: about half its calls time out under the current load.', tag: { pay: 'overloaded' }, set: { pay: 'hot' } },
-    { from: 'br', to: 'gw', label: 'try ×3', note: 'The frontend retries a failed checkout 3 times.', tag: { gw: '3 calls' } },
-    { from: 'gw', to: 'api', label: 'try ×3', note: 'The gateway retries each failed upstream call 3 times too: 3 × 3 = 9.', tag: { api: '9 calls' } },
-    { from: 'api', to: 'pay', label: 'try ×3', note: 'And the shop API retries each charge 3 times: one click becomes 27 calls.', tag: { pay: '27 calls' }, set: { pay: 'down' } },
+    { from: 'br', to: 'gw', label: 'try ×3', note: 'The frontend makes up to 3 attempts at a failed checkout.', tag: { gw: '3 calls' } },
+    { from: 'gw', to: 'api', label: 'try ×3', note: 'The gateway makes up to 3 attempts at each upstream call too: 3 × 3 = 9.', tag: { api: '9 calls' } },
+    { from: 'api', to: 'pay', label: 'try ×3', note: 'And the shop API makes up to 3 attempts at each charge: one click becomes 27 calls.', tag: { pay: '27 calls' }, set: { pay: 'down' } },
     { at: 'pay', note: 'The extra load is exactly what keeps payments down. It cannot recover while every caller multiplies its traffic. That is a retry storm.' },
     { at: 'api', note: 'Fix: retry at one layer only, the one next to the failing call, and give it a budget: retries may add at most 10% extra calls.', tag: { api: 'budget 10%', gw: 'no retry' }, set: { api: 'good' } },
     { from: 'api', to: 'pay', label: '≤ 1.1× calls', note: 'Payments now sees at most 10% more traffic than normal, and it has room to recover.', tag: { pay: 'recovering' }, set: { pay: 'hot' } },
   ]}
 />
 
-Retries **multiply** across layers. Three layers that each try three times turn one user action
-into `3 × 3 × 3 = 27` calls, all aimed at the service that is already failing. The more it
-struggles, the harder it is hit. This is how a 30-second wobble becomes an hour-long outage.
+Can retrying make things worse? Yes, when more than one layer does it. The stage shows a payments
+provider that is slow, not dead: about half its calls time out. The browser makes up to 3 attempts at a failed checkout.
+The gateway makes up to 3 attempts at each upstream call. The shop API makes up to 3 attempts at each
+charge. Attempts **multiply** across layers:
+
+```ts
+const browser = 3, gateway = 3, api = 3;
+console.log(browser * gateway * api); // 27
+```
+
+One click becomes `3 × 3 × 3 = 27` calls at payments, which is the service already struggling. The
+extra load keeps it down, so it cannot recover. This is a **retry storm**, and it is how a 30-second
+wobble becomes an hour-long outage.
 
 Three rules keep retries polite:
 
 - **Retry in one place**, usually the layer closest to the failing dependency. Others pass the error up.
-- **Use a retry budget.** Allow retries only while they stay under, say, 10% of normal calls. A
-  simple version is a token bucket: each success adds 0.1 token, each retry spends one, and with an
-  empty bucket the call fails without retrying.
+- **Use a retry budget.** Allow retries only while they stay under, say, 10% of normal calls. A token
+  bucket is the usual version: each success adds 0.1 token, each retry spends one, and with an empty
+  bucket the call fails without retrying. This simpler counter shows the same limit:
+
+```ts
+class RetryBudget {
+  private calls = 0;
+  private retries = 0;
+  recordCall() { this.calls++; }
+  tryRetry(): boolean {
+    if (this.retries + 1 > this.calls * 0.1) return false; // over 10% extra calls
+    this.retries++;
+    return true;
+  }
+}
+```
+
 - **Stop retrying a dependency that is clearly down.** That is the circuit breaker, two steps on.
+
+After 100 calls, `tryRetry()` returns `true` 10 times and then `false`: payments sees at most 110
+calls for 100 requests, the `≤ 1.1×` on the stage, instead of the 27-fold load above. A real budget
+counts over a sliding window, so old calls stop counting.
 
 ## Idempotency keys
 <StepMeta short="Idempotency keys" kind="technique" />
@@ -258,18 +377,49 @@ Three rules keep retries polite:
   ]}
 />
 
-Retrying a read is harmless. Retrying a **write** can do it twice: two charges, two emails, two
-orders. Since a lost reply looks exactly like a failure, any write you retry must be
-**idempotent**: doing it twice has the same effect as doing it once.
+What if the charge went through and only the reply was lost? The stage shows exactly that: payments
+charges the card, then the connection resets. Checkout cannot tell "failed" from "succeeded but
+unheard", and retrying a write can do it twice: two charges, two emails, two orders. Retrying a read
+is harmless; retrying a **write** needs the write to be **idempotent**, meaning doing it twice has the
+same effect as doing it once.
 
 The standard tool is an **idempotency key**: a unique id per logical operation, sent with every
-attempt. Payment providers such as Stripe accept an `Idempotency-Key` header and remember the
-result for 24 hours. Derive the key from something stable (`charge-` plus the order id), never from
-the attempt, or each retry becomes a new operation.
+attempt. The provider stores the key with the result, and a repeat returns the stored result instead
+of acting again. Here is a small fake provider and the lost reply from the stage:
+
+```ts
+const stored = new Map<string, string>();
+let charges = 0;
+
+function providerCharge(key: string): string {
+  const seen = stored.get(key);
+  if (seen) return seen; // same key: return the stored result
+  charges++;
+  const id = `ch_${charges + 8}`;
+  stored.set(key, id);
+  return id;
+}
+
+async function charge(key: string, replyLost: boolean) {
+  const id = providerCharge(key);
+  if (replyLost) throw new Error('connection reset'); // charged, but the reply never arrives
+  return id;
+}
+
+const key = 'charge-ord_42';
+await charge(key, true).catch((e) => console.log('first try:', e.message)); // first try: connection reset
+console.log('retry:', await charge(key, false)); // retry: ch_9
+console.log('charges made:', charges); // charges made: 1
+```
+
+The first attempt charges the card and stores `ch_9` under the key. The retry finds the key and
+returns `ch_9` without charging again. Payment providers such as Stripe accept an `Idempotency-Key`
+header and remember the result for 24 hours. Derive the key from something stable (`charge-` plus the
+order id), never from the attempt number, or each retry becomes a new operation.
 
 Your own endpoints need the same treatment when **their** callers retry. The Idempotency lesson in
-Caching & Background Jobs built it for `POST /orders`: a unique constraint on the key, and the
-stored response replayed on a repeat.
+Caching & Background Jobs built it for `POST /orders`: a unique constraint on the key, and the stored
+response replayed on a repeat.
 
 ## Circuit breaker
 <StepMeta short="Circuit breaker" kind="technique" />
@@ -295,32 +445,73 @@ stored response replayed on a repeat.
   ]}
 />
 
-Retries assume the failure is brief. When a dependency is **down**, every call still waits for its
-timeout, and every retry adds load. A **circuit breaker** wraps the dependency and remembers
-recent results, like the fuse box in a house:
+What do you do when a dependency is not blinking but **down**? Retries assume the failure is brief.
+When the dependency is down, every call still waits for its timeout, and every retry adds load. A
+**circuit breaker** wraps the dependency and remembers recent results, like the fuse box in a house.
+It has three states:
 
 - **CLOSED**: calls pass through; failures are counted (a count in a row, or a rate over a window).
 - **OPEN**: past the threshold, calls fail immediately for a cool-down period.
-- **HALF-OPEN**: after the cool-down, a few trial calls go through. Success closes the breaker;
-  failure opens it again.
+- **HALF-OPEN**: after the cool-down, a trial call goes through. Success closes the breaker; failure
+  opens it again.
+
+Here is the smallest breaker that behaves like the stage: it opens after 5 failures in a row and
+cools down for 30 s. It takes the clock (`now`) as a parameter, so a test can move time without
+waiting. `BreakerOpenError` is a one-line error class, `class BreakerOpenError extends Error {}`,
+so callers can tell "the breaker refused" from "the call failed".
 
 ```ts
-import CircuitBreaker from 'opossum';
-
-const paymentsBreaker = new CircuitBreaker(chargeWithRetry, {
-  timeout: 2000,                // slower than this counts as a failure
-  errorThresholdPercentage: 50, // open when half the calls in the window fail...
-  volumeThreshold: 10,          // ...once there are at least 10 of them
-  resetTimeout: 30_000,         // stay OPEN for 30 s, then try HALF-OPEN
-});
-paymentsBreaker.on('open', () => logger.warn({ dep: 'payments' }, 'breaker OPEN'));
-
-const receipt = await paymentsBreaker.fire(order.id, order.totalCents);
+type Opts = { threshold: number; coolDownMs: number; now: () => number };
+export class Breaker<T> {
+  state: 'CLOSED' | 'OPEN' | 'HALF-OPEN' = 'CLOSED';
+  private failures = 0; private openedAt = 0;
+  constructor(private call: () => Promise<T>, private o: Opts) {}
+  async fire(): Promise<T> {
+    if (this.state === 'HALF-OPEN') throw new BreakerOpenError('probe in flight');
+    if (this.state === 'OPEN') {
+      if (this.o.now() - this.openedAt < this.o.coolDownMs) throw new BreakerOpenError('fail fast');
+      this.state = 'HALF-OPEN'; // cool-down over: this call is the probe
+    }
+    try {
+      const result = await this.call();
+      this.state = 'CLOSED';
+      this.failures = 0;
+      return result;
+    } catch (err) {
+      if (this.state === 'HALF-OPEN' || ++this.failures >= this.o.threshold) {
+        this.state = 'OPEN';
+        this.openedAt = this.o.now();
+      }
+      throw err;
+    }
+  }
+}
 ```
 
-Put the breaker **outside** the retry, so a retried call counts once, and keep one breaker per
-dependency (per host, not per request). Log and graph every state change: a breaker opening is
-exactly the alert you want on the dashboard from Testing & Observability.
+Now drive it with a fake clock and a payments call that fails until you flip a switch. This run
+follows the stage:
+
+```ts
+let t = 0; // fake clock, in ms
+let up = false;
+const charge = async () => { if (!up) throw new Error('timeout'); return 'ch_9'; };
+const breaker = new Breaker(charge, { threshold: 5, coolDownMs: 30_000, now: () => t });
+
+for (let i = 1; i <= 5; i++) {
+  await breaker.fire().catch(() => {});
+  console.log(`call ${i}: ${breaker.state}`);
+}
+// call 1: CLOSED ... call 4: CLOSED, call 5: OPEN
+await breaker.fire().catch((e) => console.log(e.message, '->', breaker.state)); // fail fast -> OPEN
+t += 30_000; // the cool-down passes
+up = true;
+console.log(await breaker.fire(), '->', breaker.state); // ch_9 -> CLOSED
+```
+
+Calls 1 to 4 print `CLOSED` (the stage's `4/5`), and the fifth failure prints `OPEN`. The next call
+returns `fail fast -> OPEN` without calling `charge` at all. After 30 s, the probe succeeds, the
+breaker closes and the count resets. Put the breaker **outside** the retry, so a retried call counts
+once, and keep one breaker per dependency (per host, not per request). One gap remains: a slow call started while CLOSED can finish during HALF-OPEN and be mistaken for the probe, so a production breaker tags each call with a generation number and ignores results from an older one.
 
 ## Fallbacks and bulkheads
 <StepMeta short="Fallback + bulkhead" kind="recap" />
@@ -346,19 +537,58 @@ exactly the alert you want on the dashboard from Testing & Observability.
   ]}
 />
 
-An open breaker still needs an answer for the user. A **fallback** is the plan B: a cached value,
-a sensible default, a feature switched off ("recommendations unavailable"), or, as here, queueing
-the work for later. Never fake success: a fallback that pretends a charge went through is worse
-than an error.
+What does the customer get while the breaker is open? An open breaker still needs an answer for the
+user. A **fallback** is the plan B: a cached value, a sensible default, a feature switched off
+("recommendations unavailable"), or, as on the stage, queueing the work for later. Checkout marks the
+order `payment_pending` and hands the charge to a background worker (pg-boss here, from the
+Background Jobs lesson). `paymentsBreaker` is a `Breaker` around the charge call, and `boss` is the
+pg-boss instance.
 
-A **bulkhead** limits how much of the service one dependency can use: a separate connection pool,
-or a concurrency limit (`p-limit`, an `undici` Agent with a `connections` cap) per dependency.
-Then a slow email provider can exhaust its own 5 slots, never the whole process.
+```ts
+async function checkout(order: Order) {
+  try {
+    const receipt = await paymentsBreaker.fire();
+    return { status: 201, body: receipt };
+  } catch (err) {
+    if (!(err instanceof BreakerOpenError)) throw err; // a real error goes up
+    await pool.query("UPDATE orders SET status = 'payment_pending' WHERE id = $1", [order.id]);
+    await boss.send('charge', { orderId: order.id }); // a worker retries later
+    return { status: 202, body: { message: 'Order received, payment pending' } };
+  }
+}
+```
 
-You rarely write these by hand. `opossum` gives you a breaker with fallbacks and events;
-`cockatiel` composes retry, breaker, timeout and bulkhead as policies; `p-retry` covers plain
-retries. Service meshes like Envoy can do the same outside your code. Whatever you use, the order
-of wrapping matters: **timeout inside retry inside breaker**.
+The customer gets `202 Accepted` and a confirmation email later: an honest, degraded answer beats an
+error page. Never fake success. A fallback that pretends a charge went through is worse than an
+error.
+
+A **bulkhead** limits how much of the service one dependency can use: a separate connection pool, or
+a concurrency limit (`p-limit`, an `undici` Agent with a `connections` cap) per dependency. On the
+stage, the email API gets 5 slots. When it slows down, only those 5 calls wait, and the rest of the
+process keeps its sockets and memory. Like the watertight compartments of a ship, one leak floods one
+compartment, not the hull.
+
+You rarely write a breaker by hand. `opossum` gives you one with fallbacks and events; `cockatiel`
+composes retry, breaker, timeout and bulkhead as policies; `p-retry` covers plain retries. Service
+meshes like Envoy can do the same outside your code. Here is the same idea in `opossum`, which opens
+on a failure rate instead of a count in a row:
+
+```ts
+import CircuitBreaker from 'opossum';
+
+const paymentsBreaker = new CircuitBreaker(chargeWithRetry, {
+  timeout: 2000,                // slower than this counts as a failure
+  errorThresholdPercentage: 50, // open when half the calls in the window fail...
+  volumeThreshold: 10,          // ...once there are at least 10 of them
+  resetTimeout: 30_000,         // stay OPEN for 30 s, then try HALF-OPEN
+});
+paymentsBreaker.on('open', () => logger.warn({ dep: 'payments' }, 'breaker OPEN'));
+
+const receipt = await paymentsBreaker.fire(order.id, order.totalCents);
+```
+
+`chargeWithRetry` is `charge` wrapped in `withRetry`. Whatever you use, the order of wrapping
+matters: **timeout inside retry inside breaker**.
 
 ## Tuning the breaker
 <StepMeta short="Tuning" kind="technique" />
@@ -385,15 +615,40 @@ of wrapping matters: **timeout inside retry inside breaker**.
   ]}
 />
 
-The defaults of a library are a guess. Five settings decide whether a breaker helps or hurts.
+Why would a breaker that works in a test fail in production? The defaults of a library are a guess,
+and five settings decide whether a breaker helps or hurts. The stage shows the classic mistake: it is
+3 a.m., only three customers check out in the whole minute, and two of the three calls hit a
+one-second blip. That is 2 failures out of 3, or 67%, above a 50% limit, from two data points.
 
-- **Rate or count.** A count of consecutive failures is simple, but a single success resets it, so a dependency failing 60% of the time never trips it. A **failure rate** over a window (`errorThresholdPercentage`) catches that. Rate is the better default.
+```ts
+type Window = { calls: number; failures: number };
+
+function shouldOpen(w: Window, errorPct: number, volume: number): boolean {
+  if (w.calls < volume) return false; // too little data to judge
+  return (w.failures / w.calls) * 100 >= errorPct;
+}
+
+const night = { calls: 3, failures: 2 };
+console.log(shouldOpen(night, 50, 0)); // true: breaker A, no minimum volume
+console.log(shouldOpen(night, 50, 10)); // false: breaker B, volumeThreshold 10
+console.log(shouldOpen({ calls: 12, failures: 7 }, 50, 10)); // true: 58% of 12 calls
+```
+
+Breaker A opens on noise, and for 30 s every customer gets the fallback though payments is already
+fine. Breaker B waits for 10 calls and keeps calling. When a real outage brings 7 failures in 12 calls
+(58%), B opens too. The five settings:
+
+- **Rate or count.** A count of consecutive failures is simple, but each success resets it. A
+  dependency that fails 60% of its calls resets the count most of the time, and a run of 5 failures
+  is rare (0.6 to the fifth power is about 8%, from any given call). A **failure rate** over a window
+  (`errorThresholdPercentage`) catches that. Rate is the better default.
 - **Window size.** The rolling window (10 s is typical) sets how much history counts. Too short and the breaker flaps; too long and it reacts after the damage.
-- **Minimum volume.** `volumeThreshold` says how many calls the window needs before the rate means anything. Without it, 2 failures out of 3 calls at night trip the breaker. Pick it from your real quiet-hour traffic.
+- **Minimum volume.** `volumeThreshold` says how many calls the window needs before the rate means anything. Pick it from your real quiet-hour traffic.
 - **Cool-down.** `resetTimeout` should match how fast the dependency usually recovers. If payments restarts in 20 s, a 5 minute cool-down turns a blip into a long outage; 1 s just hammers it. Start near the typical recovery time.
-- **Probes.** Half-open lets one call, or a few, through. Everything else arriving meanwhile fails fast. One success closes the breaker, one failure reopens it.
+- **Probes.** Half-open lets one call, or a few, through, because a crowd of probes would hit a server that is only just recovering. Everything else arriving meanwhile fails fast to the fallback. One success closes the breaker, one failure reopens it.
 
-Finally, keep **one breaker per dependency**, and per host when a dependency has several. If one of three inventory hosts is sick, a shared breaker would cut off the two healthy ones.
+Finally, keep **one breaker per dependency**, and per host when a dependency has several. If one of
+three inventory hosts is sick, a shared breaker would cut off the two healthy ones.
 
 ## Watching and testing it
 <StepMeta short="Watch + test" kind="technique" />
@@ -420,11 +675,49 @@ Finally, keep **one breaker per dependency**, and per host when a dependency has
   ]}
 />
 
-A breaker nobody can see is a breaker nobody trusts. Hook the `open`, `halfOpen` and `close` events of `opossum` to a log line and a metric on every change, labelled with the dependency name. Graph the state per dependency next to its error rate and latency, and alert when a breaker stays OPEN longer than a few cool-downs, because that means a real outage or a threshold set too tight.
+How do you know the breaker works, and how do you test a 30 second cool-down without waiting 30
+seconds? A breaker nobody can see is a breaker nobody trusts. Hook the `open`, `halfOpen` and
+`close` events of `opossum` to a log line and a metric on every change, labelled with the dependency
+name. Graph the state per dependency next to its error rate and latency, and alert when a breaker
+stays OPEN longer than a few cool-downs, because that means a real outage or a threshold set too
+tight. On the stage, one event fans out to the log, the metric and the alert rule.
 
-Test the logic **deterministically**. Replace the dependency with a stub that fails a set number of times, fire enough calls to pass the minimum volume, and assert the state is OPEN and that further calls fail fast. Then advance a fake clock past `resetTimeout` (fake timers in Vitest or Jest do this instantly), assert HALF-OPEN, let the stub succeed and assert CLOSED. No test should sleep for 30 real seconds. In staging, add **fault injection**: make payments slow or return 503s on purpose and watch the breaker, the fallback and the alert fire the way you designed.
+Test the logic **deterministically**. Replace the dependency with a stub that fails a set number of
+times, fire enough calls to reach the threshold, and assert the state is OPEN and that further calls
+fail fast. Then move a fake clock past the cool-down, assert the probe closes the breaker, and never
+sleep for 30 real seconds. This test uses the `Breaker` from step 7 with a threshold of 10, to match
+the stage's `fail ×10`:
 
-The breaker can live **inside the app** (a library like `opossum`) or **outside it**, in a proxy or service mesh (Envoy outlier detection, Istio). The library knows your business: it can run a fallback, treat a declined card as not a failure, and queue the charge. The proxy sees every service the same way, needs no code change, and ejects a bad host from the pool for all callers at once. It cannot invent a fallback, so many teams use both.
+```ts
+import assert from 'node:assert/strict';
+
+let t = 0; // fake clock
+let calls = 0;
+let up = false;
+const stub = async () => { calls++; if (!up) throw new Error('503'); return 'ch_9'; };
+const breaker = new Breaker(stub, { threshold: 10, coolDownMs: 30_000, now: () => t });
+
+for (let i = 0; i < 10; i++) await breaker.fire().catch(() => {});
+assert.equal(breaker.state, 'OPEN');
+await assert.rejects(breaker.fire(), /fail fast/);
+assert.equal(calls, 10); // the stub was not touched
+
+t += 30_000; // fake clock: no real waiting
+up = true;
+assert.equal(await breaker.fire(), 'ch_9'); // the probe
+assert.equal(breaker.state, 'CLOSED');
+```
+
+The test finishes in milliseconds. With `opossum`, the same job is done by Vitest's fake timers
+(`vi.useFakeTimers()` and `vi.advanceTimersByTime(30_000)`). In staging, add **fault injection**:
+make payments slow or return `503`s on purpose and watch the breaker, the fallback and the alert fire
+the way you designed.
+
+The breaker can live **inside the app** (a library like `opossum`) or **outside it**, in a proxy or
+service mesh (Envoy outlier detection, Istio). The library knows your business: it can run a
+fallback, treat a declined card as not a failure, and queue the charge. The proxy sees every service
+the same way, needs no code change, and ejects a bad host from the pool for all callers at once. It
+cannot invent a fallback, so many teams use both.
 
 <Callout kind="rule">Add a timeout to every call, retry only what is transient and idempotent, in one layer, with jitter, and put a breaker around anything that can go down.</Callout>
 

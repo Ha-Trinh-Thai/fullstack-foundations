@@ -25,10 +25,10 @@ joins cheap. This lesson keeps that promise for the shop's Postgres database. Sa
 before (`users`, `products`, `orders`, `order_items`), but picture the shop a few years on: about
 **2 million orders**. Ana is still user 1, and she now has 8 orders.
 
-The questions: why did a query that was instant at launch get slow, how do we *see* what Postgres
-does with it, which index fixes it, and what does that index cost? The System Design lesson
-**Indexes at Scale** covers how a B-tree is built and what happens across many machines; here we
-stay inside one database and the queries our API actually sends.
+Four questions drive the lesson. Why did a query that was instant at launch get slow? How do you
+*see* what Postgres does with it? Which index fixes it? And what does that index cost? The System
+Design lesson **Indexes at Scale** covers how a B-tree is built and what happens across many
+machines. This lesson stays inside one database and the queries the shop API actually sends.
 
 import { screen } from '/src/diagram/iso';
 
@@ -51,15 +51,17 @@ export const node = (id, label, col, row, status) => {
   <Note title="Every row, every time">To find Ana's 8 orders, Postgres reads all 2 million and throws the rest away.</Note>
 </Scene>
 
-`GET /orders` returns the signed-in user's orders, newest first. Under the hood it is one line of
-SQL: `SELECT id, created_at FROM orders WHERE user_id = $1`. With three orders it took no time at
-all. With two million it takes close to a tenth of a second, every time anyone opens the page, and
-it keeps growing with the table.
+Why did the orders page get slow when no code changed? `GET /orders` returns the signed-in user's
+orders. Under the hood it runs one line of SQL, with the user id passed as `$1`:
+`SELECT id, created_at FROM orders WHERE user_id = $1`. At launch the table had three orders and
+the query took no time. Now it has two million, and each page view takes close to a tenth of a
+second. The time grows with the table, not with the answer.
 
-Nothing is broken. The table simply has no way to say *where* user 1's rows are, so the only plan
-left is to read every row and test `user_id = 1` on each. That is a **sequential scan**: read the
-table front to back. It is a fine plan for a small table and a bad one for a big table when you
-want a handful of rows.
+Nothing is broken. The table has no way to say *where* user 1's rows are. So the handler sends the
+query, and Postgres reads every row, tests `user_id = 1` on each, and throws away all but Ana's 8.
+That is a **sequential scan**: read the table front to back. It is a fine plan for a small table and
+a bad one when you want a handful of rows out of millions. On the stage, that is the 2,000,000 rows
+read to return 8.
 
 Before adding anything, look at what the database is actually doing.
 
@@ -76,8 +78,10 @@ Before adding anything, look at what the database is actually doing.
   <Note title="Estimate vs actual">rows=10 is the planner's guess; actual rows=8 is what came back.</Note>
 </Scene>
 
-Put `EXPLAIN` in front of a query and Postgres prints the **plan** it would use, without running it.
-`EXPLAIN ANALYZE` runs the query for real and adds what actually happened.
+How do you know the database is scanning, instead of guessing? Put `EXPLAIN` in front of a query
+and Postgres prints the **plan** it would use, without running it. `EXPLAIN ANALYZE` runs the query
+for real and adds what actually happened. The output below is for Ana's query (assumed numbers from
+a table of this size, not a real run).
 
 ```sql
 EXPLAIN ANALYZE
@@ -91,14 +95,15 @@ SELECT id, created_at FROM orders WHERE user_id = 1;
 -- Execution Time: 88.440 ms
 ```
 
-Read it one node at a time. Each line that names an operation (here just `Seq Scan on orders`) is a
-**node**; bigger plans nest them as a tree, and indented children feed rows to their parent.
+Read it one node at a time. Each line that names an operation (here only `Seq Scan on orders`) is a
+**node**. Bigger plans nest nodes as a tree, and indented children feed rows to their parent.
 
 - `cost=0.00..37739.00` is the planner's estimate in its own units (not milliseconds): the cost to
   return the first row, then the cost to return all of them. It compares plans with it.
 - `rows=10 width=12` is the estimated row count and average row size in bytes.
 - `actual time=...` is in milliseconds, first row then last row, and `rows=8` is the real count.
 - `Rows Removed by Filter: 1999992` is the giveaway: almost everything read was thrown away.
+  Read 8 + 1,999,992 and you get the 2 million rows of the stage.
 
 Exact output varies by version: Postgres 18 also prints buffer counts with `ANALYZE` and shows
 row counts with decimals, and on a table this size Postgres may split the scan across worker
@@ -121,9 +126,11 @@ processes (a `Gather` above a `Parallel Seq Scan`). It still reads every row.
   <Note title="B-tree serves">=, a range with lower or greater than, BETWEEN, IN, IS NULL, and ORDER BY on the indexed column.</Note>
 </Scene>
 
-`CREATE INDEX orders_user_id_idx ON orders (user_id);` builds a second structure holding every
-`user_id` in sorted order, each with a pointer to its row. Run the same `EXPLAIN ANALYZE` and the
-plan changes to `Index Scan using orders_user_id_idx on orders`, with `Index Cond: (user_id = 1)`
+How can Postgres find Ana's rows without reading everything? Keep a second structure that lists
+every `user_id` in sorted order, each with a pointer to its row. That is an **index**, and
+`CREATE INDEX orders_user_id_idx ON orders (user_id);` builds one. Now the handler's query goes
+to the index first: it finds user 1's 8 entries, then fetches those 8 rows from `orders`, the two
+hops on the stage. Run the same `EXPLAIN ANALYZE` and the plan changes to `Index Scan using orders_user_id_idx on orders`, with `Index Cond: (user_id = 1)`
 instead of a `Filter`, and an execution time well under a millisecond. `Index Cond` means the
 index found the rows; `Filter` means rows were read and then tested.
 
@@ -131,15 +138,17 @@ For a few scattered rows you may instead see a `Bitmap Index Scan` feeding a `Bi
 the index collects the row locations first, then the table pages are visited in physical order.
 Same idea, fewer jumps around the disk.
 
-Without a `USING` clause, Postgres builds a **B-tree**, and that is the right default. It serves
+Without a `USING` clause, Postgres builds a **B-tree** (a sorted, balanced tree of keys), and that is
+the right default. It serves
 equality, ranges, `IN`, `IS NULL` and `ORDER BY` on the column. A `LIKE 'Mu%'` prefix search can use
 it only under the `C` collation or with the `text_pattern_ops` operator class, and `LIKE '%ug'`
 never can. Other types exist for other shapes of data: **GIN** for arrays, `jsonb` and full-text
 search, **GiST** for geometry and ranges, **BRIN** for huge tables whose rows arrive in order, such
 as an append-only log. How a B-tree reaches one key in a few page reads is in Indexes at Scale.
 
-The simulation below compares the two plans over an in-memory array. It is not Postgres: the
-"index" is a sorted array searched by halving, where a real B-tree reads a few pages instead.
+The simulation below compares the two plans over an in-memory array, with 10 orders per user. It
+is not Postgres: the "index" is a sorted array searched by halving, where a real B-tree reads a few
+pages instead.
 
 <Demo
   height={220}
@@ -190,15 +199,18 @@ to 20 while the table grows a thousandfold.
   <Note title="One probe per outer row">8 orders, 8 quick index lookups for their lines.</Note>
 </Scene>
 
-As the joins lesson said, Postgres indexes a primary key automatically but **not** a foreign key
-column. Go through the shop's three foreign keys:
+Does the index you just built cover every join the shop runs? As the [Joins](#/backend/joins)
+lesson said, Postgres indexes a primary key automatically but **not** a foreign key column. Go
+through the shop's three foreign keys:
 
 - `orders.user_id` had no index until the last step.
 - `order_items.order_id` is already covered: the primary key is `(order_id, product_id)`, and its
   index is sorted by `order_id` first.
 - `order_items.product_id` has nothing. Its primary-key column comes second, which does not help.
 
-Now the order page from the joins lesson, Ana's orders with their lines:
+Now run the order page from the joins lesson: Ana's orders with their lines. The `CREATE INDEX`
+on `product_id` fixes the third key; this particular query does not touch it, it relies on the
+first two:
 
 ```sql
 CREATE INDEX order_items_product_id_idx ON order_items (product_id);
@@ -215,10 +227,11 @@ WHERE o.user_id = 1;
 --         Index Cond: (order_id = o.id)
 ```
 
-(Timings and costs trimmed.) The **nested loop** takes each of Ana's 8 orders from the outer side
-and probes the inner side once per order, hence `loops=8`. In the inner node, `rows=2` is an
-average **per loop**, so the node returned 16 rows in total. Each probe is a few page reads, so this
-plan stays fast however many orders other users have.
+(Timings and costs trimmed; row counts are assumed.) The **nested loop** takes each of Ana's 8
+orders from the outer side and probes the inner side once per order, hence `loops=8`. In the inner
+node, `rows=2` is an average **per loop**, so the node returned 8 x 2 = 16 rows in total, which
+matches the 16 at the top. Each probe is a few page reads, so this plan stays fast however many
+orders other users have.
 
 Take away the index the inner side uses (imagine `order_items` keyed by a separate `id` column) and
 there is nothing to probe. Postgres would have to read every order line, by rescanning or by
@@ -239,17 +252,20 @@ search finds the child rows to delete.
   <Note title="(user_id, created_at)">Sorted by user, then by date inside each user. Read Ana's backwards from the newest.</Note>
 </Scene>
 
-`GET /orders` really asks for the **newest 20** of a user's orders:
-`WHERE user_id = $1 ORDER BY created_at DESC LIMIT 20`. With the single-column index, Postgres
-fetches all of that user's orders, then a `Sort` node orders them, then `Limit` keeps 20. For a
-customer with 30,000 orders, that is 30,000 fetches to return 20.
+Is one index per column enough? Not for the real page. `GET /orders` asks for the **newest 20** of
+a user's orders: `WHERE user_id = $1 ORDER BY created_at DESC LIMIT 20`. With the single-column
+index, Postgres fetches all of that user's orders, then a `Sort` node orders them, then `Limit`
+keeps 20. For Ana's 8 orders that is nothing, but for a customer with 30,000 orders it is 30,000
+fetches to return 20.
 
 A **composite** (multicolumn) index stores entries sorted by its first column, then by the second
-within each value of the first:
+within each value of the first. The stage shows it: keys read user, then month, so user 1's entries
+come first and are already in date order.
 
 `CREATE INDEX orders_user_created_idx ON orders (user_id, created_at);`
 
-Now all of Ana's entries sit together, already in date order. The plan becomes `Limit` over
+Now all of Ana's entries sit together, already in date order. Postgres jumps to the end of her
+run (the `start` pointer on the stage) and reads backwards. The plan becomes `Limit` over
 `Index Scan Backward using orders_user_created_idx`: there is no `Sort` node, and it stops after 20
 entries. A B-tree can be read in either direction, so one index serves both `ASC` and `DESC`.
 
@@ -281,10 +297,11 @@ can answer a query without visiting the table at all.
   <Note title="Indexes with rules">An index can enforce a rule, index a computed value, or cover only some rows.</Note>
 </Scene>
 
-You have used **unique indexes** already. Every `PRIMARY KEY` and `UNIQUE` constraint is enforced by
-one: `products.name UNIQUE` from SQL Basics quietly created `products_name_key`. A unique index
-rejects a second equal value, and doubles as a normal index for lookups. Some rules need more than
-a plain column, though.
+Which other indexes does the shop need? You have used **unique indexes** already. Every
+`PRIMARY KEY` and `UNIQUE` constraint is enforced by one: `products.name UNIQUE` from SQL Basics
+quietly created `products_name_key`. A unique index rejects a second equal value, and doubles as a
+normal index for lookups. Some rules need more than a plain column, though. Each statement below
+solves one of them.
 
 ```sql
 -- ana@shop.test and Ana@Shop.test must be one account
@@ -302,18 +319,19 @@ CREATE UNIQUE INDEX orders_one_new_key ON orders (user_id)
   WHERE status = 'new';
 ```
 
-An **expression index** stores the result of an expression instead of the raw column. It is used
-only when the query contains the **same expression**: `lower(email) = ...` matches, `email = ...`
-does not. That is also how you make uniqueness case-insensitive, which a plain `UNIQUE` constraint
-cannot do.
+An **expression index** stores the result of an expression instead of the raw column. For Ana,
+it stores `ana@shop.test` however she typed it. It is used only when the query contains the **same
+expression**: `lower(email) = ...` matches, `email = ...` does not. That is also how you make
+uniqueness case-insensitive, which a plain `UNIQUE` constraint cannot do.
 
-A **partial index** has a `WHERE` and contains only the rows that match. If 99% of orders are
-shipped, the index of new orders is about a hundredth of the size, cheap to keep and quick to
-search. The planner uses it only when it can prove the query's condition implies the index's, so
-write `status = 'new'` literally in the SQL; with `status = $1`, a plan reused for any value cannot
-rely on it. A **unique partial** index turns a business rule into a constraint. Our shop lets Ana hold two
-new orders, so it does not create the last one, but a shop that allowed only one unpaid order per
-user could, and the rule would hold for every writer.
+A **partial index** has a `WHERE` and contains only the rows that match. Assume 99% of the 2
+million orders are shipped: then the index of new orders holds about 20,000 entries, a hundredth of
+the size, cheap to keep and quick to search. The planner uses it only when it can prove the
+query's condition implies the index's, so write `status = 'new'` literally in the SQL; with
+`status = $1`, a plan reused for any value cannot rely on it. A **unique partial** index turns a
+business rule into a constraint. The shop lets Ana hold two new orders, so it does not create the
+last index above. A shop that allowed only one unpaid order per user could, and the rule would hold
+for every writer.
 
 ## What an index costs
 <StepMeta short="The bill" kind="idea" />
@@ -333,10 +351,12 @@ user could, and the rule would hold for every writer.
   <Note title="Paid on every write">1 table row plus 1 entry per index, all in the same transaction.</Note>
 </Scene>
 
-Every index is a copy of some columns that Postgres keeps in sync on every write. `POST /orders`
-now writes the row and an entry in each of the three indexes on `orders` (the partial one only
-while the order is new). Each index also takes disk and memory: on two million orders, a small index is
-tens of megabytes. `\di+` in `psql`, or `pg_relation_size`, shows the real size.
+If indexes make reads fast, why not index every column? Because every index is a copy of some
+columns that Postgres must keep in sync on every write. `POST /orders` now writes the table row
+plus an entry in each of the three indexes on `orders` (the partial one only while the order is
+new): 4 writes for one insert, as on the stage. Each index also takes disk and memory. On two
+million orders, a small index is tens of megabytes. `\di+` in `psql`, or `pg_relation_size`, shows
+the real size.
 
 Updates are cheaper than they look when they leave indexed columns alone. If the new row version
 fits on the same page, Postgres makes a **HOT** (heap-only tuple) update and skips the indexes
@@ -370,12 +390,14 @@ unless it enforces uniqueness.
   <Note title="Slower build, no outage">Two passes over the table while inserts and updates carry on.</Note>
 </Scene>
 
-A plain `CREATE INDEX` locks the table against writes while it builds. Reads carry on, but every
-`INSERT`, `UPDATE` and `DELETE` on `orders` waits until the build finishes. On a big table that can
-be minutes of checkouts hanging.
+Can you add an index to the live shop without stopping checkouts? A plain `CREATE INDEX` locks the
+table against writes while it builds. Reads carry on, but every `INSERT`, `UPDATE` and `DELETE` on
+`orders` waits until the build finishes. On a table of 2 million rows that can be minutes of
+checkouts hanging.
 
 `CREATE INDEX CONCURRENTLY orders_user_created_idx ON orders (user_id, created_at);` builds the same
-index while writes continue. The price:
+index while writes continue (the stage shows writes flowing while the new index reads the table).
+The price:
 
 - It is slower: it scans the table twice and waits for transactions already running to finish.
 - It **cannot run inside a transaction block**. Many migration tools wrap each migration in one, so

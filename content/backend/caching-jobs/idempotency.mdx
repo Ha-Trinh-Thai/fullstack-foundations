@@ -20,15 +20,16 @@ learn:
     step: 8
 ---
 
-Networks drop replies, clients retry, and Background Jobs showed that jobs are delivered at least
-once: a job may run more than once, so its work must be safe to repeat. The same is true of every write a client might send twice.
-This lesson makes the shop API (Node.js, TypeScript, Postgres via `node-postgres`) survive retries
-without creating a second order or charging a card twice.
+What happens when a customer's order request reaches the shop, but the reply never reaches the customer? The
+customer's browser sends the request again, and the shop has to decide whether this is a new order or the same
+one. Background Jobs showed the same problem on the queue side: a job is delivered at least once, so it may run
+twice. This lesson makes the shop API (Node.js, TypeScript, Postgres via `node-postgres`) survive retries without
+creating a second order or charging a card twice.
 
-Methods & Status Codes already sorted the methods: `GET`, `PUT` and `DELETE` are idempotent by
-definition, `POST` is not, and `PATCH` is not in general. We start from there. The System Design lessons **Timeouts &
-Retries**, **Message Queues** and **Sagas** cover when to retry, delivery guarantees and keys
-across many services; here the job is the code inside one service and one Postgres database.
+Methods & Status Codes already sorted the methods: `GET`, `PUT` and `DELETE` are idempotent by definition,
+`POST` is not, and `PATCH` is not in general. Start from there. The System Design lessons **Timeouts &
+Retries**, **Message Queues** and **Sagas** cover when to retry, delivery guarantees and keys across many
+services. Here the job is the code inside one service and one Postgres database.
 
 import { screen } from '/src/diagram/iso';
 
@@ -64,6 +65,10 @@ Ana clicks **Place order** for one Mug (800 cents). Her browser sends `POST /ord
 saves order 108 and charges her card, and then the reply is lost: her train enters a tunnel, a proxy
 times out, or the API process restarts a moment after `COMMIT`. Her browser sees an error.
 
+Here is what the stage shows if the browser simply tries again. Attempt 1 creates order 108 and charges 800
+cents, and its reply is lost. Attempt 2 is a second `POST /orders`: the shop cannot know it is a copy, so it
+creates order 109 and charges 800 cents again. The two number cards read 2 and 2, and Ana wanted 1 and 1.
+
 From the client's side, three very different things look exactly the same:
 
 - The request never arrived. Nothing happened.
@@ -96,13 +101,15 @@ once. The definition is about the **effect on the server**, not the bytes sent b
 Status Codes the second `DELETE` answered differently from the first and was still idempotent.
 
 So the goal is not to stop clients from retrying. Retrying is the only sane reaction to a lost reply,
-and libraries, proxies and job runners will retry whether we like it or not. The goal is to make the
+and libraries, proxies and job runners will retry whether you like it or not. The goal is to make the
 retry **harmless**: whatever number of copies of Ana's request arrive, the shop ends up with one
 order 108 and one charge.
 
 For a `POST`, the server cannot do that on its own. Two identical-looking requests for one Mug might
 be a retry, or Ana genuinely buying a second Mug a minute later. The client has to say which one it
 means, and the next step gives it a way.
+
+In plain words: a retry should be a no-op, and only the client knows which requests are retries.
 
 ## The Idempotency-Key header
 <StepMeta short="The key" kind="technique" />
@@ -133,9 +140,13 @@ promise it stores three things per key:
   different request.
 - The **response**: status code and body, so a retry gets the same answer.
 
+Take Ana's three attempts from step 1. All three carry `Idempotency-Key: 7f3a`. The server stores user 1, key
+`7f3a`, the fingerprint and, once it finishes, `201` with order 108. Attempts 2 and 3 find that row and get
+the stored `201` back. The shop did the work once.
+
 The header is a convention that payment APIs made popular. The IETF httpapi working group is
 standardising it as **"The Idempotency-Key HTTP Header Field"**, but as of late 2026 it is still an
-Internet-Draft (version 09, November 2026), not an RFC. Its draft rules are the ones this lesson
+Internet-Draft, not an RFC. Its draft rules are the ones this lesson
 uses, and most APIs that accept the header already behave this way.
 
 ## A key table in Postgres
@@ -176,8 +187,10 @@ ON CONFLICT (user_id, idem_key) DO NOTHING
 RETURNING idem_key;
 ```
 
-`ON CONFLICT DO NOTHING` turns a duplicate from an error into an empty result: `rowCount` is 1 for
-the request that claimed the key and 0 for every copy after it. Limit the key's length (Stripe caps
+`ON CONFLICT DO NOTHING` turns a duplicate from an error into an empty result. Walk through Ana's two
+copies. The first `INSERT` adds the row `(1, '7f3a', fingerprint)` and returns `idem_key`, so `rowCount` is 1:
+this request owns the key. The second `INSERT` hits the primary key, does nothing and returns no rows, so
+`rowCount` is 0: someone else owns it. Every later copy gets 0 too. Limit the key's length (Stripe caps
 it at 255 characters) and reject a missing key on routes that require one with a 400.
 
 ## Claim, work and reply in one transaction
@@ -196,8 +209,9 @@ it at 255 characters) and reject a missing key on routes that require one with a
   <Note title="All or nothing">Key, order and stored reply commit together, or none of them exist.</Note>
 </Scene>
 
-The trick is to claim the key, create the order and store the response in the **same transaction**,
-on one client from the pool as in Transactions:
+Claiming the key is not enough. What if the server crashes after the claim but before the order exists? A
+retry would then find a key with no order behind it. The fix is to claim the key, create the order and store
+the response in the **same transaction**, on one client from the pool as in Transactions:
 
 ```ts
 export async function createOrder(userId: number, key: string, body: OrderBody) {
@@ -216,6 +230,15 @@ export async function createOrder(userId: number, key: string, body: OrderBody) 
   } catch (err) { await client.query('ROLLBACK'); throw err; } finally { client.release(); }
 }
 ```
+
+Read the handler in the order the database sees it:
+
+1. `BEGIN`, then the claim `INSERT`. The unique index decides who owns key `7f3a`.
+2. If `rowCount` is 0, a copy already owns the key. Roll back and call `replay` (next step), which reads the
+   owner's row. `replay` uses `pool`, not this client, because this transaction is finished.
+3. If `rowCount` is 1, this request owns the key: insert order 108 and its lines.
+4. `UPDATE` the key row with `201` and the body `{ id: 108, status: 'new' }`.
+5. `COMMIT` makes the key, the order and the stored reply visible together.
 
 Doing it together buys three guarantees at once:
 
@@ -276,7 +299,8 @@ document.querySelectorAll('button').forEach((b, i) => {
   <Note title="Three answers">Replay a match, refuse a mismatch, and ask an early twin to come back later.</Note>
 </Scene>
 
-`replay` has more to do than return a row. The Idempotency-Key draft suggests these answers:
+What should the server answer when it sees key `7f3a` a second time? That depends on the stored row, and
+`replay` has more to do than return it. The Idempotency-Key draft suggests these answers:
 
 - **Same key, same fingerprint, response stored:** return the stored status and body. A retry of a
   request that failed with a stored 500 gets the 500 again; that is what Stripe does too, so only
@@ -285,6 +309,24 @@ document.querySelectorAll('button').forEach((b, i) => {
   **422** and do nothing. Never replay order 108 for a request that asked for something else.
 - **Same key, no response yet:** the first request is still running. Answer **409 Conflict**, and
   the client retries after a short wait.
+
+Here is `replay` for the three cases, reading the row that the claim left behind:
+
+```ts
+export async function replay(userId: number, key: string, fp: string) {
+  const { rows } = await pool.query(
+    'SELECT fingerprint, status_code, response FROM idempotency_keys ' +
+      'WHERE user_id = $1 AND idem_key = $2', [userId, key]);
+  const row = rows[0];
+  if (row.fingerprint !== fp) return { status: 422, body: { error: 'key reused' } };
+  if (row.status_code === null) return { status: 409, body: { error: 'in flight' } };
+  return { status: row.status_code, body: row.response };
+}
+```
+
+For Ana's retry with the same body, the fingerprints match and `status_code` is 201, so she gets
+`{ id: 108, status: 'new' }` again. If she sends key `7f3a` with two Mugs, the fingerprint differs and she
+gets 422. The 409 branch needs a claimed row with no reply yet, which the next paragraph explains.
 
 With the handler above, the third case shows up as a *wait* instead, because the twin blocks on the
 unique index until the first transaction ends. That is fine while transactions are short. When the
@@ -314,8 +356,9 @@ Background Jobs.
   <Note title="Shape the write">If repeating a statement cannot change anything, retries need no bookkeeping.</Note>
 </Scene>
 
-A key table is a general tool. Often a better one is to shape each write so that repeating it
-changes nothing. Three patterns cover most of the shop:
+A key table is a general tool, but it costs a table, a lookup and a cleanup job. Often a better answer is to
+shape each write so that repeating it changes nothing. Three patterns cover most of the shop. The third
+assumes `order_items` has a unique constraint on `(order_id, product_id)`:
 
 ```sql
 -- one order per checkout cart: the second insert does nothing
@@ -340,6 +383,9 @@ ON CONFLICT (order_id, product_id) DO UPDATE SET qty = EXCLUDED.qty;
 - **Absolute values, not deltas.** "Set quantity to 2" is idempotent; "add one" is not. This is the
   `PATCH` distinction from Methods & Status Codes, applied to SQL.
 
+Check the second statement with order 108 still `new`. The first run updates 1 row and `rowCount` is 1. The
+second run finds `status = 'paid'`, matches nothing, and `rowCount` is 0: the stage's "second run 0 rows".
+
 Natural keys win when the data has one. Use the key table when it has none, as with a raw
 `POST /orders` from a client that does not send a cart id.
 
@@ -361,9 +407,9 @@ Natural keys win when the data has one. Use the key table when it has none, as w
   <Note title="Both sides">A dedup row guards your database; the provider's key guards the charge.</Note>
 </Scene>
 
-Background Jobs said a job may run more than once, and so may a webhook a provider sends you: both
-are delivered **at least once**. The worker is now the one receiving duplicates, and the same two
-tools apply.
+Who receives the duplicates when the work moves to a queue? The worker does. Background Jobs said a job may
+run more than once, and so may a webhook (a request a provider sends to your API when something happens, such
+as a payment settling): both are delivered **at least once**. The same two tools apply.
 
 - **A dedup table.** Give every message a stable id (a job id, or the provider's event id for a
   webhook). In the same transaction as the job's effect, `INSERT INTO processed_messages (id) VALUES
@@ -378,7 +424,36 @@ made fresh per attempt: `charge-order-108`. A second run of the job then sends t
 provider returns the first result instead of charging again. Stripe, for example, accepts an
 `Idempotency-Key` on every `POST`, compares the parameters with the first request and errors if they
 differ, and for its v1 API replays the saved status and body (500s included) of the first attempt.
-Then a conditional `UPDATE` marks the order `paid`.
+Then a conditional `UPDATE` marks the order `paid`. Put together, a job for order 108 looks like this:
+
+```ts
+export async function chargeJob(job: { id: string; orderId: number }) {
+  const client = await pool.connect();
+  try {
+    await client.query('BEGIN');
+    const seen = await client.query(
+      'INSERT INTO processed_messages (id) VALUES ($1) ON CONFLICT DO NOTHING',
+      [job.id]);
+    if (seen.rowCount === 0) { await client.query('ROLLBACK'); return; }
+    const { rows: [order] } = await client.query(
+      'SELECT total_cents FROM orders WHERE id = $1', [job.orderId]);
+    await payments.charge(order.total_cents, { idempotencyKey: `charge-order-${job.orderId}` });
+    await client.query(
+      "UPDATE orders SET status = 'paid' WHERE id = $1 AND status = 'new'",
+      [job.orderId]);
+    await client.query('COMMIT');
+  } catch (err) {
+    await client.query('ROLLBACK');
+    throw err;
+  } finally { client.release(); }
+}
+```
+
+`payments` is a thin wrapper you own around the provider's SDK. On the first run the dedup insert returns 1, the
+charge goes out for the order's total with key `charge-order-108`, and order 108 becomes `paid`. If the job is delivered again, the
+insert returns 0 and the job stops. If the process dies after the charge but before `COMMIT`, the dedup row
+rolls back, the retry sends the same key, and the provider replays the first charge instead of making a
+second one. The transaction stays open during the provider call, so keep that call short.
 
 This is what "exactly once" means in practice: **at-least-once delivery plus idempotent
 processing**. Message Queues covers the delivery side; Sagas covers keys for steps that span

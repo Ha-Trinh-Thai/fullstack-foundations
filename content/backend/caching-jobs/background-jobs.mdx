@@ -23,7 +23,7 @@ learn:
 Caching in an App made the shop skip work it had already done. This lesson moves work the user
 is not waiting for *out of the request*. Two earlier lessons promised it: Concurrency Models and
 The Node.js Event Loop both said to put such work on a queue, answer straight away (The Node.js
-Event Loop even named `202 Accepted`), and let a separate worker process do it. Here we build that worker for the shop API, using the database
+Event Loop even named `202 Accepted`), and let a separate worker process do it. Here you build that worker for the shop API, using the database
 the shop already has.
 
 Everything stays inside one service and its Postgres. The System Design lesson **Message Queues**
@@ -45,10 +45,12 @@ one codebase on a Tuesday afternoon.
   <Note title="Inside POST /orders">commit order: 15 ms<br />render invoice PDF: 900 ms<br />send email: 3 s, then a timeout</Note>
 </Scene>
 
-Ana places an order. Since Transactions, `POST /orders` commits the order as `new` in a few
+Why does Ana wait four seconds for an order? Because the handler does more than she needs. Since Transactions, `POST /orders` commits the order as `new` in a few
 milliseconds. Then the handler grows: render an invoice PDF, call the email provider to send a
 confirmation, maybe resize the photo on a review. Each line looks harmless, and together they
-turn a 15 ms request into a 4-second one.
+turn a 15 ms request into a 4-second one: on the stage, 15 ms for the commit plus 900 ms for the PDF
+plus 3 s on the email provider is about 3.9 s. The stage's 4.2 s adds time for the network and
+the rest of the handler (an assumption).
 
 It gets worse when something outside is sick. If the email provider times out, should the order
 fail? The order is already committed and the stock reserved. Answering `500` makes Ana press Buy
@@ -81,7 +83,7 @@ A simple test sorts the work: **does the response need the result?**
   <Note title="Two processes">The API writes a job and answers. The worker, a separate process, does it.</Note>
 </Scene>
 
-A **background job** is a small record that says "do this task with this data": `order-email`
+How does the handler answer before the work is done? A **background job** is a small record that says "do this task with this data": `order-email`
 for order 106, `invoice-pdf` for order 106. The request handler writes the record and answers. A
 **worker** process picks records up and does the work, at its own pace, retrying when something
 fails.
@@ -109,6 +111,8 @@ Content-Type: application/json
 {"id": 17, "status": "queued"}
 ```
 
+In plain words: `201` means "done, here it is", `202` means "got it, come back later".
+
 The `202` should tell the client where to follow up. A common shape is a status resource,
 `/exports/17`, linked from a `Location` header or the body. The client polls it with `GET` and sees
 `queued`, then `running`, then `done` with a download link (or `failed` with a reason). The web
@@ -128,7 +132,7 @@ app can poll every few seconds, or the shop can email the owner when the file is
   <Note title="Between two writes">COMMIT succeeded. The process died before the job reached the queue. Nobody will ever email Ana.</Note>
 </Scene>
 
-Suppose the jobs live somewhere other than Postgres, say a Redis list behind a library. The
+Where should the job record live? Suppose first that the jobs live somewhere other than Postgres, say a Redis list behind a library. The
 handler now writes to **two** systems: it commits the order to Postgres, then pushes a job to
 Redis. Nothing ties those two writes together.
 
@@ -170,7 +174,9 @@ await client.query(
 await client.query('COMMIT'); // order, lines, stock and both jobs: all or nothing
 ```
 
-If anything fails before `COMMIT`, the `ROLLBACK` removes the jobs along with the order. If
+In order: `BEGIN` opens the transaction, the order row gets id 106, the lines and stock change,
+then one `INSERT` adds two job rows with payload `{"orderId": 106}`, and `COMMIT` makes everything
+visible at once. If anything fails before `COMMIT`, the `ROLLBACK` removes the jobs along with the order. If
 `COMMIT` succeeds, the jobs are as durable as the order. No gap remains. The payload carries just
 the order id, not a copy of the order: the worker reads the current row when it runs.
 
@@ -198,7 +204,7 @@ library is doing.
   <Note title="No waiting, no doubles">w2 skips the row w1 has locked and takes the next one.</Note>
 </Scene>
 
-Here is the table, and the one statement a worker runs to take a job:
+Two workers share one table, so how does each take a different job? Here is the table, and the one statement a worker runs to take a job:
 
 ```sql
 CREATE TABLE jobs (
@@ -224,6 +230,10 @@ find the row already taken. `SKIP LOCKED` changes that: rows another transaction
 simply **skipped**, so w2 moves on to the next free job at once. No two workers get the same job,
 and none of them queue up behind each other. (Postgres has had `SKIP LOCKED` since 9.5; it is
 meant for exactly this kind of queue table, not for ordinary reads.)
+
+Walk through the stage: w1 and w2 run the statement together. w1 locks `106 email` and marks it
+`running` with a lease 5 minutes ahead. w2 skips that locked row, locks `106 invoice` and
+claims it. Each gets one row, and neither waits.
 
 The `UPDATE` runs on its own, so its transaction commits immediately and the row lock goes away.
 From then on the row is protected by its **status and lease**: it is `running` until
@@ -252,7 +262,7 @@ small.
   <Note title="Lease expired">w1 sent the email, then died before marking the job done. After 5 minutes w2 claims it again.</Note>
 </Scene>
 
-w1 claims `106 email`, calls the email provider, and the process is killed before its `UPDATE ...
+What if a worker dies after doing the work but before saying so? Here is the stage's case: w1 claims `106 email`, calls the email provider, and the process is killed before its `UPDATE ...
 SET status = 'done'` runs. The row says `running` with a lease that nobody will renew. Once
 `locked_until` passes, the claim query treats it as free and w2 runs the job **again**. Without
 the lease the job would be stuck in `running` forever; with it, Ana gets her email, possibly
@@ -294,7 +304,7 @@ connection and an open transaction for the job's whole duration, which Transacti
   <Note title="Each failure waits longer">try 1, wait 1-2 s, try 2, wait 2-4 s, try 3, wait 4-8 s, try 4, then failed for good.</Note>
 </Scene>
 
-Jobs fail for two kinds of reasons. **Transient**: the email provider answered `503`, a timeout,
+What should happen when a job throws? Jobs fail for two kinds of reasons. **Transient**: the email provider answered `503`, a timeout,
 a deadlock. Trying later usually works. **Permanent**: the payload names an order that was deleted,
 an image file is corrupt. Trying later fails the same way forever (Message Queues calls these
 poison messages).
@@ -374,7 +384,7 @@ Some jobs are not triggered by a request but by the clock. OAuth Basics introduc
 nightly job that books parcels for every `paid` order with the shipping company, using the
 client credentials grant. Schedule it at 02:00.
 
-The naive way is a timer (`node-cron`, `setInterval`) inside the worker. That works with one
+How do you run something once a night when three workers each have a clock? The naive way is a timer (`node-cron`, `setInterval`) inside the worker. That works with one
 worker. With three replicas, three timers fire at 02:00 and the shop books every parcel three
 times. Two ways to make it run once:
 
@@ -409,7 +419,7 @@ is exactly what Idempotency is for.
   <Note title="Stop claiming, finish, exit">New jobs wait in the table for the next worker. The one in flight ends as done, or as a retry.</Note>
 </Scene>
 
-A few habits keep workers well-behaved:
+What keeps a fleet of workers healthy day to day? A few habits keep workers well-behaved:
 
 - **Concurrency per worker.** Jobs that mostly wait on the network (emails, webhooks) can run
   several at once in one Node process: claim up to, say, 5 and `await` them side by side, with a

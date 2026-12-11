@@ -27,7 +27,7 @@ Mugs and five Pens. That is not one SQL statement but several: a row in `orders`
 
 Everything here stays inside one Postgres database and one service. The System Design lesson
 **Distributed Transactions & Isolation** covers the general theory and what changes when data spans
-several databases; here the job is to get one checkout right in the code you actually write.
+several databases. Here the job is to get one checkout right in the code you actually write.
 
 ## An order that half-happens
 <StepMeta short="Half an order" kind="problem" />
@@ -42,17 +42,18 @@ several databases; here the job is to get one checkout right in the code you act
   <Note title="Four statements, one ran">1. INSERT order 104 (saved)<br />2. INSERT lines (never ran)<br />3. UPDATE Mug stock (never ran)<br />4. UPDATE Pen stock (never ran)</Note>
 </Scene>
 
-`POST /orders` for Cy runs four statements in a row. Unless you say otherwise, Postgres treats
-**each statement as its own transaction** and saves it the moment it finishes (this is called
-*autocommit*). So if the API process crashes, the deploy restarts it, or the third statement hits an
-error, whatever already ran stays.
+What happens if the server dies in the middle of an order? `POST /orders` for Cy runs four
+statements in a row, as listed on the stage. Unless you say otherwise, Postgres treats **each
+statement as its own transaction** (one unit of work that either happens or does not) and saves
+it the moment it finishes. This is called *autocommit*. So if the API process crashes, a deploy
+restarts it, or the third statement hits an error, whatever already ran stays.
 
 Here the order row 104 was saved and nothing else. The shop now has an order with no lines, and the
 Mug stock still says 12. Had the crash come one statement later, there would be lines but no stock
-change. Every split point leaves a different wrong state, and retrying the request just adds a
+change. Every split point leaves a different wrong state, and retrying the request only adds a
 second order.
 
-What we want is simple to say: either all four statements take effect, or none of them do.
+What you want is simple to say: either all four statements take effect, or none of them do.
 
 ## BEGIN, COMMIT, ROLLBACK
 <StepMeta short="BEGIN / COMMIT" kind="technique" />
@@ -67,8 +68,8 @@ What we want is simple to say: either all four statements take effect, or none o
   <Note title="One unit">Everything between BEGIN and COMMIT becomes visible and permanent together, or not at all.</Note>
 </Scene>
 
-Wrap the statements in a **transaction**: `BEGIN` opens it, `COMMIT` makes the whole group
-permanent, and `ROLLBACK` throws the whole group away.
+How do you ask for all-or-nothing? Wrap the statements in a **transaction**: `BEGIN` opens it,
+`COMMIT` makes the whole group permanent, and `ROLLBACK` throws the whole group away.
 
 ```sql
 BEGIN;
@@ -80,6 +81,11 @@ UPDATE products SET stock = stock - 5 WHERE id = 3;        -- Pen 40 -> 35
 COMMIT;
 ```
 
+Postgres runs these in order. After `BEGIN`, the first `INSERT` creates order 104 and returns its
+id. The second adds Cy's two lines, copying the prices (800 for the Mug, 200 for the Pen). The two
+`UPDATE`s lower the stock. Until `COMMIT`, nobody else sees any of it. When `COMMIT` returns, all of
+it exists.
+
 Now suppose Cy had also asked for a Cap, whose stock is 0. Its `UPDATE` would push stock to -1, the
 `CHECK (stock >= 0)` constraint from SQL Basics rejects it, and the statement fails. Postgres then
 marks the **whole transaction as failed**. Every later statement in it is refused with *current
@@ -89,7 +95,9 @@ rollback and reports `ROLLBACK`. Order 104, its lines and the Mug and Pen change
 
 That strictness is the point: after one failure, Postgres will not let you half-finish. (If you
 truly want to recover from one failed statement and carry on, `SAVEPOINT` lets you roll back to a
-mark inside the transaction. Most request handlers don't need it.)
+mark inside the transaction. Most request handlers do not need it.)
+
+In plain words: `BEGIN` starts a pile of changes, `COMMIT` publishes the pile, `ROLLBACK` bins it.
 
 ## What COMMIT promises
 <StepMeta short="Commit promises" kind="idea" />
@@ -107,18 +115,21 @@ mark inside the transaction. Most request handlers don't need it.)
   <Note title="Before and after COMMIT">Before: other sessions see none of order 104. After COMMIT returns: all of it, and it survives a crash.</Note>
 </Scene>
 
-Two of the classic ACID letters show up directly in the shop.
+What exactly does `COMMIT` promise? Two of the classic ACID letters (atomicity, consistency,
+isolation, durability) show up directly in the shop.
 
-**Atomicity, as other sessions see it.** While Cy's transaction is open, a dashboard query in
-another session sees no order 104 and Mug stock still 12. Postgres keeps old and new row versions
-side by side (MVCC), and rows written by an unfinished transaction are invisible to everyone else.
+**Atomicity, as other sessions see it.** *Atomic* means all or nothing. While Cy's transaction is
+open, a dashboard query in another session (the second block on the stage) sees no order 104 and
+Mug stock still 12. Postgres keeps old and new row versions
+side by side (this is called MVCC, multi-version concurrency control), and rows written by an
+unfinished transaction are invisible to everyone else.
 At `COMMIT` they all become visible at once. A rollback doesn't need to undo anything row by row:
 the transaction is marked aborted, its row versions stay invisible forever, and a background
 process (`VACUUM`) cleans them up later.
 
-**Durability.** When `COMMIT` returns, Postgres has written the change to its **write-ahead log
-(WAL)** and flushed that to disk. If the server loses power a second later, the order is still
-there after restart. That flush is part of why each commit costs a little time. The setting
+**Durability.** *Durable* means it survives a crash. When `COMMIT` returns, Postgres has written the
+change to its **write-ahead log (WAL)**, an append-only file of changes, and flushed that to disk.
+If the server loses power a second later, the order is still there after restart. That flush is part of why each commit costs a little time. The setting
 `synchronous_commit = off` trades it away for speed (a crash can lose the last fraction of a second
 of commits), so leave it on for orders and money.
 
@@ -144,9 +155,10 @@ Two smaller facts surprise people:
   <Note title="A transaction lives on a connection">BEGIN, every statement and COMMIT must travel on the same connection, here c1.</Note>
 </Scene>
 
-Postgres tracks a transaction **per connection**. The app, though, usually talks to a `Pool`, a
-small set of open connections (10 by default in `node-postgres`), and `pool.query(...)` borrows
-*any* free connection for that single query and hands it straight back.
+Why does a transaction in Node need more care than in `psql`? Postgres tracks a transaction **per
+connection**. The app, though, usually talks to a `Pool`, a small set of open connections (10 by
+default in `node-postgres`), and `pool.query(...)` borrows *any* free connection for that single
+query and hands it straight back.
 
 That makes a classic bug easy to write: `pool.query('BEGIN')`, then `pool.query('INSERT ...')`,
 then `pool.query('COMMIT')`. Each may land on a different connection. The `BEGIN` opens a
@@ -175,7 +187,8 @@ export async function placeOrder(userId: number, lines: Line[]) {
 ```
 
 `pool` is the same `new Pool()` as in the earlier lessons, and each `Line` is a product id plus a
-quantity. Three details carry the weight. Every query goes through `client`, never `pool`. The
+quantity. For Cy, the route calls it with two lines and gets back 104. Three details carry the
+weight. Every query goes through `client`, never `pool`. The
 `catch` rolls back and **re-throws**, so the route handler can still answer with an error status.
 And `finally` releases the client on every path: forget it and each failed order leaks a
 connection until the pool is empty and every request hangs. (If the connection itself broke,
@@ -197,9 +210,10 @@ connection until the pool is empty and every request hangs. (If the connection i
   <Note title="Read, decide, write">Ana reads 1. Ben reads 1. Ana writes 0, commits. Ben writes 0, commits.</Note>
 </Scene>
 
-Weeks later only **one Mug** is left, and Ana and Ben press Buy at the same moment. Suppose
-`addLine` is written the natural way: read the stock, check it in JavaScript, then write the new
-number.
+Is a transaction enough to stop two shoppers buying the same item? Weeks later only **one Mug** is
+left, and Ana and Ben press Buy at the same moment. Suppose `addLine` is written the natural way:
+read the stock, check it in JavaScript, then write the new number. Here is what the database sees,
+in order:
 
 1. Ana's transaction: `SELECT stock FROM products WHERE id = 1` returns 1. Enough, carry on.
 2. Ben's transaction does the same and also reads 1.
@@ -210,8 +224,8 @@ Two orders, one Mug, and no error anywhere. Both run inside proper transactions,
 help: at Postgres's default level each statement sees the latest committed data, and nothing stops
 two transactions reading the same value before either writes. Even the `CHECK (stock >= 0)`
 constraint can't catch it, because the app wrote the literal value 0, which is valid. This is the
-**lost update** (the System Design lesson draws its timeline); here it costs the shop a Mug it does
-not have.
+**lost update**: Ben's write overwrites Ana's without ever seeing it (the System Design lesson
+draws its timeline). Here it costs the shop a Mug it does not have.
 
 The simulation replays the race and the two fixes in the next step. It is plain JavaScript stepping
 through one fixed interleaving; no database runs in the page.
@@ -261,7 +275,8 @@ console.log('one Mug left: pick a strategy');`}
   <Note title="Check and change in one step">The second writer waits for the first, then re-checks the row before changing it.</Note>
 </Scene>
 
-The race lives in the gap between the read and the write, so close the gap.
+Where does the bug live? In the gap between the read and the write. Close the gap, and the race is
+gone.
 
 **Fix 1: a conditional `UPDATE`.** Do the check and the change in one statement:
 
@@ -271,8 +286,9 @@ An `UPDATE` locks each row it changes until the transaction ends. When Ben's sta
 Mug row, it waits for Ana's transaction. Once Ana commits, Postgres (at Read Committed) re-reads the
 newest version of the row and **evaluates the `WHERE` again**: stock is now 0, so Ben's update
 matches no row. In `node-postgres`, `result.rowCount` is then 0. Treat that as "out of stock": throw,
-let the `catch` roll back the order and its earlier lines, and answer `409 Conflict`. One statement,
-no extra round trip, and this is what `addLine` should do.
+let the `catch` roll back the order and its earlier lines, and answer `409 Conflict`. Ana's
+`rowCount` is 1, Ben's is 0, and the Mug is sold once. One statement, no extra round trip, and this
+is what `addLine` should do.
 
 **Fix 2: lock the row while you decide.** When the decision needs more than a `WHERE` can express
 (say, a per-customer limit computed in code), read with `SELECT stock FROM products WHERE id = $1
@@ -292,7 +308,8 @@ locks held, is covered in the System Design lesson.
   <Note title="Stronger means more aborts">Higher levels never show you a wrong answer. Instead they cancel a transaction with error 40001, and you run it again.</Note>
 </Scene>
 
-The fixes above rely on Postgres's default **isolation level**. The SQL standard names four levels;
+Why did the fix above work, and when would it not? It relies on Postgres's default **isolation
+level**, the rule for how much one running transaction can see of the others. The SQL standard names four levels;
 Postgres accepts all four names but implements three. Pick one with `BEGIN ISOLATION LEVEL
 REPEATABLE READ` (or `SET TRANSACTION ...` as the first statement), per transaction.
 
@@ -332,13 +349,15 @@ several rows and you'd rather retry than reason about every lock.
   <Note title="A cycle of waits">Neither can move. After about a second, Postgres aborts one of them.</Note>
 </Scene>
 
-Row locks bring a second kind of failure. Ana's basket is Mug then Pen; Ben's is Pen then Mug.
+Can row locks themselves go wrong? Yes, in a second kind of failure. Say Ana's basket is Mug then
+Pen, and Ben's is Pen then Mug.
 Ana's first `UPDATE` locks the Mug row, Ben's locks the Pen row, and then each waits for the row the
 other holds. Neither can ever proceed: a **deadlock**. Postgres checks for this after a lock wait of
 `deadlock_timeout` (1 second by default), finds the cycle and aborts one transaction with *deadlock
 detected*, SQLSTATE **`40P01`**. The other then continues normally.
 
-Two habits handle both this and the `40001` from the last step:
+Two habits handle both this deadlock and the `40001` from the last step. The code below shows
+both:
 
 ```ts
 // assumed: Line and placeOrder from step 4; userId and lines come from the request
@@ -358,13 +377,13 @@ await withRetry(() => placeOrder(userId, [...lines].sort(byProduct)));
 ```
 
 **Retry the whole transaction**, not the failed statement: after the error the transaction is
-already aborted, and the values it read may be stale. Keep the attempts few, wait a little longer
-each time with some randomness so the two rivals don't collide again in step, and only retry those
-two codes. A `23514` check violation, for example, will fail the same way every time.
+already aborted, and the values it read may be stale. Keep the attempts few (3 here), wait a little
+longer each time with some randomness so the two rivals do not collide again in step, and retry
+only those two codes. A `23514` check violation, for example, will fail the same way every time.
 
 **Lock in one fixed order.** Sorting the lines by `product_id` means every checkout locks the Mug
-(id 1) before the Pen (id 3), so a cycle can't form and this deadlock disappears instead of being
-retried. Note that `placeOrder` already rolls back and releases its client before the error reaches
+(id 1) before the Pen (id 3), so Ben also locks the Mug first and waits behind Ana. A cycle
+cannot form, and this deadlock disappears instead of being retried. Note that `placeOrder` already rolls back and releases its client before the error reaches
 `withRetry`, so each attempt starts on a clean connection.
 
 ## Keep transactions short
@@ -382,7 +401,8 @@ retried. Note that `placeOrder` already rolls back and releases its client befor
   <Note title="Every second inside counts">While the API waits on the network, the Mug row stays locked and the connection stays checked out.</Note>
 </Scene>
 
-A transaction holds its row locks and its pool connection until it ends. Everything that happens in
+Why not put the payment call inside the transaction, so everything succeeds or fails together? A
+transaction holds its row locks and its pool connection until it ends. Everything that happens in
 between, including time spent *outside* the database, is time other checkouts wait for the Mug row
 and time the pool is one connection short.
 
@@ -397,7 +417,7 @@ Keep each transaction to a few fast statements:
   charge the card) the transaction. A common shape: commit the order as `new` (unpaid) with stock
   reserved, call the payment API outside any transaction, then a second short transaction marks it
   `paid`, or releases the stock if the charge failed.
-- Don't wait on user input or a queue with a transaction open.
+- Do not wait on user input or a queue with a transaction open.
 - Let Postgres enforce limits: `lock_timeout` caps how long a statement waits for a lock,
   `statement_timeout` caps a statement's run time, and `idle_in_transaction_session_timeout` ends a
   session that sits inside an open transaction doing nothing.

@@ -21,12 +21,12 @@ learn:
     step: 8
 ---
 
-Layered Architecture gave the shop API a top and a bottom: routes call services, services call
-repositories, repositories call Postgres. Dependency Injection then let a service receive its
-collaborators through interfaces. **Hexagonal Architecture** (Alistair Cockburn, 2005, also called
-**Ports and Adapters**) takes both ideas to their end: there is no bottom. The business logic sits
-in the **middle**, and HTTP, Postgres, Stripe, SMTP and the queue are all equally **outside**,
-plugged in at the edge.
+[Layered Architecture](#/backend/dp-layered) gave the shop API a top and a bottom: routes call
+services, services call repositories, repositories call Postgres. [Dependency
+Injection](#/backend/dp-dependency-injection) then let a service receive its collaborators through
+interfaces. **Hexagonal Architecture** (Alistair Cockburn, 2005, also called **Ports and Adapters**)
+takes both ideas to their end: there is no bottom. The business logic sits in the **middle**, and
+HTTP, Postgres, Stripe, SMTP and the queue are all equally **outside**, plugged in at the edge.
 
 The hexagon shape means nothing in itself; it just leaves room to draw many sides. What matters is
 the split between **inside** (what the shop does) and **outside** (how it talks to the world).
@@ -52,21 +52,53 @@ edge, and through which box.
   hops={[
     { from: 'http', to: 'ctrl', label: 'POST /orders', note: 'The handler reads req.body, checks the user, and starts on the order.' },
     { from: 'ctrl', to: 'pg', label: 'INSERT orders', kind: 'data', note: 'It writes SQL inline, with the column names baked into the business code.' },
-    { from: 'ctrl', to: 'stripe', label: 'charges.create', note: 'It calls the Stripe SDK directly and branches on Stripe\'s error codes.' },
+    { from: 'ctrl', to: 'stripe', label: 'paymentIntents', note: 'It calls the Stripe SDK directly and branches on Stripe\'s error codes.' },
     { from: 'ctrl', to: 'smtp', label: 'sendMail()', note: 'Then nodemailer, with the template inline.' },
     { at: 'ctrl', note: 'The real rule, "never ship an unpaid order", is buried among req, res, SQL strings and SDK calls.', tag: { ctrl: 'everything' } },
     { from: 'cli', to: 'ctrl', label: 'reuse?', kind: 'error', note: 'The nightly import needs the same rule but has no req or res. So the logic gets copied, and the copies drift.', set: { ctrl: 'hot' } },
   ]}
 />
 
-A layered service already helps, but look at what still leaks into the middle: services that take
-`req`, repositories returning `pg` row objects, `Stripe.errors.StripeCardError` caught in business
-code. The rule "an order is only confirmed once paid" ends up spread over code that also knows
-about HTTP status codes and SQL.
+Why does a layered service still get hard to reuse? Because technology keeps leaking into the middle.
+Here is the order handler with everything in it, as the stage shows:
 
-That bites as soon as there is a **second way in** (a CLI import, a queue consumer, an admin tool)
-or a **second way out** (a new payment provider, a test with no database). Each one forces a copy
-of the logic or a fake HTTP request.
+```ts
+app.post('/orders', async (req, res) => {
+  const items: Item[] = req.body.items;
+  const total = items.reduce((s, i) => s + i.qty * i.priceCents, 0);
+  const { rows } = await pool.query(
+    "INSERT INTO orders (user_id, total_cents, status) " +
+    "VALUES ($1, $2, 'new') RETURNING id", [req.user.id, total]);
+  try {
+    await stripe.paymentIntents.create({
+      amount: total, currency: 'usd', confirm: true,
+      payment_method: req.body.paymentMethod,
+    });
+  } catch (err) {
+    if (err instanceof Stripe.errors.StripeCardError)
+      return res.status(402).json({ error: 'card declined' });
+    throw err;
+  }
+  await pool.query("UPDATE orders SET status = 'paid' WHERE id = $1",
+    [rows[0].id]);
+  await mailer.sendMail(
+    { to: req.user.email, subject: 'Order confirmed' });
+  res.status(201).json({ orderId: rows[0].id });
+});
+```
+
+`pool`, `stripe` and `mailer` are the shared pg, Stripe and nodemailer clients. Follow the stage:
+the handler reads `req.body`, writes SQL with column names inline, calls the Stripe SDK and branches on
+Stripe's own error class, then sends mail. The real rule, "an order only becomes `paid` after the card
+is charged", is buried among `req`, `res`, SQL strings and SDK calls.
+
+That bites as soon as there is a **second way in** (a CLI import, a queue consumer, an admin tool) or
+a **second way out** (a new payment provider, a test with no database). The nightly import needs the
+same rule but has no `req` or `res`. So the logic gets copied, and the copies drift apart. A
+test of the rule needs a real server, database and card.
+
+In plain words: the rule is the valuable part, and right now it cannot be used without the web, the
+database and Stripe attached.
 
 ## The hexagon: core, ports, adapters
 <StepMeta short="The hexagon" kind="idea" />
@@ -102,7 +134,9 @@ of the logic or a fake HTTP request.
   ]}
 />
 
-Three kinds of thing, and one picture:
+What if the rule lived somewhere that knew none of those technologies? Hexagonal Architecture splits
+the code into **inside** and **outside**, joined only through named openings. Three kinds of thing,
+and one picture:
 
 - The **core** (or domain, or application): entities like `Order`, their rules, and the **use
   cases** that coordinate them (`PlaceOrder`, `CancelOrder`). It imports no framework, driver or SDK.
@@ -110,9 +144,28 @@ Three kinds of thing, and one picture:
 - **Adapters**: code that connects one technology to one port. HTTP, a CLI, Postgres and Stripe are
   all just adapters.
 
-Ports come in two directions, which the next two steps take one at a time. **Driving** (primary)
-ports are what the outside calls **into**: the use cases. **Driven** (secondary) ports are what the
-core calls **out** to: storage, payments, notifications.
+On disk, the folders say which side a file is on:
+
+```text
+src/
+  core/              Order, PlaceOrder, ports; imports only core
+  adapters/
+    http/            driving: Express routes
+    postgres/        driven: PostgresOrders
+    stripe/          driven: StripeGateway
+    smtp/            driven: SmtpNotifier
+```
+
+Ports come in two directions. **Driving** (primary) ports are what the outside calls **into**: the
+use cases. **Driven** (secondary) ports are what the core calls **out** to: storage, payments,
+notifications. The next two steps take them one at a time.
+
+Trace one request on the stage. The HTTP adapter (driving, left) calls `execute(cmd)` on the
+`PlaceOrder` use case, in the core. The use case calls `save(order)` on the `OrderRepository` port.
+The Postgres adapter (driven, right) is what answers, running the `INSERT`. The core never named
+Postgres. It asked its own interface, and anything that implements the interface can answer. The same
+goes for `PaymentGateway`, whose Stripe adapter does the vendor-specific work and maps the result
+back.
 
 <Callout kind="remember">Left side: the world uses the app. Right side: the app uses the world. The core is in charge of both kinds of port.</Callout>
 
@@ -144,15 +197,17 @@ core calls **out** to: storage, payments, notifications.
   ]}
 />
 
-A **driving port** is the core's public API, phrased as what the business does. One port per use
-case keeps them small and gives each a clear name.
+How do three different entry points trigger the same business action? Each calls the same **driving
+port**: the core's public API, phrased as what the business does. One port per use case keeps them
+small and gives each a clear name.
 
 ```ts
 export interface PlaceOrder { // the driving port, owned by the core
-  execute(cmd: { userId: string; items: Item[] }): Promise<{ orderId: string }>;
+  execute(cmd: PlaceOrderCommand): Promise<{ orderId: number }>;
 }
+type PlaceOrderCommand = { userId: number; items: Item[] };
 
-export const orderRoutes = (placeOrder: PlaceOrder) => // the HTTP adapter
+export const orderRoutes = (placeOrder: PlaceOrder) => // HTTP adapter
   Router().post('/', async (req, res) => {
     const cmd = { userId: req.user.id, items: parseItems(req.body) };
     const { orderId } = await placeOrder.execute(cmd);
@@ -160,10 +215,24 @@ export const orderRoutes = (placeOrder: PlaceOrder) => // the HTTP adapter
   });
 ```
 
-The adapter does three jobs and no more: **translate** the incoming format into a command,
-**call** the port, **translate** the result or error back (a `PaymentDeclined` becomes a 402). Input
-validation of the shape (is `qty` a number?) belongs to the adapter; business validation (is this
-product still sold?) belongs to the core.
+`Router` is Express's, and `parseItems` is the adapter's own helper that checks the JSON shape. The
+adapter does three jobs and no more: **translate** the incoming format into a command, **call** the
+port, **translate** the result or error back (a `PaymentDeclined` becomes a 402). Status codes never
+enter the core. Input validation of the shape (is `qty` a number?) belongs to the adapter; business
+validation (is this product still sold?) belongs to the core.
+
+A second adapter drives the same port, with no `req` at all:
+
+```ts
+// import-orders.ts: the nightly CSV import
+for (const row of parseCsv(file)) {
+  await placeOrder.execute({ userId: row.userId, items: row.items });
+}
+```
+
+On the stage, the CLI and the queue consumer send the same `execute(cmd)` as the HTTP controller.
+A command for ten Caps (10 × 1200 = 12000 cents) reaches `Order` the same way from all three, and
+the rules run once, in one place. A new way in is a new adapter, never a change to the rules.
 
 ## Driven ports: what the core needs
 <StepMeta short="Driven ports" kind="technique" />
@@ -189,8 +258,8 @@ product still sold?) belongs to the core.
   ]}
   hops={[
     { from: 'http', to: 'uc', label: 'execute(cmd)', note: 'A command arrives through the driving port.' },
-    { from: 'uc', to: 'payP', label: 'charge(id, cents)', note: 'The core charges first. PaymentGateway returns ok or declined: two words the business understands.' },
-    { from: 'payP', to: 'stripe', label: 'paymentIntents', note: 'The Stripe adapter makes the SDK call and turns card_declined into the domain\'s declined.', set: { stripe: 'good' }, tag: { stripe: 'ok' } },
+    { from: 'uc', to: 'payP', label: 'charge(id, cents)', note: 'The core charges first. PaymentGateway returns paid or declined: two words the business understands.' },
+    { from: 'payP', to: 'stripe', label: 'paymentIntents', note: 'The Stripe adapter makes the SDK call and turns card_declined into the domain\'s declined.', set: { stripe: 'good' }, tag: { stripe: 'paid' } },
     { from: 'uc', to: 'repoP', label: 'save(order)', kind: 'data', note: 'Paid, so the order is saved through OrderRepository: the Repository pattern, as a port.' },
     { from: 'repoP', to: 'pg', label: 'INSERT', kind: 'data', note: 'The Postgres adapter maps Order to rows in orders and order_items, inside one transaction.', set: { pg: 'good' } },
     { from: 'uc', to: 'notP', label: 'orderPlaced()', kind: 'event', note: 'Then the Notifier port: the core says what happened, not how to tell anyone.' },
@@ -198,31 +267,62 @@ product still sold?) belongs to the core.
   ]}
 />
 
-A **driven port** is an interface the core declares because it **needs** something done, shaped by
-that need. The core writes the interface; the adapter, outside, implements it.
+What does the core do when it needs to store, charge or notify? It declares a **driven port**: an
+interface it writes because it **needs** something done, shaped by that need. The adapter, outside,
+implements it. These are the three ports `PlaceOrder` uses (`OrderRepository` is the interface from
+the Repository lesson, cut down to the two methods this use case needs; `PaymentGateway` is a simpler
+form of the one in the Adapter lesson, with only an order id and an amount):
 
 ```ts
-export interface OrderRepository { save(order: Order): Promise<void>; byId(id: string): Promise<Order | null> }
-export interface PaymentGateway { charge(orderId: string, cents: number): Promise<'ok' | 'declined'> }
+export interface OrderRepository {
+  save(order: Order): Promise<void>;
+  findById(id: number): Promise<Order | null>;
+}
+export interface PaymentGateway {
+  charge(orderId: string, cents: number): Promise<'paid' | 'declined'>;
+}
 export interface Notifier { orderPlaced(order: Order): Promise<void> }
+export class PaymentDeclined extends Error {
+  constructor(orderId: number) {
+    super(`payment declined: ${orderId}`);
+  }
+}
+```
+
+And the use case that calls them, written against the ports only:
+
+```ts
 export class PlaceOrderService implements PlaceOrder {
-  constructor(private orders: OrderRepository, private pay: PaymentGateway, private notify: Notifier) {}
+  constructor(
+    private orders: OrderRepository,
+    private pay: PaymentGateway,
+    private notify: Notifier,
+  ) {}
+
   async execute(cmd: PlaceOrderCommand) {
     const order = Order.create(cmd.userId, cmd.items);
-    const result = await this.pay.charge(order.id, order.totalCents);
+    const result =
+      await this.pay.charge(String(order.id), order.totalCents);
     if (result === 'declined') throw new PaymentDeclined(order.id);
-    order.markPaid();
-    await this.orders.save(order);
-    await this.notify.orderPlaced(order);
+    const paid: Order = { ...order, status: 'paid' };
+    await this.orders.save(paid);
+    await this.notify.orderPlaced(paid);
     return { orderId: order.id };
   }
 }
 ```
 
+`Order.create` totals the items and returns a `new` order. Follow the stage. The core charges
+first, and `PaymentGateway` answers `paid` or `declined`: two words the business understands. The Stripe
+adapter behind it makes the SDK call and turns Stripe's `card_declined` error into `'declined'`. Only
+after `paid` is the order saved as `paid`, through `OrderRepository` (the Repository pattern, as a port,
+with the Postgres adapter writing the `INSERT`). Then `Notifier` hears `orderPlaced`, and the SMTP
+adapter picks the template and sends the email.
+
 Two habits keep ports honest. Name methods after the **business** (`orderPlaced`, not `sendEmail`;
 `charge`, not `createPaymentIntent`). And return **domain** types: the adapter catches
-`StripeCardError` and returns `'declined'`, so vendor types never cross the wall. The wiring of
-which adapter fills which port is the composition root from the last lesson.
+`StripeCardError` and returns `'declined'`, so vendor types never cross the wall. Which adapter fills
+which port is decided in the composition root from the last lesson.
 
 ## The dependency rule
 <StepMeta short="Dependency rule" kind="idea" />
@@ -253,15 +353,56 @@ which adapter fills which port is the composition root from the last lesson.
   ]}
 />
 
-The whole style rests on one rule: **source-code dependencies point inward**. Adapters import the
-core; the core never imports an adapter, a framework or a driver. At runtime calls go both ways
-(the core calls the Postgres adapter), but in the code the adapter is the one doing the importing,
-because it implements the core's interface. That is the Dependency Inversion Principle applied to the
-whole application.
+What stops the core from slowly learning about Postgres? One rule: **source-code dependencies point
+inward**. Adapters import the core; the core never imports an adapter, a framework or a driver. At
+runtime calls go both ways (the core calls the Postgres adapter), but in the code the adapter does
+the importing, because it implements the core's interface. That is the Dependency Inversion Principle
+from the last lesson, applied to the whole application.
+
+Follow the stage. The HTTP adapter imports `PlaceOrder` from the core: outer depends on inner, allowed.
+It also imports `express`, which is fine, since turning HTTP into a command is its whole job. The
+Postgres adapter imports the `OrderRepository` port to implement it, and imports `pg`. Then someone
+adds `import pg` to `Order` to check stock. That arrow points outward, and the core now needs a
+database just to run.
 
 A rule nobody checks erodes within a quarter. Make the folders say it (`src/core/`,
-`src/adapters/http/`, `src/adapters/postgres/`) and let a tool enforce it: `dependency-cruiser`, or
-ESLint's `no-restricted-imports` scoped to `src/core/**`, failing CI on any outward import.
+`src/adapters/http/`, `src/adapters/postgres/`) and let a tool enforce it. Here ESLint's
+`no-restricted-imports` fails the build on any outward import from `src/core`:
+
+```js
+export default [{ // eslint.config.js (excerpt)
+  files: ['src/core/**/*.ts'],
+  rules: {
+    'no-restricted-imports': ['error', {
+      paths: ['express', 'pg', 'stripe', 'nodemailer'],
+      patterns: ['**/adapters/**'],
+    }],
+  },
+}];
+```
+
+The CI lint box on the stage runs this and the build fails. `dependency-cruiser` can express the same
+rule. The real fix is one more port, so every arrow points inward again:
+
+```ts
+export interface StockChecker { // core/ports.ts
+  inStock(productId: number, qty: number): Promise<boolean>;
+}
+
+export class PostgresStock implements StockChecker {
+  // adapters/postgres/postgres-stock.ts: pg stays out here
+  constructor(private db: Queryable) {} // as in the Repository lesson
+  async inStock(productId: number, qty: number) {
+    const { rows } = await this.db.query(
+      'SELECT stock FROM products WHERE id = $1', [productId]);
+    const row = rows[0] as { stock: number } | undefined;
+    return row !== undefined && row.stock >= qty;
+  }
+}
+```
+
+`inStock(2, 10)` asks whether ten Caps (product 2) are in stock, and it is true if the row says 10 or
+more. The core only knows the question, and the adapter holds the SQL.
 
 <Callout kind="watch-out">Leaks are subtle: an ORM decorator on `Order`, a `Request` type in a use-case signature, `process.env` read inside the core. Each one ties the middle to a technology.</Callout>
 
@@ -296,8 +437,24 @@ ESLint's `no-restricted-imports` scoped to `src/core/**`, failing CI on any outw
   ]}
 />
 
-Because the core only knows ports, replacing a technology is a local change: write a new adapter,
-test it on its own, change one line in `main.ts`. The same move gives you:
+What does the rule buy you? Replacing a technology becomes a local change. The business wants Adyen
+for European cards: you write `AdyenGateway`, one new file that implements `PaymentGateway`, and
+change one line in the composition root.
+
+```ts
+// main.ts: the only edit. AdyenGateway is the new file.
+const payments = new AdyenGateway(adyenClient);
+// was: new StripeGateway(stripe)
+
+const placeOrder = new PlaceOrderService(orders, payments, notifier);
+```
+
+`PlaceOrderService` and `Order` are not touched. Follow the stage: `charge()` used to reach the Stripe
+adapter, and now it reaches Adyen, with the same port in between. Email does the same trick, from an
+SMTP server to Amazon SES: write `SesNotifier`, inject it, and the core's tests still pass unchanged,
+because they never knew which adapter was there.
+
+The same move gives you:
 
 - **A provider per region or tenant**: a small adapter that implements `PaymentGateway` by routing
   to Stripe or Adyen (the Strategy pattern, as a port).
@@ -321,7 +478,7 @@ test it on its own, change one line in `main.ts`. The same move gives you:
   nodes={[
     { id: 'test', label: 'placeOrder.test', x: 0.5, y: 4, w: 5, h: 2, kind: 'client' },
     { id: 'uc', label: 'PlaceOrder', sub: 'the real core', x: 8.5, y: 3.9, w: 6, h: 2.2, kind: 'pattern' },
-    { id: 'mem', label: 'InMemoryOrders', x: 18, y: 1.1, w: 5.5, h: 1.8, kind: 'cache' },
+    { id: 'mem', label: 'InMemoryOrderRepo', x: 18, y: 1.1, w: 5.5, h: 1.8, kind: 'cache' },
     { id: 'pay', label: 'FakeGateway', x: 18, y: 4.1, w: 5.5, h: 1.8, kind: 'interface' },
     { id: 'note', label: 'FakeNotifier', x: 18, y: 7.2, w: 5.5, h: 1.8, kind: 'interface' },
   ]}
@@ -335,32 +492,56 @@ test it on its own, change one line in `main.ts`. The same move gives you:
   ]}
 />
 
-The core is plain TypeScript with interfaces at its edges, so the cheapest fakes are a few lines
-each. A `Map` behind `OrderRepository` is a complete, honest repository.
+How do you test "a declined card saves nothing" without a card, a server or a database? Call the use
+case directly, with in-memory adapters for its driven ports. The core is plain TypeScript with
+interfaces at its edges, so the fakes are a few lines each. `InMemoryOrderRepository` is the fake from
+the Repository lesson; a `Map` behind a port is a complete, honest repository.
 
 ```ts
-class InMemoryOrders implements OrderRepository {
-  saved = new Map<string, Order>();
-  async save(order: Order) { this.saved.set(order.id, order); }
-  async byId(id: string) { return this.saved.get(id) ?? null; }
+class FakeGateway implements PaymentGateway {
+  charged: string[] = [];
+  constructor(private outcome: 'paid' | 'declined') {}
+  async charge(orderId: string) {
+    this.charged.push(orderId);
+    return this.outcome;
+  }
 }
+class FakeNotifier implements Notifier {
+  sent: Order[] = [];
+  async orderPlaced(order: Order) { this.sent.push(order); }
+}
+```
 
+The fakes record what the core asked of them. Now the test:
+
+```ts
 it('keeps nothing when the payment is declined', async () => {
-  const orders = new InMemoryOrders();
+  const orders = new InMemoryOrderRepository();
+  const gateway = new FakeGateway('declined');
   const notifier = new FakeNotifier();
-  const placeOrder = new PlaceOrderService(orders, new FakeGateway('declined'), notifier);
+  const placeOrder = new PlaceOrderService(orders, gateway, notifier);
+  const cap = { sku: 'cap', qty: 10, priceCents: 1200 };
 
-  await expect(placeOrder.execute({ userId: 'u1', items: [mug] })).rejects.toThrow(PaymentDeclined);
-  expect(orders.saved.size).toBe(0);
+  await expect(placeOrder.execute({ userId: 1, items: [cap] }))
+    .rejects.toThrow(PaymentDeclined);
+  const [orderId] = gateway.charged;
+  expect(await orders.findById(Number(orderId))).toBeNull();
   expect(notifier.sent).toEqual([]);
 });
 ```
 
-This splits the test pyramid from Testing & Observability cleanly. **Core tests** cover every
-business rule with in-memory adapters. **Adapter tests** check each real adapter against its real
-technology, ideally with one shared **contract test** per port that both `InMemoryOrders` and
-`PostgresOrders` must pass, so the fake can never quietly lie. A few **end-to-end** tests check
-the wiring.
+The stage plays this test. It is just another driving adapter: no server, no supertest, no database.
+The fake gateway is set to decline, the case nobody wants to try with a real card. It answers
+`declined` for ten Caps (12000 cents), exactly as the Stripe adapter would after mapping, and the core
+throws its own `PaymentDeclined`. The test asserts in business language, not HTTP codes: the order was
+never saved, and no email went out. Thousands of cases like this run in a second.
+
+This splits the test pyramid from [Unit & Integration Tests](#/backend/unit-integration-tests)
+cleanly. **Core tests** cover every business rule with in-memory adapters. **Adapter tests** check
+each real adapter against its real technology (`PostgresOrders` against a test database,
+`StripeGateway` against the Stripe sandbox), ideally with one shared **contract test** per port that
+both the fake and the real adapter must pass, so the fake can never quietly lie. A few **end-to-end**
+tests check the wiring.
 
 ## Clean, Onion, and the cost
 <StepMeta short="Trade-offs" kind="recap" />
@@ -390,15 +571,43 @@ the wiring.
   ]}
 />
 
+What does all this separation cost? Mapping. One order crosses four shapes on its way in and out, and
+someone writes and tests every crossing. Here is the same 12000-cent order from the stage:
+
+```ts
+type Row = {
+  id: number; user_id: number; total_cents: number; status: string;
+};
+
+const toRow = (o: Order): Row => ({
+  id: o.id, user_id: o.userId,
+  total_cents: o.totalCents, status: o.status,
+});
+const fromRow = (r: Row): Order => ({
+  id: r.id, userId: r.user_id, totalCents: r.total_cents,
+  status: r.status as Order['status'],
+});
+
+const order: Order =
+  { id: 42, userId: 1, totalCents: 12000, status: 'new' };
+console.log(toRow(order));
+// { id: 42, user_id: 1, total_cents: 12000, status: 'new' }
+```
+
+That is the Postgres adapter's pair of mappings. Before it, the HTTP adapter maps the JSON body to a
+command, and the core builds the entity: four shapes in all (JSON, command, entity, row). In the
+stage the order goes JSON, command, `Order`, `toRow()`, and back with `fromRow()`. Every crossing is
+code that adds no feature.
+
 Hexagonal has close relatives. **Onion Architecture** (Jeffrey Palermo, 2008) and **Clean
-Architecture** (Robert C. Martin, 2012) draw concentric rings instead of a hexagon: entities in
-the centre, use cases around them, adapters and frameworks outside. The names differ; the rule is
-the same one from step 5. Learn one and you can read code written in any of them.
+Architecture** (Robert C. Martin, 2012) draw concentric rings instead of a hexagon: entities in the
+centre, use cases around them, adapters and frameworks outside. The names differ; the rule is the same
+inward-pointing one from step 5. Learn one and you can read code written in any of them.
 
 The cost is real:
 
 - **More files**: a port, an adapter and a fake for every external thing, plus wiring.
-- **Mapping**: JSON to command, entity to row and back. Code that adds no feature.
+- **Mapping**: JSON to command, entity to row and back, as above.
 - **Indirection**: "go to definition" lands on an interface; finding the code that runs takes a
   second hop.
 
@@ -412,5 +621,5 @@ route and a query.
 - Source code points inward; enforce it with folders and a lint rule in CI.
 - In-memory adapters test the core fast; contract tests keep the fakes honest.
 
-The next lesson splits the core itself in two: CQRS gives writes and reads separate models, and
-Event Sourcing stores the events instead of the current state.
+The next lesson splits the core itself in two: [CQRS](#/backend/dp-cqrs) gives writes and reads
+separate models, and Event Sourcing stores the events instead of the current state.

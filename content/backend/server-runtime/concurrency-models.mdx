@@ -26,7 +26,7 @@ top of that. The shop API has hundreds of customers, each with a request in prog
 few cores. How does one process keep all those requests moving?
 
 There are three common answers: a thread for each request, one event loop for all of them, and
-lightweight threads managed by the language runtime. We look at what each costs, where Node.js
+lightweight threads managed by the language runtime. You will see what each costs, where Node.js
 fits, and the bug all three share: two requests changing the same data, here the last Mug again.
 The next lesson, The Node.js Event Loop, then opens up Node's loop itself.
 
@@ -50,13 +50,15 @@ query: well under a millisecond of CPU. Then it sends the query to Postgres and 
 20 ms, for rows to come back over the network. Turning those rows into JSON is another fraction of
 a millisecond. Call it 1 ms of work and 20 ms of waiting.
 
-If the server handled one request at a time, it would finish about 48 per second, and the CPU
-would sit idle 95% of the time. Ben's request would wait behind Ana's query even though the CPU had
+Each request takes 21 ms, so a server that handled one request at a time would finish 1,000 ms
+÷ 21 ms ≈ 48 per second (the stage's card). The CPU would be busy for 1 ms of every 21, about 5%,
+and idle the other 95%. Ben's request would wait behind Ana's query even though the CPU had
 nothing to do. Almost every web request looks like this: a little computing between long waits on
 a database, a cache, another API or the disk.
 
 So a server must keep **many requests in progress at once**, and start on Ben's while Ana's is
-waiting. How it does that is its **concurrency model**.
+waiting. How it does that is its **concurrency model**. (The 1 ms, 20 ms and the 5% are
+assumptions for this example; your own numbers will differ, but the shape holds.)
 
 ## Concurrency is not parallelism
 <StepMeta short="Not parallelism" kind="idea" />
@@ -74,16 +76,19 @@ waiting. How it does that is its **concurrency model**.
   <Note title="Two words">Concurrent: many tasks in progress. Parallel: several running at the same instant.</Note>
 </Scene>
 
-Two words get mixed up here.
+If a single core can serve hundreds of requests, is that parallelism? No, and two words get mixed
+up here.
 
 - **Concurrency** means several tasks are *in progress* during the same period. One core can do
   it by switching: run Ana's request until it waits, then Ben's, then Cy's.
 - **Parallelism** means several tasks are *executing at the same instant*, which needs several
   cores.
 
-A server needs concurrency first. When requests spend 95% of their time waiting, one core that
-switches well can keep hundreds of them going. Parallelism helps only with the other 5%, the
-moments when there is real computing to do.
+A server needs concurrency first. In the stage's left zone, one core takes turns between Ana, Ben
+and Cy: while Ana's query is out, it runs Ben's code. When requests spend 95% of their time
+waiting, one core that switches well can keep hundreds of them going. In the right zone, two cores
+run Ana and Ben at the same instant. Parallelism helps only with the other 5%, the moments when
+there is real computing to do.
 
 That gives the most useful label for any piece of work:
 
@@ -114,9 +119,10 @@ That gives the most useful label for any piece of work:
   <Note title="Four blocks stand for 200 threads">Each thread runs one request from start to end and sleeps while its query runs.</Note>
 </Scene>
 
-The oldest answer: give each request its **own thread** (or process) and let the operating system
-switch between them. The code is plain blocking code. `rows = db.query(...)` simply doesn't return
-until the rows arrive, and while it waits, the OS scheduler runs some other thread.
+What is the oldest way to serve many requests at once? Give each request its **own thread** (or
+process) and let the operating system switch between them. The code is plain **blocking** code: a
+call such as `rows = db.query(...)` does not return until the rows arrive, and while it waits, the
+OS scheduler runs some other thread.
 
 This is how a classic Java servlet container works (Tomcat's default pool is 200 threads), how
 Apache's *prefork* mode works (one process per connection), and how Python WSGI apps usually run
@@ -132,10 +138,12 @@ thread itself:
   microseconds, plus cold CPU caches. With thousands of threads, a real share of the CPU goes on
   switching instead of work.
 
-So servers use a **pool** of fixed size, and extra requests wait in a queue. The pool size then
-caps your throughput through Little's law (from Latency & Throughput): requests in progress =
-throughput × latency. With 200 threads and requests taking 100 ms, the server can finish at most
-200 ÷ 0.1 s = 2,000 requests per second, however idle the CPU is.
+So servers use a **pool** of fixed size, and extra requests wait in a queue (the orange block in
+the stage). The pool size then caps your throughput through Little's law (from Latency &
+Throughput): requests in progress = throughput × latency. Rearranged, throughput = requests in
+progress ÷ latency. With 200 threads and requests taking 100 ms, the server can finish at most
+200 ÷ 0.1 s = 2,000 requests per second, however idle the CPU is. The 201st customer waits in the
+queue until a thread frees up.
 
 ## Model 2: one event loop
 <StepMeta short="Event loop" kind="technique" />
@@ -153,11 +161,12 @@ throughput × latency. With 200 threads and requests taking 100 ms, the server c
   <Note title="Waiting is a small object">Each paused request is a promise and a few closures, not a thread with a stack.</Note>
 </Scene>
 
-The second answer turns the problem around: **one thread** runs every request, and it never sleeps
-on I/O. It starts the query, registers "call me when the rows arrive", and immediately moves on to
-the next ready piece of work. The operating system watches all the sockets at once (`epoll` on
-Linux, `kqueue` on macOS) and reports which ones are ready. The loop picks up ready events one
-after another, forever.
+Could one thread serve everyone if it never waited? The second answer turns the problem around:
+**one thread** runs every request, and it never sleeps on I/O. It starts the query, registers
+"call me when the rows arrive", and immediately moves on to the next ready piece of work. The
+operating system watches all the sockets at once (`epoll` on Linux, `kqueue` on macOS) and
+reports which ones are ready. The loop picks up ready events one after another, forever. This is
+an **event loop**.
 
 That is the model of Node.js, of nginx (a few worker processes, each running its own event loop),
 and of Python's `asyncio`. In Node, `await` is where a request steps aside:
@@ -173,9 +182,12 @@ app.get('/orders', async (req, res) => {
 });
 ```
 
-A waiting request costs a promise, a few closures and its socket, not a thread with its own stack,
-so ten thousand idle connections are cheap. There are no thread switches, because there is one thread. The price is
-that your code must never block: every wait has to be an `await` (or a callback), and a library
+Walk through Ana's `GET /orders`. The handler runs until `pool.query`, which sends the SQL to
+Postgres and returns a promise. `await` hands control back to the loop, which is free to read Ben's
+request. About 20 ms later Postgres answers, the socket becomes ready, and the loop resumes
+Ana's handler at `res.json`. A waiting request costs a promise, a few closures and its socket, not
+a thread with its own stack, so ten thousand idle connections are cheap. There are no thread
+switches, because there is one thread. The price is that your code must never block: every wait has to be an `await` (or a callback), and a library
 that waits synchronously holds up the whole server. If the promise mechanics are hazy, Promises &
 async/await covers them; The Event Loop in the Frontend track shows the same loop in the browser.
 
@@ -196,17 +208,18 @@ async/await covers them; The Event Loop in the Frontend track shows the same loo
   <Note title="One thread, one queue">While the export runs, no other callback can: no response is sent, no new request is read.</Note>
 </Scene>
 
-The event loop's strength is also its weak spot. Only one piece of JavaScript runs at a time, and
-it runs **until it returns or awaits**. Suppose an admin downloads every order as CSV, and the
-handler loops over 200,000 rows to build the string: 300 ms of pure computing with no `await`
-inside.
+What goes wrong when one request is heavy? The event loop's strength is also its weak spot. Only
+one piece of JavaScript runs at a time, and it runs **until it returns or awaits**. Suppose an
+admin downloads every order as CSV, and the handler loops over 200,000 rows to build the string:
+300 ms of pure computing with no `await` inside (an assumed figure; the stage uses it).
 
 For those 300 ms the loop does nothing else. Ben's 2 ms `GET /products` sits in the queue, Ana's
 rows have arrived from Postgres but her callback can't run, and even health checks stop answering.
 One slow request has become everyone's latency.
 
 In a thread-per-request server the same export would occupy one thread out of 200, and the OS would
-keep switching the others onto the CPU. In the event loop, CPU-bound work is shared pain.
+keep switching the others onto the CPU. In the event loop, CPU-bound work is shared pain: Ben's
+2 ms request now takes about 300 ms, as the stage's card shows.
 
 The rule for event-loop servers follows: **keep each turn of the loop short**. Long computations
 must be split into pieces, or moved off the loop (step 7). The Node.js Event Loop covers how to
@@ -226,8 +239,8 @@ spot a blocked loop and which Node APIs quietly block it.
   <Note title="M on N">Many cheap threads, run by the language runtime on a few OS threads, one per core.</Note>
 </Scene>
 
-The third answer keeps the blocking code of model 1 and the cheap waiting of model 2. The language
-runtime provides its **own threads**, far lighter than OS threads, and runs them on a small set of
+Can you keep the simple blocking code of model 1 and the cheap waiting of model 2? The third
+answer does. The language runtime provides its **own threads**, far lighter than OS threads, and runs them on a small set of
 OS threads, usually one per core. When a lightweight thread blocks on I/O, the runtime parks it,
 hands the socket to the same `epoll`-style machinery an event loop uses, and runs another one on
 that core. Code still reads `rows = db.query(...)`; the waiting underneath is non-blocking.
@@ -272,10 +285,11 @@ document.querySelectorAll('button').forEach((b) => { b.onclick = () => run(b.dat
 console.log('1000 clients, 4 cores: pick a workload');`}
 />
 
-With I/O-heavy work the thread pool hits its 200-thread ceiling while the CPU idles. The single
-event loop does better but is capped by one core, and lightweight threads are limited only by how
-many clients there are. With
-CPU-heavy work, cores are the limit for everyone, and a single loop gets a quarter of the machine.
+Read the I/O-heavy button first. Each request needs 100.2 ms, so the thread pool tops out at
+200 ÷ 0.1002 s ≈ 1,996 requests per second while the CPU idles. The single event loop is capped by
+its one core: 1 ÷ 0.2 ms = 5,000. Lightweight threads are limited only by the 1,000 clients:
+1,000 ÷ 0.1002 s ≈ 9,980. With the CPU-heavy button, 4 cores ÷ 20 ms = 200 requests per second for
+both the pool and the lightweight threads, and a single loop gets a quarter of the machine, 50.
 
 ## Workers for CPU work
 <StepMeta short="CPU workers" kind="technique" />
@@ -294,13 +308,15 @@ CPU-heavy work, cores are the limit for everyone, and a single loop gets a quart
   <Note title="Loop for waiting, workers for computing">The loop hands the CSV job to a worker and awaits its result like any other I/O.</Note>
 </Scene>
 
-Every model ends up with the same recipe for CPU-bound work: **run it on other cores, in a
-bounded pool**, so it cannot starve the code that handles requests.
+So what do you do with the CSV export? Every model ends up with the same recipe for CPU-bound
+work: **run it on other cores, in a bounded pool**, so it cannot starve the code that handles
+requests (the stage shows 3 workers).
 
 In Node that means a small pool of `worker_threads`, about one per spare core (Processes &
 Threads showed the API, and why a worker is never started per request). The loop posts the
-200,000 rows to a worker and simply `await`s the result, so to the loop it looks like any other
-I/O. Since messages are copied, send the worker what it needs, not a huge object it barely reads.
+200,000 rows to a worker and `await`s the result, so to the loop it looks like any other I/O. The
+300 ms of computing now happens on a worker, and Ben's `GET /products` is answered in its usual
+2 ms. Since messages are copied, send the worker what it needs, not a huge object it barely reads.
 
 Other runtimes have their own versions:
 
@@ -333,8 +349,9 @@ System Design lesson Vertical vs Horizontal.
   <Note title="Read, await, write">Ana reads 1 and awaits. Ben reads 1 and awaits. Both write 0.</Note>
 </Scene>
 
-Concurrency lets two requests touch the **same data** in the middle of each other's work. In
-Transactions that data was a Postgres row. The same race happens in plain memory.
+Can two requests collide when Node has only one thread? Concurrency lets two requests touch the
+**same data** in the middle of each other's work. In Transactions that data was a Postgres row.
+The same race happens in plain memory.
 
 With OS or lightweight threads it is immediate. `stock = stock - 1` is really read, subtract,
 write; two threads on two cores can both read 1 and both write 0. That is a **data race**, and the
@@ -354,10 +371,12 @@ export async function reserve(productId: number, userId: number) {
 }
 ```
 
-Ana's request reads 1 and awaits its query. The loop picks up Ben's request, which also reads 1 and
-awaits. Both resume and both write 0 from a value that went stale during the `await`: a lost
-update, without a single extra thread. The simulation runs this pattern for real with promises; a
-timer stands in for the query.
+Walk through it with one Mug left. Ana's request reads `left = 1`, passes the check and awaits its
+query. The loop picks up Ben's request, which also reads 1 and awaits. Ana resumes and writes 0.
+Ben resumes with his stale `left = 1`, and also writes 0. Two Mugs are sold from a stock of 1,
+the stage's card, and no extra thread was involved: a lost update. The simulation runs this pattern
+for real with promises; a timer stands in for the query. The first button shows both reads before
+either write, and `Mugs sold: 2 of 1` followed by `(oversold!)`.
 
 <Demo
   height={190}
@@ -403,11 +422,12 @@ console.log('one Mug left: pick a strategy');`}
   <Note title="Close the gap">Check and change with nothing in between, or let only one request in at a time.</Note>
 </Scene>
 
-The fixes mirror the ones in Transactions: close the gap between check and change, or make the
-others wait.
+How do you stop the oversell? The fixes mirror the ones in Transactions: close the gap between
+check and change, or make the others wait.
 
 **Take it before you await.** In Node, the simplest fix is to check and change with no `await` in
-between, and give the Mug back if a later step fails:
+between, and give the Mug back if a later step fails. Ana now takes the last Mug synchronously,
+so when Ben's request runs during her `await`, he reads 0 and gets `out of stock`:
 
 ```ts
 export async function reserve(productId: number, userId: number) {
@@ -438,6 +458,8 @@ sends it messages. An Erlang process (an *actor*) handles its mailbox one messag
 code sends requests down a *channel* to the goroutine that owns the map; a Node worker receives
 copies via `postMessage`. Go's advice sums it up: don't communicate by sharing memory, share memory
 by communicating.
+
+Try the second and third buttons in the earlier simulation: both end with `Mugs sold: 1 of 1`.
 
 One limit applies to all four: they work **inside one process**. Run the shop as four cluster
 processes and each has its own `Map` and its own lock, and the Mug is sold four times. State shared
