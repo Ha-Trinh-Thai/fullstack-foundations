@@ -21,10 +21,12 @@ learn:
     step: 7
 ---
 
-Every lesson in this module produced a check: unit tests, API tests, contracts, browser journeys,
-visual and accessibility checks, load tests, coverage. A check that depends on someone remembering
-to run it will be skipped on the busy day it matters. **Continuous integration (CI)** runs them for
-you, on every pull request, on a clean machine.
+Who runs the tests before a change reaches shoppers? If the answer is "the developer, when they
+remember", the suite will be skipped on the busy day it matters. This module produced many checks:
+unit tests, API tests, contracts, browser journeys, visual and accessibility checks, load tests and
+coverage. **Continuous integration (CI)** is a server that runs them for you, on every pull
+request (a proposed change that others review before it joins the main branch), on a clean
+machine.
 
 This lesson is about the **tests** in the pipeline. For how deploys, rollbacks and environments
 work, see [CI/CD & Deployments](#/system-design/cicd). Each step has a flow on the stage; **Pause**,
@@ -52,9 +54,24 @@ work, see [CI/CD & Deployments](#/system-design/cicd). Each step has a flow on t
   ]}
 />
 
-CI fixes this by making the check **automatic and shared**. On each pull request a fresh machine
-checks out the code, installs from the lockfile, and runs the suite. The result is the same for
-everyone and visible on the pull request, and it does not depend on anyone's laptop.
+Why do tests that pass on a laptop fail in production? Because a laptop is not the production
+setup. On the stage, the developer's machine has an old cached database, a different Node version
+and one file that was never committed. The tests pass there, review reads only the diff, and the
+change merges. Nobody ran the suite on that exact commit, so the broken checkout reaches shoppers
+first.
+
+CI fixes this by making the check **automatic and shared**. On each pull request, a fresh machine
+checks out the code, installs exactly what the lockfile says, and runs the suite. The result is
+the same for everyone, shows up on the pull request, and does not depend on one laptop. In shell
+terms, the clean machine runs the same few commands every time:
+
+```bash
+git clone <repo> && cd shop       # a clean checkout: no stray files
+npm ci                            # exactly the lockfile's versions
+npx vitest run                    # the suite, exit code 0 or not
+```
+
+A non-zero exit code from the last line is what turns the pull request's check red.
 
 ## Stage order
 <StepMeta short="Stage order" kind="technique" />
@@ -79,16 +96,40 @@ everyone and visible on the pull request, and it does not depend on anyone's lap
   ]}
 />
 
-Order stages by **cost and speed**, the same shape as the test pyramid: many cheap checks first,
-few expensive ones last.
+A pipeline has several kinds of test. Which should run first? The stage shows one pull request
+with four stages and their times: lint and types 20 s, unit 1 min, API 3 min, E2E 10 min.
+Order them by **cost and speed**, the same shape as the test pyramid (many cheap checks at the
+base, few expensive ones at the top):
 
 1. **Lint and types**: seconds, catch typos and wrong calls.
 2. **Unit tests**: about a minute, run in parallel.
 3. **API and integration tests**: minutes, need a database.
 4. **E2E tests**: the longest, and the ones most likely to need a retry.
 
-**Fail fast** matters more than it looks. Developers context-switch while they wait, and a red
-result after 13 minutes costs far more than the same result after 20 seconds.
+**Fail fast** means stopping at the first red stage. Suppose a unit test breaks. With the cheap
+stages first, you learn that after 20 s + 1 min, about 80 seconds. If E2E ran first, you would
+wait about 10 minutes for the same news. Developers switch to other work while they wait, and
+coming back is the expensive part.
+
+In GitHub Actions, the order is written with `needs`, which makes a job wait for another:
+
+```yaml
+jobs:
+  lint:
+    runs-on: ubuntu-latest
+    steps: [{ run: npm run lint && npx tsc --noEmit }]
+  unit:
+    needs: lint
+    runs-on: ubuntu-latest
+    steps: [{ run: npx vitest run }]
+  e2e:
+    needs: unit
+    runs-on: ubuntu-latest
+    steps: [{ run: npx playwright test }]
+```
+
+If `unit` fails, `e2e` never starts. The checkout and install steps are left out here; the next
+step shows a full job.
 
 ## A GitHub Actions job
 <StepMeta short="Actions job" kind="technique" />
@@ -113,7 +154,9 @@ result after 13 minutes costs far more than the same result after 20 seconds.
   ]}
 />
 
-A workflow file in `.github/workflows/` declares the trigger and the steps:
+What does a CI job look like in practice? A **workflow** is a YAML file in `.github/workflows/`
+that declares when to run (the trigger) and what to run (jobs made of steps). Each job starts on a
+**runner**, a fresh virtual machine. Here is the shop's end-to-end job:
 
 ```yaml
 name: tests
@@ -132,9 +175,16 @@ jobs:
       - run: npx playwright test
 ```
 
+Read it from the top. `on: pull_request` is the trigger from the first hop: it tests the pull
+request merged into the target branch, not just the branch alone. The runner starts empty, so
+`checkout` copies the code and `setup-node` installs Node 22. `npm ci` installs the lockfile's
+versions. `playwright install --with-deps` downloads the browsers and the system libraries they
+need, which a fresh runner lacks. The last line runs the tests, and its exit code becomes the
+check on the pull request.
+
 Use `npm ci`, not `npm install`: it fails when the lockfile and package file disagree, and it never
-rewrites the lockfile. Cache the package manager's download cache for speed, and run the same
-commands a developer runs locally, so a failure can be reproduced.
+rewrites the lockfile. The `cache: npm` line keeps the download cache between runs for speed. Run
+the same commands a developer runs locally, so a failure can be reproduced.
 
 ## Sharding and parallelism
 <StepMeta short="Sharding" kind="technique" />
@@ -161,13 +211,47 @@ commands a developer runs locally, so a failure can be reproduced.
   ]}
 />
 
-Playwright already runs test files in parallel **on one machine**, in worker processes. When the
-suite is still too slow, **shard** it across machines: `npx playwright test --shard=1/4`, `2/4`, and
-so on, one per matrix job.
+What if the E2E stage alone takes 40 minutes? Playwright already runs test files in parallel
+**on one machine**, in worker processes. When that is still too slow, **shard** the suite:
+split it into equal parts and run each part on its own machine. With 4 shards, each machine runs
+a quarter of the tests: 40 ÷ 4 = 10 minutes, plus about 1 minute of setup per machine.
 
-Two details matter. Shards need **independent tests** (tests that depend on order or shared data
-break here first). And the combined report needs the **blob reporter** in CI, with
-`npx playwright merge-reports` in a final job. Without it, a failure is buried in one of four logs.
+A **matrix** job in GitHub Actions starts one job per value and passes it in:
+
+```yaml
+  e2e:
+    runs-on: ubuntu-latest
+    strategy:
+      matrix:
+        shard: [1, 2, 3, 4]
+    steps:
+      # checkout, npm ci and browser install as in step 3
+      - run: npx playwright test --shard=${{ matrix.shard }}/4 --reporter=blob
+      - uses: actions/upload-artifact@v4
+        if: ${{ !cancelled() }}
+        with:
+          name: blob-${{ matrix.shard }}
+          path: blob-report
+```
+
+Each shard runs `--shard=1/4`, `2/4`, and so on. The **blob reporter** writes a raw report
+instead of an HTML one, and the last lines upload it. A final job downloads all four and merges
+them:
+
+```yaml
+  merge:
+    needs: e2e
+    if: ${{ !cancelled() }}
+    runs-on: ubuntu-latest
+    steps:
+      # checkout and npm ci again, then:
+      - uses: actions/download-artifact@v4
+        with: { pattern: 'blob-*', path: all-blobs, merge-multiple: true }
+      - run: npx playwright merge-reports --reporter html ./all-blobs
+```
+
+People open one report, not four logs. Shards also need **independent tests**: tests that depend
+on order or shared data break here first.
 
 ## Artifacts
 <StepMeta short="Artifacts" kind="technique" />
@@ -192,14 +276,33 @@ break here first). And the combined report needs the **blob reporter** in CI, wi
   ]}
 />
 
-A failure you cannot inspect is a failure you will re-run and hope. Keep the evidence:
+A test fails in CI and passes on your laptop. The CI machine is deleted a minute after the run,
+so how do you find out why? You keep the evidence. An **artifact** is a file a job saves so you
+can download it after the machine is gone. For a failed Playwright run, save:
 
 - The **HTML report** with screenshots and error messages.
 - **Traces** (`trace: 'on-first-retry'`), as in
-  [Locators, Waiting & Flaky Tests](#/testing/locators-flakiness).
+  [Locators, Waiting & Flaky Tests](#/testing/locators-flakiness). A trace is a recording of the
+  test: a timeline, DOM snapshots and network calls.
 - Logs of the app under test, and for load tests the k6 summary.
 
-Set a **retention period** (a week or two). Artifacts cost storage, and old ones are rarely opened.
+```yaml
+      - run: npx playwright test
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: playwright-report
+          path: playwright-report/
+          retention-days: 14
+```
+
+The point is `if: always()`. By default a step is skipped once an earlier step failed, and the
+test step is exactly the one that fails, so without it the report would never upload. In the
+stage's example, the developer downloads the trace and sees the second click landing on a button
+that had just re-rendered. No re-run is needed.
+
+`retention-days` sets how long GitHub keeps the files. A week or two is typical: artifacts cost
+storage, and old ones are rarely opened.
 
 ## Required checks
 <StepMeta short="Required checks" kind="solution" />
@@ -225,17 +328,35 @@ Set a **retention period** (a week or two). Artifacts cost storage, and old ones
   ]}
 />
 
-A check only protects you if the merge **depends** on it. In the repository settings, mark the CI
-jobs as **required** under branch protection. Otherwise a red build is advice.
+Does a red check stop anything? Only if the merge **depends** on it. By default a failed job
+is advice: the merge button still works. In the repository settings, mark the CI jobs as
+**required** under branch protection (a rule set for a branch such as `main`). Then the stage's
+red check disables the merge button until a new push turns it green, and nobody has to remember
+to look.
 
-Typical gates:
+Typical gates, the four on the stage:
 
 - The test jobs themselves (unit, API, E2E).
 - A **coverage floor** on new code ([Coverage & Mutation Testing](#/testing/coverage-mutation)).
 - **`can-i-deploy`** from the Pact Broker, so a breaking API change cannot merge
   ([Contract Testing with Pact](#/testing/contract-testing)).
-- In the Playwright config, **`forbidOnly: !!process.env.CI`**: a committed `test.only` fails the run
-  instead of silently skipping every other test.
+- **`forbidOnly`**: a committed `test.only` would silently skip every other test, so make it
+  fail the run instead.
+
+`forbidOnly` lives in the Playwright config:
+
+```ts
+import { defineConfig } from '@playwright/test';
+
+export default defineConfig({
+  forbidOnly: !!process.env.CI, // fail on test.only in CI only
+  retries: process.env.CI ? 2 : 0,
+  reporter: process.env.CI ? 'blob' : 'html',
+});
+```
+
+GitHub sets the `CI` environment variable on its runners, so `!!process.env.CI` is `true`
+there and `false` on a laptop, where a `test.only` is a handy debugging tool.
 
 ## Keeping it trusted
 <StepMeta short="Trust" kind="idea" />
@@ -260,12 +381,28 @@ Typical gates:
   ]}
 />
 
-A pipeline is only useful while people **believe** it. Two things destroy that belief: a test that
-fails at random, and a run so slow that people merge without waiting.
+Why do teams start ignoring a green or red build? Two things destroy belief in a pipeline: a
+test that fails at random (**flaky**), and a run so slow that people merge without waiting.
+Three habits keep it trusted. The stage shows each one.
 
-- **Track flaky tests** as work with an owner. Fix or delete them; never accept "just re-run it".
-- **Keep the pull request run short.** Move the heavy, rare checks to a **nightly** run.
+- **Track flaky tests** as work with an owner and a deadline. A retry hides flakiness, it does
+  not fix it. When a test fails and then passes on retry, record it. Never accept "just re-run
+  it".
+- **Keep the pull request run short.** About 10 minutes: unit, API, and the E2E journeys in one
+  browser. Move the heavy, rare checks (the full browser matrix, k6, visual checks, mutation) to
+  a **nightly** run, so results are waiting when people arrive.
 - Watch the **trend** (duration, failure rate, retries), not only today's result.
+
+A nightly run is the same workflow with a different trigger:
+
+```yaml
+on:
+  schedule:
+    - cron: '0 2 * * *'   # every day at 02:00 UTC
+  workflow_dispatch:       # and a manual button
+```
+
+Slow checks still find bugs within a day, and the pull request run stays fast.
 
 ## From commit to production
 <StepMeta short="Commit to prod" kind="case" />
@@ -291,15 +428,37 @@ fails at random, and a run so slow that people merge without waiting.
   ]}
 />
 
-The path for a shop change:
+How do all these pieces fit one change? Follow a single commit to the shop through the stage. A
+**smoke test** is a small set of checks that proves the deployed system is alive, here the
+journey sign in, add to cart, pay.
 
-1. **Pull request**: lint, types, unit, API, E2E, coverage and contract gates.
-2. **Merge to main**: build once, deploy to staging.
-3. **Staging**: smoke tests, and the nightly heavy suites.
-4. **Production**: promote, run smoke tests, watch the dashboards and error rate.
+1. **Pull request**: lint, types, unit, API, E2E, coverage and contract gates. All are green
+   for this commit.
+2. **Merge to main**: build once and deploy that build to staging. It is the same artifact
+   that was tested, not a rebuild per environment.
+3. **Staging**: smoke tests, and the nightly heavy suites. They prove that configuration,
+   secrets and the database are right.
+4. **Production**: promote the same artifact, run the smoke tests with a test account and the
+   payment provider's test card, and watch the dashboards and error rate. If they fail, the
+   pipeline rolls back at once.
 
-After release, a bug that slips through is a **missing test** or a **missing alert**. Both are worth
-a follow-up. The manual side, such as exploratory sessions and UAT, still runs in parallel
+One smoke test is enough to show the idea. It is the same file against both environments, and
+only the base URL changes (`BASE_URL` is set by the pipeline):
+
+```ts
+import { test, expect } from '@playwright/test';
+
+test('smoke: sign in, add a Mug, pay', async ({ page }) => {
+  await page.goto(process.env.BASE_URL!);
+  await page.getByRole('link', { name: 'Sign in' }).click();
+  await page.getByRole('button', { name: 'Add Mug to cart' }).click();
+  await page.getByRole('button', { name: 'Pay' }).click();
+  await expect(page.getByText('Order confirmed')).toBeVisible();
+});
+```
+
+After release, a bug that slips through is a **missing test** or a **missing alert**. Both are
+worth a follow-up. The manual side, such as exploratory sessions and UAT, still runs in parallel
 ([Risk-Based Testing, Smoke & Regression](#/testing/risk-regression)).
 
 ## Recap of the module
