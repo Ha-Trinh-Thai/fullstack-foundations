@@ -539,8 +539,9 @@ A reader should be able to follow every step without knowing the topic. Length i
 
 ### Code
 
-- At most 2 blocks per step, 25 lines each (a test checks). Aim for 5-15 lines, with lines of 72 characters or fewer:
-  wider lines scroll sideways on a phone.
+- At most 2 blocks per step, 25 lines each, no line over 80 characters except in literal
+  output blocks (`http`, `text`, `console`) (a test checks). Aim for 5-15 lines, with
+  lines of 72 characters or fewer: wider lines scroll sideways on a phone.
 - One idea per block. Leave out imports and setup that teach nothing, and say in the prose what is assumed ("`pool`
   is a `pg` Pool").
 - Make it runnable as written where you can. Generic CS and TypeScript samples type-check under `strict` and run with

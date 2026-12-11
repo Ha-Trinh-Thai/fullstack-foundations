@@ -120,6 +120,29 @@ describe('lessonLimitProblems', () => {
     expect(lessonLimitProblems('generic-cs/x/y.mdx', lesson(fence(26, 'ts'))).join('\n')).toMatch(/26 lines \(max 25\)/);
   });
 
+  it('allows a code line of 80 characters', () => {
+    const block = ['```ts', 'x'.repeat(80), '```'].join('\n');
+    expect(lessonLimitProblems('generic-cs/x/y.mdx', lesson(block))).toEqual([]);
+  });
+
+  it('flags a code line of 81 characters with its first characters', () => {
+    const block = ['```ts', 'const a = 1;', `const long = '${'y'.repeat(65)}';`, '```'].join('\n');
+    const out = lessonLimitProblems('generic-cs/x/y.mdx', lesson(block)).join('\n');
+    expect(out).toMatch(/a code line is 81 characters \(max 80\): "const long = 'yyy/);
+  });
+
+  it('does not measure literal output blocks (http, text, console)', () => {
+    const out = (lang: string) => ['```' + lang, 'o'.repeat(90), '```'].join('\n');
+    const body = [out('http'), out('text')].join('\n\n');
+    expect(lessonLimitProblems('generic-cs/x/y.mdx', lesson(body))).toEqual([]);
+  });
+
+  it('does not measure prose or Demo source lines', () => {
+    const prose = 'word '.repeat(40);
+    const demo = `<Demo js={\`console.log('${'z'.repeat(90)}')\`} />`;
+    expect(lessonLimitProblems('generic-cs/x/y.mdx', lesson([prose, demo].join('\n\n')))).toEqual([]);
+  });
+
   it('does not start a new step at a "## " line inside a fence', () => {
     const tricky = ['```md', '## Not a step', '```'].join('\n');
     const out = lessonLimitProblems('generic-cs/x/y.mdx', lesson([fence(1), fence(1), tricky].join('\n\n'))).join('\n');

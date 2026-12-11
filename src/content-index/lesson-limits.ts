@@ -1,9 +1,13 @@
 /**
  * Size limits on code in a lesson, checked by content-lint.test.ts.
- * Every track: at most 2 fenced code blocks per step (the intro counts as one segment), each at most 25 lines.
+ * Every track: at most 2 fenced code blocks per step (the intro counts as one segment), each at most 25 lines
+ * of at most 80 characters (a longer line scrolls sideways on a phone; literal output blocks are exempt).
  */
 export const MAX_FENCES_PER_STEP = 2;
 export const MAX_FENCE_LINES = 25;
+export const MAX_FENCE_LINE_CHARS = 80;
+/** Blocks that show literal output (an HTTP exchange, a log): their lines cannot be rewrapped, so length is not checked. */
+const OUTPUT_LANGS = new Set(['http', 'text', 'console']);
 export const MAX_DEMOS = 2;
 export const MAX_DEMO_SOURCE_LINES = 20;
 export const MAX_DEMO_KNOBS = 3;
@@ -98,8 +102,14 @@ export function lessonLimitProblems(name: string, text: string): string[] {
     }
   });
   for (const f of blocks) {
-    const lines = f.replace(/^[^\n]*\n/, '').replace(/\n?[ \t]*```[ \t]*$/, '').split('\n').length;
-    if (lines > MAX_FENCE_LINES) problems.push(`${name}: a code block is ${lines} lines (max ${MAX_FENCE_LINES})`);
+    const code = f.replace(/^[^\n]*\n/, '').replace(/\n?[ \t]*```[ \t]*$/, '').split('\n');
+    if (code.length > MAX_FENCE_LINES) problems.push(`${name}: a code block is ${code.length} lines (max ${MAX_FENCE_LINES})`);
+    const lang = /^[ \t]*```(\w*)/.exec(f)?.[1] ?? '';
+    for (const line of OUTPUT_LANGS.has(lang) ? [] : code) {
+      const chars = [...line].length;
+      if (chars > MAX_FENCE_LINE_CHARS)
+        problems.push(`${name}: a code line is ${chars} characters (max ${MAX_FENCE_LINE_CHARS}): "${line.trim().slice(0, 40)}…"`);
+    }
   }
   return problems;
 }

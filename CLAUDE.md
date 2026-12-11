@@ -30,7 +30,7 @@ Node 22.12+ (`.nvmrc`). Parallel agents must not run `npm run build` (it writes 
 ## Rules
 
 - Lessons: 7-10 `##` steps, one `<StepMeta>` and one stage element (`Flow`, `Scene` or `Demo stage`) per step,
-  learn list of 4-6 items; every track at most 2 code blocks per step (25 lines each) and 2 in-text demos per lesson. Design
+  learn list of 4-6 items; every track at most 2 code blocks per step (25 lines each, lines ≤ 80 characters) and 2 in-text demos per lesson. Design
   Patterns modules (both tracks), System Design, Frameworks & Libraries, Testing and TypeScript use a `<Flow>` on every step.
 - Components: CSS modules + design tokens, accessible names on every control, respect reduced motion, a test
   next to the code (`*.test.tsx`).
