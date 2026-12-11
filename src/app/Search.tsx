@@ -55,6 +55,8 @@ export function Search() {
       e.preventDefault();
       go(hits[Math.max(active, 0)].to);
     } else if (e.key === 'Escape') {
+      // Handled here, so an open drawer behind the search stays open.
+      if (showList) e.preventDefault();
       setOpen(false);
       setActive(-1);
     }

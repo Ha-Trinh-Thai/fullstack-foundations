@@ -66,6 +66,24 @@ describe('Link', () => {
     expect(byId(container, 'req')).toContainElement(getByText('HTTP'));
   });
 
+  it('a numeric label (an edge weight from MDX) sizes its pill', () => {
+    const { container, getByText } = render(
+      <Scene label="s">
+        <Block id="a" x={0} y={0} />
+        <Block id="b" x={6} y={0} />
+        <Link id="w" from="a" to="b" label={12} />
+        <Link id="z" from="b" to="a" label={0} />
+      </Scene>,
+    );
+    expect(byId(container, 'w')).toContainElement(getByText('12'));
+    expect(byId(container, 'z')).toContainElement(getByText('0'));
+    const widths = [...container.querySelectorAll('[data-pill] rect')].map((r) =>
+      Number(r.getAttribute('width')),
+    );
+    expect(widths).toHaveLength(2);
+    widths.forEach((w) => expect(w).toBeGreaterThan(0));
+  });
+
   it('Link follows a moved block', async () => {
     const scene = (bx: number) => (
       <Scene label="s">

@@ -1,4 +1,4 @@
-import { useState } from 'react';
+import { useState, type Ref } from 'react';
 import { Link, useParams } from 'react-router-dom';
 import index from 'virtual:content-index';
 import { findLesson, findTrack } from '../content-index/lookup';
@@ -27,10 +27,14 @@ function ThemeToggle() {
 
 export function Topbar({
   onMenu,
+  drawerOpen = false,
+  menuRef,
   sidebarCollapsed,
   onToggleSidebar,
 }: {
   onMenu: () => void;
+  drawerOpen?: boolean;
+  menuRef?: Ref<HTMLButtonElement>;
   sidebarCollapsed: boolean;
   onToggleSidebar: () => void;
 }) {
@@ -39,7 +43,15 @@ export function Topbar({
   const lesson = track && slug ? findLesson(index, track.id, slug) : undefined;
   return (
     <header className={s.topbar}>
-      <button type="button" className={`${s.iconBtn} ${s.menuBtn}`} aria-label="Open menu" onClick={onMenu}>
+      <button
+        type="button"
+        className={`${s.iconBtn} ${s.menuBtn}`}
+        ref={menuRef}
+        aria-label="Open menu"
+        aria-expanded={drawerOpen}
+        aria-controls="course-sidebar"
+        onClick={onMenu}
+      >
         ☰
       </button>
       <button

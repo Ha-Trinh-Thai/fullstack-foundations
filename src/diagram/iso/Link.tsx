@@ -26,7 +26,8 @@ export interface LinkProps {
   from: string;
   to: string;
   id?: string;
-  label?: string;
+  /** Text on the line; a number (an edge weight) is shown as written. */
+  label?: string | number;
   /** Flowing request dots: true = 1.5 dots/s, a number = that many dots/s. */
   packets?: boolean | number;
   status?: LinkStatus;
@@ -121,7 +122,7 @@ interface ShapeProps {
   id: string;
   a: SceneValues;
   b: SceneValues;
-  label?: string;
+  label?: string | number;
   rate: number;
   status: LinkStatus;
   kind: LinkKind;
@@ -178,7 +179,7 @@ function LinkShape({ id, a, b, label, rate, status, kind, arrow, route, dashed }
           transition: { duration: 0.5, ease: 'easeOut', delay: 0.15 },
         })}
       />
-      {label && <LinkLabel path={path} text={label} />}
+      {label != null && label !== '' && <LinkLabel path={path} text={String(label)} />}
       {showDots && <Packets path={path} rate={rate} fade={status === 'failed'} />}
     </motion.g>
   );

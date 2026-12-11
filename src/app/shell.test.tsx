@@ -158,6 +158,40 @@ test('menu button opens the drawer', async () => {
   expect(shell).toHaveAttribute('data-drawer', 'open');
 });
 
+test('Escape closes the open drawer and the menu button reports it', async () => {
+  renderAt('/');
+  const shell = document.querySelector('[data-drawer]')!;
+  const menu = screen.getByRole('button', { name: 'Open menu' });
+  expect(menu).toHaveAttribute('aria-expanded', 'false');
+  await userEvent.click(menu);
+  expect(menu).toHaveAttribute('aria-expanded', 'true');
+  await userEvent.keyboard('{Escape}');
+  expect(shell).toHaveAttribute('data-drawer', 'closed');
+  expect(menu).toHaveAttribute('aria-expanded', 'false');
+});
+
+test('Escape from a drawer link returns focus to the menu button', async () => {
+  renderAt('/');
+  const menu = screen.getByRole('button', { name: 'Open menu' });
+  expect(menu).toHaveAttribute('aria-controls', 'course-sidebar');
+  await userEvent.click(menu);
+  const aside = document.getElementById('course-sidebar')!;
+  aside.querySelector<HTMLElement>('a, button')!.focus();
+  await userEvent.keyboard('{Escape}');
+  expect(menu).toHaveFocus();
+});
+
+test('Escape in an open search list closes the list, not the drawer', async () => {
+  renderAt('/');
+  const shell = document.querySelector('[data-drawer]')!;
+  await userEvent.click(screen.getByRole('button', { name: 'Open menu' }));
+  await userEvent.type(screen.getByRole('combobox'), 'hash');
+  await userEvent.keyboard('{Escape}');
+  expect(shell).toHaveAttribute('data-drawer', 'open');
+  await userEvent.keyboard('{Escape}');
+  expect(shell).toHaveAttribute('data-drawer', 'closed');
+});
+
 describe('sidebar frame', () => {
   test('module rows show a folder svg and colours cycle 0..5', async () => {
     const user = userEvent.setup();

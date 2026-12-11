@@ -1,4 +1,4 @@
-import { useEffect, useState } from 'react';
+import { useEffect, useRef, useState } from 'react';
 import { Outlet, useLocation } from 'react-router-dom';
 import { Sidebar } from './Sidebar';
 import { Topbar } from './Topbar';
@@ -28,7 +28,20 @@ export function Layout() {
       return !c;
     });
   const { pathname } = useLocation();
+  const menuRef = useRef<HTMLButtonElement>(null);
+  const asideRef = useRef<HTMLElement>(null);
   useEffect(() => setDrawer(false), [pathname]);
+  useEffect(() => {
+    if (!drawer) return;
+    const onKey = (e: KeyboardEvent) => {
+      // Search marks its own Escape (closing its list) as handled.
+      if (e.key !== 'Escape' || e.defaultPrevented || e.isComposing) return;
+      if (asideRef.current?.contains(document.activeElement)) menuRef.current?.focus();
+      setDrawer(false);
+    };
+    window.addEventListener('keydown', onKey);
+    return () => window.removeEventListener('keydown', onKey);
+  }, [drawer]);
 
   return (
     <div
@@ -38,10 +51,12 @@ export function Layout() {
     >
       <Topbar
         onMenu={() => setDrawer((d) => !d)}
+        drawerOpen={drawer}
+        menuRef={menuRef}
         sidebarCollapsed={collapsed}
         onToggleSidebar={toggleSidebar}
       />
-      <aside className={s.sidebar}>
+      <aside id="course-sidebar" ref={asideRef} className={s.sidebar}>
         <Sidebar onNavigate={() => setDrawer(false)} />
       </aside>
       {drawer && <div className={s.scrim} onClick={() => setDrawer(false)} aria-hidden />}
