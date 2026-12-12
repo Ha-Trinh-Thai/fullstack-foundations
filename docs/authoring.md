@@ -521,7 +521,7 @@ A reader should be able to follow every step without knowing the topic. Length i
 3. **Why, then how.** Say what goes wrong without the idea before you show how it works.
 4. **A worked example with real values.** Walk through one case with numbers, showing each intermediate value, not
    only the result. Use the values on the stage. When the stage has none, use the shop: Mug (id 1, 800 cents), Cap
-   (id 2, 1200), Tote (id 3, 2000), carts, orders `pending → paid → shipped → delivered`, and the Express + `pg` API.
+   (id 2, 1200), Tote (id 3, 2000), carts, orders `pending → paid → shipped → delivered`, and the Express + `pg` API (the NestJS module rebuilds it).
 5. **Code, where it helps.** Give a short example in the track's language (table below). Follow it with one or two
    sentences that walk through it: what runs first, what it prints or returns, and which line is the point.
 6. **Optional:** an "In plain words:" line that restates a hard idea simply, or a `<Callout kind="watch-out">` with
@@ -535,7 +535,7 @@ A reader should be able to follow every step without knowing the topic. Length i
 | TypeScript | `ts`, `tsx`, `json`, `bash` |
 | Frontend | `html`, `css`, `js`, `ts`, `tsx` |
 | Backend | the language the lesson already uses for Express and `pg` (`js` or `ts`), plus `sql`, `http`, `bash` |
-| Frameworks | `tsx` (React), `vue`, `angular-ts`, `angular-html`, `ts` |
+| Frameworks | `tsx` (React), `vue`, `angular-ts`, `angular-html`, `ts` (NestJS, plus `bash`, `json`, `http`, `text`) |
 
 ### Code
 

@@ -7,7 +7,7 @@ A personal course site for full-stack fundamentals, organized in seven tracks:
 - **Backend**: HTTP, APIs, databases, auth, and the design patterns that shape one service
 - **System Design**: scaling, data, reliability, and whole systems
 - **TypeScript**: how the checker works, generics and advanced types, up to type-level programming and tooling at scale
-- **Frameworks & Libraries**: React, Vue and Angular, building the same shop three times
+- **Frameworks & Libraries**: React, Vue and Angular, building the same shop three times, then NestJS rebuilding the Backend shop API
 - **Testing**: manual testing and test design, then automated tests from unit to end-to-end, load and CI
 
 Each lesson is a short series of steps. A step pairs a little text with a diagram that animates
