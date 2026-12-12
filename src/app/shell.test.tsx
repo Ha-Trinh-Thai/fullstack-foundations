@@ -24,7 +24,9 @@ beforeEach(() => {
 test('home lists four tracks in order', () => {
   renderAt('/');
   const main = screen.getByRole('main');
-  const titles = within(main).getAllByRole('heading', { level: 2 }).map((h) => h.textContent);
+  const titles = within(main)
+    .getAllByRole('heading', { level: 2 })
+    .map((h) => h.textContent);
   expect(titles).toEqual(fixtureIndex.tracks.map((t) => t.title));
 });
 
@@ -67,7 +69,10 @@ test('track page lists modules and lessons', () => {
   const main = screen.getByRole('main');
   expect(within(main).getByRole('heading', { level: 1, name: 'Generic CS' })).toBeInTheDocument();
   expect(within(main).getByRole('heading', { name: /Foundations/ })).toBeInTheDocument();
-  expect(within(main).getByRole('link', { name: /Big o/ })).toHaveAttribute('href', '/generic-cs/big-o');
+  expect(within(main).getByRole('link', { name: /Big o/ })).toHaveAttribute(
+    'href',
+    '/generic-cs/big-o',
+  );
   expect(within(main).getByText('Summary of big-o')).toBeInTheDocument();
 });
 
@@ -93,8 +98,14 @@ test('empty module shows coming soon', () => {
 test('sidebar expands the current track only', () => {
   renderAt('/frontend');
   const nav = screen.getByRole('navigation', { name: 'Course' });
-  expect(within(nav).getByRole('button', { name: /Frontend/ })).toHaveAttribute('aria-expanded', 'true');
-  expect(within(nav).getByRole('button', { name: /Backend/ })).toHaveAttribute('aria-expanded', 'false');
+  expect(within(nav).getByRole('button', { name: /Frontend/ })).toHaveAttribute(
+    'aria-expanded',
+    'true',
+  );
+  expect(within(nav).getByRole('button', { name: /Backend/ })).toHaveAttribute(
+    'aria-expanded',
+    'false',
+  );
 });
 
 test('sidebar track can be collapsed and expanded', async () => {
@@ -234,8 +245,13 @@ test('a track page keeps the narrow container', () => {
 
 describe('sidebar modules', () => {
   const moduleBtn = () =>
-    within(screen.getByRole('navigation', { name: 'Course' })).getByRole('button', { name: /Foundations/ });
-  const bigO = () => within(screen.getByRole('navigation', { name: 'Course' })).queryByRole('link', { name: /Big o/ });
+    within(screen.getByRole('navigation', { name: 'Course' })).getByRole('button', {
+      name: /Foundations/,
+    });
+  const bigO = () =>
+    within(screen.getByRole('navigation', { name: 'Course' })).queryByRole('link', {
+      name: /Big o/,
+    });
 
   test('sidebar modules start expanded', () => {
     renderAt('/generic-cs');
@@ -262,7 +278,7 @@ describe('sidebar modules', () => {
 });
 
 describe('lesson groups', () => {
-  test('the sidebar shows a module\'s group headings, hidden when the module folds', async () => {
+  test("the sidebar shows a module's group headings, hidden when the module folds", async () => {
     renderAt('/frontend');
     const nav = screen.getByRole('navigation', { name: 'Course' });
     expect(within(nav).getByText('Layout')).toHaveAttribute('data-group');
@@ -273,7 +289,71 @@ describe('lesson groups', () => {
   test('the track page shows group headings inside the module', () => {
     renderAt('/frontend');
     const main = screen.getByRole('main');
-    expect(within(main).getByRole('heading', { level: 3, name: 'Layout' })).toBeInTheDocument();
+    expect(within(main).getByRole('heading', { level: 3, name: /^Layout/ })).toBeInTheDocument();
+  });
+
+  describe('folding', () => {
+    const navEl = () => screen.getByRole('navigation', { name: 'Course' });
+    const lessonIn = (el: HTMLElement) => within(el).queryByRole('link', { name: /Box model/ });
+
+    test('sidebar group toggles its lessons and aria-expanded', async () => {
+      renderAt('/frontend');
+      const btn = () => within(navEl()).getByRole('button', { name: /Layout/ });
+      expect(btn()).toHaveAttribute('aria-expanded', 'true');
+      expect(btn()).toHaveAttribute('aria-controls');
+      expect(lessonIn(navEl())).toBeInTheDocument();
+      await userEvent.click(btn());
+      expect(btn()).toHaveAttribute('aria-expanded', 'false');
+      expect(lessonIn(navEl())).not.toBeInTheDocument();
+      await userEvent.click(btn());
+      expect(btn()).toHaveAttribute('aria-expanded', 'true');
+      expect(lessonIn(navEl())).toBeInTheDocument();
+    });
+
+    test('navigating into a folded group unfolds it', async () => {
+      const router = renderAt('/frontend');
+      const btn = () => within(navEl()).getByRole('button', { name: /Layout/ });
+      await userEvent.click(btn());
+      expect(btn()).toHaveAttribute('aria-expanded', 'false');
+      await act(() => router.navigate('/frontend/box-model'));
+      expect(btn()).toHaveAttribute('aria-expanded', 'true');
+    });
+
+    test('a module without groups has no group toggle and plain lessons', () => {
+      renderAt('/generic-cs');
+      const nav = navEl();
+      expect(within(nav).getByRole('link', { name: /Big o/ })).toBeInTheDocument();
+      expect(nav.querySelector('[data-group]')).toBeNull();
+      const main = screen.getByRole('main');
+      expect(within(main).getByRole('link', { name: /Big o/ })).toBeInTheDocument();
+      expect(within(main).queryByRole('heading', { level: 3 })).toBeNull();
+      // Only the module buttons (and track buttons) are toggles in the sidebar.
+      expect(within(nav).queryByRole('button', { name: /Layout/ })).toBeNull();
+    });
+
+    test('group button name reads title then progress, not a run-on count', () => {
+      renderAt('/frontend');
+      const main = screen.getByRole('main');
+      expect(
+        within(main).getByRole('button', { name: /^Layout\s*, 0 of 1 done$/ }),
+      ).toBeInTheDocument();
+      expect(
+        within(navEl()).getByRole('button', { name: /^Layout\s*, 0 of 1 done$/ }),
+      ).toBeInTheDocument();
+    });
+
+    test('track page group toggles its lesson cards', async () => {
+      renderAt('/frontend');
+      const main = screen.getByRole('main');
+      const btn = () => within(main).getByRole('button', { name: /Layout/ });
+      expect(btn()).toHaveAttribute('aria-expanded', 'true');
+      expect(lessonIn(main)).toBeInTheDocument();
+      await userEvent.click(btn());
+      expect(btn()).toHaveAttribute('aria-expanded', 'false');
+      expect(lessonIn(main)).not.toBeInTheDocument();
+      await userEvent.click(btn());
+      expect(lessonIn(main)).toBeInTheDocument();
+    });
   });
 });
 
@@ -319,7 +399,11 @@ describe('search', () => {
     renderAt('/');
     await userEvent.type(box(), 'foundations');
     expect(options()).toEqual(
-      expect.arrayContaining(['Foundations - Big o', 'Foundations - Napkin math', 'Foundations - Next one']),
+      expect.arrayContaining([
+        'Foundations - Big o',
+        'Foundations - Napkin math',
+        'Foundations - Next one',
+      ]),
     );
   });
 

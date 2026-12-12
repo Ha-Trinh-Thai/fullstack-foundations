@@ -11,7 +11,8 @@ export function Sidebar({ onNavigate }: { onNavigate?: () => void }) {
   const { track: currentTrack, lesson: currentLesson } = useParams();
   const { progress } = useProgress();
   const [open, setOpen] = useState<Record<string, boolean>>({});
-  // Modules start expanded; this holds the ones folded by a click, keyed `track/module`.
+  // Modules start expanded; this holds the ones folded by a click, keyed `track/module`
+  // (or `track/module/group` for a lesson group).
   const [folded, setFolded] = useState<Record<string, boolean>>({});
 
   // Navigating to a track always expands it.
@@ -25,7 +26,13 @@ export function Sidebar({ onNavigate }: { onNavigate?: () => void }) {
       .find((t) => t.id === currentTrack)
       ?.modules.flatMap((m) => m.lessons)
       .find((l) => l.slug === currentLesson);
-    if (lesson) setFolded((f) => ({ ...f, [`${lesson.track}/${lesson.module}`]: false }));
+    if (!lesson) return;
+    const moduleKey = `${lesson.track}/${lesson.module}`;
+    setFolded((f) => ({
+      ...f,
+      [moduleKey]: false,
+      ...(lesson.group ? { [`${moduleKey}/${lesson.group}`]: false } : {}),
+    }));
   }, [currentTrack, currentLesson]);
 
   const isOpen = (id: string) => open[id] ?? id === currentTrack;
@@ -76,36 +83,69 @@ export function Sidebar({ onNavigate }: { onNavigate?: () => void }) {
                     {!moduleOpen ? null : m.lessons.length === 0 ? (
                       <div className={s.navEmpty}>coming soon</div>
                     ) : (
-                      lessonGroups(m).map((run) => (
-                        <Fragment key={run.title ?? m.id}>
-                          {run.title && (
-                            <div className={s.navGroup} data-group>
-                              {run.title}
-                            </div>
-                          )}
-                          {run.lessons.map((l) => {
-                            const done = !!progress[progressKey(l)]?.done;
-                            const current = t.id === currentTrack && l.slug === currentLesson;
-                            return (
-                              <NavLink
-                                key={l.slug}
-                                to={`/${t.id}/${l.slug}`}
-                                className={s.navLesson}
-                                data-status={l.status}
-                                data-done={String(done)}
-                                aria-current={current ? 'page' : undefined}
-                                onClick={onNavigate}
+                      lessonGroups(m).map((run) => {
+                        const groupKey = `${key}/${run.title}`;
+                        const groupDone = run.lessons.filter(
+                          (l) => progress[progressKey(l)]?.done,
+                        ).length;
+                        const groupOpen = !run.title || !folded[groupKey];
+                        const panelId = `nav-group-${t.id}-${m.id}-${run.title ?? ''}`.replace(
+                          /\s+/g,
+                          '-',
+                        );
+                        return (
+                          <Fragment key={run.title ?? m.id}>
+                            {run.title && (
+                              <button
+                                type="button"
+                                className={s.navGroup}
+                                aria-expanded={groupOpen}
+                                aria-controls={panelId}
+                                onClick={() => setFolded((f) => ({ ...f, [groupKey]: groupOpen }))}
                               >
-                                <span className={s.mark} aria-hidden>
-                                  <Icon name={done ? 'circle-check' : 'circle'} size={14} />
+                                <span className={s.chev} aria-hidden>
+                                  <Icon
+                                    name={groupOpen ? 'chevron-down' : 'chevron-right'}
+                                    size={12}
+                                  />
                                 </span>
-                                <span className={s.navLessonTitle}>{l.title}</span>
-                                {l.status === 'draft' && <span className={s.badge}>draft</span>}
-                              </NavLink>
-                            );
-                          })}
-                        </Fragment>
-                      ))
+                                <span className={s.moduleName} data-group>
+                                  {run.title}
+                                </span>
+                                <span className={s.moduleCount} aria-hidden>
+                                  {groupDone}/{run.lessons.length}
+                                </span>
+                                <span className={s.srOnly}>
+                                  , {groupDone} of {run.lessons.length} done
+                                </span>
+                              </button>
+                            )}
+                            <div id={panelId} hidden={!groupOpen}>
+                              {run.lessons.map((l) => {
+                                const done = !!progress[progressKey(l)]?.done;
+                                const current = t.id === currentTrack && l.slug === currentLesson;
+                                return (
+                                  <NavLink
+                                    key={l.slug}
+                                    to={`/${t.id}/${l.slug}`}
+                                    className={s.navLesson}
+                                    data-status={l.status}
+                                    data-done={String(done)}
+                                    aria-current={current ? 'page' : undefined}
+                                    onClick={onNavigate}
+                                  >
+                                    <span className={s.mark} aria-hidden>
+                                      <Icon name={done ? 'circle-check' : 'circle'} size={14} />
+                                    </span>
+                                    <span className={s.navLessonTitle}>{l.title}</span>
+                                    {l.status === 'draft' && <span className={s.badge}>draft</span>}
+                                  </NavLink>
+                                );
+                              })}
+                            </div>
+                          </Fragment>
+                        );
+                      })
                     )}
                   </div>
                 );
