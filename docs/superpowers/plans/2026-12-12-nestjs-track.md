@@ -2,6 +2,16 @@
 
 > **For agentic workers:** REQUIRED SUB-SKILL: Use superpowers:subagent-driven-development (recommended) or superpowers:executing-plans to implement this plan task-by-task. Steps use checkbox (`- [ ]`) syntax for tracking.
 
+> **Outcome (2026-12-12): shipped as a Frameworks & Libraries module, not a track.** After the lessons were written,
+> NestJS moved into `content/frameworks/nestjs/` as the fourth module (`id: nestjs`, title "NestJS") of the
+> Frameworks & Libraries track, with the 4 planned modules flattened into its 9 groups (Getting Started, Dependency
+> Injection, Pipeline Pieces, Input & Errors, Configuration & Data, Auth, Testing, Integrations, Production). Slugs
+> took a `nest-` prefix like Angular's `ng-` and Vue's `vue-` (`guards` → `nest-guards`), and links read
+> `#/frameworks/nest-<slug>`. The Task 1 wiring was reverted: no `nestjs` colour tokens, icon or accent entry, and no
+> change to `needsFlowOnEveryStep` (Frameworks already needs a `<Flow>` on every step). The same change made lesson
+> groups collapsible in the sidebar and on the track page. Read the rest of this plan as the original design: where
+> it says `content/nestjs/<module>/<slug>.mdx`, `#/nestjs/<slug>`, `order: 8` or the olive colour, see above.
+
 **Goal:** Add an eighth track, **NestJS** (`content/nestjs/`, `order: 8`, after Testing). It covers the NestJS
 fundamentals in 4 modules and 30 lessons, from the CLI and dependency injection through the request pipeline, data and
 auth, to testing, integrations and production. The running example is the Backend track's Express + `pg` shop API
