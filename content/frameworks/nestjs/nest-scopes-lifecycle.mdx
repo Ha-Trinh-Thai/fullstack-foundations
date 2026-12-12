@@ -1,0 +1,423 @@
+---
+title: "Injection Scopes & Lifecycle Hooks"
+order: 7
+group: "Dependency Injection"
+summary: "Control how long providers live: singleton, request and transient scopes, how request scope spreads up the chain, and the hooks Nest calls at startup and shutdown."
+minutes: 16
+level: advanced
+status: ready
+learn:
+  - text: Why state kept in a singleton's field leaks between shoppers
+    step: 1
+  - text: What DEFAULT, REQUEST and TRANSIENT scopes are, and how to ask for request scope
+    step: 3
+  - text: How request scope bubbles up through every dependent and what it costs per request
+    step: 4
+  - text: When to pass values as arguments or use AsyncLocalStorage instead of a scope
+    step: 5
+  - text: The order of the startup and shutdown hooks, and how enableShutdownHooks closes the pool
+    step: 8
+---
+
+In the Backend track, [Dependency Injection](#/backend/dp-dependency-injection) ended with *lifetimes*:
+some objects live for the whole process and some for one request. Nest has a name for each lifetime,
+a **scope**, and it lets you choose per provider. It also calls your code at fixed moments of the
+app's life, the **lifecycle hooks**. Both exist because
+[Providers & Dependency Injection](#/frameworks/nest-providers-di) made every provider a singleton, and
+singletons are not right for everything.
+
+Each step has a flow on the stage. Boxes are providers, requests and Nest itself; tags show how many
+instances exist. **Pause**, **Step** and **Replay** sit next to the note.
+
+## State that leaked between requests
+<StepMeta short="Leaked state" kind="problem" />
+
+<Flow
+  label="A currentUser field on a singleton service shows Ana's orders to the admin"
+  w={24}
+  h={10}
+  nodes={[
+    { id: 'ana', label: 'Ana', sub: 'GET /orders', x: 0.5, y: 0.8, w: 4, h: 2, kind: 'client' },
+    { id: 'admin', label: 'Admin', sub: 'GET /orders', x: 0.5, y: 7.2, w: 4, h: 2, kind: 'client' },
+    { id: 'svc', label: 'OrdersService', sub: 'field: currentUser', x: 9.5, y: 4, w: 6, h: 2, kind: 'server' },
+    { id: 'db', label: 'orders db', x: 19.5, y: 4, w: 4, h: 2, kind: 'db' },
+  ]}
+  hops={[
+    { from: 'ana', to: 'svc', label: 'GET /orders', note: 'Ana, user 1, asks for her orders. The controller sets this.currentUser = 1 on the shared service.', tag: { svc: 'currentUser 1' } },
+    { from: 'svc', to: 'db', label: 'query: user 1', note: 'The service starts a query. It awaits the database, and other requests can run meanwhile.' },
+    { from: 'admin', to: 'svc', label: 'GET /orders', note: 'The admin, user 2, arrives at the same instant. The same service object handles this request too.', tag: { svc: 'currentUser 2' }, set: { svc: 'hot' } },
+    { from: 'db', to: 'svc', label: 'rows', kind: 'data', note: 'Ana query finishes. The service builds the answer from this.currentUser, which now says 2.' },
+    { from: 'svc', to: 'ana', label: 'admin orders', kind: 'error', note: 'Ana receives the admin orders. One singleton served two users, and a field held per-user data.' },
+  ]}
+/>
+
+What happens when a field holds data that belongs to one request? Say the first Nest draft of the shop
+kept the signed-in user in the service:
+
+```ts
+@Injectable()
+export class OrdersService {
+  private currentUser = 0;
+
+  async listMine(userId: number) {
+    this.currentUser = userId;
+    const rows = await this.repo.findByUser(this.currentUser);
+    return rows.filter((o) => o.userId === this.currentUser);
+  }
+}
+```
+
+There is **one** `OrdersService` for the whole app. Ana's request sets the field to 1 and awaits the
+query. Before it returns, the admin's request sets the field to 2. When Ana's `await` resumes, the
+`filter` compares against 2. She receives the admin's view of orders, a data leak. It happens
+rarely and only under load, so tests with one request never catch it.
+
+The fix is not to hide the field. It is to decide **how long each object lives**.
+
+## Three scopes
+<StepMeta short="Three scopes" kind="idea" />
+
+<Flow
+  label="Default builds one instance, request scope builds one per request, transient one per consumer"
+  w={24}
+  h={10}
+  nodes={[
+    { id: 'req1', label: 'request 1', x: 0.5, y: 0.8, w: 4, h: 1.8, kind: 'client' },
+    { id: 'req2', label: 'request 2', x: 0.5, y: 7.4, w: 4, h: 1.8, kind: 'client' },
+    { id: 'def', label: 'DEFAULT', sub: 'ProductsService', x: 10, y: 0.8, w: 5.5, h: 1.8, kind: 'server' },
+    { id: 'rs', label: 'REQUEST', sub: 'CurrentShopper', x: 10, y: 4.1, w: 5.5, h: 1.8, kind: 'pattern' },
+    { id: 'tr', label: 'TRANSIENT', sub: 'ScopedLogger', x: 10, y: 7.4, w: 5.5, h: 1.8, kind: 'worker' },
+  ]}
+  hops={[
+    { from: 'req1', to: 'def', label: 'shared', note: 'Scope.DEFAULT is a singleton: built once at startup, shared by every request. This is what you have used so far.', tag: { def: '1 instance' } },
+    { from: 'req1', to: 'rs', label: 'request 1', note: 'Scope.REQUEST builds a new instance for each incoming request and discards it after the response.', tag: { rs: 'instance A' } },
+    { from: 'req2', to: 'rs', label: 'request 2', note: 'A second request gets a different instance. They cannot see each other fields.', tag: { rs: 'instance B' } },
+    { from: 'req2', to: 'tr', label: 'two consumers', note: 'Scope.TRANSIENT gives every consumer its own private instance. Two classes that inject it get two objects.', tag: { tr: '1 per consumer' } },
+  ]}
+/>
+
+What choices does Nest give? Three **scopes**, set per provider:
+
+| Scope | Instances | Use for |
+|---|---|---|
+| `Scope.DEFAULT` | one for the whole app | almost everything: services, repositories, pools |
+| `Scope.REQUEST` | a new one for each request | data that belongs to one request |
+| `Scope.TRANSIENT` | a new one for each class that injects it | a private helper, such as a logger |
+
+`Scope.DEFAULT` is the singleton from the last lesson. It is cheap: the injector builds it once. The
+other two cost time on every request or every injection, so a provider should leave `DEFAULT` only
+with a reason. The next steps use the first two on the shop; step 6 uses transient.
+
+## Request scope
+<StepMeta short="Request scope" kind="technique" />
+
+<Flow
+  label="A request-scoped provider is built for one request, reads that request, and is discarded"
+  w={24}
+  h={10}
+  nodes={[
+    { id: 'ana', label: 'Ana', sub: 'user 1', x: 0.5, y: 0.8, w: 4, h: 2, kind: 'client' },
+    { id: 'admin', label: 'Admin', sub: 'user 2', x: 0.5, y: 7.2, w: 4, h: 2, kind: 'client' },
+    { id: 'inj', label: 'injector', x: 9, y: 4, w: 4.5, h: 2, kind: 'worker' },
+    { id: 'a', label: 'CurrentShopper', sub: 'instance A', x: 17.5, y: 0.8, w: 5.5, h: 2, kind: 'pattern' },
+    { id: 'b', label: 'CurrentShopper', sub: 'instance B', x: 17.5, y: 7.2, w: 5.5, h: 2, kind: 'pattern' },
+  ]}
+  hops={[
+    { from: 'ana', to: 'inj', label: 'request 1', note: 'A request arrives. Nest asks the injector for everything this request needs.' },
+    { from: 'inj', to: 'a', label: 'REQUEST', kind: 'data', note: 'It builds a CurrentShopper and injects the request object, with user 1 on it.', tag: { a: 'user 1' } },
+    { from: 'admin', to: 'inj', label: 'request 2', note: 'Another request, at the same time.' },
+    { from: 'inj', to: 'b', label: 'REQUEST', kind: 'data', note: 'It builds a separate instance holding user 2. The two cannot overwrite each other.', tag: { b: 'user 2' }, set: { b: 'good' } },
+    { at: 'a', note: 'When Ana response is sent, instance A becomes garbage. The next request starts with a clean slate.' },
+  ]}
+/>
+
+How do you ask for a fresh instance per request, and how does it learn who asked? Pass `scope` to
+`@Injectable`, and inject the current request with the `REQUEST` token from `@nestjs/core`:
+
+```ts
+@Injectable({ scope: Scope.REQUEST })
+export class CurrentShopper {
+  constructor(@Inject(REQUEST) private readonly request: Request) {}
+
+  get userId(): number {
+    return this.request.user.sub; // set earlier by the auth guard
+  }
+}
+```
+
+`Request` is the Express request type, and `request.user.sub` is the id in the JWT payload (the Auth
+lessons add the guard that sets it). Nest builds `CurrentShopper` when a request comes in. For Ana it
+holds user 1, for the admin user 2, and each instance is dropped after its response. A field on this
+class is safe, because the class belongs to one request.
+
+The convenience has a price, and the next step shows it.
+
+## Scope bubbles up
+<StepMeta short="Bubbling up" kind="idea" />
+
+<Flow
+  label="One request-scoped provider makes every class above it request-scoped too"
+  w={24}
+  h={10}
+  nodes={[
+    { id: 'ctrl', label: 'OrdersController', x: 0.5, y: 4, w: 5.5, h: 2, kind: 'server' },
+    { id: 'svc', label: 'OrdersService', x: 9, y: 3.8, w: 5, h: 1.8, kind: 'server' },
+    { id: 'shop', label: 'CurrentShopper', sub: 'REQUEST', x: 17.5, y: 4, w: 5.5, h: 2, kind: 'pattern' },
+    { id: 'prod', label: 'ProductsService', sub: 'no dependency on it', x: 9, y: 8.2, w: 6, h: 1.8, kind: 'server' },
+  ]}
+  hops={[
+    { at: 'shop', note: 'CurrentShopper is request-scoped. A new instance per request is unavoidable here.', tag: { shop: 'per request' } },
+    { from: 'svc', to: 'shop', label: 'needs it', note: 'OrdersService injects CurrentShopper. A singleton cannot hold something that changes every request.', tag: { svc: 'per request' }, set: { svc: 'hot' } },
+    { from: 'ctrl', to: 'svc', label: 'needs it', note: 'So OrdersService must be rebuilt per request, and so must everything that depends on it, up to the controller.', tag: { ctrl: 'per request' }, set: { ctrl: 'hot' } },
+    { from: 'svc', to: 'prod', label: 'findOne', note: 'ProductsService does not depend on the chain below it, so it stays a singleton.', tag: { prod: 'singleton' }, set: { prod: 'good' } },
+    { at: 'ctrl', note: 'Each request now builds 3 objects it did not build before. At 200 requests per second, that is 600 allocations per second of work Nest used to skip.' },
+  ]}
+/>
+
+What does one request-scoped provider do to its neighbours? **Scope bubbles up.** A singleton is built
+once, so it cannot receive an object that changes with every request. Nest therefore makes everything that
+depends on a request-scoped provider request-scoped as well, all the way up to the controller.
+
+Here `CurrentShopper` sits under `OrdersService`, which sits under `OrdersController`. All 3 are rebuilt
+for each request. `ProductsService` is only a dependency of `OrdersService`, not a dependent, so it stays
+a singleton.
+
+The cost is real: every request runs the injector for the whole chain, allocates the objects, and
+keeps them until the response ends. A longer chain costs more, so use request scope only when you need it.
+
+<Callout kind="watch-out">A request-scoped provider injected somewhere deep in the tree silently makes the controllers above it request-scoped. Count where it is used before you add it.</Callout>
+
+## Usually better
+<StepMeta short="Alternatives" kind="solution" />
+
+<Flow
+  label="The request id is read from an AsyncLocalStorage store instead of a request-scoped class"
+  w={24}
+  h={10}
+  nodes={[
+    { id: 'mw', label: 'middleware', sub: 'requestContext.run', x: 0.5, y: 4, w: 5.5, h: 2, kind: 'pattern' },
+    { id: 'ctrl', label: 'OrdersController', sub: 'singleton', x: 9, y: 0.8, w: 6, h: 2, kind: 'server' },
+    { id: 'store', label: 'AsyncLocalStorage', sub: 'per request store', x: 9, y: 7.2, w: 6, h: 2, kind: 'cache' },
+    { id: 'svc', label: 'OrdersService', sub: 'singleton', x: 18.5, y: 0.8, w: 5, h: 2, kind: 'server' },
+  ]}
+  hops={[
+    { from: 'mw', to: 'store', label: 'userId: 1', kind: 'data', note: 'Once per request, middleware opens a store for the duration of the request and puts the user id in it.', tag: { store: 'userId 1' } },
+    { from: 'mw', to: 'ctrl', label: 'next()', note: 'The request moves on. The controller and service stay singletons.' },
+    { from: 'ctrl', to: 'svc', label: 'listMine(1)', note: 'Best case: pass the value as an argument. It is explicit, and the service stays pure.' },
+    { from: 'svc', to: 'store', label: 'getStore()', note: 'Deep code that cannot get an argument, such as a logger, reads the store instead.' },
+    { from: 'store', to: 'svc', label: 'userId: 1', kind: 'data', note: 'Node ties the store to this request across awaits, so concurrent requests never mix. No scope change needed.', set: { svc: 'good' } },
+  ]}
+/>
+
+Do you need a request-scoped class at all? Usually not. Two options keep everything a singleton.
+
+**First, pass the value as an argument.** The controller already knows the user, so it hands it down.
+The method signature then says exactly what it needs, which also makes a test trivial:
+
+```ts
+@Get()
+listMine(@Req() req: Request) {
+  return this.orders.listMine(req.user.sub); // user id as an argument
+}
+```
+
+**Second, use `AsyncLocalStorage`** from Node's `node:async_hooks`, for values that deep code needs
+but you cannot thread through every call: a request id for logs, a tenant. The
+[Logging](#/backend/logging) lesson used it. A store lives for one request and follows it across `await`s:
+
+```ts
+export const requestContext = new AsyncLocalStorage<{ userId: number }>();
+
+// in middleware, once per request:
+//   requestContext.run({ userId: 1 }, () => next());
+// anywhere below it:
+//   requestContext.getStore()?.userId
+```
+
+Nothing here changes a scope, so the injector still builds every class once. Reach for
+`Scope.REQUEST` only when a provider really needs Nest's request object and neither option fits.
+
+## Transient
+<StepMeta short="Transient" kind="technique" />
+
+<Flow
+  label="Each class that injects a transient logger receives its own instance"
+  w={24}
+  h={10}
+  nodes={[
+    { id: 'orders', label: 'OrdersService', x: 0.5, y: 0.8, w: 5, h: 2, kind: 'server' },
+    { id: 'prod', label: 'ProductsService', x: 0.5, y: 7.2, w: 5.5, h: 2, kind: 'server' },
+    { id: 'inj', label: 'injector', x: 9.5, y: 4, w: 4.5, h: 2, kind: 'worker' },
+    { id: 'l1', label: 'ScopedLogger', sub: 'context: orders', x: 18, y: 0.8, w: 5.5, h: 2, kind: 'pattern' },
+    { id: 'l2', label: 'ScopedLogger', sub: 'context: products', x: 18, y: 7.2, w: 5.5, h: 2, kind: 'pattern' },
+  ]}
+  hops={[
+    { from: 'orders', to: 'inj', label: 'need logger', note: 'OrdersService asks for a ScopedLogger, which is declared Scope.TRANSIENT.' },
+    { from: 'inj', to: 'l1', label: 'new', kind: 'data', note: 'The injector builds a new instance just for this consumer.', tag: { l1: 'private' } },
+    { from: 'prod', to: 'inj', label: 'need logger', note: 'ProductsService asks for the same provider.' },
+    { from: 'inj', to: 'l2', label: 'new', kind: 'data', note: 'It gets another instance. Setting a name on one does not rename the other.', tag: { l2: 'private' }, set: { l2: 'good' } },
+  ]}
+/>
+
+When does a consumer want its own copy that is not tied to a request? **`Scope.TRANSIENT`** gives every
+class that injects the provider a new instance. The instance then lives as long as its consumer,
+and it is not shared. A logger that carries the name of its owner is the classic case:
+
+```ts
+@Injectable({ scope: Scope.TRANSIENT })
+export class ScopedLogger {
+  private context = 'app';
+
+  setContext(name: string) {
+    this.context = name;
+  }
+
+  log(message: string) {
+    console.log(`[${this.context}] ${message}`);
+  }
+}
+```
+
+`OrdersService` calls `logger.setContext('orders')` in its constructor, and `ProductsService` calls
+`setContext('products')` on its own copy. Because the copies are separate, the names cannot clash. A
+transient provider does not make its consumers request-scoped by itself: a singleton that injects one
+simply holds one private instance for as long as it lives. Nest's own `Logger` is the same idea in
+simpler form: `new Logger(OrdersService.name)` gives each class its own labelled logger.
+
+## Lifecycle hooks
+<StepMeta short="Hooks" kind="technique" />
+
+<Flow
+  label="Nest calls hooks in order while starting up and again while shutting down"
+  w={24}
+  h={12}
+  zones={[{ x: 0.2, y: 0.3, w: 11.3, h: 11.4, title: 'startup' }, { x: 12.5, y: 0.3, w: 11.3, h: 11.4, title: 'shutdown' }]}
+  nodes={[
+    { id: 'init', label: 'onModuleInit', sub: 'dependencies ready', x: 1, y: 1, w: 5.5, h: 1.8, kind: 'pattern' },
+    { id: 'boot', label: 'onApplicationBootstrap', sub: 'all modules ready', x: 1, y: 5.8, w: 8.5, h: 1.8, kind: 'pattern' },
+    { id: 'destroy', label: 'onModuleDestroy', sub: 'first to stop', x: 13.5, y: 1, w: 6.5, h: 1.6, kind: 'worker' },
+    { id: 'before', label: 'beforeApplicationShutdown', sub: 'receives the signal', x: 13.5, y: 5.2, w: 9.5, h: 1.6, kind: 'worker' },
+    { id: 'after', label: 'onApplicationShutdown', sub: 'last, with the signal', x: 13.5, y: 9.4, w: 8.5, h: 1.6, kind: 'worker' },
+  ]}
+  hops={[
+    { at: 'init', note: 'Once a module providers are built, Nest calls onModuleInit on each one. Use it to prepare that provider.' },
+    { from: 'init', to: 'boot', label: 'then', note: 'After every module is initialised and before listening, onApplicationBootstrap runs. Use it for work that needs the whole app.', tag: { boot: 'then listen' } },
+    { from: 'boot', to: 'destroy', label: 'on shutdown', kind: 'event', note: 'Later, app.close() or a signal starts shutdown. onModuleDestroy runs first.' },
+    { from: 'destroy', to: 'before', label: 'next', kind: 'event', note: 'beforeApplicationShutdown gets the signal name, such as SIGTERM, and runs before the server closes its listeners.' },
+    { from: 'before', to: 'after', label: 'last', kind: 'event', note: 'onApplicationShutdown runs at the very end, so connections can be released here.', set: { after: 'good' } },
+  ]}
+/>
+
+When can a provider run its own setup and cleanup? Nest calls methods with fixed names on any provider
+or module that has them. There are five, in this order:
+
+1. `onModuleInit`: this module's providers are all built.
+2. `onApplicationBootstrap`: every module is initialised; the app is about to listen.
+3. `onModuleDestroy`: shutdown has begun.
+4. `beforeApplicationShutdown(signal)`: still before the server stops.
+5. `onApplicationShutdown(signal)`: last; release resources here.
+
+```ts
+@Injectable()
+export class CatalogWarmup
+  implements OnModuleInit, OnApplicationBootstrap {
+  onModuleInit() {
+    console.log('1 module init'); // load the product list
+  }
+
+  onApplicationBootstrap() {
+    console.log('2 bootstrap'); // everything is ready
+  }
+}
+```
+
+The first two build the app up; the last three take it down. A hook may be `async`, and Nest waits for
+the promise. The `signal` argument is the name of the signal that stopped the process, such as `SIGTERM`.
+The interfaces (`OnModuleInit` and the rest) come from `@nestjs/common`; they are optional but let
+TypeScript check the method name for you. A misspelt `onModuleIinit` would otherwise never run, and
+nothing would tell you.
+
+## Graceful shutdown
+<StepMeta short="Shutdown" kind="case" />
+
+<Flow
+  label="On SIGTERM Nest stops taking requests, finishes in-flight ones, then closes the pool"
+  w={24}
+  h={10}
+  nodes={[
+    { id: 'os', label: 'deploy', sub: 'sends SIGTERM', x: 0.5, y: 4, w: 4.5, h: 2, kind: 'external' },
+    { id: 'app', label: 'Nest app', sub: 'enableShutdownHooks', x: 8.5, y: 4.4, w: 5.5, h: 1.8, kind: 'worker' },
+    { id: 'req', label: 'in-flight request', sub: 'POST /orders', x: 8.5, y: 0.2, w: 5.5, h: 1.6, kind: 'client' },
+    { id: 'mod', label: 'DatabaseModule', sub: 'onApplicationShutdown', x: 17.5, y: 4.4, w: 6, h: 1.8, kind: 'pattern' },
+    { id: 'pg', label: 'Postgres', x: 17.5, y: 8.8, w: 4.5, h: 1.2, kind: 'db' },
+  ]}
+  hops={[
+    { from: 'os', to: 'app', label: 'SIGTERM', kind: 'event', note: 'A deploy asks the process to stop. Without enableShutdownHooks(), Nest ignores the signal and the hooks never run.' },
+    { at: 'app', note: 'The app stops accepting new connections. It does not kill requests that are already running.', tag: { app: 'closing' } },
+    { from: 'req', to: 'app', label: '201 Created', kind: 'response', note: 'The in-flight order finishes and gets its answer.', set: { req: 'good' } },
+    { from: 'app', to: 'mod', label: 'SIGTERM', kind: 'event', note: 'Only then does Nest call onApplicationShutdown(signal) on the module, with the signal name.' },
+    { from: 'mod', to: 'pg', label: 'pool.end()', note: 'The module closes the pool, so Postgres sees clean disconnects, not dropped connections.', set: { pg: 'good' } },
+  ]}
+/>
+
+What should happen when a deploy stops the shop API? A process that is killed in the middle of a
+`POST /orders` can leave a customer charged and no order saved. A **graceful shutdown** means: stop
+taking new work, let the current requests finish, then release resources. Nest does this when you
+switch the hooks on, because by default they do not run on signals:
+
+```ts
+const app = await NestFactory.create(AppModule);
+app.enableShutdownHooks();
+await app.listen(process.env.PORT ?? 3000);
+```
+
+Then the module that owns the pool closes it. A module class may inject providers and have hooks like
+any provider:
+
+```ts
+@Module({ providers: [pgPoolProvider], exports: [PG_POOL] })
+export class DatabaseModule implements OnApplicationShutdown {
+  constructor(@Inject(PG_POOL) private readonly pool: Pool) {}
+
+  async onApplicationShutdown(signal?: string) {
+    await this.pool.end(); // signal is, for example, 'SIGTERM'
+  }
+}
+```
+
+`pool.end()` waits for borrowed connections to come back and then closes them. Because
+`onApplicationShutdown` is the last hook, the pool is closed only after the app has stopped taking
+requests. Your orchestrator (Kubernetes, say) usually sends `SIGTERM` first and `SIGKILL` after a
+grace period, so hooks that take longer than that period are cut off.
+
+## Recap
+<StepMeta short="Recap" kind="recap" />
+
+<Flow
+  label="Choosing a scope and using hooks"
+  w={24}
+  h={9}
+  nodes={[
+    { id: 'def', label: 'DEFAULT', sub: 'the default', x: 0.5, y: 0.8, w: 4.5, h: 1.8, kind: 'server' },
+    { id: 'req', label: 'REQUEST', sub: 'bubbles up', x: 0.5, y: 3.6, w: 4.5, h: 1.8, kind: 'pattern' },
+    { id: 'tr', label: 'TRANSIENT', sub: 'per consumer', x: 0.5, y: 6.4, w: 4.5, h: 1.8, kind: 'worker' },
+    { id: 'hooks', label: 'lifecycle hooks', sub: 'init to shutdown', x: 11, y: 3.6, w: 6, h: 2, kind: 'worker' },
+    { id: 'app', label: 'safe app', x: 20, y: 3.6, w: 3.6, h: 2, kind: 'server' },
+  ]}
+  hops={[
+    { from: 'def', to: 'hooks', label: 'most providers', note: 'Stay on DEFAULT. Pass request data as arguments or use AsyncLocalStorage.' },
+    { from: 'hooks', to: 'app', label: 'clean exit', kind: 'response', note: 'Hooks start and stop the app in order. enableShutdownHooks makes them run on SIGTERM.', set: { app: 'good' } },
+  ]}
+/>
+
+- A **singleton** serves every request, so a field must never hold per-request data.
+- `Scope.DEFAULT` is one instance, `Scope.REQUEST` one per request (with `@Inject(REQUEST)`), and
+  `Scope.TRANSIENT` one per consumer.
+- Request scope **bubbles up**: everything that depends on a request-scoped provider is rebuilt for
+  each request. Prefer an argument or `AsyncLocalStorage`.
+- Hooks, in order: `onModuleInit`, `onApplicationBootstrap`, then on shutdown `onModuleDestroy`,
+  `beforeApplicationShutdown(signal)`, `onApplicationShutdown(signal)`.
+- Call `app.enableShutdownHooks()` and close resources such as `PG_POOL` in `onApplicationShutdown`.
+
+Next: [Dynamic Modules](#/frameworks/nest-dynamic-modules) builds modules that take options, like the ones you
+have been importing.

@@ -1,0 +1,385 @@
+---
+title: "Middleware"
+order: 2
+group: "Pipeline Pieces"
+summary: "Run code before Nest even picks a handler: class and function middleware, applying it with MiddlewareConsumer, global middleware, and what middleware can't see."
+minutes: 14
+level: intermediate
+status: ready
+learn:
+  - text: How a class middleware is written with NestMiddleware and why it calls next()
+    step: 2
+  - text: How MiddlewareConsumer applies it to chosen routes with forRoutes and exclude
+    step: 3
+  - text: When a plain function is enough, and how app.use adds middleware to the whole app
+    step: 5
+  - text: Why middleware cannot see the handler or its metadata
+    step: 6
+  - text: How a class middleware gets providers injected
+    step: 7
+  - text: How to choose between middleware and an interceptor
+    step: 8
+---
+
+[Middleware](#/frameworks/nest-request-lifecycle) is the first piece in Nest's pipeline and the one closest to
+Express. It is a function of `req`, `res` and `next`, and it runs before Nest has chosen a handler.
+If you wrote Express middleware in [Chain of Responsibility & Middleware](#/backend/dp-chain-middleware),
+you already know how a chain, `next()` and the onion work. This lesson does not repeat them. It
+shows **the Nest way** to write the same thing, where to attach it, and what Nest adds and removes.
+
+Every step has a **flow** on the stage. Boxes are the pieces, and the coloured messages are the
+request and its replies. It plays by itself; **Pause**, **Step** and **Replay** sit next to the note,
+and the dots under the note jump to any hop.
+
+## A request id on every log line
+<StepMeta short="Request id" kind="problem" />
+
+<Flow
+  label="Two requests run at once and their log lines interleave, so nobody can tell which order failed"
+  w={24}
+  h={10}
+  nodes={[
+    { id: 'a', label: 'Ana', sub: 'POST /orders', x: 0.5, y: 1, w: 4.5, h: 2, kind: 'client' },
+    { id: 'b', label: 'admin', sub: 'PATCH status', x: 0.5, y: 6.5, w: 4.5, h: 2, kind: 'client' },
+    { id: 'h', label: 'OrdersController', sub: 'two requests at once', x: 9.5, y: 3.7, w: 6, h: 2.4, kind: 'server' },
+    { id: 'log', label: 'stdout', sub: 'log lines', x: 19.5, y: 3.7, w: 4, h: 2.4, kind: 'plain' },
+  ]}
+  hops={[
+    { from: 'a', to: 'h', label: 'POST /orders', note: 'Ana starts an order.' },
+    { from: 'b', to: 'h', label: 'PATCH status', note: 'At the same moment an admin updates another order. Node handles both, interleaved.' },
+    { from: 'h', to: 'log', label: 'order failed', kind: 'data', note: 'One line says "order failed". It has no id, so which request was it?', tag: { log: 'no id' } },
+    { from: 'h', to: 'log', label: 'order failed', kind: 'data', note: 'A second identical line arrives. In 50 lines per second nobody can match lines to requests.', set: { log: 'hot' } },
+    { at: 'h', note: 'You want one id per request, created once, before any handler or service logs.', tag: { h: 'needs an id' } },
+  ]}
+/>
+
+How do you follow one request through the logs? Say 20 requests are in flight and the log shows
+`order failed` twice. Which one was Ana's? A **request id** is a short unique value, created for each
+request and printed on every log line it causes. Support can then ask Ana for the id from her error
+response and read only her lines.
+
+Where should the id be created? Not in each handler, because 8 routes would each carry the same three
+lines, and a new route would forget them (the same drift as in the [guards lesson](#/frameworks/nest-guards)).
+Not in a guard or an interceptor either: those run only for matched routes, and you want the id even
+for a 404. The id has to exist as early as possible, for every request. That is the job of
+**middleware**: code that runs on the raw request before Nest picks a handler.
+
+## Class middleware
+<StepMeta short="Class middleware" kind="technique" />
+
+<Flow
+  label="The middleware reads or creates a request id, sets it on the request and the response, and calls next"
+  w={24}
+  h={9}
+  nodes={[
+    { id: 'c', label: 'web shop', x: 0.5, y: 3.5, w: 4.5, h: 2, kind: 'client' },
+    { id: 'm', label: 'RequestIdMiddleware', sub: 'use(req, res, next)', x: 9, y: 3.5, w: 6, h: 2, kind: 'pattern' },
+    { id: 'h', label: 'OrdersController', x: 19.5, y: 3.5, w: 4.5, h: 2, kind: 'server' },
+  ]}
+  hops={[
+    { from: 'c', to: 'm', label: 'POST /orders', note: 'The request arrives with no x-request-id header.' },
+    { at: 'm', note: 'The middleware finds no id, so it creates one with randomUUID() and stores it on the request.', tag: { m: 'id a1b2' } },
+    { from: 'm', to: 'h', label: 'next()', note: 'next() hands the request on. Without it, the request would hang: no one answers.' },
+    { from: 'h', to: 'm', label: 'order 42', kind: 'response', note: 'The controller returns the order. The reply comes back through the middleware.' },
+    { from: 'm', to: 'c', label: 'x-request-id', kind: 'response', note: 'The middleware had already set the header on the response, so Ana can quote it to support.', set: { m: 'good' } },
+  ]}
+/>
+
+How do you write one in Nest? As a class that implements `NestMiddleware`:
+
+```ts
+@Injectable()
+export class RequestIdMiddleware implements NestMiddleware {
+  use(req: Request, res: Response, next: NextFunction) {
+    const id = (req.headers['x-request-id'] as string) ?? randomUUID();
+    req.headers['x-request-id'] = id;
+    res.setHeader('x-request-id', id);
+    next();
+  }
+}
+```
+
+`Request`, `Response` and `NextFunction` are the Express types, and `randomUUID` comes from
+`node:crypto`. The method must be called `use`. It keeps an id the client already sent (so a request
+that crosses several services keeps one id), or makes a new one. It stores the id on the request
+headers for later code, puts it on the response for the client, and calls `next()`.
+
+Two Nest-specific things. The class is `@Injectable()`, so it takes part in dependency injection
+(step 7). And you cannot register it with a decorator on the class itself. Registration happens in
+the module, which is the next step.
+
+## Applying it
+<StepMeta short="Applying it" kind="technique" />
+
+<Flow
+  label="The module binds the middleware to OrdersController only, so the health route skips it"
+  w={24}
+  h={10}
+  nodes={[
+    { id: 'cfg', label: 'configure()', sub: 'MiddlewareConsumer', x: 0.5, y: 0.5, w: 5.5, h: 2, kind: 'worker' },
+    { id: 'c', label: 'web shop', x: 0.5, y: 6.8, w: 4.5, h: 2, kind: 'client' },
+    { id: 'm', label: 'RequestId', sub: 'middleware', x: 10, y: 3.6, w: 4.5, h: 2, kind: 'pattern' },
+    { id: 'o', label: 'OrdersController', x: 18.5, y: 0.8, w: 5.2, h: 2, kind: 'server' },
+    { id: 'hc', label: 'HealthController', sub: 'GET /health', x: 18.5, y: 6.8, w: 5.2, h: 2, kind: 'server' },
+  ]}
+  hops={[
+    { from: 'cfg', to: 'm', label: 'forRoutes', kind: 'data', note: 'configure() runs at startup. It tells Nest where to put the middleware.' },
+    { from: 'c', to: 'm', label: 'POST /orders', note: 'This path belongs to OrdersController, so the request goes through the middleware.' },
+    { from: 'm', to: 'o', label: 'next()', note: 'Then the handler runs, with an id on the request.', set: { o: 'good' } },
+    { from: 'c', to: 'hc', label: 'GET /health', note: 'A load balancer calls /health every second. It is excluded, so it skips the middleware.', tag: { hc: 'excluded' } },
+    { at: 'hc', note: 'No id is made. The log stays free of 86,400 useless health lines per day.', set: { hc: 'good' } },
+  ]}
+/>
+
+How does Nest know which routes get the middleware? The module says so, by implementing
+`NestModule`:
+
+```ts
+export class AppModule implements NestModule {
+  configure(consumer: MiddlewareConsumer) {
+    consumer
+      .apply(RequestIdMiddleware)
+      .exclude('health')
+      .forRoutes(OrdersController);
+  }
+}
+```
+
+`configure` runs at startup. `apply` takes the middleware, `forRoutes` takes the routes it covers, and
+`exclude` removes paths. Here every route of `OrdersController` gets the id, and `GET /health` is left
+out. `forRoutes` accepts a controller class, a path string, or an object that narrows the HTTP method:
+
+```ts
+consumer
+  .apply(RequestIdMiddleware)
+  .forRoutes({ path: 'orders', method: RequestMethod.POST });
+```
+
+That version affects only `POST /orders`. Several middleware in one `apply(A, B)` run in the order you
+list them. Several `apply` calls run in the order of the calls.
+
+## Functional middleware
+<StepMeta short="Function" kind="technique" />
+
+<Flow
+  label="A plain function sets a Cache-Control header, with no class and no injected providers"
+  w={24}
+  h={9}
+  nodes={[
+    { id: 'c', label: 'web shop', x: 0.5, y: 3.5, w: 4.5, h: 2, kind: 'client' },
+    { id: 'm', label: 'noStore', sub: 'plain function', x: 9, y: 3.5, w: 6, h: 2, kind: 'pattern' },
+    { id: 'h', label: 'OrdersController', x: 19.5, y: 3.5, w: 4.5, h: 2, kind: 'server' },
+  ]}
+  hops={[
+    { from: 'c', to: 'm', label: 'GET /orders/42', note: 'The request reaches the function like any middleware.' },
+    { at: 'm', note: 'It sets Cache-Control: no-store on the response. An order must never be cached by a proxy.', tag: { m: 'no-store' } },
+    { from: 'm', to: 'h', label: 'next()', note: 'It needs no database and no config, so a function is enough.' },
+    { from: 'h', to: 'm', label: 'order 42', kind: 'response', note: 'The controller replies. The header was already set.' },
+    { from: 'm', to: 'c', label: '200 + header', kind: 'response', note: 'The client and every proxy on the way see the header.', set: { m: 'good' } },
+  ]}
+/>
+
+Do you always need a class? No. When the middleware injects nothing, a plain function is shorter. It
+has the same three parameters:
+
+```ts
+export function noStore(req: Request, res: Response, next: NextFunction) {
+  res.setHeader('Cache-Control', 'no-store');
+  next();
+}
+```
+
+You register it exactly like the class, with `consumer.apply(noStore).forRoutes(OrdersController)`.
+The function is the Express form with no Nest around it. A class pays off when you need providers
+(step 7) or want one place for related state. Use a function for small, stateless work, such as a
+header.
+
+## Global middleware
+<StepMeta short="Global" kind="technique" />
+
+<Flow
+  label="A global middleware from npm and the module-bound request id both run before the guard, global one first"
+  w={24}
+  h={9}
+  nodes={[
+    { id: 'c', label: 'client', x: 0, y: 3.5, w: 4, h: 2, kind: 'client' },
+    { id: 'hm', label: 'helmet()', sub: 'app.use, npm', x: 6.7, y: 3.5, w: 4, h: 2, kind: 'plain' },
+    { id: 'rid', label: 'RequestId', sub: 'configure()', x: 13.4, y: 3.5, w: 4, h: 2, kind: 'pattern' },
+    { id: 'g', label: 'guard', x: 20, y: 3.5, w: 4, h: 2, kind: 'pattern' },
+  ]}
+  hops={[
+    { from: 'c', to: 'hm', label: 'GET /orders/42', note: 'Middleware added with app.use in main.ts is global, and it runs first.', tag: { hm: 'global' } },
+    { at: 'hm', note: 'helmet is an Express package from npm. It sets security headers, and it works in Nest unchanged.', tag: { hm: 'headers set' } },
+    { from: 'hm', to: 'rid', label: 'next()', note: 'Next come the middleware bound in modules with configure().' },
+    { from: 'rid', to: 'g', label: 'next()', note: 'After all middleware, the pipeline moves on to guards.', set: { g: 'good' } },
+  ]}
+/>
+
+What if a middleware must run on every request, including unknown paths? Add it in `main.ts` with
+`app.use`, as in Express:
+
+```ts
+const app = await NestFactory.create(AppModule);
+app.use(helmet()); // security headers from the helmet package
+app.use(noStore);
+await app.listen(process.env.PORT ?? 3000);
+```
+
+Two points. Any Express middleware from npm works here, because Nest runs on Express by default
+(a Fastify app needs Fastify-compatible code, see
+[Production-Ready Nest](#/frameworks/nest-production-ready)). And `app.use` takes a **function**, not a
+class, because it runs outside the container: nothing can be injected. Global middleware runs
+before the module-bound ones, as the stage shows: `helmet` first, then `RequestIdMiddleware`, then
+the guard.
+
+## What middleware can't know
+<StepMeta short="Blind spot" kind="idea" />
+
+<Flow
+  label="Middleware runs before the handler is chosen, so only the guard can read the handler and its metadata"
+  w={24}
+  h={9}
+  nodes={[
+    { id: 'c', label: 'client', x: 0, y: 3.5, w: 4, h: 2, kind: 'client' },
+    { id: 'm', label: 'middleware', sub: 'req, res, next', x: 6.7, y: 3.5, w: 4, h: 2, kind: 'plain' },
+    { id: 'g', label: 'guard', sub: 'ExecutionContext', x: 13.4, y: 3.5, w: 4, h: 2, kind: 'pattern' },
+    { id: 'h', label: 'handler', sub: 'create()', x: 20, y: 3.5, w: 4, h: 2, kind: 'server' },
+  ]}
+  hops={[
+    { from: 'c', to: 'm', label: 'POST /orders', note: 'The request has a URL and a method. Nest has not yet linked it to a class and a method.' },
+    { at: 'm', note: 'Is this route marked Public? The middleware cannot say: it has no handler to look at.', tag: { m: 'handler?' }, set: { m: 'down' } },
+    { from: 'm', to: 'g', label: 'next()', note: 'Nest now picks the target. From here on every piece gets an ExecutionContext.', set: { m: 'normal' } },
+    { at: 'g', note: 'getHandler() returns create, and the Reflector reads its decorators.', tag: { g: 'knows create' }, set: { g: 'good' } },
+    { from: 'g', to: 'h', label: 'true', kind: 'response', note: 'Rules that depend on the route belong in a guard, not in middleware.' },
+  ]}
+/>
+
+What is the catch? Middleware sees `req` and `res`, nothing else. It runs before Nest picks the
+handler, so it has **no `ExecutionContext`**: it cannot call `getHandler()` or `getClass()`, and it
+cannot read decorator metadata. A rule like "this route is `@Public()`" or "this route needs the
+`admin` role" is invisible to it. Using the URL string as a stand-in is fragile: rename a route and
+the rule silently stops matching.
+
+The split is natural:
+
+- **Facts about the request** (an id, a header, a cookie, the raw bytes) go in middleware.
+- **Rules about the route** (public, admin only) go in a [guard](#/frameworks/nest-guards), which knows the
+  handler.
+
+## Middleware with DI
+<StepMeta short="Middleware DI" kind="technique" />
+
+<Flow
+  label="The injector gives the middleware a ConfigService, and it logs one access line when the response finishes"
+  w={24}
+  h={10}
+  nodes={[
+    { id: 'inj', label: 'injector', x: 0.5, y: 0.6, w: 4.5, h: 2, kind: 'worker' },
+    { id: 'c', label: 'web shop', x: 0.5, y: 6.8, w: 4.5, h: 2, kind: 'client' },
+    { id: 'm', label: 'AccessLog', sub: 'middleware', x: 10, y: 3.6, w: 4.5, h: 2, kind: 'pattern' },
+    { id: 'h', label: 'OrdersController', x: 18.5, y: 3.6, w: 5.2, h: 2, kind: 'server' },
+  ]}
+  hops={[
+    { from: 'inj', to: 'm', label: 'ConfigService', kind: 'data', note: 'The class is injectable and lives in the module, so it gets the module\'s providers.' },
+    { from: 'c', to: 'm', label: 'GET /orders/42', note: 'A request comes in. The middleware reads LOG_REQUESTS from the config.' },
+    { from: 'm', to: 'h', label: 'next()', note: 'It starts a clock, registers a finish listener and passes the request on.' },
+    { from: 'h', to: 'm', label: 'order 42', kind: 'response', note: 'The controller replies in 12 ms.' },
+    { at: 'm', note: 'When the response finishes, the listener logs the line with method, path, status and time.', tag: { m: '200, 12 ms' }, set: { m: 'good' } },
+  ]}
+/>
+
+Can middleware use your services? A class middleware can, because Nest creates it like any provider.
+It lives in the module that calls `configure`, so it can inject that module's providers, as a guard
+does:
+
+```ts
+@Injectable()
+export class AccessLogMiddleware implements NestMiddleware {
+  private readonly logger = new Logger(AccessLogMiddleware.name);
+  constructor(private readonly config: ConfigService) {}
+
+  use(req: Request, res: Response, next: NextFunction) {
+    if (this.config.get('LOG_REQUESTS') === 'false') return next();
+    const started = Date.now();
+    res.on('finish', () => {
+      const ms = Date.now() - started;
+      const { method, originalUrl } = req;
+      this.logger.log(`${method} ${originalUrl} ${res.statusCode} ${ms} ms`);
+    });
+    next();
+  }
+}
+```
+
+`res.on('finish', ...)` is how a middleware acts **after** the response, since it has no after-code
+around `next()` that waits for the handler. The log line for the stage's request reads
+`GET /orders/42 200 12 ms`. A function passed to `app.use` could not inject `ConfigService`, which
+is the other reason to prefer a class when you need providers.
+
+## Middleware or interceptor?
+<StepMeta short="Which one?" kind="case" />
+
+<Flow
+  label="The request id and raw-body work go to middleware, and timing one handler goes to an interceptor"
+  w={24}
+  h={10}
+  nodes={[
+    { id: 'j1', label: 'request id', sub: 'needs the raw req', x: 0.5, y: 0.8, w: 6, h: 2, kind: 'plain' },
+    { id: 'j2', label: 'raw body', sub: 'before JSON parsing', x: 0.5, y: 4, w: 6, h: 2, kind: 'plain' },
+    { id: 'j3', label: 'time one handler', sub: 'needs the handler', x: 0.5, y: 7.2, w: 6, h: 2, kind: 'plain' },
+    { id: 'm', label: 'middleware', sub: 'runs first', x: 15, y: 1.5, w: 5.5, h: 2, kind: 'pattern' },
+    { id: 'i', label: 'interceptor', sub: 'wraps the handler', x: 15, y: 6.5, w: 5.5, h: 2, kind: 'pattern' },
+  ]}
+  hops={[
+    { from: 'j1', to: 'm', label: 'any route', note: 'A request id applies to everything, even a 404, and needs only req and res.', set: { j1: 'good' } },
+    { from: 'j2', to: 'm', label: 'before parsing', note: 'Work on the body as bytes must happen early, before the JSON parser replaces it.', set: { j2: 'good' } },
+    { from: 'j3', to: 'i', label: 'one handler', note: 'Timing one route wants before and after code around that route, and the handler name for the log.', set: { j3: 'good' } },
+    { at: 'i', note: 'An interceptor has the ExecutionContext and wraps the call, so before and after are plain code.', tag: { i: 'knows handler' } },
+  ]}
+/>
+
+How do you choose? Ask what the job needs to know.
+
+- **Middleware** if it needs only the raw request or response, and applies to many routes or all of
+  them: request ids, security headers, `no-store`, and reading a body as raw bytes (for example to
+  verify a webhook signature) before JSON parsing replaces it.
+- **Interceptor** if it needs the handler, its metadata or its result: timing one route, mapping the
+  response, caching. See [Interceptors](#/frameworks/nest-interceptors).
+- **Guard** if it says yes or no on the route.
+
+The shop's choices: the request id (every request, raw req) is middleware. Timing `POST /orders` and
+logging the handler name is an interceptor, which can print `OrdersController.create 214 ms`.
+Middleware cannot print that name, because it does not know it.
+
+## Recap
+<StepMeta short="Recap" kind="recap" />
+
+<Flow
+  label="Middleware as the first piece: global first, then module-bound, then on to the guard"
+  w={24}
+  h={9}
+  nodes={[
+    { id: 'c', label: 'client', x: 0, y: 3.5, w: 4, h: 2, kind: 'client' },
+    { id: 'g', label: 'app.use', sub: 'global', x: 6.7, y: 3.5, w: 4, h: 2, kind: 'plain' },
+    { id: 'm', label: 'configure()', sub: 'module-bound', x: 13.4, y: 3.5, w: 4, h: 2, kind: 'pattern' },
+    { id: 'n', label: 'guards', sub: 'next piece', x: 20, y: 3.5, w: 4, h: 2, kind: 'pattern' },
+  ]}
+  hops={[
+    { from: 'c', to: 'g', label: 'request', note: 'Global middleware from main.ts runs first and must be a function.' },
+    { from: 'g', to: 'm', label: 'next()', note: 'Then the middleware bound with MiddlewareConsumer, which may be classes with providers.' },
+    { from: 'm', to: 'n', label: 'next()', note: 'Every link calls next(), or the request hangs. Then Nest picks the handler and the guard runs.' },
+    { at: 'n', note: 'From here on, every piece has an ExecutionContext.', tag: { n: 'knows handler' } },
+  ]}
+/>
+
+- Middleware runs before Nest picks a handler. It is a function of `req`, `res` and `next`, and
+  every link calls `next()`.
+- Write a class with `NestMiddleware` and a `use` method, or a plain function when nothing is
+  injected.
+- Apply it in `configure(consumer)` with `apply`, `forRoutes` and `exclude`, or globally with
+  `app.use`.
+- It has no `ExecutionContext`, so rules that depend on the handler or its metadata belong in a
+  guard.
+- A class middleware gets providers injected, and an interceptor suits jobs that need the handler.
+
+Next, [Guards](#/frameworks/nest-guards) decide whether a request may reach the handler.

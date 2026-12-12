@@ -1,0 +1,509 @@
+---
+title: "Guards"
+order: 3
+group: "Pipeline Pieces"
+summary: "Decide whether a request may reach its handler: CanActivate, reading the request from ExecutionContext, metadata with Reflector, global guards and public routes."
+minutes: 15
+level: intermediate
+status: ready
+learn:
+  - text: What a guard returns or throws, and which status each outcome gives
+    step: 2
+  - text: How to write a guard that reads a header from ExecutionContext
+    step: 3
+  - text: How to bind a guard to a route, a controller or the whole app with APP_GUARD
+    step: 4
+  - text: How Reflector reads metadata that a decorator stored on a handler
+    step: 5
+  - text: How getAllAndOverride and getAllAndMerge treat class and handler metadata
+    step: 6
+  - text: How a global guard and a @Public() decorator open single routes
+    step: 7
+---
+
+The [request lifecycle](#/frameworks/nest-request-lifecycle) put **guards** right after middleware and
+before everything else that touches the handler. [Middleware](#/frameworks/nest-middleware) ran first and
+knew nothing about the route. A guard runs next, and by then Nest knows exactly which class and
+method will handle the request. That makes it the right place for one question: **may this request
+go on?**
+
+You build one guard from scratch: it checks an API key. JWT sign-in is the job of
+[Authentication with JWT](#/frameworks/nest-authentication-jwt), and roles are in
+[Authorization: Roles & Ownership](#/frameworks/nest-authorization-roles). Both are guards, so what you learn
+here carries over.
+
+Every step has a **flow** on the stage. Boxes are Nest objects, and the coloured messages are
+requests, metadata and replies. It plays by itself; **Pause**, **Step** and **Replay** sit next to
+the note, and the dots under the note jump to any hop.
+
+## The same if in every handler
+<StepMeta short="Same if" kind="problem" />
+
+<Flow
+  label="Three admin handlers each repeat the API-key check, and one copy was never written"
+  w={24}
+  h={10}
+  nodes={[
+    { id: 'wh', label: 'warehouse script', x: 0.5, y: 3.9, w: 5, h: 2, kind: 'client' },
+    { id: 'stock', label: 'importStock', sub: 'checks the key', x: 9.5, y: 0.6, w: 5.5, h: 2, kind: 'server' },
+    { id: 'prices', label: 'importPrices', sub: 'checks the key', x: 9.5, y: 3.9, w: 5.5, h: 2, kind: 'server' },
+    { id: 'export', label: 'exportOrders', sub: 'forgot the check', x: 9.5, y: 7.2, w: 5.5, h: 2, kind: 'server' },
+    { id: 'pg', label: 'Postgres', x: 19.5, y: 7.2, w: 4, h: 2, kind: 'db' },
+  ]}
+  hops={[
+    { from: 'wh', to: 'stock', label: 'POST import-stock', note: 'Every night a warehouse script sends stock counts with an x-api-key header.' },
+    { at: 'stock', note: 'The handler reads the header, throws 401 if it is missing and 403 if it is wrong. Four lines before any stock logic.', tag: { stock: '4 lines' } },
+    { at: ['prices', 'stock'], note: 'importPrices has the same four lines, pasted. When the key rotates, someone must edit every copy.', tag: { prices: 'copy' } },
+    { from: 'wh', to: 'export', label: 'GET export-orders', note: 'exportOrders was added last month. Nobody pasted the check into it.' },
+    { from: 'export', to: 'pg', label: 'SELECT orders', kind: 'data', note: 'No key needed: anyone on the internet can now read every order.', set: { export: 'down', pg: 'hot' }, tag: { export: 'no check' } },
+  ]}
+/>
+
+Where should an API-key check live? Say the warehouse sends nightly stock counts to
+`POST /admin/import-stock`, and the shop trusts it because of an `x-api-key` header. The first
+version puts the check in the handler:
+
+```ts
+@Post('import-stock')
+importStock(@Headers('x-api-key') key: string, @Body() body: StockDto) {
+  if (!key) throw new UnauthorizedException();
+  if (key !== process.env.WAREHOUSE_API_KEY) throw new ForbiddenException();
+  return this.stock.import(body);
+}
+```
+
+`@Headers('x-api-key')` hands the header to the method. The two `if` lines are the check, and
+`this.stock.import` is the real work. That is fine once. The admin area has three such routes, and
+the stage shows the cost: 3 handlers times 4 lines of the same check, and one copy that does not
+exist. `exportOrders` was written last, and nothing fails when a check is missing. Nobody
+notices until someone reads the orders of every shopper.
+
+You want the rule in one place and a way to attach it to any route. Nest calls such a piece a
+**guard**: a class that decides whether a request may reach its handler. It is the Nest form of the
+Express chain link in [Chain of Responsibility & Middleware](#/backend/dp-chain-middleware), with one
+difference you see in step 3.
+
+In plain words: a check that is pasted into handlers will be missing from one of them.
+
+## CanActivate
+<StepMeta short="CanActivate" kind="idea" />
+
+<Flow
+  label="A guard returns true and the handler runs, or it returns false or throws and the request stops"
+  w={24}
+  h={10}
+  nodes={[
+    { id: 'c', label: 'client', x: 0.5, y: 1.5, w: 4, h: 2, kind: 'client' },
+    { id: 'g', label: 'ApiKeyGuard', sub: 'canActivate()', x: 9.5, y: 1.5, w: 5, h: 2, kind: 'pattern' },
+    { id: 'h', label: 'importStock', sub: 'handler', x: 19, y: 1.5, w: 4.5, h: 2, kind: 'server' },
+    { id: 'rej', label: 'Nest', sub: 'exception layer', x: 9.5, y: 6.5, w: 5, h: 2, kind: 'worker' },
+  ]}
+  zones={[
+    { x: 8.5, y: 0.5, w: 7, h: 4, title: 'before the handler' },
+  ]}
+  hops={[
+    { from: 'c', to: 'g', label: 'POST import-stock', note: 'The request has passed middleware. Now Nest asks the guard before it touches the handler.' },
+    { at: 'g', note: 'The guard has one method, canActivate. A valid key makes it return true.', tag: { g: 'true' } },
+    { from: 'g', to: 'h', label: 'true', kind: 'response', note: 'true means "go on": Nest calls the handler.', set: { h: 'good' } },
+    { at: 'g', note: 'A second request carries a wrong key. This time canActivate returns false.', tag: { g: 'false' }, set: { h: 'normal' } },
+    { from: 'g', to: 'rej', label: 'false', note: 'Nest never calls the handler. It raises a ForbiddenException itself.' },
+    { from: 'rej', to: 'c', label: '403 Forbidden', kind: 'error', note: 'The client gets 403. For any other status, such as 401, the guard throws its own exception instead.', set: { rej: 'hot' } },
+  ]}
+/>
+
+What does a guard hand back, and what happens next? A guard is a class with a `canActivate`
+method. Its signature is `canActivate(context: ExecutionContext): boolean | Promise<boolean> | Observable<boolean>`.
+The `context` is an **`ExecutionContext`**: an object that describes the call that is about to
+happen. You meet it in step 3. The three return types mean the guard may decide at once, after an
+`await`, or from an RxJS stream. Most guards use the first two.
+
+There are three outcomes:
+
+- **return `true`**: the request continues to the next piece, and finally the handler.
+- **return `false`**: Nest throws a `ForbiddenException`, so the client gets **403**.
+- **throw an exception**: the client gets that exception's status. `UnauthorizedException` gives
+  **401**.
+
+Why two statuses? 401 means "I do not know who you are", for example no key or an unknown key. 403
+means "I know who you are, and you may not do this". A guard that only returns `false` can only say
+403. When the caller is not identified at all, throw `UnauthorizedException`.
+
+Position matters too. A guard runs after middleware and **before** interceptors and pipes. A
+rejected request never pays for body parsing or validation, and the handler never starts.
+
+<Callout kind="remember">`true` continues, `false` gives 403, and a thrown exception gives its own status.</Callout>
+
+## An API-key guard
+<StepMeta short="API-key guard" kind="technique" />
+
+<Flow
+  label="The guard reads x-api-key, compares it with the configured key and lets the request through"
+  w={24}
+  h={10}
+  nodes={[
+    { id: 'c', label: 'warehouse script', x: 0.5, y: 1.5, w: 5, h: 2, kind: 'client' },
+    { id: 'g', label: 'ApiKeyGuard', sub: 'api-key.guard.ts', x: 9.5, y: 1.5, w: 5, h: 2, kind: 'pattern' },
+    { id: 'cfg', label: 'ConfigService', sub: 'provider', x: 9.5, y: 6.5, w: 5, h: 2, kind: 'plain' },
+    { id: 'h', label: 'importStock', sub: 'handler', x: 19, y: 1.5, w: 4.5, h: 2, kind: 'server' },
+  ]}
+  hops={[
+    { from: 'c', to: 'g', label: 'POST import-stock', note: 'The request carries the header x-api-key: wh-7f3a.' },
+    { at: 'g', note: 'The guard asks the ExecutionContext for the HTTP request and reads the header. It is there.', tag: { g: 'key present' } },
+    { from: 'g', to: 'cfg', label: 'getOrThrow', note: 'The guard needs the secret to compare with. Nest injected ConfigService into it.' },
+    { from: 'cfg', to: 'g', label: 'WAREHOUSE_API_KEY', kind: 'data', note: 'getOrThrow returns the value, or crashes at once when the variable is missing.' },
+    { from: 'g', to: 'h', label: 'true', kind: 'response', note: 'wh-7f3a equals the secret, so canActivate returns true and the handler runs.', set: { g: 'good' } },
+    { from: 'g', to: 'c', label: '401 Unauthorized', kind: 'error', note: 'A request without the header never gets this far: the guard throws UnauthorizedException on the first check.', set: { g: 'normal', h: 'normal' } },
+  ]}
+/>
+
+How does a guard see the request? Through its `ExecutionContext`.
+`context.switchToHttp().getRequest()` returns the underlying request object (an Express
+request here). Why not a plain `req` parameter, as in Express middleware? The same guard class
+can also run for WebSocket messages and microservice calls. The context hides which kind of call it
+is, and `switchToHttp()` picks the HTTP view.
+
+Here is the check from step 1, written once:
+
+```ts
+@Injectable()
+export class ApiKeyGuard implements CanActivate {
+  constructor(private readonly config: ConfigService) {}
+
+  canActivate(context: ExecutionContext): boolean {
+    const request = context.switchToHttp().getRequest();
+    const key = request.headers['x-api-key'];
+    if (!key) throw new UnauthorizedException('Missing API key');
+    return key === this.config.getOrThrow('WAREHOUSE_API_KEY');
+  }
+}
+```
+
+Follow the stage. `@Injectable()` makes the guard a provider, so Nest passes `ConfigService` into
+the constructor (the container from [Providers & Dependency Injection](#/frameworks/nest-providers-di)). The
+method reads the header from the request. A missing header throws, and the client gets this body:
+
+```json
+{ "statusCode": 401, "message": "Missing API key", "error": "Unauthorized" }
+```
+
+With a header present, the last line returns `true` for the real key and `false` for a wrong one,
+which Nest turns into 403. Unlike Express middleware, the guard has no `next` to call. It answers
+with a value, and Nest does the rest.
+
+## Binding
+<StepMeta short="Binding" kind="technique" />
+
+<Flow
+  label="Nest builds the guard with its dependencies, then it runs only where it is bound, or everywhere with APP_GUARD"
+  w={24}
+  h={10}
+  nodes={[
+    { id: 'inj', label: 'injector', sub: 'Nest container', x: 0.5, y: 0.5, w: 4.5, h: 2, kind: 'worker' },
+    { id: 'c', label: 'web shop', x: 0.5, y: 7, w: 4.5, h: 2, kind: 'client' },
+    { id: 'g', label: 'ApiKeyGuard', x: 9.5, y: 3.8, w: 5, h: 2.4, kind: 'pattern' },
+    { id: 'admin', label: 'AdminController', sub: 'POST import-stock', x: 18.5, y: 0.5, w: 5, h: 2, kind: 'server' },
+    { id: 'prod', label: 'ProductsController', sub: 'GET /products', x: 18.5, y: 7, w: 5, h: 2, kind: 'server' },
+  ]}
+  hops={[
+    { from: 'inj', to: 'g', label: 'ConfigService', kind: 'data', note: 'You pass the class, never new ApiKeyGuard(). Nest builds it and fills in the constructor.' },
+    { from: 'c', to: 'g', label: 'POST import-stock', note: 'This route is decorated with UseGuards(ApiKeyGuard), so the request goes through the guard.' },
+    { from: 'g', to: 'admin', label: 'true', kind: 'response', note: 'The key is valid, so the handler runs.', set: { admin: 'good' } },
+    { from: 'c', to: 'prod', label: 'GET /products', note: 'No guard is bound here, so the request goes straight to the handler. That is the default.', set: { prod: 'hot' }, tag: { prod: 'unguarded' } },
+    { at: 'g', note: 'Registering the guard as APP_GUARD binds it to every route of the app. It still gets its dependencies.', tag: { g: 'global' }, set: { prod: 'normal' } },
+    { from: 'c', to: 'g', label: 'GET /products', note: 'Now this request is checked too. Unguarded routes become the exception you must ask for.' },
+    { from: 'g', to: 'prod', label: 'true', kind: 'response', note: 'The guard passed it on. Step 7 shows how to let a route skip the guard on purpose.', set: { prod: 'good' } },
+  ]}
+/>
+
+How does a guard get attached to a route? Three levels, from narrow to wide. The first two use the
+`@UseGuards(ApiKeyGuard)` decorator, on a method or on a whole class:
+
+```ts
+@Controller('admin')
+@UseGuards(ApiKeyGuard) // every route of this controller
+export class AdminController {
+  @Post('import-stock')
+  importStock(@Body() body: StockDto) {}
+
+  @Get('export-orders')
+  @UseGuards(AuditGuard) // runs after ApiKeyGuard, for this route only
+  exportOrders() {}
+}
+```
+
+Pass the **class**, not an instance. Nest then builds the guard through the container, which is why
+`ConfigService` arrives in its constructor. With `new ApiKeyGuard(...)` you would fill in every
+dependency by hand. Several guards in one `@UseGuards(A, B)` run left to right, and the first one
+to say no stops the rest.
+
+The third level is the whole app, through a provider:
+
+```ts
+@Module({
+  providers: [{ provide: APP_GUARD, useClass: ApiKeyGuard }],
+})
+export class AppModule {}
+```
+
+`APP_GUARD` comes from `@nestjs/core`. Nest sees this token and binds the guard to every route in
+the app, with dependency injection intact. `app.useGlobalGuards(new ApiKeyGuard(...))` in `main.ts`
+also works, but it has no container, so you must pass the dependencies yourself. The
+[request lifecycle](#/frameworks/nest-request-lifecycle) compares both.
+
+On the stage, `GET /products` first passes unchecked. After the guard becomes `APP_GUARD`, the same
+request is checked. That is safer for an admin area and wrong for a public catalogue, and step 7
+fixes it.
+
+## Metadata with Reflector
+<StepMeta short="Reflector" kind="technique" />
+
+<Flow
+  label="A decorator stores roles on the handler, and the guard reads them with the Reflector before checking the user"
+  w={24}
+  h={10}
+  nodes={[
+    { id: 'c', label: 'Ana', sub: 'customer', x: 0.5, y: 3.5, w: 4, h: 2, kind: 'client' },
+    { id: 'g', label: 'RolesGuard', sub: 'roles.guard.ts', x: 9.5, y: 3.5, w: 5, h: 2, kind: 'pattern' },
+    { id: 'ref', label: 'Reflector', sub: 'metadata reader', x: 9.5, y: 8, w: 5, h: 2, kind: 'worker' },
+    { id: 'h', label: 'POST /products', sub: 'Roles(admin)', x: 19, y: 3.5, w: 4.5, h: 2, kind: 'server' },
+  ]}
+  hops={[
+    { at: 'h', note: 'When the class is defined, the Roles decorator stores the array on this method. It is data attached to the handler, not code that runs per request.', tag: { h: 'roles: admin' } },
+    { from: 'c', to: 'g', label: 'POST /products', note: 'Ana is signed in as a customer and tries to create a product.' },
+    { from: 'g', to: 'ref', label: 'get(Roles, handler)', note: 'The guard cannot see the decorator. It asks the Reflector for what was stored on this handler.' },
+    { from: 'ref', to: 'g', label: 'roles: admin', kind: 'data', note: 'The Reflector returns the array that the decorator stored.' },
+    { at: 'g', note: 'Ana\'s role is customer, which is not in the list. The guard says no.', tag: { g: 'customer' } },
+    { from: 'g', to: 'c', label: '403 Forbidden', kind: 'error', note: 'The handler never runs. A POST /products by Ana is refused, and the guard did not hard-code the rule.' },
+  ]}
+/>
+
+How can one guard behave differently on different routes? Because `POST /products` needs an admin
+and `GET /products` does not, the guard has to read a **tag** that you put on the route.
+That tag is called **metadata**: extra data stored on a class or method, which Nest never uses
+itself. A decorator stores it, and a guard reads it.
+
+Nest gives you a helper for a typed decorator:
+
+```ts
+export const Roles = Reflector.createDecorator<Role[]>();
+
+@Post()
+@Roles(['admin'])
+create(@Body() dto: CreateProductDto) {}
+```
+
+`Reflector.createDecorator<Role[]>()` returns a decorator. Its type argument says what the decorator
+takes, so `@Roles(['admin'])` type-checks and `@Roles('admin')` does not. The `Role` type is
+`'customer' | 'admin'`. Now the reading side:
+
+```ts
+@Injectable()
+export class RolesGuard implements CanActivate {
+  constructor(private readonly reflector: Reflector) {}
+
+  canActivate(context: ExecutionContext): boolean {
+    const roles = this.reflector.get(Roles, context.getHandler());
+    if (!roles) return true; // no decorator: nothing to check
+    const { user } = context.switchToHttp().getRequest();
+    return roles.includes(user.role);
+  }
+}
+```
+
+`Reflector` is a provider that Nest supplies without registration. `context.getHandler()` returns
+the method that will run, here `create`, so `get(Roles, ...)` finds `['admin']`. With no decorator it
+finds `undefined` and the guard lets the request pass. For Ana, `['admin'].includes('customer')` is
+`false`, so she gets 403. The `request.user` object is set by the sign-in guard of
+[Authentication with JWT](#/frameworks/nest-authentication-jwt). This is a preview of
+[Authorization: Roles & Ownership](#/frameworks/nest-authorization-roles).
+
+## Class and handler metadata
+<StepMeta short="Class vs handler" kind="technique" />
+
+<Flow
+  label="The guard reads roles from the handler and from the class, then either overrides or merges them"
+  w={24}
+  h={10}
+  nodes={[
+    { id: 'c', label: 'client', x: 0.5, y: 3.5, w: 4, h: 2, kind: 'client' },
+    { id: 'g', label: 'RolesGuard', sub: 'Reflector', x: 9, y: 3.5, w: 5, h: 2, kind: 'pattern' },
+    { id: 'hm', label: 'handler', sub: 'Roles(customer)', x: 18.5, y: 0.6, w: 5, h: 2, kind: 'server' },
+    { id: 'cm', label: 'ProductsController', sub: 'Roles(admin)', x: 18.5, y: 6.4, w: 5, h: 2, kind: 'server' },
+  ]}
+  hops={[
+    { from: 'c', to: 'g', label: 'GET /products/1', note: 'A route may have metadata on its method and on its controller class.' },
+    { from: 'g', to: 'hm', label: 'getHandler()', note: 'The guard passes both targets to the Reflector, handler first, class second.' },
+    { from: 'hm', to: 'g', label: 'roles: customer', kind: 'data', note: 'The method says customers may read.' },
+    { from: 'g', to: 'cm', label: 'getClass()', note: 'The class is the second target.' },
+    { from: 'cm', to: 'g', label: 'roles: admin', kind: 'data', note: 'The controller default says admin.' },
+    { at: 'g', note: 'getAllAndOverride returns the first value found, so the handler wins: customer only.', tag: { g: 'override' }, set: { hm: 'good' } },
+    { at: 'g', note: 'getAllAndMerge joins the arrays in target order: customer, then admin.', tag: { g: 'merge' }, set: { hm: 'normal', cm: 'good' } },
+  ]}
+/>
+
+What if the controller class and one of its methods both carry metadata? Say the whole
+`ProductsController` is marked `@Roles(['admin'])`, and the read route says `@Roles(['customer'])`.
+You choose between two methods, and the choice is your rule:
+
+```ts
+const targets = [context.getHandler(), context.getClass()];
+
+this.reflector.getAllAndOverride(Roles, targets); // ['customer']
+this.reflector.getAllAndMerge(Roles, targets); // ['customer', 'admin']
+```
+
+- **`getAllAndOverride`** returns the first value it finds, looking through the targets in the order
+  you list them. A method overrides its class. Use it for "the closest decorator wins".
+- **`getAllAndMerge`** joins arrays and merges objects from all targets. Use it when the class and
+  the method add up, as with a set of permissions.
+
+Both take the list of targets, so the order of `[handler, class]` is the order of priority. The
+single `get` of step 5 looks at one target only. A controller-wide default with one exception, as on
+the stage, is the common reason to reach for `getAllAndOverride`.
+
+## Public routes
+<StepMeta short="Public routes" kind="solution" />
+
+<Flow
+  label="A global guard checks every route, and a Public marker lets the catalogue skip the check"
+  w={24}
+  h={10}
+  nodes={[
+    { id: 'c', label: 'web shop', x: 0.5, y: 3.5, w: 4.5, h: 2, kind: 'client' },
+    { id: 'g', label: 'ApiKeyGuard', sub: 'APP_GUARD', x: 9.5, y: 3.5, w: 5, h: 2, kind: 'pattern' },
+    { id: 'p', label: 'GET /products', sub: 'Public()', x: 19, y: 0.6, w: 4.5, h: 2, kind: 'server' },
+    { id: 'o', label: 'POST /orders', sub: 'no marker', x: 19, y: 6.4, w: 4.5, h: 2, kind: 'server' },
+  ]}
+  hops={[
+    { from: 'c', to: 'g', label: 'GET /products', note: 'A shopper opens the catalogue. The browser has no API key.' },
+    { at: 'g', note: 'The global guard first looks for the Public marker on the handler, then on the class.', tag: { g: 'public: true' } },
+    { from: 'g', to: 'p', label: 'true', kind: 'response', note: 'Marker found, so the guard returns true before it reads any header.', set: { p: 'good' } },
+    { from: 'c', to: 'g', label: 'POST /orders', note: 'An order request without a key arrives next.', set: { p: 'normal' } },
+    { at: 'g', note: 'getAllAndOverride finds nothing on this route, so the guard falls through to the key check.', tag: { g: 'no marker' } },
+    { from: 'g', to: 'c', label: '401 Unauthorized', kind: 'error', note: 'The default is closed: a new route is protected until someone opens it on purpose.', set: { o: 'hot' } },
+  ]}
+/>
+
+How do you protect everything by default and still open a few routes? Make the guard global, and
+let a route **opt out**. A new route is then locked until you decide otherwise, which is the safe
+way round. First the marker, built on `SetMetadata`:
+
+```ts
+export const IS_PUBLIC_KEY = 'isPublic';
+export const Public = () => SetMetadata(IS_PUBLIC_KEY, true);
+```
+
+`SetMetadata(key, value)` stores `true` under the string key. `Public()` wraps it, so a route says
+`@Public()` instead of repeating the key. The typed `createDecorator` of step 5 does the same with
+a type. Both work, and `SetMetadata` is the older form you will see in many code bases. Now the
+guard checks it first:
+
+```ts
+canActivate(context: ExecutionContext): boolean {
+  const isPublic = this.reflector.getAllAndOverride<boolean>(
+    IS_PUBLIC_KEY, [context.getHandler(), context.getClass()]);
+  if (isPublic) return true;
+  // ...the x-api-key check from step 3
+}
+```
+
+On `GET /products`, which is marked `@Public()`, `isPublic` is `true` and the guard returns at once.
+On `POST /orders` there is no marker. `getAllAndOverride` returns `undefined`, and the key check
+runs. `@Public()` on a controller class opens all its routes, because the guard looks at the class
+too. The same pattern opens `POST /auth/login` in
+[Authentication with JWT](#/frameworks/nest-authentication-jwt).
+
+<Callout kind="watch-out">If you register two global guards with APP_GUARD, they run in the order the providers are listed. Put the one that identifies the caller first.</Callout>
+
+## Async guards
+<StepMeta short="Async guards" kind="case" />
+
+<Flow
+  label="The guard hashes the key, looks it up in Postgres, and lets the request in or throws 401"
+  w={24}
+  h={10}
+  nodes={[
+    { id: 'c', label: 'warehouse script', x: 0.5, y: 3.5, w: 5, h: 2, kind: 'client' },
+    { id: 'g', label: 'ApiKeyGuard', sub: 'async canActivate', x: 9.5, y: 3.5, w: 5, h: 2, kind: 'pattern' },
+    { id: 'h', label: 'importStock', sub: 'handler', x: 19, y: 0.6, w: 4.5, h: 2, kind: 'server' },
+    { id: 'pg', label: 'api_keys', sub: 'Postgres', x: 19, y: 6.4, w: 4.5, h: 2, kind: 'db' },
+  ]}
+  hops={[
+    { from: 'c', to: 'g', label: 'POST import-stock', note: 'A request with the key wh-7f3a arrives.' },
+    { from: 'g', to: 'pg', label: 'SELECT key_hash', kind: 'data', note: 'The guard hashes the key and asks Postgres. Nest waits for the Promise before it moves on.' },
+    { from: 'pg', to: 'g', label: '1 row', kind: 'response', note: 'One active row matches, so this key is valid.', tag: { g: 'valid' } },
+    { from: 'g', to: 'h', label: 'true', kind: 'response', note: 'The promise resolves to true and the handler runs.', set: { h: 'good' } },
+    { from: 'c', to: 'g', label: 'POST import-stock', note: 'Later the key is revoked. The same request comes in again.', set: { h: 'normal' } },
+    { from: 'g', to: 'pg', label: 'SELECT key_hash', kind: 'data', note: 'The guard asks again. Nothing is cached, so the revoke takes effect on the next call.' },
+    { from: 'pg', to: 'g', label: '0 rows', kind: 'response', note: 'The row is marked revoked, so no row matches.', tag: { g: 'unknown' } },
+    { from: 'g', to: 'c', label: '401 Unauthorized', kind: 'error', note: 'An unknown key is an unidentified caller, so the guard throws UnauthorizedException, not false.' },
+  ]}
+/>
+
+What if the key lives in a database and can be revoked? Then the answer needs an `await`, and the
+guard becomes `async`: `Promise<boolean>` is one of the allowed return types, and Nest waits for it.
+Say `api_keys` holds `key_hash` and `revoked`. You store a hash of the key, as you would a password
+([Password hashing](#/backend/password-hashing)), so a leaked table gives away no keys. `PG_POOL` is
+the `pg` Pool from [Custom Providers & Injection Tokens](#/frameworks/nest-custom-providers):
+
+```ts
+async canActivate(context: ExecutionContext): Promise<boolean> {
+  const request = context.switchToHttp().getRequest();
+  const key = request.headers['x-api-key'];
+  if (!key) throw new UnauthorizedException('Missing API key');
+
+  const hash = createHash('sha256').update(key).digest('hex');
+  const { rowCount } = await this.pool.query(
+    'SELECT 1 FROM api_keys WHERE key_hash = $1 AND NOT revoked', [hash]);
+  if (rowCount !== 1) throw new UnauthorizedException('Unknown API key');
+  return true;
+}
+```
+
+The constructor takes `@Inject(PG_POOL) private readonly pool: Pool`. Follow the stage. The query
+runs on every request, so a revoked key stops working at once. The cost is one query per call; cache
+the result with a short TTL when that matters ([Caching](#/frameworks/nest-caching)).
+
+The last two lines show the choice from step 2. An unknown key is an unidentified caller, so the
+guard **throws** 401. A caller who is known but not allowed would get `false`, and so 403. If
+Postgres itself fails, the rejected promise becomes a 500, never a pass.
+
+## Recap
+<StepMeta short="Recap" kind="recap" />
+
+<Flow
+  label="A request passes middleware, then the guard decides before pipes and the handler"
+  w={24}
+  h={10}
+  nodes={[
+    { id: 'c', label: 'client', x: 0.2, y: 3.5, w: 3.8, h: 2, kind: 'client' },
+    { id: 'm', label: 'middleware', sub: 'raw req and res', x: 6.7, y: 3.5, w: 3.8, h: 2, kind: 'plain' },
+    { id: 'g', label: 'guard', sub: 'CanActivate', x: 13.2, y: 3.5, w: 3.8, h: 2, kind: 'pattern' },
+    { id: 'h', label: 'pipes + handler', x: 19.8, y: 3.5, w: 3.8, h: 2, kind: 'server' },
+  ]}
+  zones={[
+    { x: 12.2, y: 1.8, w: 5.8, h: 5.4, title: 'yes or no' },
+  ]}
+  hops={[
+    { from: 'c', to: 'm', label: 'request', note: 'Middleware runs first. It does not know which handler will run.' },
+    { from: 'm', to: 'g', label: 'request', note: 'The guard gets an ExecutionContext. From it, it reads the request, the class and the handler.' },
+    { at: 'g', note: 'It may read metadata with the Reflector: Roles, Public, or any decorator you write.', tag: { g: 'Reflector' } },
+    { from: 'g', to: 'h', label: 'true', kind: 'response', note: 'true continues, and pipes and the handler follow.', set: { h: 'good' } },
+    { at: 'g', note: 'false gives 403, and a thrown UnauthorizedException gives 401. Neither reaches the handler.', tag: { g: '401 or 403' }, set: { h: 'normal' } },
+  ]}
+/>
+
+A guard answers one question before the handler runs: may this request continue?
+
+- A guard implements `CanActivate`. `true` continues, `false` gives 403, and a thrown exception
+  gives its own status, 401 for `UnauthorizedException`.
+- `context.switchToHttp().getRequest()` gives the request. `getHandler()` and `getClass()` tell the
+  guard which route it protects.
+- Bind with `@UseGuards(ApiKeyGuard)` on a method or class, or everywhere with an `APP_GUARD`
+  provider. Pass the class so Nest injects dependencies.
+- Decorators store metadata and a guard reads it with the `Reflector`. `getAllAndOverride` takes
+  the closest value, and `getAllAndMerge` joins them.
+- A global guard plus `@Public()` makes routes closed by default and open on purpose.
+- A guard may be `async`, so it can ask Postgres whether a key is still valid.
+
+Next, [Interceptors](#/frameworks/nest-interceptors) wrap the handler instead of blocking it.

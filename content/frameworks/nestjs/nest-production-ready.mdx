@@ -1,0 +1,464 @@
+---
+title: "Production-Ready Nest"
+order: 9
+group: "Production"
+summary: "Ship the shop API: structured logs, health checks with Terminus, graceful shutdown, a production build in Docker, the Fastify adapter, and a map of the whole track."
+minutes: 17
+level: intermediate
+status: ready
+learn:
+  - text: What a laptop hides that production shows, and what to add first
+    step: 1
+  - text: How to log with a Logger context and switch to JSON logs
+    step: 2
+  - text: How Terminus exposes a health endpoint that checks the database
+    step: 3
+  - text: How a deploy's SIGTERM drains requests and closes the pool
+    step: 4
+  - text: How a multi-stage Docker build ships only compiled code
+    step: 5
+  - text: How one configureApp function keeps main.ts and the tests in step
+    step: 7
+---
+
+The shop API runs on your laptop. A production server is different in ways you cannot see from a laptop:
+it restarts on every deploy, it sits behind a load balancer, many people read its logs and nobody types
+into it. This last lesson of the track covers the few things that make the app good at being run:
+logs, a health check, a clean shutdown, a lean build, and the structure that keeps it all in one place.
+For the thinking behind logs and metrics, see [Logging](#/backend/logging),
+[Metrics & Tracing](#/backend/metrics-tracing) and [Observability](#/system-design/observability).
+
+Each step has a **flow** on the stage. Boxes are the orchestrator, the API and its neighbours; messages
+are requests, signals and events. **Pause**, **Step** and **Replay** sit next to the note.
+
+## It works on my laptop
+<StepMeta short="My laptop" kind="problem" />
+
+<Flow
+  label="A deploy kills the API mid-order, nobody can ask whether it is healthy, and the logs are plain text"
+  w={24}
+  h={11}
+  nodes={[
+    { id: 'orch', label: 'orchestrator', sub: 'runs the deploy', x: 0.5, y: 0.8, w: 5, h: 2.2, kind: 'worker' },
+    { id: 'api', label: 'shop API', sub: 'old version', x: 9.5, y: 4, w: 5, h: 2.2, kind: 'server' },
+    { id: 'db', label: 'Postgres', x: 19, y: 4, w: 4.5, h: 2.2, kind: 'db' },
+    { id: 'ops', label: 'on-call', sub: 'at 2 a.m.', x: 0.5, y: 7.8, w: 5, h: 2.2, kind: 'client' },
+  ]}
+  hops={[
+    { from: 'orch', to: 'api', label: 'SIGTERM', kind: 'event', note: 'A new version is ready, so the orchestrator stops the old process. Node exits at once by default.' },
+    { at: 'api', note: 'An order that was halfway through its transaction is cut off. The customer saw a spinner, then an error.', tag: { api: 'order 42 lost' }, set: { api: 'down' } },
+    { from: 'api', to: 'db', label: 'pool never closed', kind: 'data', note: 'The connections are dropped without a goodbye, and Postgres keeps them for a while.' },
+    { from: 'ops', to: 'api', label: 'is it up?', note: 'The pager rings. There is no endpoint that says whether the app and its database are fine.' },
+    { at: 'ops', note: 'The log is lines of text with no level, no context and no request id. Finding order 42 means reading all of it.', tag: { ops: 'plain text' } },
+  ]}
+/>
+
+What does a laptop hide? Say the web shop gets 50 orders a minute and you deploy on a Tuesday afternoon.
+The orchestrator sends the old process a stop signal, and the process exits at once. Orders that were mid
+transaction are cut off, and the database is left holding dead connections. Nothing in the app can tell
+the platform "I am ready" or "my database is down". And when something fails at 2 a.m., the log is a wall
+of text that nobody can filter.
+
+Four jobs fix this, each small in Nest: **structured logs** so a machine can search them, a **health
+check** so the platform can ask, a **graceful shutdown** so deploys lose nothing, and a **lean build** so
+what runs is only what you need. The fifth is a layout that keeps it organised. The security settings
+from [Security Essentials](#/frameworks/nest-security-essentials) belong on the same checklist.
+
+In plain words: production is where the app gets restarted, queried and read by strangers.
+
+## Logging
+<StepMeta short="Logging" kind="technique" />
+
+<Flow
+  label="A service logs through a Logger that names its class, and ConsoleLogger prints each line as JSON"
+  w={24}
+  h={10}
+  nodes={[
+    { id: 'svc', label: 'OrdersService', sub: 'logger.log(...)', x: 0.3, y: 3.8, w: 3.8, h: 2.2, kind: 'server' },
+    { id: 'lg', label: 'Logger', sub: 'with context', x: 6.8, y: 3.8, w: 3.8, h: 2.2, kind: 'pattern' },
+    { id: 'cl', label: 'ConsoleLogger', sub: 'json: true', x: 13.3, y: 3.8, w: 3.8, h: 2.2, kind: 'plain' },
+    { id: 'col', label: 'log collector', sub: 'search', x: 19.8, y: 3.8, w: 3.8, h: 2.2, kind: 'external' },
+  ]}
+  hops={[
+    { from: 'svc', to: 'lg', label: 'order 42 placed', note: 'The service writes one event with a message. It does not format anything.' },
+    { at: 'lg', note: 'The Logger adds its context, the name of the class it was created for, so you know where the line came from.', tag: { lg: 'OrdersService' } },
+    { from: 'lg', to: 'cl', label: 'level, message', kind: 'data', note: 'Nest sends the line to the logger the app was created with.' },
+    { at: 'cl', note: 'With json: true, the line becomes one JSON object per line instead of coloured text.', tag: { cl: 'JSON' } },
+    { from: 'cl', to: 'col', label: 'stdout line', kind: 'event', note: 'The platform collects standard output. Fields are searchable: level, context, message.', set: { col: 'good' } },
+  ]}
+/>
+
+How do you make logs searchable? Two parts. First, a `Logger` per class gives each line a **context**:
+
+```ts
+// in OrdersService
+private readonly logger = new Logger(OrdersService.name);
+this.logger.log(`order ${order.id} placed, ${order.totalCents} cents`);
+
+// in main.ts
+NestFactory.create(AppModule, { logger: new ConsoleLogger({ json: true }) });
+```
+
+`Logger` comes from `@nestjs/common`, and `logger.log`, `warn` and `error` are the levels. Passing
+`OrdersService.name` makes the context the class name, so you can filter for it. The second line of the
+block, from `main.ts`, passes a `ConsoleLogger` with `json: true` (check that your Nest version supports it). A line then
+comes out like this:
+
+```json
+{"level":"log","pid":1,"timestamp":1767225600000,
+ "message":"order 42 placed, 2800 cents","context":"OrdersService"}
+```
+
+One object per line is what log tools expect: you can ask for every `error` from `OrdersService` in the
+last hour. The names of the fields are Nest's, so check them against your version. A request id from a
+middleware ([Middleware](#/frameworks/nest-middleware)) belongs in the message too, so one request can be followed
+across lines. Never log a password, a token or a card number.
+
+`bufferLogs: true` is a separate option. It holds the logs written during startup until you attach a custom
+logger, so that early lines are not lost in the wrong format. `nestjs-pino` is a popular library that
+plugs in this way; see docs.nestjs.com for it.
+
+## Health checks
+<StepMeta short="Health checks" kind="technique" />
+
+<Flow
+  label="The load balancer calls GET /health, Terminus pings Postgres, and a dead database turns the answer into 503"
+  w={24}
+  h={10}
+  nodes={[
+    { id: 'lb', label: 'load balancer', sub: 'every 10 s', x: 0.3, y: 3.8, w: 3.8, h: 2.2, kind: 'external' },
+    { id: 'ctl', label: 'HealthController', sub: 'GET /health', x: 6.8, y: 3.8, w: 3.8, h: 2.2, kind: 'server' },
+    { id: 'hcs', label: 'HealthCheckService', sub: 'Terminus', x: 13.3, y: 3.8, w: 3.8, h: 2.2, kind: 'pattern' },
+    { id: 'db', label: 'Postgres', x: 19.8, y: 3.8, w: 3.8, h: 2.2, kind: 'db' },
+  ]}
+  hops={[
+    { from: 'lb', to: 'ctl', label: 'GET /health', note: 'The balancer asks every 10 seconds whether to keep sending traffic here.' },
+    { from: 'ctl', to: 'hcs', label: 'check([...])', kind: 'data', note: 'The controller hands a list of checks to Terminus.' },
+    { from: 'hcs', to: 'db', label: 'pingCheck', note: 'One check runs a trivial query against the database.' },
+    { from: 'db', to: 'hcs', label: 'up', kind: 'response', note: 'The database answers, so this check passes.', set: { db: 'good' } },
+    { from: 'ctl', to: 'lb', label: '200 ok', kind: 'response', note: 'All checks passed: status ok. The balancer keeps the instance in rotation.' },
+    { at: 'db', note: 'Later the database stops answering.', set: { db: 'down' }, tag: { db: 'down' } },
+    { from: 'lb', to: 'ctl', label: 'GET /health', note: 'The next poll arrives.' },
+    { from: 'ctl', to: 'lb', label: '503 error', kind: 'error', note: 'A failed check gives 503, and the balancer stops sending orders to an instance that cannot save them.' },
+  ]}
+/>
+
+How does the platform know the app is working? It asks. A **health check** is a route that answers 200
+when the app can do its job and 503 when it cannot. `@nestjs/terminus` builds it from small checks called
+**indicators**. Import `TerminusModule`, then write a controller:
+
+```ts
+@Controller('health')
+export class HealthController {
+  constructor(
+    private readonly health: HealthCheckService,
+    private readonly db: TypeOrmHealthIndicator,
+  ) {}
+
+  @Get()
+  @HealthCheck()
+  check() {
+    return this.health.check([() => this.db.pingCheck('database')]);
+  }
+}
+```
+
+`HealthCheckService.check` takes a list of functions and runs them. `pingCheck('database')` runs a trivial
+query through the TypeORM connection from [Databases with TypeORM](#/frameworks/nest-typeorm-entities), and
+`'database'` is the name in the result. `@HealthCheck()` shapes the response. When all is well:
+
+```json
+{ "status": "ok", "info": { "database": { "status": "up" } } }
+```
+
+A failed check turns the whole answer into 503, with the failing indicator listed. The route must be open
+to the balancer, which has no token: mark it `@Public()` from [Guards](#/frameworks/nest-guards) and
+`@SkipThrottle()` from the security lesson. Keep it cheap, because it runs all day. A fuller answer, with
+`info`, `error` and `details` sections, also comes back; see docs.nestjs.com for the exact shape.
+
+## Graceful shutdown
+<StepMeta short="Shutdown" kind="technique" />
+
+<Flow
+  label="On SIGTERM the app stops taking new requests, finishes the one in flight, closes the pool, then exits"
+  w={24}
+  h={11}
+  nodes={[
+    { id: 'orch', label: 'orchestrator', sub: 'rolling deploy', x: 0.5, y: 3.8, w: 5, h: 2.2, kind: 'worker' },
+    { id: 'app', label: 'Nest app', sub: 'enableShutdownHooks', x: 9.5, y: 3.8, w: 5.5, h: 2.2, kind: 'pattern' },
+    { id: 'pool', label: 'PG_POOL', sub: 'pg Pool', x: 19.5, y: 3.8, w: 4, h: 2.2, kind: 'db' },
+    { id: 'shop', label: 'shopper', sub: 'POST /orders', x: 9.5, y: 8.6, w: 5.5, h: 2, kind: 'client' },
+  ]}
+  hops={[
+    { from: 'shop', to: 'app', label: 'POST /orders', note: 'An order is in flight, with about 400 ms of work left.' },
+    { from: 'orch', to: 'app', label: 'SIGTERM', kind: 'event', note: 'The deploy starts. The app receives the signal and, with shutdown hooks enabled, begins to close.' },
+    { at: 'app', note: 'It stops accepting new connections. The load balancer already sends new orders to the new version.', tag: { app: 'draining' } },
+    { from: 'app', to: 'shop', label: '201 Created', kind: 'response', note: 'The in-flight order finishes normally, so nothing is cut off.', set: { shop: 'good' } },
+    { from: 'app', to: 'pool', label: 'pool.end()', note: 'Only now do the shutdown hooks close the pool, the same hook as in the lifecycle lesson.', set: { pool: 'good' } },
+    { from: 'app', to: 'orch', label: 'exit 0', kind: 'response', note: 'The process ends cleanly, well before the grace period (often 30 seconds) runs out and SIGKILL arrives.' },
+  ]}
+/>
+
+How does a deploy stop the old version without losing orders? The orchestrator sends **SIGTERM**, a polite
+request to stop, and waits for a **grace period** before it sends SIGKILL, which cannot be caught. A Node
+process that ignores SIGTERM dies at once. Nest listens for it only if you ask:
+
+```ts
+const app = await NestFactory.create(AppModule);
+app.enableShutdownHooks();
+await app.listen(process.env.PORT ?? 3000);
+```
+
+`enableShutdownHooks()` makes Nest react to the stop signals: it stops the HTTP server from taking new
+connections, lets requests that are already running finish, and then calls the shutdown hooks of your
+providers: `onModuleDestroy`, `beforeApplicationShutdown` and `onApplicationShutdown`. The one that
+matters most is the pool: `pool.end()` in `onApplicationShutdown` closes the connections cleanly, as shown
+in [Injection Scopes & Lifecycle Hooks](#/frameworks/nest-scopes-lifecycle).
+
+Two points. Keep the grace period longer than your slowest request, or the in-flight order is killed
+anyway. And call `enableShutdownHooks()` in `main.ts`, not in a shared setup function (step 7): it adds
+signal listeners, and tests that start many apps would pile them up.
+
+## A production build
+<StepMeta short="Build" kind="technique" />
+
+<Flow
+  label="The build stage compiles with all dev dependencies, and the runtime stage copies only dist and production packages"
+  w={24}
+  h={10}
+  nodes={[
+    { id: 'src', label: 'git repo', sub: 'src, package.json', x: 0.3, y: 3.8, w: 3.8, h: 2.2, kind: 'plain' },
+    { id: 'bld', label: 'build stage', sub: 'npm ci, nest build', x: 6.8, y: 3.8, w: 3.8, h: 2.2, kind: 'worker' },
+    { id: 'run', label: 'runtime stage', sub: 'prod packages', x: 13.3, y: 3.8, w: 3.8, h: 2.2, kind: 'pattern' },
+    { id: 'ctr', label: 'container', sub: 'node dist/main', x: 19.8, y: 3.8, w: 3.8, h: 2.2, kind: 'server' },
+  ]}
+  hops={[
+    { from: 'src', to: 'bld', label: 'COPY', note: 'CI copies the package files first, then the source. The package layer is cached while dependencies are unchanged.' },
+    { at: 'bld', note: 'npm ci installs everything, including TypeScript and the Nest CLI, and nest build writes dist/.', tag: { bld: 'dist/' } },
+    { from: 'bld', to: 'run', label: 'dist/', kind: 'data', note: 'Only the compiled JavaScript moves on.', set: { run: 'active' } },
+    { at: 'run', note: 'npm ci --omit=dev adds production packages only. TypeScript, Jest and the CLI never ship.', tag: { run: 'prod only' } },
+    { from: 'run', to: 'ctr', label: 'start', kind: 'event', note: 'The container starts node dist/main as a non-root user.', set: { ctr: 'good' } },
+  ]}
+/>
+
+What goes into the image? Only what the running app needs. `nest build` compiles TypeScript into `dist/`, and
+`node dist/main` runs it, as in [The CLI & Project Anatomy](#/frameworks/nest-cli-project). A **multi-stage** Docker
+build does the compiling in one stage and ships a second, smaller one. The file is plain text to the page,
+so it renders without colours:
+
+```text
+FROM node:22 AS build
+WORKDIR /app
+COPY package*.json ./
+RUN npm ci
+COPY . .
+RUN npm run build
+
+FROM node:22-slim
+WORKDIR /app
+ENV NODE_ENV=production
+COPY package*.json ./
+RUN npm ci --omit=dev
+COPY --from=build /app/dist ./dist
+USER node
+CMD ["node", "dist/main"]
+```
+
+The first stage installs everything and builds (`npm run build` runs `nest build` in a generated
+project). The second starts clean, installs production packages only, copies `dist` from the first, and
+runs as the `node` user instead of root. `npm ci` installs exactly what `package-lock.json` says, so the
+image is the same on every build. The `22` here is an example: pick a Node version your Nest version supports.
+
+Migrations are not part of the image's start command. Run `migration:run` as a separate deploy step, before
+the new version starts, as taught in
+[Relations, Transactions & Migrations](#/frameworks/nest-relations-transactions), and keep `synchronize: false`.
+With 3 instances starting at once, you do not want 3 of them changing the schema.
+
+## Express or Fastify
+<StepMeta short="Fastify" kind="idea" />
+
+<Flow
+  label="Swapping the adapter changes the HTTP engine under Nest, and Express-specific code needs a Fastify counterpart"
+  w={24}
+  h={11}
+  nodes={[
+    { id: 'main', label: 'main.ts', x: 0.5, y: 3.8, w: 4.5, h: 2.2, kind: 'worker' },
+    { id: 'ad', label: 'FastifyAdapter', sub: 'platform-fastify', x: 9.5, y: 3.8, w: 5.5, h: 2.2, kind: 'pattern' },
+    { id: 'ctl', label: 'ProductsController', sub: 'unchanged', x: 19, y: 3.8, w: 4.5, h: 2.2, kind: 'server' },
+    { id: 'mw', label: 'Express middleware', sub: 'helmet(), req.ip', x: 9.5, y: 8.6, w: 5.5, h: 2, kind: 'plain' },
+  ]}
+  hops={[
+    { from: 'main', to: 'ad', label: 'new FastifyAdapter()', note: 'One line in main.ts picks the engine. Everything Nest builds stays the same.' },
+    { from: 'ad', to: 'ctl', label: 'GET /products', note: 'Controllers, providers, guards, pipes and filters run unchanged. This is why the adapter exists.', set: { ctl: 'good' } },
+    { from: 'mw', to: 'ad', label: 'app.use(helmet())', kind: 'error', note: 'Code written for Express objects, such as raw req and res middleware, may not work. Use the Fastify package instead, such as @fastify/helmet.', set: { mw: 'hot' } },
+    { at: 'ad', note: 'Other Express-only calls change too, like app.set(trust proxy), and so does a handler that uses the raw response with Res.', tag: { ad: 'review' } },
+  ]}
+/>
+
+Should the API stay on Express? Probably yes. Express is Nest's default, and a shop API is rarely limited by
+the HTTP layer. **Fastify** is another HTTP library, usually faster in benchmarks, and Nest supports it with
+one switch:
+
+```ts
+const app = await NestFactory.create<NestFastifyApplication>(
+  AppModule,
+  new FastifyAdapter(),
+);
+await app.listen(process.env.PORT ?? 3000, '0.0.0.0');
+```
+
+`@nestjs/platform-fastify` provides `FastifyAdapter` and `NestFastifyApplication`. The listen address
+matters: Fastify binds to localhost by default, which hides the app inside a Docker container, so pass
+`'0.0.0.0'`.
+
+What breaks is what you wrote **for Express**. Middleware from npm that expects Express objects may not
+run, so look for the Fastify version of each package. `app.set('trust proxy', 1)` is Express-specific, and
+Fastify has its own option for it (see docs.nestjs.com). Handlers that take `@Res()` get a different
+response object. Everything Nest owns, the whole pipeline, does not change. Switch only for a measured
+reason, and run your end-to-end tests ([End-to-End Tests](#/frameworks/nest-e2e-testing)) after the swap.
+
+## Structure that scales
+<StepMeta short="Structure" kind="solution" />
+
+<Flow
+  label="main.ts and the end-to-end tests both call one configureApp function, so the app is set up the same way"
+  w={24}
+  h={11}
+  nodes={[
+    { id: 'main', label: 'main.ts', sub: 'listen, shutdown hooks', x: 0.5, y: 0.8, w: 5.5, h: 2.2, kind: 'worker' },
+    { id: 'test', label: 'e2e test', sub: 'createNestApplication', x: 0.5, y: 7.8, w: 5.5, h: 2.2, kind: 'worker' },
+    { id: 'cfg', label: 'configureApp(app)', sub: 'common/', x: 9.5, y: 4.2, w: 5.5, h: 2.2, kind: 'pattern' },
+    { id: 'app', label: 'Nest app', sub: 'pipes, helmet, CORS', x: 19, y: 4.2, w: 4.5, h: 2.2, kind: 'server' },
+  ]}
+  hops={[
+    { from: 'main', to: 'cfg', label: 'configureApp', note: 'The real server calls the shared setup first.' },
+    { from: 'test', to: 'cfg', label: 'configureApp', note: 'The tests call the same function, so they see the same pipes and headers as production.' },
+    { from: 'cfg', to: 'app', label: 'pipes, helmet', kind: 'data', note: 'The function adds the global ValidationPipe, helmet, CORS and trust proxy.', set: { app: 'good' } },
+    { at: 'main', note: 'Only main.ts adds what a test should not: enableShutdownHooks and listen.', tag: { main: 'listen' } },
+  ]}
+/>
+
+How do you keep a growing app tidy? By repeating a few decisions in the same places. The track's modules
+suggest a layout, **by feature**, as in [Modules](#/frameworks/nest-modules):
+
+```text
+src/
+  main.ts              bootstrap only
+  app.module.ts        imports every feature module
+  common/              configure-app.ts, filters, decorators
+  config/              database.config.ts
+  products/ orders/ users/ auth/ health/
+  migrations/
+```
+
+Each feature folder holds its module, controller, service, DTOs and entity, and its tests next to them.
+`common/` holds what several features share: the `OutOfStockFilter`, `@CurrentUser()`, `@Public()`. `config/`
+holds `registerAs` namespaces from [Configuration](#/frameworks/nest-configuration).
+
+The second decision is **one setup function**. Everything that touches the app object in `main.ts` goes
+into it, so tests get the same behaviour:
+
+```ts
+export function configureApp(app: NestExpressApplication) {
+  app.set('trust proxy', 1);
+  app.use(helmet());
+  app.enableCors({ origin: 'https://shop.example', credentials: true });
+  app.useGlobalPipes(
+    new ValidationPipe({
+      whitelist: true,
+      forbidNonWhitelisted: true,
+      transform: true,
+    }),
+  );
+}
+```
+
+`main.ts` becomes `create`, `configureApp(app)`, `enableShutdownHooks()` and `listen`: about five lines.
+Guards and filters that need dependency injection stay out of the function and use `APP_GUARD` and
+`APP_FILTER` in `AppModule`, because `useGlobalGuards(new ...)` has no container.
+
+## The whole shop API
+<StepMeta short="Whole API" kind="case" />
+
+<Flow
+  label="POST /orders crosses middleware, guards, the pipe and the service, then ends as a 201 after one transaction"
+  w={24}
+  h={11}
+  nodes={[
+    { id: 'c', label: 'Ana', sub: 'web shop', x: 0.5, y: 0.8, w: 4.5, h: 2, kind: 'client' },
+    { id: 'mw', label: 'middleware', sub: 'helmet, request id', x: 9.5, y: 0.8, w: 5, h: 2, kind: 'plain' },
+    { id: 'gd', label: 'guards', sub: 'Throttler, AuthGuard', x: 18.5, y: 0.8, w: 5, h: 2, kind: 'pattern' },
+    { id: 'vp', label: 'ValidationPipe', sub: 'CreateOrderDto', x: 18.5, y: 7.8, w: 5, h: 2, kind: 'pattern' },
+    { id: 'svc', label: 'OrdersService', sub: 'transaction', x: 9.5, y: 7.8, w: 5, h: 2, kind: 'server' },
+    { id: 'db', label: 'orders db', sub: 'Postgres', x: 0.5, y: 7.8, w: 4.5, h: 2, kind: 'db' },
+  ]}
+  hops={[
+    { from: 'c', to: 'mw', label: 'POST /orders', note: 'The body is 2 Mugs and 1 Cap. The request came through the proxy, so trust proxy gave the real IP.' },
+    { from: 'mw', to: 'gd', label: 'request id', kind: 'data', note: 'Headers are set and the request id is logged. Then the ThrottlerGuard and the AuthGuard run, in the order they are registered.', tag: { gd: '429, 401' } },
+    { from: 'gd', to: 'vp', label: 'Ana: customer', kind: 'response', note: 'Under the limit, valid token. Next the global ValidationPipe checks the body: qty 2 and 1 are within 1 to 10.', tag: { vp: '400 if bad' } },
+    { from: 'vp', to: 'svc', label: 'CreateOrderDto', kind: 'data', note: 'The handler receives a typed DTO instance and delegates to the service.' },
+    { from: 'svc', to: 'db', label: 'BEGIN ... COMMIT', kind: 'data', note: 'One transaction locks stock, inserts the order and the items, and commits. Total: 2 x 800 + 1200 = 2800 cents.', set: { db: 'good' } },
+    { at: 'svc', note: 'After the commit it emits order.created. A queue sends the email, and the gateway pushes the status to Ana. Neither slows the response.', tag: { svc: 'order.created' } },
+    { from: 'svc', to: 'c', label: '201 Created', kind: 'response', note: 'Order 42 comes back with 2800 cents. If the Mug had stock 1, OutOfStockError would have become 409 from the filter instead.' },
+  ]}
+/>
+
+What does one order touch, now that the whole API exists? Follow `POST /orders` from Ana's browser. This is the
+pipeline of the [request lifecycle](#/frameworks/nest-request-lifecycle), with every lesson of the track in it.
+
+1. **Middleware** runs first: helmet's headers, and a request id from
+   [Middleware](#/frameworks/nest-middleware). CORS and `trust proxy` were set in `configureApp`.
+2. **Guards** next: the `ThrottlerGuard` (429 over the limit), then the `AuthGuard` that verifies the JWT
+   and sets `request.user` ([Authentication with JWT](#/frameworks/nest-authentication-jwt)). Both are `APP_GUARD`
+   providers, in that order. `POST /auth/login` and `GET /products` are `@Public()`.
+3. **Pipes**: the `ValidationPipe` turns the body into a `CreateOrderDto` or answers 400
+   ([Validation & DTOs](#/frameworks/nest-validation-dtos)).
+4. **The handler** calls `OrdersService`, which uses `ProductsService`, a repository and a transaction
+   ([Relations, Transactions & Migrations](#/frameworks/nest-relations-transactions)). A sold-out Mug raises
+   `OutOfStockError`, and the filter answers 409.
+5. **After the commit**, an event reaches the queue and the gateway
+   ([Events, Scheduling & Queues](#/frameworks/nest-events-queues), [WebSockets & Gateways](#/frameworks/nest-websockets)).
+6. **The response** is a 201 with the order. A cached `GET /products` and the OpenAPI document at
+   `/docs` sit beside this path, from [Caching](#/frameworks/nest-caching) and [OpenAPI with Swagger](#/frameworks/nest-openapi).
+
+The tests of [Unit Tests with the Testing Module](#/frameworks/nest-unit-testing) and
+[End-to-End Tests](#/frameworks/nest-e2e-testing) cover each of these stages, and the health check, logs and graceful
+shutdown of this lesson keep it running.
+
+## Recap of the track
+<StepMeta short="Track recap" kind="recap" />
+
+<Flow
+  label="The four modules of the track build the shop API from structure, through the request path and data, to shipping"
+  w={24}
+  h={10}
+  nodes={[
+    { id: 'core', label: 'Core Building Blocks', sub: 'modules, DI', x: 0.3, y: 3.8, w: 3.8, h: 2.2, kind: 'server' },
+    { id: 'pipe', label: 'Request Pipeline', sub: 'guards to filters', x: 6.8, y: 3.8, w: 3.8, h: 2.2, kind: 'pattern' },
+    { id: 'data', label: 'Data & Auth', sub: 'TypeORM, JWT', x: 13.3, y: 3.8, w: 3.8, h: 2.2, kind: 'db' },
+    { id: 'ship', label: 'Testing & Production', sub: 'tests, ops', x: 19.8, y: 3.8, w: 3.8, h: 2.2, kind: 'worker' },
+  ]}
+  hops={[
+    { from: 'core', to: 'pipe', label: 'structure', note: 'Modules, controllers and providers give the app its shape, and the container wires it.' },
+    { from: 'pipe', to: 'data', label: 'checked input', kind: 'data', note: 'Middleware, guards, interceptors, pipes and filters guard every request before it reaches storage.' },
+    { from: 'data', to: 'ship', label: 'working API', kind: 'data', note: 'Config, TypeORM, transactions, JWT and roles turn the shop into a real application.' },
+    { at: 'ship', note: 'Tests, OpenAPI, caching, events, queues, sockets, microservices, security and production setup make it safe to run.', tag: { ship: 'shipped' }, set: { ship: 'good' } },
+  ]}
+/>
+
+You have rebuilt the Express + `pg` shop API in Nest, one piece at a time.
+
+- **Core**: modules group features, controllers map routes, and providers are built and injected by the
+  container. Custom providers, scopes and dynamic modules cover the cases beyond a plain class.
+- **Pipeline**: middleware, guards, interceptors, pipes and filters each do one job at a fixed place.
+  Custom decorators carry metadata and parameters.
+- **Data and auth**: `ConfigModule`, TypeORM entities, relations, transactions and migrations hold the data.
+  A global `AuthGuard` with `@Public()`, roles and ownership checks protect it.
+- **Tests and integrations**: the testing module, supertest end-to-end tests, OpenAPI, cache, events,
+  queues, WebSockets and microservices.
+- **Production**: rate limits, helmet, CORS, JSON logs, `/health`, graceful shutdown, a multi-stage image
+  and one `configureApp`.
+
+Pick any piece and read its official page on docs.nestjs.com next, because Nest keeps growing and the
+current major version may differ from the one this track used. Start again at
+[Why NestJS](#/frameworks/nest-why-nestjs) and compare each step with the Express version.

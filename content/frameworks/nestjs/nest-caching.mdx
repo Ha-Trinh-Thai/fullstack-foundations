@@ -1,0 +1,399 @@
+---
+title: "Caching"
+order: 4
+group: "Integrations"
+summary: "Cache the shop's hot reads with @nestjs/cache-manager: CacheInterceptor for GET routes, manual get and set, TTLs in milliseconds, a shared store for many instances, and invalidation."
+minutes: 13
+level: intermediate
+status: ready
+learn:
+  - text: How to register CacheModule and why its TTL is in milliseconds
+    step: 2
+  - text: How CacheInterceptor caches a GET route by URL, and how to set the key and TTL
+    step: 3
+  - text: Why auto-caching a per-user route leaks data
+    step: 4
+  - text: How to read and write the cache by hand with CACHE_MANAGER
+    step: 5
+  - text: How to invalidate after a write, and why a shared store is needed for many instances
+    step: 6
+---
+
+[Caching in an App](#/backend/app-caching) taught the ideas with a `Map` in Express: cache-aside,
+keys, TTLs, invalidation after a commit, stampedes. This lesson does not teach them again. It shows
+the **Nest way**: a module, an interceptor and an injected cache, so you do not write the `Map`
+yourself. If a word like TTL is new, read that lesson first.
+
+Every step has a **flow** on the stage. It plays by itself; **Pause**, **Step** and **Replay** sit
+next to the note.
+
+## GET /products on every page view
+<StepMeta short="Hot read" kind="problem" />
+
+<Flow
+  label="Every page view runs the same query, and 200 views a minute is 200 identical queries"
+  w={24}
+  h={10}
+  nodes={[
+    { id: 'c', label: 'shoppers', sub: '200 views a minute', x: 0.5, y: 3.8, w: 5, h: 2, kind: 'client' },
+    { id: 'api', label: 'ProductsController', sub: 'GET /products', x: 9.5, y: 3.8, w: 5.5, h: 2, kind: 'server' },
+    { id: 'pg', label: 'Postgres', sub: 'products', x: 19, y: 3.8, w: 4.5, h: 2, kind: 'db' },
+  ]}
+  hops={[
+    { from: 'c', to: 'api', label: 'GET /products', note: 'The home page lists the catalogue: Mug, Cap and Tote. 200 shoppers a minute open it.' },
+    { from: 'api', to: 'pg', label: 'SELECT products', kind: 'data', note: 'Each request runs the same query.', tag: { pg: '200 / min' } },
+    { from: 'pg', to: 'api', label: '3 rows', kind: 'response', note: 'The same 3 rows come back every time. Prices change a few times a day.' },
+    { from: 'api', to: 'c', label: '200 JSON', kind: 'response', note: 'Almost all of the database work gave an answer the app already had a second ago.', set: { pg: 'hot' } },
+  ]}
+/>
+
+Which reads deserve a cache? Say `GET /products` returns 3 rows, and the catalogue changes a few
+times a day. It is read about 200 times a minute. That is 12,000 identical queries an hour for data
+that changed at most once in that time. Postgres can do it, but it is work with no new information.
+
+A **cache** keeps a recent answer in fast memory and returns it instead of asking again.
+[Caching in an App](#/backend/app-caching) says to measure before you add one. Here, assume you did
+and the read is hot. The question is how Nest lets you add a cache with little code, and how you
+avoid the two classic mistakes: serving someone else's data, and serving a price that is too old.
+
+In plain words: a cache answers the repeated question from memory, and then you must decide when the
+answer stops being true.
+
+## CacheModule
+<StepMeta short="CacheModule" kind="technique" />
+
+<Flow
+  label="CacheModule registers one cache store, and its ttl is a number of milliseconds"
+  w={24}
+  h={10}
+  nodes={[
+    { id: 'app', label: 'AppModule', sub: '@Module', x: 0.5, y: 3.8, w: 5, h: 2, kind: 'plain' },
+    { id: 'cm', label: 'CacheModule', sub: 'register()', x: 9.5, y: 3.8, w: 5, h: 2, kind: 'pattern' },
+    { id: 'store', label: 'in-memory store', sub: 'cache-manager', x: 18.5, y: 0.6, w: 5, h: 2, kind: 'cache' },
+    { id: 'svc', label: 'any service', sub: 'CACHE_MANAGER', x: 18.5, y: 7, w: 5, h: 2, kind: 'server' },
+  ]}
+  hops={[
+    { from: 'app', to: 'cm', label: 'imports', note: 'AppModule imports CacheModule with the options for the whole app.' },
+    { at: 'cm', note: 'isGlobal: true makes the cache available in every module without importing it again (use globals sparingly).', tag: { cm: 'global' } },
+    { from: 'cm', to: 'store', label: 'ttl: 30_000', kind: 'data', note: 'The default lifetime is 30_000. That is milliseconds, so 30 seconds, not 30000 seconds.', tag: { store: '30 s' } },
+    { from: 'cm', to: 'svc', label: 'CACHE_MANAGER', kind: 'data', note: 'Any provider can now ask for the cache by this token.' },
+  ]}
+/>
+
+How do you get a cache? Install `@nestjs/cache-manager` and `cache-manager`, then import the module:
+
+```ts
+@Module({
+  imports: [
+    CacheModule.register({ isGlobal: true, ttl: 30_000 }),
+  ],
+})
+export class AppModule {}
+```
+
+`register` takes the options once. `isGlobal: true` skips importing `CacheModule` in every feature
+module, as with `ConfigModule` in [Modules](#/frameworks/nest-modules). Without a store option you get an
+**in-memory** store inside this process, which is fine to start with (step 7 shows its limit).
+
+**`ttl` is in milliseconds.** It is the time to live: how long an entry may be served. `30_000` is
+30 seconds. This is the most common trap. Older versions of this package counted seconds, and
+many blog posts still show `ttl: 5` meaning 5 seconds. In the current version `ttl: 5` means 5
+milliseconds, so almost nothing is ever served from the cache. Write `5_000` and read the unit.
+
+<Callout kind="watch-out">Check the version of the guide you copy from. With a current @nestjs/cache-manager, every TTL is in milliseconds.</Callout>
+
+## CacheInterceptor
+<StepMeta short="CacheInterceptor" kind="technique" />
+
+<Flow
+  label="CacheInterceptor answers GET /products from the cache on the second request and skips the handler"
+  w={24}
+  h={11}
+  nodes={[
+    { id: 'c', label: 'shopper', x: 0.5, y: 3.8, w: 4, h: 2, kind: 'client' },
+    { id: 'ci', label: 'CacheInterceptor', sub: 'key = URL', x: 8, y: 3.8, w: 5.5, h: 2, kind: 'pattern' },
+    { id: 'cache', label: 'cache', sub: 'products:all', x: 8, y: 8.5, w: 5.5, h: 2, kind: 'cache' },
+    { id: 'h', label: 'findAll()', sub: 'handler', x: 18, y: 3.8, w: 5, h: 2, kind: 'server' },
+    { id: 'pg', label: 'Postgres', x: 18, y: 8.5, w: 5, h: 2, kind: 'db' },
+  ]}
+  hops={[
+    { from: 'c', to: 'ci', label: 'GET /products', note: 'The interceptor sees the request before the handler. It builds a key and looks it up.' },
+    { from: 'ci', to: 'cache', label: 'get key', note: 'Nothing is stored yet: a miss.', tag: { cache: 'empty' } },
+    { from: 'ci', to: 'h', label: 'next.handle()', note: 'On a miss the interceptor calls the handler as usual.' },
+    { from: 'h', to: 'pg', label: 'SELECT', kind: 'data', note: 'The query runs once.' },
+    { from: 'h', to: 'ci', label: '3 products', kind: 'response', note: 'The result passes back through the interceptor on its way out. It stores a copy.', set: { cache: 'good' }, tag: { cache: 'cached' } },
+    { from: 'ci', to: 'c', label: '200 JSON', kind: 'response', note: 'The first shopper gets the answer.' },
+    { from: 'c', to: 'ci', label: 'GET /products', note: 'The next shopper asks within 30 seconds.' },
+    { from: 'ci', to: 'c', label: '200 from cache', kind: 'response', note: 'The key is found, so the handler and Postgres are never touched.' },
+  ]}
+/>
+
+What is the least code that caches a route? Bind the built-in `CacheInterceptor` to the controller
+or the method:
+
+```ts
+@Controller('products')
+@UseInterceptors(CacheInterceptor)
+export class ProductsController {
+  @Get()
+  @CacheKey('products:all')
+  @CacheTTL(60_000)
+  findAll() {
+    return this.products.findAll();
+  }
+}
+```
+
+It is an [interceptor](#/frameworks/nest-interceptors) that does what the last step of that lesson
+previewed: on a hit it returns the stored value and never calls `next.handle()`. On a miss it lets
+the handler run, then stores the result. By default it only caches **GET** routes, and it uses the
+request URL as the key, so `/products?page=2` and `/products?page=3` are different entries.
+
+Two decorators tune a route. `@CacheKey('products:all')` sets the key by hand. `@CacheTTL(60_000)`
+sets this route's lifetime to 60 seconds, again in milliseconds, in place of the global 30 s. To
+cache every GET route of the app, register the interceptor as `APP_INTERCEPTOR`. That is almost
+always a mistake, as the next step shows.
+
+## What auto-caching gets wrong
+<StepMeta short="Auto-cache traps" kind="idea" />
+
+<Flow
+  label="Keyed by URL alone, Ana's order 42 is served to the next caller of the same URL"
+  w={24}
+  h={10}
+  nodes={[
+    { id: 'ana', label: 'Ana', sub: 'owner of order 42', x: 0.5, y: 0.8, w: 4.5, h: 2, kind: 'client' },
+    { id: 'bob', label: 'Bob', sub: 'signed in, not the owner', x: 0.5, y: 6.8, w: 5, h: 2, kind: 'client' },
+    { id: 'ci', label: 'CacheInterceptor', sub: 'key = /orders/42', x: 9.5, y: 3.8, w: 5.5, h: 2, kind: 'pattern' },
+    { id: 'cache', label: 'cache', sub: '/orders/42', x: 18.5, y: 7.2, w: 5, h: 2, kind: 'cache' },
+  ]}
+  hops={[
+    { from: 'ana', to: 'ci', label: 'GET /orders/42', note: 'Ana opens her order. The guard allows it, the handler runs and the interceptor stores the body.' },
+    { from: 'ci', to: 'cache', label: 'set /orders/42', kind: 'data', note: 'The key is the URL. Nothing about who asked is in the key.', tag: { cache: 'Ana\'s order' } },
+    { from: 'bob', to: 'ci', label: 'GET /orders/42', note: 'Bob is signed in too, and he guesses the URL.' },
+    { from: 'ci', to: 'cache', label: 'get /orders/42', note: 'The guard accepts Bob\'s token, because he is a valid user. The ownership check lives in the service, below the interceptor.' },
+    { from: 'cache', to: 'bob', label: 'Ana\'s order', kind: 'error', note: '2 Mugs and 1 Cap, 2800 cents: personal data, served to a stranger. The cache hit returns before the handler and service run, so the ownership check never happens.', set: { cache: 'hot' } },
+  ]}
+/>
+
+When is `CacheInterceptor` wrong? When the response depends on **who** asks. The key is the URL.
+`GET /products` is the same for everyone, so it is safe. `GET /orders/42` is the same URL for every
+caller, but the answer is private. The guard still runs before the interceptor, so a caller with no token is
+refused. The risk is a signed-in stranger such as Bob. The **ownership check** lives in
+`OrdersService`, as in [Authorization: Roles & Ownership](#/frameworks/nest-authorization-roles). A cache
+hit returns before the service is called, so that check is skipped. Any rule below the
+interceptor is gone on a hit.
+
+A few rules keep you safe:
+
+- cache **public, shared** reads such as the catalogue. Do not auto-cache anything per user.
+- never rely on the URL alone for data that varies by header, such as `Accept-Language`, or by the
+  signed-in user.
+- `GET /orders/:id` needs a key that includes the user, or no cache at all. Step 5 shows how to build
+  that key by hand.
+
+Auto-caching is a convenience for the easy case. When the key needs thought, write the cache calls.
+
+## Manual cache-aside
+<StepMeta short="Manual cache" kind="technique" />
+
+<Flow
+  label="The service asks the cache first, falls back to Postgres on a miss and stores the result"
+  w={24}
+  h={10}
+  nodes={[
+    { id: 'svc', label: 'ProductsService', sub: 'findAll()', x: 0.5, y: 3.8, w: 5.5, h: 2, kind: 'server' },
+    { id: 'cache', label: 'CACHE_MANAGER', sub: 'Cache', x: 9.5, y: 0.8, w: 5.5, h: 2, kind: 'cache' },
+    { id: 'repo', label: 'Repository', sub: 'Product', x: 9.5, y: 6.8, w: 5.5, h: 2, kind: 'plain' },
+    { id: 'pg', label: 'Postgres', x: 19, y: 6.8, w: 4.5, h: 2, kind: 'db' },
+  ]}
+  hops={[
+    { from: 'svc', to: 'cache', label: 'get products:all', note: 'First the service asks the cache with a key it chose.' },
+    { from: 'cache', to: 'svc', label: 'undefined', kind: 'response', note: 'A miss returns undefined.', tag: { cache: 'empty' } },
+    { from: 'svc', to: 'repo', label: 'find()', note: 'So the service reads the database.' },
+    { from: 'repo', to: 'pg', label: 'SELECT', kind: 'data', note: 'The query runs.' },
+    { from: 'svc', to: 'cache', label: 'set, 60_000', kind: 'data', note: 'The service stores the rows for 60 seconds (milliseconds, again).', set: { cache: 'good' }, tag: { cache: 'cached' } },
+    { from: 'cache', to: 'svc', label: '3 products', kind: 'response', note: 'The next call finds the value and returns at once.' },
+  ]}
+/>
+
+How do you cache by hand? Inject the cache by its token, and write the three steps of cache-aside
+from [Caching in an App](#/backend/app-caching):
+
+```ts
+@Injectable()
+export class ProductsService {
+  constructor(
+    @Inject(CACHE_MANAGER) private readonly cache: Cache,
+    @InjectRepository(Product) private readonly repo: Repository<Product>,
+  ) {}
+
+  async findAll(): Promise<Product[]> {
+    const hit = await this.cache.get<Product[]>('products:all');
+    if (hit) return hit;
+    const rows = await this.repo.find();
+    await this.cache.set('products:all', rows, 60_000);
+    return rows;
+  }
+}
+```
+
+`CACHE_MANAGER` is a string token that `@nestjs/cache-manager` provides, and `Cache` is a type from
+the `cache-manager` package. `get` returns a Promise, and `undefined` when there is nothing.
+`set(key, value, ttl)` stores the value, with its own TTL in milliseconds. `del(key)` removes it.
+
+This is a few more lines than `@UseInterceptors(CacheInterceptor)`, and it gives you what the
+interceptor cannot: a key you choose, caching below the guards, and a place to clear the entry.
+Per-user data would use a key such as `orders:42:user:1`, so that Ana and someone else never share
+an entry.
+
+## Invalidation
+<StepMeta short="Invalidation" kind="technique" />
+
+<Flow
+  label="PATCH /products/1 commits first, then deletes products:all so the next read sees the new price"
+  w={24}
+  h={10}
+  nodes={[
+    { id: 'admin', label: 'admin', sub: 'admin@shop.test', x: 0.5, y: 3.8, w: 4.5, h: 2, kind: 'client' },
+    { id: 'svc', label: 'ProductsService', sub: 'update()', x: 8.5, y: 3.8, w: 5.5, h: 2, kind: 'server' },
+    { id: 'pg', label: 'Postgres', x: 18.5, y: 0.8, w: 5, h: 2, kind: 'db' },
+    { id: 'cache', label: 'cache', sub: 'products:all', x: 18.5, y: 6.8, w: 5, h: 2, kind: 'cache' },
+  ]}
+  hops={[
+    { from: 'admin', to: 'svc', label: 'PATCH /products/1', note: 'The admin changes the Mug from 800 to 900 cents.' },
+    { from: 'svc', to: 'pg', label: 'UPDATE', kind: 'data', note: 'The write goes to the database first and commits.', tag: { pg: '900' } },
+    { from: 'pg', to: 'svc', label: 'ok', kind: 'response', note: 'The commit succeeded. Only now is the cached copy wrong.' },
+    { from: 'svc', to: 'cache', label: 'del products:all', kind: 'data', note: 'The service deletes the key after the commit. If it deleted before, a read could refill the cache with the old price.', set: { cache: 'normal' }, tag: { cache: 'empty' } },
+    { from: 'svc', to: 'admin', label: '200', kind: 'response', note: 'The next GET /products misses, reads 900 and stores it.' },
+  ]}
+/>
+
+How does a cached value stop being wrong? **Invalidation**: you remove it when the source changes.
+In `ProductsService.update`, after the repository `update` has finished:
+
+```ts
+async update(id: number, dto: UpdateProductDto) {
+  await this.repo.update(id, dto);
+  await this.cache.del('products:all');
+  return this.repo.findOneBy({ id });
+}
+```
+
+The order matters, as in [Caching in an App](#/backend/app-caching): write to the database first,
+then `del`. If you delete first, a request in between can read the old row and put it back. A
+`del` costs nothing, and the next read rebuilds the entry from the new data.
+
+This works only for keys you know. The `CacheInterceptor` stores under the URL, so `/products?page=2`
+is a key you would have to list. That is another reason to use manual keys for data that changes.
+A route cached with `@CacheKey('products:all')` can be cleared with the same name.
+
+## A shared store
+<StepMeta short="Shared store" kind="technique" />
+
+<Flow
+  label="Two instances each hold their own memory cache, so one deletes its copy and the other keeps the old price"
+  w={24}
+  h={10}
+  nodes={[
+    { id: 'lb', label: 'load balancer', x: 0.5, y: 3.8, w: 5, h: 2, kind: 'client' },
+    { id: 'a', label: 'instance A', sub: 'own memory', x: 9, y: 0.6, w: 5, h: 2, kind: 'server' },
+    { id: 'b', label: 'instance B', sub: 'own memory', x: 9, y: 7, w: 5, h: 2, kind: 'server' },
+    { id: 'redis', label: 'Redis', sub: 'one shared store', x: 18.5, y: 3.8, w: 5, h: 2, kind: 'cache' },
+  ]}
+  hops={[
+    { from: 'lb', to: 'a', label: 'PATCH /products/1', note: 'The price change reaches instance A. It deletes products:all from its own memory.', tag: { a: 'cleared' } },
+    { from: 'lb', to: 'b', label: 'GET /products', note: 'The next read goes to instance B.' },
+    { at: 'b', note: 'B never saw the PATCH. Its own copy is still the old price, and it serves it until the TTL ends.', tag: { b: 'old price' }, set: { b: 'hot' } },
+    { from: 'a', to: 'redis', label: 'del products:all', kind: 'data', note: 'With a shared store, every instance reads and writes one place. Now one del clears it for all.', set: { b: 'normal' } },
+    { from: 'b', to: 'redis', label: 'get products:all', note: 'B asks Redis and finds nothing, so it reads the new price.', tag: { redis: 'one copy' } },
+  ]}
+/>
+
+Why is the in-memory store a limit? It lives inside one Node process. In production you usually
+run several instances behind a load balancer, and each has its **own** cache. A write that clears
+the entry on instance A does nothing to B, so B shows the old Mug price until its TTL ends. This is
+the "one cache per process" problem of [Caching in an App](#/backend/app-caching).
+
+The fix is a **shared store** that every instance talks to, typically Redis. `cache-manager` is built
+on Keyv stores, and the Redis one is the package `@keyv/redis`. You pass the store to
+`CacheModule.registerAsync` in place of the default. The details are in the Nest docs; the service
+code of steps 5 and 6 does not change, because it only sees `Cache`.
+
+A shared store also survives a restart, so a deploy does not empty the cache and send every request
+to Postgres at once. The cost is a network hop per call, and a new thing to run and monitor. With one
+instance, memory is enough. See [Caching](#/system-design/caching) for the wider design.
+
+## The stale price
+<StepMeta short="Stale price" kind="case" />
+
+<Flow
+  label="With only a TTL the Mug shows 800 for up to a minute after the change, and delete makes it 900 at once"
+  w={24}
+  h={10}
+  nodes={[
+    { id: 'admin', label: 'admin', x: 0.5, y: 0.8, w: 4.5, h: 2, kind: 'client' },
+    { id: 'shop', label: 'shopper', x: 0.5, y: 6.8, w: 4.5, h: 2, kind: 'client' },
+    { id: 'api', label: 'ProductsService', x: 9.5, y: 3.8, w: 5.5, h: 2, kind: 'server' },
+    { id: 'cache', label: 'cache', sub: 'products:all', x: 19, y: 7.4, w: 4.5, h: 2, kind: 'cache' },
+  ]}
+  hops={[
+    { from: 'admin', to: 'api', label: 'Mug to 900', note: 'The price changes in the database. This version has a TTL only and no del.' },
+    { from: 'shop', to: 'api', label: 'GET /products', note: '20 seconds later a shopper opens the catalogue.' },
+    { from: 'cache', to: 'shop', label: 'Mug: 800', kind: 'error', note: 'The cache still holds the old row. The shopper sees 800 cents and is charged 900 at checkout.', set: { cache: 'hot' }, tag: { cache: 'stale 40 s' } },
+    { at: 'api', note: 'The checkout reads Postgres, not the cache, so money is safe. The page is wrong, and that is a trust problem.' },
+    { from: 'api', to: 'cache', label: 'del products:all', kind: 'data', note: 'Add the del after the commit. Keep the TTL as a safety net for any path that forgets it.', set: { cache: 'good' }, tag: { cache: 'fresh' } },
+  ]}
+/>
+
+Which is better, a short TTL or explicit invalidation? Take the Mug going from 800 to 900 cents,
+with a 60-second TTL and no `del`. For up to a minute the catalogue shows 800. The order total is
+computed from Postgres, so nobody pays the wrong amount. A shopper who sees 800 on the page and 900
+in the cart does lose trust.
+
+Use both, each for what it does well:
+
+- **A TTL** is the safety net. It bounds how long any entry can be wrong, including when some code
+  path forgets to delete. Pick it from how stale the data may be: 60 seconds for a catalogue,
+  not hours.
+- **Explicit `del`** after the write makes the common case immediate.
+- **Never cache** what must be exact at the moment you use it: stock at checkout, a balance, an
+  order's status. Read those from Postgres, inside the
+  [transaction](#/frameworks/nest-relations-transactions).
+
+Where the data changes from a different service or a job, delete from an event
+([Events, Scheduling & Queues](#/frameworks/nest-events-queues)), so the cache does not depend on every writer
+remembering to call `del`.
+
+## Recap
+<StepMeta short="Recap" kind="recap" />
+
+<Flow
+  label="Register the cache, cache public reads, delete after writes, and share the store across instances"
+  w={24}
+  h={10}
+  nodes={[
+    { id: 'c', label: 'client', x: 0.2, y: 3.5, w: 3.8, h: 2, kind: 'client' },
+    { id: 'svc', label: 'service', sub: 'or interceptor', x: 6.7, y: 3.5, w: 4, h: 2, kind: 'server' },
+    { id: 'cache', label: 'cache', sub: 'TTL in ms', x: 14, y: 0.6, w: 4.5, h: 2, kind: 'cache' },
+    { id: 'pg', label: 'Postgres', x: 14, y: 7, w: 4.5, h: 2, kind: 'db' },
+  ]}
+  hops={[
+    { from: 'c', to: 'svc', label: 'GET', note: 'A public, shared read.' },
+    { from: 'svc', to: 'cache', label: 'get', note: 'Ask the cache first.' },
+    { from: 'svc', to: 'pg', label: 'on a miss', kind: 'data', note: 'Postgres only when the cache has nothing.' },
+    { at: 'svc', note: 'After a write: commit, then del. The TTL stays as a safety net.', tag: { svc: 'del after commit' } },
+  ]}
+/>
+
+Cache the shared reads, and be careful with the rest.
+
+- `CacheModule.register({ isGlobal: true, ttl: 30_000 })` sets up the cache. Every TTL is in
+  **milliseconds**.
+- `CacheInterceptor` caches GET responses by URL. `@CacheKey` and `@CacheTTL` tune a route. It is
+  right for the catalogue and wrong for per-user data such as `/orders/:id`.
+- Inject `CACHE_MANAGER` for `get`, `set` and `del`, with keys you control.
+- After a write, delete the key after the commit. Keep a TTL as a safety net.
+- Several instances need a shared store such as Redis (`@keyv/redis`), or each keeps its own copy.
+
+Next, [Events, Scheduling & Queues](#/frameworks/nest-events-queues) moves slow work out of the request.

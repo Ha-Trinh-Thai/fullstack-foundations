@@ -1,0 +1,419 @@
+---
+title: "Events, Scheduling & Queues"
+order: 5
+group: "Integrations"
+summary: "Move work out of the request: in-process events with EventEmitter, cron jobs with @nestjs/schedule, and durable background jobs with BullMQ and Redis."
+minutes: 15
+level: intermediate
+status: ready
+learn:
+  - text: How emit and @OnEvent move slow work out of the handler
+    step: 2
+  - text: What in-process events do not promise
+    step: 3
+  - text: How @Cron schedules a job, and why 3 instances run it 3 times
+    step: 4
+  - text: How to add a job to a BullMQ queue and process it with WorkerHost
+    step: 6
+  - text: How attempts and backoff retry a failed job
+    step: 7
+  - text: How to pick an event, a cron job or a queue for a task
+    step: 8
+---
+
+[Background Jobs](#/backend/background-jobs) built a job queue out of a Postgres table, and
+[Observer & Events](#/backend/dp-observer-events) showed the pattern behind events. This lesson
+uses the Nest packages that do the same jobs: `@nestjs/event-emitter`, `@nestjs/schedule` and
+`@nestjs/bullmq`. The question in each step is the same one: **what happens if the process dies?**
+The answer decides which tool you use.
+
+Every step has a **flow** on the stage. It plays by itself; **Pause**, **Step** and **Replay** sit
+next to the note.
+
+## Checkout waits for the email
+<StepMeta short="Slow checkout" kind="problem" />
+
+<Flow
+  label="POST /orders does the order, then waits 800 ms for the email server before it answers"
+  w={24}
+  h={10}
+  nodes={[
+    { id: 'c', label: 'Ana', x: 0.5, y: 3.8, w: 4, h: 2, kind: 'client' },
+    { id: 'svc', label: 'OrdersService', sub: 'create()', x: 8.5, y: 3.8, w: 5.5, h: 2, kind: 'server' },
+    { id: 'pg', label: 'Postgres', x: 18.5, y: 0.8, w: 5, h: 2, kind: 'db' },
+    { id: 'smtp', label: 'email server', sub: 'SMTP, slow', x: 18.5, y: 6.8, w: 5, h: 2, kind: 'external' },
+  ]}
+  hops={[
+    { from: 'c', to: 'svc', label: 'POST /orders', note: 'Ana buys 2 Mugs and 1 Cap.' },
+    { from: 'svc', to: 'pg', label: 'INSERT order 42', kind: 'data', note: 'The order is saved. That took 30 ms.', tag: { pg: '30 ms' } },
+    { from: 'svc', to: 'smtp', label: 'send email', kind: 'data', note: 'Then the same method sends the confirmation and waits for the mail server.' },
+    { from: 'smtp', to: 'svc', label: 'sent', kind: 'response', note: 'The mail server takes 800 ms today. Some days it times out.', tag: { smtp: '800 ms' } },
+    { from: 'svc', to: 'c', label: '201 Created', kind: 'response', note: 'Ana waited almost a second for something she does not need to wait for. If the mail server is down, her paid order fails too.', set: { smtp: 'hot' } },
+  ]}
+/>
+
+Why is the email inside the request at all? Because it is the easy place to write it. After
+`OrdersService.create` saves order 42, the next line is `await this.mailer.send(...)`. Two problems
+follow. The request now takes 30 ms of work plus 800 ms of waiting, so checkout feels slow. And the
+order is coupled to a system that has nothing to do with whether it is valid: if the SMTP server is
+down, a good order returns an error.
+
+[Background Jobs](#/backend/background-jobs) names the fix: answer now, work later. Nest has three
+tools for the "later", and they differ in one thing, how much they promise. This lesson goes from the
+lightest to the heaviest.
+
+In plain words: tell Ana her order is placed, and send the email some other way.
+
+## In-process events
+<StepMeta short="Events" kind="technique" />
+
+<Flow
+  label="OrdersService emits order.created and returns, while a listener in the same process sends the email"
+  w={24}
+  h={10}
+  nodes={[
+    { id: 'svc', label: 'OrdersService', sub: 'EventEmitter2', x: 0.5, y: 3.8, w: 5.5, h: 2, kind: 'server' },
+    { id: 'bus', label: 'event emitter', sub: 'in this process', x: 9.5, y: 3.8, w: 5.5, h: 2, kind: 'pattern' },
+    { id: 'l', label: 'EmailListener', sub: '@OnEvent', x: 18.5, y: 0.8, w: 5, h: 2, kind: 'server' },
+    { id: 'm', label: 'email server', x: 18.5, y: 6.8, w: 5, h: 2, kind: 'external' },
+  ]}
+  hops={[
+    { from: 'svc', to: 'bus', label: 'order.created', kind: 'event', note: 'After saving, the service emits an event and does not wait for anyone. The call returns at once.' },
+    { at: 'svc', note: 'The handler goes on and answers 201. The service has no idea who listens.', tag: { svc: 'done' } },
+    { from: 'bus', to: 'l', label: 'OrderCreatedEvent', kind: 'event', note: 'The emitter calls every listener registered for the name order.created.' },
+    { from: 'l', to: 'm', label: 'send email', kind: 'data', note: 'The listener does the slow work on its own.' },
+  ]}
+/>
+
+How does the service say "this happened" without calling the mailer? Import `EventEmitterModule.forRoot()`
+once in `AppModule`. Then emit from the service:
+
+```ts
+@Injectable()
+export class OrdersService {
+  constructor(private readonly events: EventEmitter2) {}
+
+  async create(userId: number, dto: CreateOrderDto) {
+    const order = await this.save(userId, dto); // order 42
+    this.events.emit('order.created', new OrderCreatedEvent(order.id));
+    return order;
+  }
+}
+```
+
+`EventEmitter2` comes from `@nestjs/event-emitter` and is injected like any provider. `emit` takes
+the event name and a payload. `OrderCreatedEvent` is a small class, `{ orderId: number }`. Now a listener
+in any module:
+
+```ts
+@Injectable()
+export class EmailListener {
+  @OnEvent('order.created')
+  async sendConfirmation(event: OrderCreatedEvent) {
+    await this.mailer.sendOrderConfirmation(event.orderId);
+  }
+}
+```
+
+`@OnEvent('order.created')` marks the method. Nest finds it when the app starts and subscribes it. The
+service no longer imports the mailer, and a second listener (analytics, say) joins with no change to
+`OrdersService`. This is the observer pattern from
+[Observer & Events](#/backend/dp-observer-events), with Nest doing the wiring.
+
+## What events don't promise
+<StepMeta short="No promises" kind="idea" />
+
+<Flow
+  label="The process crashes after the order is saved, and the email event is gone with its memory"
+  w={24}
+  h={11}
+  nodes={[
+    { id: 'svc', label: 'OrdersService', x: 0.5, y: 3.8, w: 5, h: 2, kind: 'server' },
+    { id: 'bus', label: 'event emitter', sub: 'memory of one process', x: 9.5, y: 3.8, w: 5.5, h: 2, kind: 'pattern' },
+    { id: 'l', label: 'EmailListener', x: 19, y: 0.8, w: 4.5, h: 2, kind: 'server' },
+    { id: 'pg', label: 'Postgres', sub: 'order 42 saved', x: 0.5, y: 8.5, w: 5, h: 2, kind: 'db' },
+  ]}
+  hops={[
+    { from: 'svc', to: 'pg', label: 'INSERT order 42', kind: 'data', note: 'The order is committed.', tag: { pg: 'saved' } },
+    { from: 'svc', to: 'bus', label: 'order.created', kind: 'event', note: 'The event sits in the memory of this one process.' },
+    { at: 'bus', note: 'The server is killed by a deploy before the listener runs. Everything in memory disappears.', tag: { bus: 'lost' }, set: { bus: 'down', l: 'down' } },
+    { at: 'pg', note: 'After the restart, order 42 exists, and no email was ever sent. Nothing records that one is missing.', tag: { pg: 'no email' } },
+  ]}
+/>
+
+What does `emit` guarantee? Very little. The events of `@nestjs/event-emitter` are **in-process**: a
+function call dressed up as a message. That has consequences:
+
+- **Same process only.** A listener in another instance, or another service, never hears it.
+- **Lost on a crash.** The event lives in memory. If the process dies between the commit and the
+  listener, the work is never done and never retried.
+- **No retry.** If `sendConfirmation` throws, nobody calls it again. Errors in a listener also need
+  handling in the listener, or they can be lost silently.
+- **No order guarantee** across different events, and no limit on how many pile up.
+
+That is fine for jobs where losing one is harmless: clearing a cache entry, updating a counter,
+pushing a status to a socket. It is not fine for "send the confirmation email", which the customer
+expects. For that you need the event to live somewhere that survives a restart. The fix for
+consistency is the outbox of [Outbox & Reliable Events](#/backend/dp-outbox), and the practical
+tool is a queue, in step 5.
+
+<Callout kind="remember">An in-process event is a function call that the caller does not wait for. It does not survive a crash.</Callout>
+
+## Scheduled jobs
+<StepMeta short="Cron" kind="technique" />
+
+<Flow
+  label="A cron expression runs the nightly report at 03:00, but three instances each run it"
+  w={24}
+  h={10}
+  nodes={[
+    { id: 'clock', label: 'ScheduleModule', sub: '@nestjs/schedule', x: 0.5, y: 3.8, w: 5.5, h: 2, kind: 'pattern' },
+    { id: 'a', label: 'instance A', sub: '@Cron', x: 10, y: 0.6, w: 4.5, h: 2, kind: 'server' },
+    { id: 'b', label: 'instance B', sub: '@Cron', x: 10, y: 3.8, w: 4.5, h: 2, kind: 'server' },
+    { id: 'c', label: 'instance C', sub: '@Cron', x: 10, y: 7, w: 4.5, h: 2, kind: 'server' },
+    { id: 'mail', label: 'report email', sub: 'to the owner', x: 19, y: 3.8, w: 4.5, h: 2, kind: 'external' },
+  ]}
+  hops={[
+    { from: 'clock', to: ['a', 'b', 'c'], label: '03:00', kind: 'event', note: 'Each instance has its own scheduler. At 03:00 all three fire the same method.' },
+    { from: 'a', to: 'mail', label: 'report', kind: 'data', note: 'Instance A builds and sends the report.' },
+    { from: 'b', to: 'mail', label: 'report', kind: 'data', note: 'So does B.' },
+    { from: 'c', to: 'mail', label: 'report', kind: 'data', note: 'And C. The owner gets 3 copies, or a job that charges money runs 3 times.', tag: { mail: '3 copies' }, set: { mail: 'hot' } },
+  ]}
+/>
+
+What if the work is not a reaction but a time? **Scheduling** runs a method at a moment or every
+interval. Import `ScheduleModule.forRoot()` in `AppModule` and decorate a method:
+
+```ts
+@Injectable()
+export class ReportsTasks {
+  @Cron('0 3 * * *')
+  async nightlyReport() {
+    await this.reports.sendDailySales();
+  }
+
+  @Interval(10_000)
+  async pollSupplier() {}
+}
+```
+
+`@Cron('0 3 * * *')` is a standard cron expression: minute 0, hour 3, every day, so 03:00. Nest
+gives `CronExpression` constants if you dislike raw strings. `@Interval(10_000)` runs every 10 seconds
+(milliseconds again). The class must be a provider in a module for Nest to find the decorated methods.
+
+The catch is on the stage. The schedule belongs to **each process**. Run 3 instances and the cron
+method fires 3 times. For a report that is annoying, for a job that charges money it is a bug.
+[Background Jobs](#/backend/background-jobs) covers "Nightly jobs, run once": use a lock, or let the
+cron method only **enqueue** one job, and let a queue deliver it to a single worker (next step).
+
+## Durable queues
+<StepMeta short="Queues" kind="technique" />
+
+<Flow
+  label="OrdersService adds a job to the email queue in Redis, and returns before any worker has seen it"
+  w={24}
+  h={11}
+  nodes={[
+    { id: 'svc', label: 'OrdersService', sub: '@InjectQueue', x: 0.5, y: 3.8, w: 5.5, h: 2, kind: 'server' },
+    { id: 'q', label: 'email queue', sub: 'BullMQ', x: 9.5, y: 3.8, w: 5, h: 2, kind: 'queue' },
+    { id: 'redis', label: 'Redis', sub: 'stores jobs on disk', x: 18.5, y: 0.8, w: 5, h: 2, kind: 'cache' },
+    { id: 'c', label: 'Ana', x: 0.5, y: 8.4, w: 4, h: 1.8, kind: 'client' },
+  ]}
+  hops={[
+    { from: 'svc', to: 'q', label: 'add order-confirmed', kind: 'event', note: 'After the order is saved, the service adds a job with a name and a small payload: the order id.' },
+    { from: 'q', to: 'redis', label: 'store job', kind: 'data', note: 'BullMQ writes the job to Redis. Unlike memory in the process, this survives a restart of the app.', tag: { q: '1 waiting' } },
+    { from: 'svc', to: 'c', label: '201 Created', kind: 'response', note: 'The request ends here. No worker has run yet.' },
+  ]}
+/>
+
+How do you make the "later" survive a crash? Put the work in a **queue**: a list of jobs kept in an
+external store, here Redis, that workers take from. BullMQ is the library, and `@nestjs/bullmq` wraps
+it. Install `@nestjs/bullmq` and `bullmq`, and register the connection and the queue:
+
+```ts
+@Module({
+  imports: [
+    BullModule.forRoot({ connection: { host: 'localhost', port: 6379 } }),
+    BullModule.registerQueue({ name: 'email' }),
+  ],
+})
+export class AppModule {}
+```
+
+`forRoot` sets the Redis connection once. `registerQueue({ name: 'email' })` creates the queue named
+`email`. In a feature module, you register the queue again to inject it. The producer adds a job:
+
+```ts
+constructor(@InjectQueue('email') private readonly emailQueue: Queue) {}
+
+await this.emailQueue.add(
+  'order-confirmed',
+  { orderId: 42 },
+  { attempts: 3, backoff: { type: 'exponential', delay: 1000 } },
+);
+```
+
+`add(name, data, options)` stores one job. Keep `data` small and plain: an id, not the whole order,
+because it is serialised to JSON. The options are step 7. The call returns once Redis has the job.
+That is why it is fast, and why the job survives: it is no longer in this process.
+
+## A processor
+<StepMeta short="Processor" kind="technique" />
+
+<Flow
+  label="A worker takes the job from the queue, runs process(), and marks it completed"
+  w={24}
+  h={10}
+  nodes={[
+    { id: 'q', label: 'email queue', sub: 'order-confirmed', x: 0.5, y: 3.8, w: 5, h: 2, kind: 'queue' },
+    { id: 'p', label: 'EmailProcessor', sub: '@Processor(email)', x: 9.5, y: 3.8, w: 5.5, h: 2, kind: 'pattern' },
+    { id: 'pg', label: 'orders db', sub: 'order 42', x: 19, y: 0.8, w: 4.5, h: 2, kind: 'db' },
+    { id: 'm', label: 'email server', x: 19, y: 6.8, w: 4.5, h: 2, kind: 'external' },
+  ]}
+  hops={[
+    { from: 'q', to: 'p', label: 'job: orderId 42', kind: 'event', note: 'The worker part of the processor listens on the queue and receives the next job.' },
+    { from: 'p', to: 'pg', label: 'load order 42', kind: 'data', note: 'The processor reads what it needs from the database, using the id from the job.' },
+    { from: 'p', to: 'm', label: 'send email', kind: 'data', note: 'Then it does the slow work.' },
+    { from: 'm', to: 'p', label: 'sent', kind: 'response', note: 'The mail server answers after 800 ms. Nobody is waiting.' },
+    { from: 'p', to: 'q', label: 'completed', kind: 'response', note: 'process() returned, so BullMQ marks the job completed and takes the next one.', set: { q: 'good' }, tag: { q: '0 waiting' } },
+  ]}
+/>
+
+Who takes the job? A **processor**: a class that extends `WorkerHost`.
+
+```ts
+@Processor('email')
+export class EmailProcessor extends WorkerHost {
+  constructor(private readonly mailer: MailerService) {
+    super();
+  }
+
+  async process(job: Job<{ orderId: number }>): Promise<void> {
+    await this.mailer.sendOrderConfirmation(job.data.orderId);
+  }
+}
+```
+
+`@Processor('email')` ties the class to the queue of that name, and `WorkerHost` supplies the worker
+machinery. You write one method, `process(job)`. Its return value is stored as the job result, and
+if it throws, the job fails (step 7). Register `EmailProcessor` as a provider in the module, so Nest
+can build it: it is a normal injectable, so `MailerService` is injected, and `super()` is required
+because the class extends another.
+
+If the app restarts while jobs wait, they are still in Redis and the worker takes them once it is
+up. With 3 instances, each runs a worker, but a given job goes to **one** of them. That is the
+property the cron of step 4 lacked, and why a cron method often does nothing except `add` a job.
+
+## Retries and failures
+<StepMeta short="Retries" kind="technique" />
+
+<Flow
+  label="The mail server fails twice, BullMQ waits longer each time, and the third attempt succeeds"
+  w={24}
+  h={11}
+  nodes={[
+    { id: 'q', label: 'email queue', sub: 'attempts: 3', x: 0.5, y: 3.8, w: 5, h: 2, kind: 'queue' },
+    { id: 'p', label: 'EmailProcessor', sub: 'process()', x: 9.5, y: 3.8, w: 5.5, h: 2, kind: 'pattern' },
+    { id: 'm', label: 'email server', x: 19, y: 3.8, w: 4.5, h: 2, kind: 'external' },
+    { id: 'f', label: 'failed set', sub: 'for inspection', x: 9.5, y: 8.5, w: 5.5, h: 2, kind: 'plain' },
+  ]}
+  hops={[
+    { from: 'q', to: 'p', label: 'attempt 1', kind: 'event', note: 'The worker runs process() for the first time.' },
+    { from: 'p', to: 'm', label: 'send', kind: 'data', note: 'The mail server is down.' },
+    { from: 'm', to: 'p', label: 'timeout', kind: 'error', note: 'process() throws. The job is not lost: it is marked failed for this attempt.', tag: { q: 'failed 1' } },
+    { at: 'q', note: 'With an exponential backoff of 1000 ms the retry waits 1 s, then 2 s, then 4 s. The server gets time to recover instead of being hit again at once.', tag: { q: 'wait 1 s' } },
+    { from: 'q', to: 'p', label: 'attempt 3', kind: 'event', note: 'After two failures the third attempt runs.' },
+    { from: 'p', to: 'm', label: 'send', kind: 'data', note: 'This time the server answers.', set: { m: 'good' } },
+    { from: 'p', to: 'f', label: 'only if all fail', kind: 'error', note: 'If the third attempt also failed, the job would move to the failed set. It stays there to be looked at, not retried forever.', set: { f: 'normal' } },
+  ]}
+/>
+
+What if the work fails? A job that throws is not gone. The options from step 5 say what happens:
+`attempts: 3` allows 3 tries, and `backoff: { type: 'exponential', delay: 1000 }` makes the gap grow:
+about 1 s, then 2 s. A fixed backoff waits the same time each time. Exponential is kinder to a service
+that is struggling.
+
+When all attempts fail, the job moves to the **failed** list in Redis and stays there. This is your
+signal: you can look at the payload and the error, fix the cause and retry it. Without a limit you would
+hammer a broken service for ever. A dashboard such as Bull Board shows these jobs.
+
+Retries have one price. A job may run **more than once**, for example when the worker dies after it
+sent the email but before it marked the job done. So `process` should be safe to repeat: check
+whether the confirmation was already sent, or use an idempotency key
+([Idempotency](#/backend/idempotency)). The queue promises "at least once", never "exactly once".
+
+## Choosing
+<StepMeta short="Choosing" kind="case" />
+
+<Flow
+  label="Three tasks, three tools: the cache event, the report cron, and the confirmation queue"
+  w={24}
+  h={11}
+  nodes={[
+    { id: 'o', label: 'OrdersService', sub: 'order saved', x: 0.5, y: 3.8, w: 5, h: 2, kind: 'server' },
+    { id: 'ev', label: '@OnEvent', sub: 'cache invalidation', x: 9.5, y: 0.6, w: 5.5, h: 2, kind: 'pattern' },
+    { id: 'q', label: 'email queue', sub: 'confirmation', x: 9.5, y: 4, w: 5.5, h: 2, kind: 'queue' },
+    { id: 'cron', label: '@Cron', sub: 'nightly report', x: 9.5, y: 7.4, w: 5.5, h: 2, kind: 'pattern' },
+    { id: 'out', label: 'outbox table', sub: 'same transaction', x: 0.5, y: 8.5, w: 5, h: 1.8, kind: 'db' },
+  ]}
+  hops={[
+    { from: 'o', to: 'ev', label: 'order.created', kind: 'event', note: 'Dropping a cache entry is cheap and harmless to lose. The TTL covers a miss, so an in-process event is enough.' },
+    { from: 'o', to: 'q', label: 'order-confirmed', kind: 'event', note: 'The customer expects the email, and a lost one is a support ticket. It needs to survive a restart and be retried: a queue.' },
+    { at: 'cron', note: 'The report is driven by the clock, not by an order. A cron method fits. It should add one job rather than do the work, so 3 instances do not triple it.', tag: { cron: 'time-driven' } },
+    { from: 'o', to: 'out', label: 'row + order', kind: 'data', note: 'If even a crash between the commit and add() is unacceptable, write the job as a row in the same transaction and send it afterwards.' },
+  ]}
+/>
+
+How do you choose? Ask what is lost if the process dies at the worst moment, and what drives the work:
+
+- **An event** (`@OnEvent`) when losing it is harmless, or when something else repairs it. Clearing
+  the product cache after `PATCH /products/1` is the example. The TTL from
+  [Caching](#/frameworks/nest-caching) is the safety net.
+- **A cron job** (`@Cron`) when the clock drives the work. The nightly sales report is the example.
+  Keep it light, and let it enqueue the real work when it must run once.
+- **A queue** (BullMQ) when the work must happen, may be slow, and may fail. The confirmation email
+  is the example. Add retries and make the processor safe to repeat.
+
+A gap remains. `add()` is a call to Redis, and the order is a write to Postgres. They are two systems,
+so the app can crash between them: order saved, no job. The **outbox** closes it: write the job
+as a row in the same transaction as the order, and a relay sends it
+([Outbox & Reliable Events](#/backend/dp-outbox)). For many shops, accepting that rare gap, with a
+nightly job that finds orders without a confirmation, is enough. Decide on purpose.
+
+For events across services, see [Queues](#/system-design/queues).
+
+## Recap
+<StepMeta short="Recap" kind="recap" />
+
+<Flow
+  label="Answer the request first, then do the slow work with the tool that fits how much it must promise"
+  w={24}
+  h={10}
+  nodes={[
+    { id: 'c', label: 'client', x: 0, y: 3.5, w: 3.8, h: 2, kind: 'client' },
+    { id: 'svc', label: 'OrdersService', x: 6.4, y: 3.5, w: 4.2, h: 2, kind: 'server' },
+    { id: 'tool', label: 'event, cron or queue', sub: 'by what it promises', x: 13.2, y: 3.5, w: 4.8, h: 2, kind: 'pattern' },
+    { id: 'w', label: 'listener or worker', x: 20.6, y: 3.5, w: 3.4, h: 2, kind: 'worker' },
+  ]}
+  hops={[
+    { from: 'c', to: 'svc', label: 'POST /orders', note: 'The request does only what the answer needs.' },
+    { from: 'svc', to: 'tool', label: 'later', kind: 'event', note: 'The slow part is handed off.' },
+    { from: 'svc', to: 'c', label: '201', kind: 'response', note: 'Ana gets her answer in tens of milliseconds, not 800.' },
+    { from: 'tool', to: 'w', label: 'work', kind: 'event', note: 'A listener, a scheduler or a worker does it later.' },
+  ]}
+/>
+
+Hand slow work off, and pick the tool for what it must promise.
+
+- `emit` and `@OnEvent` decouple the code but live in one process's memory. A crash loses events,
+  and nothing retries them.
+- `@Cron('0 3 * * *')` and `@Interval(10_000)` (in milliseconds) run on every instance. Three
+  instances run it three times, so enqueue a job or take a lock.
+- `BullModule.registerQueue`, `@InjectQueue` and `add` store jobs in Redis, so they survive a restart.
+- `@Processor('email')` with `extends WorkerHost` and a `process(job)` method does the work. One
+  worker gets each job.
+- `attempts` and exponential `backoff` retry failures. Jobs may run twice, so make `process` safe to
+  repeat. Failed jobs stay in Redis for inspection.
+- For an exact link between the order and the job, use an outbox.
+
+Next, [WebSockets & Gateways](#/frameworks/nest-websockets) pushes the result to the shopper while the page is open.

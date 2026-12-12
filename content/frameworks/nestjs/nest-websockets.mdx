@@ -1,0 +1,411 @@
+---
+title: "WebSockets & Gateways"
+order: 6
+group: "Integrations"
+summary: "Push order status to the shopper in real time: a Socket.IO gateway, subscribing to messages, rooms per order, auth on sockets, and scaling past one instance."
+minutes: 15
+level: intermediate
+status: ready
+learn:
+  - text: Why polling wastes requests and how a gateway pushes instead
+    step: 1
+  - text: How a gateway is a provider, and what Socket.IO adds on top of it
+    step: 2
+  - text: How to handle a message with SubscribeMessage and MessageBody
+    step: 3
+  - text: How rooms group sockets, and how to push an event to a room through the server object
+    step: 4
+  - text: How to reject a socket in handleConnection and a message with WsException
+    step: 6
+  - text: Why rooms need a Redis adapter once the API runs on more than one instance
+    step: 8
+---
+
+An order page that shows "shipped" the moment the warehouse says so needs the **server** to speak first.
+HTTP does not allow that: the client always asks, and the server only answers. A **WebSocket** is a
+long-lived connection that either side can write to at any time. Nest wraps it in a **gateway**, a
+class that plays the role a controller plays for HTTP. For the system view of push, polling and
+connections, see [Real-time Updates](#/system-design/realtime). This lesson shows the Nest side.
+
+Each step has a **flow** on the stage. Boxes are the shopper's browser and Nest objects; the messages
+are socket messages and events. **Pause**, **Step** and **Replay** sit next to the note.
+
+## Polling for shipped
+<StepMeta short="Polling" kind="problem" />
+
+<Flow
+  label="The order page asks every 5 seconds whether order 42 has shipped, and almost every answer is the same"
+  w={24}
+  h={10}
+  nodes={[
+    { id: 'web', label: 'web shop', sub: 'order page', x: 0.5, y: 3.8, w: 4.5, h: 2.2, kind: 'client' },
+    { id: 'ctl', label: 'OrdersController', sub: 'GET /orders/:id', x: 9.5, y: 3.8, w: 5.5, h: 2.2, kind: 'server' },
+    { id: 'db', label: 'Postgres', sub: 'orders', x: 19.5, y: 3.8, w: 4, h: 2.2, kind: 'db' },
+  ]}
+  hops={[
+    { from: 'web', to: 'ctl', label: 'GET /orders/42', note: 'Ana opens order 42. The page asks for its status, then asks again every 5 seconds.' },
+    { from: 'ctl', to: 'db', label: 'SELECT order', kind: 'data', note: 'Each ask is a full request: guard, pipes, handler and a query.' },
+    { from: 'ctl', to: 'web', label: 'status: paid', kind: 'response', note: 'The answer is the same as 5 seconds ago.', tag: { web: 'paid' } },
+    { from: 'web', to: 'ctl', label: 'GET /orders/42', note: 'Twelve times a minute, for as long as the tab stays open.', tag: { ctl: '12 per min' } },
+    { from: 'ctl', to: 'web', label: 'status: paid', kind: 'response', note: 'Still paid. 1,000 open tabs make 12,000 requests a minute, and an order ships once.', set: { ctl: 'hot' } },
+    { from: 'ctl', to: 'web', label: 'status: shipped', kind: 'response', note: 'Up to 5 seconds after it happened, one answer is finally different.', set: { ctl: 'normal' }, tag: { web: 'shipped' } },
+  ]}
+/>
+
+How does the page learn that order 42 shipped? The simple way is **polling**: ask again and again. Say
+Ana keeps the order page open and the page asks every 5 seconds. That is 12 requests a minute, and
+for 1,000 shoppers 12,000 a minute, almost all of them with the answer `paid` again. The cost has two
+sides. The server does real work for answers nobody needed, and the shopper still sees "shipped" up to
+5 seconds late. A shorter interval cuts the delay and multiplies the load.
+
+You want the opposite arrangement: the shopper says once "I am watching order 42", and the server
+speaks when something changes. That needs a connection that stays open, which is what a WebSocket is.
+
+In plain words: polling asks "is it done yet?" a thousand times, and a push says "done" once.
+
+## Gateways
+<StepMeta short="Gateways" kind="idea" />
+
+<Flow
+  label="The injector builds the gateway like any provider, and the browser opens one socket to it"
+  w={24}
+  h={10}
+  nodes={[
+    { id: 'inj', label: 'injector', sub: 'Nest container', x: 0.5, y: 0.6, w: 4.5, h: 2, kind: 'worker' },
+    { id: 'web', label: 'web shop', x: 0.5, y: 6.8, w: 4.5, h: 2, kind: 'client' },
+    { id: 'gw', label: 'NotificationsGateway', sub: '@WebSocketGateway', x: 9, y: 3.6, w: 6.5, h: 2.2, kind: 'pattern' },
+    { id: 'svc', label: 'OrdersService', sub: 'provider', x: 19, y: 3.6, w: 4.5, h: 2.2, kind: 'server' },
+  ]}
+  hops={[
+    { from: 'inj', to: 'gw', label: 'OrdersService', kind: 'data', note: 'A gateway is a provider. You list it in a module, and Nest builds it and fills in its constructor.' },
+    { at: 'gw', note: 'On startup the gateway attaches a Socket.IO server to the same HTTP server. No second port is needed by default.', tag: { gw: 'listening' } },
+    { from: 'web', to: 'gw', label: 'connect', note: 'The browser opens one connection and keeps it. Socket.IO upgrades it to a WebSocket when it can.', set: { gw: 'good' } },
+    { from: 'gw', to: 'svc', label: 'findOne(42)', note: 'Inside a handler, the gateway calls services like a controller does.' },
+    { from: 'gw', to: 'web', label: 'orderStatus', kind: 'event', note: 'Because the connection is open, the server can write whenever it wants.', tag: { web: 'connected' } },
+  ]}
+/>
+
+What is a gateway? A class decorated with `@WebSocketGateway()`. It is a normal **provider**
+([Providers & Dependency Injection](#/frameworks/nest-providers-di)): you add it to the `providers` array of a
+module and inject services into it. What differs is the entry point. A controller method is called
+by an HTTP request. A gateway method is called when a **message** arrives on a socket.
+
+Nest does not implement WebSockets itself. It uses an **adapter**, as it does for Express. The
+default is **Socket.IO**, from `@nestjs/platform-socket.io`, with `@nestjs/websockets` for the
+decorators. Socket.IO is a library on top of WebSockets. It adds named messages (`watchOrder`),
+**rooms** (step 4), reconnection, and a fallback to HTTP long polling for bad networks. The `ws`
+adapter is plain WebSockets without those extras. This lesson uses Socket.IO.
+
+One more rule from the earlier lessons still holds: the gateway is a singleton. Do not keep one
+shopper's data in a field. Keep per-socket data on the socket, as step 6 does.
+
+## Handling messages
+<StepMeta short="Messages" kind="technique" />
+
+<Flow
+  label="The browser emits watchOrder with 42, Nest matches the message name and calls the handler"
+  w={24}
+  h={10}
+  nodes={[
+    { id: 'web', label: 'web shop', x: 0.5, y: 3.6, w: 4.5, h: 2.2, kind: 'client' },
+    { id: 'gw', label: 'NotificationsGateway', sub: 'watch()', x: 9, y: 3.6, w: 6.5, h: 2.2, kind: 'pattern' },
+  ]}
+  hops={[
+    { from: 'web', to: 'gw', label: 'watchOrder: 42', note: 'The client emits a message by name, with the payload 42.' },
+    { at: 'gw', note: 'Nest looks for the method decorated with SubscribeMessage and the same name.', tag: { gw: 'watchOrder' } },
+    { at: 'gw', note: 'MessageBody hands the payload to the parameter, like Body does for HTTP. Pipes can validate it too.', tag: { gw: 'orderId: 42' } },
+    { from: 'gw', to: 'web', label: 'watching: 42', kind: 'response', note: 'Whatever the method returns is sent back to this client as the reply, and the browser callback runs.', set: { web: 'good' } },
+  ]}
+/>
+
+How does a message reach your code? `@SubscribeMessage('watchOrder')` marks a method as the handler
+for messages named `watchOrder`, the way `@Get(':id')` marks a route. `@MessageBody()` is the payload:
+
+```ts
+@WebSocketGateway({ cors: { origin: 'https://shop.example' } })
+export class NotificationsGateway {
+  @SubscribeMessage('watchOrder')
+  watch(@MessageBody() orderId: number) {
+    return { watching: orderId };
+  }
+}
+```
+
+The `cors` option plays the same part as `enableCors` for HTTP (a later step of
+[Security Essentials](#/frameworks/nest-security-essentials)): only the shop's origin may connect from a
+browser. On the other side, the browser uses the `socket.io-client` package:
+
+```ts
+const socket = io('https://api.shop.example');
+socket.emit('watchOrder', 42, (reply) => console.log(reply));
+```
+
+`emit` sends `watchOrder` with the payload `42`. The third argument is a callback that Socket.IO
+calls with the handler's return value, here `{ watching: 42 }`. Nothing yet remembers that Ana
+is watching. Step 4 adds that.
+
+## Rooms
+<StepMeta short="Rooms" kind="technique" />
+
+<Flow
+  label="Two shoppers join different rooms, so an update for order 42 reaches only the shopper in room order:42"
+  w={24}
+  h={10}
+  nodes={[
+    { id: 'ana', label: 'Ana', sub: 'watches 42', x: 0.5, y: 0.8, w: 4.5, h: 2, kind: 'client' },
+    { id: 'lee', label: 'Lee', sub: 'watches 43', x: 0.5, y: 7.2, w: 4.5, h: 2, kind: 'client' },
+    { id: 'gw', label: 'NotificationsGateway', x: 9, y: 4, w: 6.5, h: 2, kind: 'pattern' },
+    { id: 'r42', label: 'room order:42', sub: 'Ana', x: 19, y: 0.8, w: 4.5, h: 2, kind: 'plain' },
+    { id: 'r43', label: 'room order:43', sub: 'Lee', x: 19, y: 7.2, w: 4.5, h: 2, kind: 'plain' },
+  ]}
+  hops={[
+    { from: 'ana', to: 'gw', label: 'watchOrder: 42', note: 'Ana asks to watch order 42.' },
+    { from: 'gw', to: 'r42', label: 'join', kind: 'data', note: 'The handler puts her socket into a room named after the order.', set: { r42: 'good' } },
+    { from: 'lee', to: 'gw', label: 'watchOrder: 43', note: 'Lee watches a different order.' },
+    { from: 'gw', to: 'r43', label: 'join', kind: 'data', note: 'His socket joins another room.', set: { r43: 'good' } },
+    { from: 'gw', to: 'r42', label: 'orderStatus', kind: 'event', note: 'An update sent to order:42 goes to the members of that room only.' },
+    { from: 'r42', to: 'ana', label: 'shipped', kind: 'response', note: 'Ana sees it. Lee gets nothing, because he is not in the room.', tag: { lee: 'no message' } },
+  ]}
+/>
+
+How do you send an update to the people who watch one order? Each connection is a **socket**, and
+a **room** is a named group of sockets. A socket joins a room, and the server can send a message to
+everyone in it. The room name is your choice. `order:42` is a good one, because it holds the sockets
+that watch order 42 and nobody else.
+
+```ts
+@SubscribeMessage('watchOrder')
+watch(
+  @MessageBody() orderId: number,
+  @ConnectedSocket() client: Socket,
+) {
+  client.join(`order:${orderId}`);
+  return { watching: orderId };
+}
+```
+
+`@ConnectedSocket()` gives the handler the `Socket` of the sender, from the `socket.io` package. `join`
+adds it to the room `order:42`. A room needs no creation step: it exists while it has members and
+vanishes when the last one leaves. A socket leaves all its rooms when it disconnects, so you do not
+clean up by hand.
+
+Without rooms you would loop over every connected socket and compare order ids yourself. With rooms,
+the question "who cares about order 42?" is answered by the room's name.
+
+## Pushing from the server
+<StepMeta short="Pushing" kind="technique" />
+
+<Flow
+  label="The warehouse marks order 42 shipped, the service emits an event, and the gateway sends it to the room"
+  w={24}
+  h={10}
+  nodes={[
+    { id: 'svc', label: 'OrdersService', sub: 'PATCH status', x: 0.5, y: 3.6, w: 5, h: 2.2, kind: 'server' },
+    { id: 'gw', label: 'NotificationsGateway', sub: '@OnEvent', x: 9.2, y: 3.6, w: 6.3, h: 2.2, kind: 'pattern' },
+    { id: 'room', label: 'room order:42', sub: 'Ana', x: 19, y: 3.6, w: 4.5, h: 2.2, kind: 'plain' },
+  ]}
+  hops={[
+    { at: 'svc', note: 'An admin sets order 42 to shipped. The service saves it.', tag: { svc: 'shipped' } },
+    { from: 'svc', to: 'gw', label: 'order.shipped', kind: 'event', note: 'The service emits an in-process event. It knows nothing about sockets, so the gateway is free to change.' },
+    { at: 'gw', note: 'The OnEvent method runs. It builds the message: order 42, status shipped.', tag: { gw: 'server.to' } },
+    { from: 'gw', to: 'room', label: 'orderStatus', kind: 'event', note: 'server.to sends to every socket in the room, however many there are.', set: { room: 'good' } },
+  ]}
+/>
+
+How does the server speak first? The gateway needs the Socket.IO **server** object, which
+`@WebSocketServer()` injects into a property. Then it listens for a domain event, which the
+[events lesson](#/frameworks/nest-events-queues) shows how to emit, and forwards it:
+
+```ts
+@WebSocketServer()
+server: Server;
+
+@OnEvent('order.shipped')
+onShipped(event: { orderId: number }) {
+  this.server
+    .to(`order:${event.orderId}`)
+    .emit('orderStatus', { orderId: event.orderId, status: 'shipped' });
+}
+```
+
+`Server` is the type from `socket.io`. `.to('order:42')` selects the room and `.emit` sends a
+message named `orderStatus`, so the browser listens with `socket.on('orderStatus', ...)`. The
+order screen now updates within a few milliseconds of the status change, and the 12,000 requests a
+minute from step 1 are gone.
+
+Why an event and not a call from `OrdersService` to the gateway? The service would then import a
+real-time detail, and a test of the service would need sockets. With `order.shipped`, the service
+announces what happened and the gateway decides what to do about it, the same idea as in
+[Observer & Domain Events](#/backend/dp-observer-events).
+
+## Auth on sockets
+<StepMeta short="Auth" kind="technique" />
+
+<Flow
+  label="The gateway verifies the token when a socket connects and disconnects anyone whose token is bad"
+  w={24}
+  h={11}
+  nodes={[
+    { id: 'web', label: 'web shop', sub: 'token in handshake', x: 0.5, y: 3.6, w: 5, h: 2.2, kind: 'client' },
+    { id: 'gw', label: 'NotificationsGateway', sub: 'handleConnection', x: 9, y: 3.6, w: 6.5, h: 2.2, kind: 'pattern' },
+    { id: 'jwt', label: 'JwtService', sub: 'verifyAsync', x: 19, y: 0.6, w: 4.5, h: 2.2, kind: 'server' },
+    { id: 'ws', label: 'WsException', sub: 'bad message', x: 9.7, y: 8.4, w: 5, h: 2.2, kind: 'worker' },
+  ]}
+  hops={[
+    { from: 'web', to: 'gw', label: 'connect', note: 'The handshake carries the same JWT the shop sends to the REST API.' },
+    { from: 'gw', to: 'jwt', label: 'verifyAsync', kind: 'data', note: 'handleConnection runs once per socket. It is the one place to check identity.' },
+    { from: 'jwt', to: 'gw', label: 'sub: 1', kind: 'response', note: 'A valid token gives the payload for Ana. The gateway stores it on the socket for later messages.', tag: { gw: 'user: Ana' } },
+    { from: 'web', to: 'gw', label: 'watchOrder: 43', note: 'Later Ana asks to watch order 43, which belongs to someone else.' },
+    { from: 'gw', to: 'ws', label: 'not your order', kind: 'error', note: 'The handler throws a WsException, the socket counterpart of a 403.' },
+    { from: 'ws', to: 'web', label: 'exception', kind: 'error', note: 'The client receives an exception event. Her connection stays open.', set: { ws: 'hot' } },
+  ]}
+/>
+
+Who is on the other end of a socket? A WebSocket connection starts with an HTTP request, the
+**handshake**, and after that there are no headers to read per message. So you check identity once, at
+connection time, and keep the result on the socket. Socket.IO lets the client send a token in the
+handshake, and the gateway reads it in `handleConnection`:
+
+```ts
+async handleConnection(client: Socket) {
+  try {
+    const token = client.handshake.auth.token;
+    client.data.user = await this.jwt.verifyAsync<JwtUser>(token);
+  } catch {
+    client.disconnect();
+  }
+}
+```
+
+`this.jwt` is the `JwtService` from [Authentication with JWT](#/frameworks/nest-authentication-jwt). A missing
+or expired token makes `verifyAsync` throw, and `disconnect()` closes the socket before it can join
+any room. `client.data` is free storage per socket, which is why a gateway singleton holds no
+per-shopper fields.
+
+Per message, the check is about **what** the user may watch. The handler can call the same ownership
+rule as `GET /orders/:id` (see [Authorization: Roles & Ownership](#/frameworks/nest-authorization-roles)) and throw
+`new WsException('Order not found')` when it fails. Guards, pipes and filters work on gateways too.
+`context.getType()` returns `'ws'` there, instead of `'http'`, so a guard written for HTTP has to read
+the right request object. Without this step, anyone who guessed `order:42` could watch it.
+
+<Callout kind="watch-out">A bad token must close the socket in handleConnection. A WsException in a message handler only answers that one message.</Callout>
+
+## Connection hooks
+<StepMeta short="Hooks" kind="technique" />
+
+<Flow
+  label="Nest calls afterInit once, handleConnection for each socket, and handleDisconnect when one leaves"
+  w={24}
+  h={10}
+  nodes={[
+    { id: 'nest', label: 'Nest', sub: 'adapter', x: 0.5, y: 3.6, w: 4.5, h: 2.2, kind: 'worker' },
+    { id: 'init', label: 'afterInit', sub: 'once', x: 8.5, y: 0.6, w: 5.5, h: 2.2, kind: 'pattern' },
+    { id: 'conn', label: 'handleConnection', sub: 'per socket', x: 8.5, y: 3.6, w: 5.5, h: 2.2, kind: 'pattern' },
+    { id: 'disc', label: 'handleDisconnect', sub: 'per socket', x: 8.5, y: 6.8, w: 5.5, h: 2.2, kind: 'pattern' },
+    { id: 'log', label: 'Logger', sub: 'who is online', x: 18.5, y: 3.6, w: 5, h: 2.2, kind: 'plain' },
+  ]}
+  hops={[
+    { from: 'nest', to: 'init', label: 'server ready', kind: 'event', note: 'When the Socket.IO server is up, afterInit runs once. Use it for setup that needs the server.' },
+    { from: 'nest', to: 'conn', label: 'socket 1', kind: 'event', note: 'Ana connects. handleConnection runs for her socket, and the token check of step 6 lives here.' },
+    { from: 'conn', to: 'log', label: 'online: 1', kind: 'data', note: 'Log who connected. A count of open sockets is a useful number on a dashboard.', tag: { log: '1 online' } },
+    { from: 'nest', to: 'disc', label: 'socket 1 left', kind: 'event', note: 'Ana closes the tab. Nest calls handleDisconnect, and Socket.IO removes her from every room.' },
+    { from: 'disc', to: 'log', label: 'online: 0', kind: 'data', note: 'Nothing to clean up in the rooms. Only your own bookkeeping goes here.', tag: { log: '0 online' } },
+  ]}
+/>
+
+When does Nest call your code about connections? Three hooks, each an interface from
+`@nestjs/websockets` that you add to the class: `OnGatewayInit` (method `afterInit`),
+`OnGatewayConnection` (`handleConnection`) and `OnGatewayDisconnect` (`handleDisconnect`).
+
+```ts
+export class NotificationsGateway
+  implements OnGatewayInit, OnGatewayConnection, OnGatewayDisconnect
+{
+  private readonly logger = new Logger(NotificationsGateway.name);
+
+  afterInit() { this.logger.log('Socket server ready'); }
+  handleConnection(client: Socket) { this.logger.log(`+ ${client.id}`); }
+  handleDisconnect(client: Socket) { this.logger.log(`- ${client.id}`); }
+}
+```
+
+`afterInit` runs once, so it is for setup. The other two run for every socket, so they must be cheap:
+a token check, a log line, a counter. Heavy work per connection hurts most when many shoppers
+reconnect at once, for example after a deploy. The interfaces are optional, as with the lifecycle
+hooks of [Injection Scopes & Lifecycle Hooks](#/frameworks/nest-scopes-lifecycle), but they make TypeScript
+catch a misspelt method name.
+
+## More than one instance
+<StepMeta short="Scaling" kind="case" />
+
+<Flow
+  label="Ana is connected to instance A, the event happens on instance B, and Redis carries it across"
+  w={24}
+  h={11}
+  nodes={[
+    { id: 'ana', label: 'Ana', sub: 'order:42', x: 0.5, y: 0.8, w: 4.5, h: 2, kind: 'client' },
+    { id: 'a', label: 'instance A', sub: 'has her socket', x: 9, y: 0.8, w: 5.5, h: 2, kind: 'server' },
+    { id: 'b', label: 'instance B', sub: 'handles PATCH', x: 9, y: 8, w: 5.5, h: 2, kind: 'server' },
+    { id: 'redis', label: 'Redis', sub: 'socket.io adapter', x: 19, y: 4.4, w: 4.5, h: 2, kind: 'cache' },
+  ]}
+  hops={[
+    { from: 'ana', to: 'a', label: 'watchOrder: 42', note: 'The load balancer put Ana on instance A. Her room exists only there.', tag: { a: 'room order:42' } },
+    { at: 'b', note: 'An admin\'s PATCH lands on instance B, which sets order 42 to shipped and emits order.shipped.', tag: { b: 'shipped' } },
+    { at: 'b', note: 'B runs server.to(order:42). Its own room is empty, so without help the message goes nowhere.', tag: { b: 'no members' } },
+    { from: 'b', to: 'redis', label: 'publish', kind: 'event', note: 'With the Redis adapter installed, B publishes the message to a shared channel.', set: { redis: 'active' } },
+    { from: 'redis', to: 'a', label: 'orderStatus', kind: 'event', note: 'Every instance subscribes. A finds sockets in order:42 and delivers.', set: { a: 'good' } },
+    { from: 'a', to: 'ana', label: 'shipped', kind: 'response', note: 'Ana sees it, although the change happened on another machine.' },
+  ]}
+/>
+
+What breaks when you run 3 instances? Rooms and sockets live **in the memory of one process**. Ana is
+connected to instance A, but the admin's `PATCH` hits instance B. B emits `order.shipped`, B's
+gateway calls `server.to('order:42')`, and B has nobody in that room. The update is lost, and nothing
+reports an error. It is the same single-process trap as the in-memory cache in
+[Caching in an App](#/backend/app-caching).
+
+The fix is a shared message bus between the instances. Socket.IO has an **adapter** for this, and the
+usual one is `@socket.io/redis-adapter`. Install it on the Socket.IO server, and every `server.to(...)`
+is published through Redis and delivered by the instance that holds the sockets. Your gateway code does
+not change. See docs.nestjs.com (the WebSockets adapter section) for the exact setup.
+
+Two more points. A Socket.IO connection that falls back to HTTP long polling sends several requests, so
+the load balancer must keep a client on one instance (sticky sessions), or you allow only the
+`websocket` transport. And the in-process `@OnEvent` of [Events, Scheduling & Queues](#/frameworks/nest-events-queues)
+fires only on the instance that emitted it, which is why the Redis adapter matters even for an event
+that was emitted correctly.
+
+## Recap
+<StepMeta short="Recap" kind="recap" />
+
+<Flow
+  label="A gateway receives watch messages, joins rooms, and pushes shipped events to the right shoppers"
+  w={24}
+  h={10}
+  nodes={[
+    { id: 'web', label: 'web shop', x: 0.5, y: 3.6, w: 4.5, h: 2.2, kind: 'client' },
+    { id: 'gw', label: 'NotificationsGateway', sub: 'provider', x: 9, y: 3.6, w: 6.5, h: 2.2, kind: 'pattern' },
+    { id: 'room', label: 'room order:42', x: 19, y: 3.6, w: 4.5, h: 2.2, kind: 'plain' },
+  ]}
+  hops={[
+    { from: 'web', to: 'gw', label: 'watchOrder: 42', note: 'The shopper subscribes once, after the token was checked at connection time.' },
+    { from: 'gw', to: 'room', label: 'join', kind: 'data', note: 'Rooms group sockets by what they watch.' },
+    { from: 'gw', to: 'room', label: 'orderStatus', kind: 'event', note: 'An order.shipped event becomes one server.to call.', set: { room: 'good' } },
+    { from: 'gw', to: 'web', label: 'shipped', kind: 'response', note: 'The shopper sees the change at once, with no polling.' },
+  ]}
+/>
+
+A gateway lets the server push, and it is built from the same parts as the rest of Nest.
+
+- Polling asks again and again; a WebSocket stays open so the server can speak first. For the wider
+  trade-offs see [Real-time Updates](#/system-design/realtime).
+- `@WebSocketGateway()` is a provider, using Socket.IO by default. `@SubscribeMessage('watchOrder')`
+  handles a named message, and `@MessageBody()` and `@ConnectedSocket()` give you its parts.
+- Rooms such as `order:42` group sockets. `@WebSocketServer()` plus `server.to(room).emit(...)` pushes
+  an update, usually from an `@OnEvent` method.
+- Check the token once in `handleConnection` and disconnect on failure. Per message, throw
+  `WsException`.
+- `afterInit`, `handleConnection` and `handleDisconnect` are the connection hooks.
+- Sockets live in one process. With several instances, add the Redis adapter.
+
+Next, [Microservices & Transports](#/frameworks/nest-microservices) moves work into separate processes.

@@ -1,0 +1,428 @@
+---
+title: "Microservices & Transports"
+order: 7
+group: "Integrations"
+summary: "Split work into services with @nestjs/microservices: transports, message and event patterns, a ClientProxy, hybrid apps, and what changes when the network sits between calls."
+minutes: 16
+level: advanced
+status: ready
+learn:
+  - text: When one part of the shop earns its own process, and what it costs
+    step: 1
+  - text: What a transport is, and which ones Nest supports behind one model
+    step: 2
+  - text: How to start a microservice and handle a request-response message
+    step: 3
+  - text: How a ClientProxy calls it, and why send needs a subscriber
+    step: 5
+  - text: How event patterns differ from message patterns
+    step: 6
+  - text: What timeouts, RpcException and retries change once the network is in the call
+    step: 8
+---
+
+The shop API is one process. Every module runs in it, and a call from `OrdersService` to the stock code is
+an ordinary method call that takes microseconds. Sometimes one part deserves its own process, with its
+own deploys and its own scaling. Nest supports that with `@nestjs/microservices`, and the code looks like
+the controllers you already know. What changes is everything around the call, and that is what this lesson
+is about. The system-design view of the trade is in
+[Monolith vs Microservices](#/system-design/microservices), with
+[Pub/Sub & Events](#/system-design/pubsub) and [Message Queues](#/system-design/queues) for the messaging
+styles. Here you build one inventory service.
+
+Each step has a **flow** on the stage: boxes are processes and Nest objects, and the messages are calls and
+events. **Pause**, **Step** and **Replay** sit next to the note.
+
+## Inventory in its own process
+<StepMeta short="Own process" kind="problem" />
+
+<Flow
+  label="Inventory work runs inside the shop API, so a slow stock recount delays checkout and its deploy restarts everything"
+  w={24}
+  h={10}
+  nodes={[
+    { id: 'web', label: 'web shop', x: 0.5, y: 3.8, w: 4, h: 2.2, kind: 'client' },
+    { id: 'ord', label: 'OrdersService', sub: 'POST /orders', x: 8, y: 0.8, w: 5.5, h: 2.2, kind: 'server' },
+    { id: 'inv', label: 'InventoryService', sub: 'same process', x: 8, y: 6.8, w: 5.5, h: 2.2, kind: 'server' },
+    { id: 'db', label: 'Postgres', x: 19, y: 3.8, w: 4.5, h: 2.2, kind: 'db' },
+  ]}
+  zones={[{ x: 7, y: 0.2, w: 7.5, h: 9.4, title: 'one process: shop API' }]}
+  hops={[
+    { from: 'web', to: 'ord', label: 'POST /orders', note: 'Ana orders 2 Mugs. The request reaches OrdersService.' },
+    { from: 'ord', to: 'inv', label: 'reserve(1, 2)', note: 'Reserving stock is a plain method call into code that another team owns.' },
+    { at: 'inv', note: 'Once a night a full recount of 3 warehouses runs here. It takes the CPU of the whole API process, so checkout slows with it.', set: { inv: 'hot' }, tag: { inv: 'recount' } },
+    { from: 'inv', to: 'db', label: 'UPDATE stock', kind: 'data', note: 'The inventory team ships a fix on Tuesday. To deploy it, the whole shop API restarts.', set: { db: 'good' } },
+    { from: 'ord', to: 'web', label: '201 Created', kind: 'response', note: 'The order succeeds, but later than it should, and two teams are tied to one release.', set: { inv: 'normal' } },
+  ]}
+/>
+
+When does a part of the app deserve its own process? Say inventory has three properties the rest of the
+shop lacks: it is CPU-heavy at night, a different team owns it, and it changes every week. In one process
+those facts hurt. A recount slows `POST /orders`. A deploy of the stock code restarts the cart, the login
+and the catalogue too.
+
+Splitting it out gives each side its own scaling and its own release. It also adds a network between the
+two halves, and step 8 shows what that costs. A call that used to be a method call can now time out, arrive
+twice or not arrive at all. Most apps should stay in one process until a boundary like this one hurts, as
+the [layers lesson](#/backend/dp-layered) argues for code.
+
+In plain words: a service boundary buys independence and pays for it with a network.
+
+## Transports
+<StepMeta short="Transports" kind="idea" />
+
+<Flow
+  label="The client proxy hands a message to a transport and the microservice receives it, whichever transport it is"
+  w={24}
+  h={10}
+  nodes={[
+    { id: 'svc', label: 'OrdersService', sub: 'caller', x: 0.3, y: 3.8, w: 3.8, h: 2.2, kind: 'server' },
+    { id: 'cp', label: 'ClientProxy', sub: 'send, emit', x: 6.8, y: 3.8, w: 3.8, h: 2.2, kind: 'pattern' },
+    { id: 'tr', label: 'transport', sub: 'TCP, Redis, ...', x: 13.3, y: 3.8, w: 3.8, h: 2.2, kind: 'queue' },
+    { id: 'inv', label: 'Inventory', sub: 'microservice', x: 19.8, y: 3.8, w: 3.8, h: 2.2, kind: 'server' },
+  ]}
+  hops={[
+    { from: 'svc', to: 'cp', label: 'reserve(1, 2)', note: 'The caller talks to a proxy object. It does not know where inventory runs.' },
+    { from: 'cp', to: 'tr', label: 'message', kind: 'data', note: 'The proxy serialises a pattern plus a payload and gives it to the transport.' },
+    { from: 'tr', to: 'inv', label: 'message', kind: 'data', note: 'The transport moves bytes. Swapping it changes the options, not your handlers.', set: { tr: 'good' } },
+    { at: 'inv', note: 'Nest looks up the handler for the pattern and calls it, as a router does for a URL.', tag: { inv: 'cmd: reserve' } },
+    { from: 'inv', to: 'tr', label: 'reserved', kind: 'response', note: 'For request-response, the reply travels back the same way, through the transport and the proxy to the caller.' },
+  ]}
+/>
+
+How do two Nest processes talk? Through a **transport**: the way messages travel between them. Nest
+puts several behind one model, so your handlers do not change when the transport does. The built-in
+ones are TCP, Redis, NATS, MQTT, RabbitMQ (`Transport.RMQ`), Kafka and gRPC.
+
+You choose on two questions. Do you need a **reply**, or only to announce something? And who carries the
+message? TCP is a direct socket between two processes: the simplest to run, but with no storage, so a
+message sent while the service is down is gone. Brokers such as RabbitMQ, NATS and Kafka sit in the
+middle, can store messages, and let several consumers share work. gRPC is typed calls over HTTP/2 with
+its own schema files. This lesson uses TCP, because it needs nothing but two processes.
+
+Whatever the transport, a message has a **pattern** (a name or an object such as `{ cmd: 'reserve' }`)
+and a **payload** (the data). The receiver matches the pattern to a handler. That is the whole model.
+
+## A microservice
+<StepMeta short="Microservice" kind="technique" />
+
+<Flow
+  label="NestFactory builds the inventory app as a microservice that listens on TCP port 4001"
+  w={24}
+  h={10}
+  nodes={[
+    { id: 'nf', label: 'NestFactory', sub: 'createMicroservice', x: 0.5, y: 3.8, w: 5.5, h: 2.2, kind: 'worker' },
+    { id: 'mod', label: 'InventoryModule', sub: '@Module', x: 18, y: 0.8, w: 5.5, h: 2.2, kind: 'plain' },
+    { id: 'tcp', label: 'TCP :4001', sub: 'listening', x: 18, y: 6.8, w: 5.5, h: 2.2, kind: 'queue' },
+  ]}
+  hops={[
+    { from: 'nf', to: 'mod', label: 'build modules', kind: 'data', note: 'The module graph and the DI container are exactly the ones you know: providers, imports, exports.' },
+    { at: 'nf', note: 'Instead of an HTTP server, NestFactory attaches a transport server with the options you give.', tag: { nf: 'Transport.TCP' } },
+    { from: 'nf', to: 'tcp', label: 'listen', note: 'The app opens port 4001 and waits for messages.', set: { tcp: 'good' } },
+    { from: 'tcp', to: 'mod', label: 'message', kind: 'event', note: 'Each incoming message is routed to a controller method of the module.' },
+  ]}
+/>
+
+How do you turn a Nest app into a microservice? Call `createMicroservice` instead of `create`, and pass a
+transport. Say `inventory/src/main.ts`:
+
+```ts
+async function bootstrap() {
+  const app = await NestFactory.createMicroservice<MicroserviceOptions>(
+    InventoryModule,
+    { transport: Transport.TCP, options: { port: 4001 } },
+  );
+  await app.listen();
+}
+bootstrap();
+```
+
+`MicroserviceOptions` is the type of the second argument, and `Transport.TCP` picks the transport. The port
+lives in `options`, so `listen()` takes no argument. `InventoryModule` is a normal module with a service
+that holds the stock rules. The service has no URLs and no `@Controller('inventory')` path. Its
+controller methods are matched by **patterns**, as the next step shows.
+
+Run it with `node dist/main` or `nest start`, as the HTTP app. It is a second process with its own
+`package.json` script and its own container. A request for `GET /inventory` makes no sense here, because
+nothing listens for HTTP.
+
+## Message patterns
+<StepMeta short="Message patterns" kind="technique" />
+
+<Flow
+  label="A message with the pattern cmd reserve reaches the controller method and its return value is the reply"
+  w={24}
+  h={10}
+  nodes={[
+    { id: 'in', label: 'TCP message', sub: 'cmd: reserve', x: 0.5, y: 3.8, w: 5, h: 2.2, kind: 'queue' },
+    { id: 'ctl', label: 'InventoryController', sub: '@MessagePattern', x: 9, y: 3.8, w: 6.5, h: 2.2, kind: 'pattern' },
+    { id: 'svc', label: 'InventoryService', sub: 'stock rules', x: 19, y: 3.8, w: 4.5, h: 2.2, kind: 'server' },
+  ]}
+  hops={[
+    { from: 'in', to: 'ctl', label: 'productId 1, qty 2', note: 'The pattern matches. Nest calls the decorated method and passes the payload.' },
+    { at: 'ctl', note: 'Payload does for a message what Body does for an HTTP request. Pipes such as ValidationPipe work here too.', tag: { ctl: 'qty: 2' } },
+    { from: 'ctl', to: 'svc', label: 'reserve(1, 2)', note: 'The controller stays thin and delegates, as in the layers of the HTTP app.' },
+    { from: 'svc', to: 'ctl', label: 'reserved', kind: 'response', note: 'The Mug had stock 3, so 2 are held and 1 is left.', set: { svc: 'good' } },
+    { from: 'ctl', to: 'in', label: 'reply', kind: 'response', note: 'The return value goes back to the caller as the reply of this message.' },
+  ]}
+/>
+
+How does a handler say which messages it takes? With `@MessagePattern`, the counterpart of `@Get`. It
+means **request-response**: the caller waits for an answer. The pattern here is an object,
+`{ cmd: 'reserve' }`, and a plain string works as well.
+
+```ts
+@Controller()
+export class InventoryController {
+  constructor(private readonly stock: InventoryService) {}
+
+  @MessagePattern({ cmd: 'reserve' })
+  reserve(@Payload() dto: { productId: number; qty: number }) {
+    return this.stock.reserve(dto.productId, dto.qty);
+  }
+}
+```
+
+`@Controller()` has no path, because patterns take the place of routes. `@Payload()` hands over the
+data. With a Promise or Observable as the result, Nest waits for it. So a message `{ productId: 1, qty: 2 }`
+reaches `InventoryService.reserve(1, 2)`, and the reply might be `{ reserved: true, left: 1 }` for a Mug
+with stock 3. The request pipeline you learned still applies here: guards, pipes, interceptors and filters
+all work on microservice handlers. `context.getType()` returns `'rpc'` for them, so a guard that assumes
+HTTP must check it.
+
+## Calling it
+<StepMeta short="Calling" kind="technique" />
+
+<Flow
+  label="The shop API registers a client named INVENTORY, injects its ClientProxy and awaits one reply with a 2 second timeout"
+  w={24}
+  h={10}
+  nodes={[
+    { id: 'svc', label: 'OrdersService', x: 0.5, y: 3.8, w: 4.5, h: 2.2, kind: 'server' },
+    { id: 'cp', label: 'ClientProxy', sub: 'INVENTORY', x: 9.5, y: 3.8, w: 5, h: 2.2, kind: 'pattern' },
+    { id: 'inv', label: 'Inventory', sub: 'TCP :4001', x: 19, y: 3.8, w: 4.5, h: 2.2, kind: 'server' },
+  ]}
+  hops={[
+    { from: 'svc', to: 'cp', label: 'send(reserve)', note: 'send builds the call but is lazy: nothing travels until something subscribes to the Observable.' },
+    { at: 'svc', note: 'firstValueFrom subscribes and turns the Observable into a Promise, so await works.', tag: { svc: 'awaiting' } },
+    { from: 'cp', to: 'inv', label: 'cmd: reserve', kind: 'data', note: 'Now the message goes out, and a 2000 ms timer starts.' },
+    { from: 'inv', to: 'cp', label: 'reserved', kind: 'response', note: 'The reply arrives in time, so the timer is cancelled.', set: { inv: 'good' } },
+    { from: 'cp', to: 'svc', label: 'reserved', kind: 'response', note: 'The Promise resolves and the order goes on.' },
+  ]}
+/>
+
+How does the shop API call inventory? It registers a **client** with `ClientsModule` and injects the
+`ClientProxy` under a name:
+
+```ts
+@Module({
+  imports: [
+    ClientsModule.register([
+      {
+        name: 'INVENTORY',
+        transport: Transport.TCP,
+        options: { port: 4001 },
+      },
+    ]),
+  ],
+  providers: [OrdersService],
+})
+export class OrdersModule {}
+```
+
+`name` is the injection token, the string-token idea from
+[Custom Providers & Injection Tokens](#/frameworks/nest-custom-providers). The service then uses it:
+
+```ts
+constructor(@Inject('INVENTORY') private readonly inventory: ClientProxy) {}
+
+reserve(productId: number, qty: number) {
+  const call = this.inventory.send({ cmd: 'reserve' }, { productId, qty });
+  return firstValueFrom(call.pipe(timeout(2000)));
+}
+```
+
+`send` returns an Observable, the type from [Interceptors](#/frameworks/nest-interceptors). It is **cold**: no
+message leaves until something subscribes. `firstValueFrom` from `rxjs` subscribes, takes the single
+reply and gives you a Promise. `timeout(2000)` makes the Observable fail after 2 seconds with no reply.
+Without it, a stuck inventory service would keep every checkout waiting.
+
+## Event patterns
+<StepMeta short="Event patterns" kind="technique" />
+
+<Flow
+  label="After an order is saved the shop API emits order.created with no reply, and inventory handles it on its own time"
+  w={24}
+  h={10}
+  nodes={[
+    { id: 'svc', label: 'OrdersService', sub: 'order 42 saved', x: 0.5, y: 3.8, w: 5, h: 2.2, kind: 'server' },
+    { id: 'tr', label: 'transport', sub: 'TCP', x: 9.5, y: 3.8, w: 5, h: 2.2, kind: 'queue' },
+    { id: 'inv', label: 'Inventory', sub: '@EventPattern', x: 19, y: 3.8, w: 4.5, h: 2.2, kind: 'pattern' },
+  ]}
+  hops={[
+    { from: 'svc', to: 'tr', label: 'emit order.created', kind: 'event', note: 'emit announces a fact. The caller does not wait and gets no answer.' },
+    { at: 'svc', note: 'The order request can finish at once. It does not care whether inventory is fast or slow.', tag: { svc: 'done' } },
+    { from: 'tr', to: 'inv', label: 'order.created', kind: 'event', note: 'Every service that listens for this pattern receives a copy.' },
+    { at: 'inv', note: 'The handler turns the held stock for order 42 into a final deduction.', tag: { inv: 'stock -2' }, set: { inv: 'good' } },
+  ]}
+/>
+
+What if the caller does not need an answer? Then use an **event**. `@EventPattern` marks a handler that
+reacts to something that happened, and the sender uses `emit` instead of `send`:
+
+```ts
+this.inventory.emit('order.created', { orderId: 42 });
+```
+
+```ts
+@EventPattern('order.created')
+handlePaid(@Payload() event: { orderId: number }) {
+  return this.stock.commit(event.orderId);
+}
+```
+
+The first line runs in `OrdersService` after order 42 is saved. The second is in the inventory controller.
+Compare the two styles:
+
+- `@MessagePattern` and `send`: the caller needs the result (did the reservation work?) and waits.
+- `@EventPattern` and `emit`: the caller announces and moves on. Zero or many services may listen.
+
+This is the in-process `@OnEvent` of [Events, Scheduling & Queues](#/frameworks/nest-events-queues), stretched
+across processes. The same caution applies, and more strongly: with TCP an event sent while inventory
+is down is gone. A broker transport that stores messages, or a queue, keeps it until the service is back.
+
+## Hybrid apps
+<StepMeta short="Hybrid apps" kind="technique" />
+
+<Flow
+  label="One Nest app serves HTTP on port 3000 and also listens for TCP messages on port 4001"
+  w={24}
+  h={10}
+  nodes={[
+    { id: 'web', label: 'web shop', x: 0.5, y: 0.8, w: 4.5, h: 2, kind: 'client' },
+    { id: 'peer', label: 'other service', x: 0.5, y: 7.2, w: 4.5, h: 2, kind: 'client' },
+    { id: 'app', label: 'Nest app', sub: 'one process', x: 9.5, y: 3.8, w: 5, h: 2.2, kind: 'pattern' },
+    { id: 'svc', label: 'OrdersService', sub: 'shared provider', x: 19, y: 3.8, w: 4.5, h: 2.2, kind: 'server' },
+  ]}
+  hops={[
+    { at: 'app', note: 'NestFactory.create builds the normal HTTP app, and connectMicroservice adds a second listener to it.', tag: { app: 'HTTP + TCP' } },
+    { from: 'web', to: 'app', label: 'GET /orders/42', note: 'Browsers use HTTP on port 3000.' },
+    { from: 'app', to: 'svc', label: 'findOne(42)', note: 'The HTTP controller calls the provider.' },
+    { from: 'peer', to: 'app', label: 'cmd: orderInfo', note: 'Other services use TCP on port 4001.' },
+    { from: 'app', to: 'svc', label: 'findOne(42)', note: 'A message handler in the same app reuses the same provider, with no copy of the logic.', set: { svc: 'good' } },
+  ]}
+/>
+
+Can one process serve both HTTP and messages? Yes: a **hybrid app**. You start from the normal HTTP app and
+attach a microservice listener to it:
+
+```ts
+const app = await NestFactory.create(AppModule);
+app.connectMicroservice<MicroserviceOptions>({
+  transport: Transport.TCP,
+  options: { port: 4001 },
+});
+await app.startAllMicroservices();
+await app.listen(process.env.PORT ?? 3000);
+```
+
+`connectMicroservice` registers the listener. `startAllMicroservices()` starts every registered one, and
+`app.listen` still starts HTTP. Both sides share the same modules and providers, so a controller and a
+message handler can call the same `OrdersService`.
+
+Use it when a service has a public REST face and an internal message face, for example an orders service
+that serves the web shop over HTTP and answers other services over TCP. It is also a cheap first step:
+the code is split by handlers, and you can later move the message side into its own process. The cost is
+that both listeners scale and deploy together. Global pipes and guards bound on the HTTP app are not
+automatically on the message handlers, so bind them for the microservice too (see docs.nestjs.com).
+
+## The network is not a method call
+<StepMeta short="Network" kind="case" />
+
+<Flow
+  label="The reply is lost, the client times out and retries, and idempotency stops inventory reserving the Mugs twice"
+  w={24}
+  h={11}
+  nodes={[
+    { id: 'svc', label: 'OrdersService', sub: 'caller', x: 0.5, y: 4, w: 5, h: 2.2, kind: 'server' },
+    { id: 'inv', label: 'Inventory', sub: 'reserve', x: 9.5, y: 4, w: 5, h: 2.2, kind: 'server' },
+    { id: 'tab', label: 'reservations', sub: 'order-42', x: 19, y: 4, w: 4.5, h: 2.2, kind: 'db' },
+  ]}
+  hops={[
+    { from: 'svc', to: 'inv', label: 'reserve order-42', note: 'The call carries the order id as a key: 2 Mugs for order 42.' },
+    { from: 'inv', to: 'tab', label: 'INSERT order-42', kind: 'data', note: 'Inventory reserves the Mugs and stores the key. Then the reply is lost on the network.', set: { tab: 'good' } },
+    { at: 'svc', note: 'After 2000 ms the timeout fires. The caller cannot tell if the Mugs were reserved or not.', tag: { svc: 'timeout' }, set: { svc: 'hot' } },
+    { from: 'svc', to: 'inv', label: 'retry order-42', note: 'The caller tries again, because a retry is the only safe way to find out.', set: { svc: 'normal' } },
+    { from: 'inv', to: 'tab', label: 'key exists', kind: 'data', note: 'Inventory sees order-42 already there and does not reserve again. Without the key, the retry would ask for 2 more Mugs.' },
+    { from: 'inv', to: 'svc', label: 'reserved', kind: 'response', note: 'The same answer as the first time, so the retry is harmless.', tag: { svc: 'ok' } },
+  ]}
+/>
+
+What is different once a network sits in the middle? A method call either returns or throws. A network
+call has a third outcome: **you do not know**. Say inventory reserved 2 Mugs for order 42 and the reply
+vanished. The caller times out after 2000 ms. If it gives up, a customer may see an error for an order that
+holds stock. If it retries, inventory may reserve 2 more. The Mug had `stock: 3` and 1 is left, so the retry
+fails with out of stock for an order that already succeeded.
+
+Three habits cover most of it:
+
+- **Always set a timeout.** `timeout(2000)` turns a hang into an error you can handle.
+- **Make retries safe.** Send a key such as `order-42` and let the service remember it, so the same call
+  twice has the effect of once. That property is called **idempotency**, covered in
+  [Idempotency](#/backend/idempotency). Retry rules and breakers are in
+  [Retry & Circuit Breaker](#/backend/dp-retry-circuit-breaker).
+- **Throw `RpcException` on the service side.** An `HttpException` makes no sense without HTTP.
+
+```ts
+if (stock < qty) throw new RpcException('Mug is out of stock');
+```
+
+On the caller, map each failure to the HTTP answer you want:
+
+```ts
+call.pipe(
+  timeout(2000),
+  catchError((err) => err instanceof TimeoutError
+    ? throwError(() => new RequestTimeoutException())
+    : throwError(() => new ConflictException(err.message))),
+);
+```
+
+`TimeoutError`, `catchError` and `throwError` come from `rxjs`. A timeout becomes 408, and the
+out-of-stock error becomes 409, like the `OutOfStockError` of the monolith. The one question to ask for
+every cross-service call is: what happens if this reply never arrives?
+
+## Recap
+<StepMeta short="Recap" kind="recap" />
+
+<Flow
+  label="A shop API client sends messages and events over a transport to an inventory microservice"
+  w={24}
+  h={10}
+  nodes={[
+    { id: 'api', label: 'shop API', sub: 'ClientProxy', x: 0.5, y: 3.8, w: 5, h: 2.2, kind: 'server' },
+    { id: 'tr', label: 'transport', sub: 'TCP, brokers, gRPC', x: 9, y: 3.8, w: 6, h: 2.2, kind: 'queue' },
+    { id: 'inv', label: 'inventory', sub: 'microservice', x: 19, y: 3.8, w: 4.5, h: 2.2, kind: 'server' },
+  ]}
+  hops={[
+    { from: 'api', to: 'tr', label: 'send', note: 'send is request-response: the caller waits, with a timeout.' },
+    { from: 'tr', to: 'inv', label: 'cmd: reserve', kind: 'data', note: 'MessagePattern routes it to a handler.' },
+    { from: 'inv', to: 'tr', label: 'reply', kind: 'response', note: 'Or RpcException when the Mug is out of stock.' },
+    { from: 'api', to: 'tr', label: 'emit order.created', kind: 'event', note: 'emit is fire-and-forget, and EventPattern handles it.', set: { inv: 'good' } },
+  ]}
+/>
+
+A microservice is a Nest app that listens for messages instead of HTTP requests.
+
+- Split a part out only when it needs its own scaling or release. The price is a network between the halves.
+- A **transport** carries messages: TCP, Redis, NATS, MQTT, RabbitMQ, Kafka or gRPC. Handlers do not
+  change when it does.
+- `NestFactory.createMicroservice` starts one. `@MessagePattern` handles a request-response message, and
+  `@Payload()` is its data.
+- A `ClientProxy` from `ClientsModule` calls it: `send` is cold, so use `firstValueFrom` and `timeout`.
+  `emit` and `@EventPattern` announce without a reply.
+- `connectMicroservice` plus `startAllMicroservices` makes a hybrid app.
+- Expect timeouts, lost replies and retries: use `RpcException`, idempotency keys and a timeout on
+  every call.
+
+Next, [Security Essentials](#/frameworks/nest-security-essentials) hardens the API that the world can reach.

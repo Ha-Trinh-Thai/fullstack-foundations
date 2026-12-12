@@ -1,0 +1,458 @@
+---
+title: "Relations, Transactions & Migrations"
+order: 3
+group: "Configuration & Data"
+summary: "Model orders with items and users, load relations without N+1 queries, place an order in one transaction that locks stock, and evolve the schema with migrations."
+minutes: 18
+level: advanced
+status: ready
+learn:
+  - text: Why placing an order is several writes that must succeed or fail together
+    step: 1
+  - text: How @ManyToOne and @OneToMany map the order, its user and its items
+    step: 2
+  - text: How to load relations in one query and avoid the N+1 trap
+    step: 3
+  - text: How dataSource.transaction and its manager keep every write in one transaction
+    step: 4
+  - text: How a row lock stops two checkouts from selling the last Mug twice
+    step: 5
+  - text: How a migration changes the schema safely
+    step: 7
+---
+
+[Databases with TypeORM](#/frameworks/nest-typeorm-entities) read and wrote one table, `products`. An order touches
+four. This lesson is the Nest version of [Joins](#/backend/joins),
+[Transactions](#/backend/transactions) and [Migrations](#/backend/migrations) from the Backend track, so the
+SQL ideas are only reminded here. What is new is how TypeORM expresses them, and where a transaction lives in a
+layered Nest app.
+
+## An order is four writes
+<StepMeta short="Four writes" kind="problem" />
+
+<Flow
+  label="POST /orders writes the order and its items, then the process crashes before the stock updates, leaving a half-written order"
+  w={24}
+  h={9}
+  nodes={[
+    { id: 'web', label: 'web shop', x: 0.5, y: 3.5, w: 4, h: 2, kind: 'client' },
+    { id: 'svc', label: 'OrdersService', x: 8.5, y: 3.5, w: 5, h: 2, kind: 'server' },
+    { id: 'db', label: 'Postgres', sub: 'no transaction', x: 18.5, y: 3.5, w: 5, h: 2, kind: 'db' },
+  ]}
+  hops={[
+    { from: 'web', to: 'svc', label: 'POST /orders', note: 'Ana buys 2 Mugs and 1 Cap: 2 x 800 + 1200 = 2800 cents.' },
+    { from: 'svc', to: 'db', label: 'INSERT order 42', kind: 'data', note: 'Write 1 of 4: the order row.', tag: { db: '1 of 4' } },
+    { from: 'svc', to: 'db', label: 'INSERT items', kind: 'data', note: 'Write 2 of 4: the two order lines, as one statement.', tag: { db: '2 of 4' } },
+    { at: 'svc', note: 'The process crashes here: a deploy, an out-of-memory kill, a lost connection.', tag: { svc: 'crash' }, set: { svc: 'down' } },
+    { at: 'db', note: 'Order 42 exists, but the Mug and Cap counts never moved, so the shop can oversell.', tag: { db: 'half written' }, set: { db: 'hot' } },
+  ]}
+/>
+
+What can go wrong when an order is saved in separate steps? Say Ana's checkout needs four writes: the
+`orders` row, the `order_items` rows (one statement for both lines), the Mug's `stock` going down by 2, and the
+Cap's by 1. Each is a separate statement on its own connection. If anything fails after the second, the database
+holds an order whose stock never moved.
+
+A **transaction** groups statements so that all of them apply or none do. This lesson builds it with
+TypeORM in four steps: model the data (steps 2 and 3), wrap the writes in one transaction (steps 4 to 6),
+change the schema safely (step 7), and run the whole thing as `POST /orders` (step 8).
+
+## Relations
+<StepMeta short="Relations" kind="technique" />
+
+<Flow
+  label="Order points to its User with ManyToOne, owns its OrderItems with OneToMany, and each item points to a Product"
+  w={24}
+  h={10}
+  nodes={[
+    { id: 'user', label: 'User', sub: 'users', x: 0.5, y: 3.5, w: 4, h: 2, kind: 'server' },
+    { id: 'order', label: 'Order', sub: 'orders', x: 9.5, y: 3.5, w: 5, h: 2, kind: 'pattern' },
+    { id: 'item', label: 'OrderItem', sub: 'order_items', x: 19, y: 0.5, w: 4, h: 2, kind: 'server' },
+    { id: 'prod', label: 'Product', sub: 'products', x: 19, y: 7, w: 4, h: 2, kind: 'server' },
+  ]}
+  hops={[
+    { from: 'order', to: 'user', label: 'user_id', kind: 'data', note: 'Many orders belong to one user: @ManyToOne on Order, with the foreign key column user_id.' },
+    { from: 'order', to: 'item', label: 'items', kind: 'data', note: 'One order has many lines: @OneToMany on Order, mapped by the order property of OrderItem.' },
+    { from: 'item', to: 'prod', label: 'product_id', kind: 'data', note: 'Each line points at one product. The line keeps its own priceCents, so later price changes do not rewrite history.' },
+    { at: 'order', note: 'Order 42: Ana (user 1), 2 Mugs and 1 Cap, totalCents 2800.', tag: { order: '2800 cents' } },
+  ]}
+/>
+
+How do you describe that tables point at each other? With **relation** decorators on properties that hold
+another entity. A *foreign key* is the column that stores the other row's id. `@ManyToOne` goes on the side that
+holds the key, and `@OneToMany` on the side that owns a list.
+
+```ts
+@Entity('orders')
+export class Order {
+  @PrimaryGeneratedColumn() id!: number;
+
+  @ManyToOne(() => User)
+  @JoinColumn({ name: 'user_id' })
+  user!: User;
+
+  @Column({ type: 'varchar' }) status!: OrderStatus;
+  @Column({ name: 'total_cents', type: 'int' }) totalCents!: number;
+  @CreateDateColumn({ name: 'created_at' }) createdAt!: Date;
+
+  @OneToMany(() => OrderItem, (item) => item.order, { cascade: true })
+  items!: OrderItem[];
+}
+```
+
+`() => User` is a function, not the class, because two entity files can import each other and the class may
+not exist yet when the decorator runs. `@JoinColumn({ name: 'user_id' })` names the foreign key column. The
+second argument of `@OneToMany`, `(item) => item.order`, says which property on the other side holds the key.
+`cascade: true` means saving an `Order` also saves the `OrderItem`s in its `items` array.
+
+```ts
+@Entity('order_items')
+export class OrderItem {
+  @PrimaryColumn({ name: 'order_id' }) orderId!: number;
+  @PrimaryColumn({ name: 'product_id' }) productId!: number;
+
+  @ManyToOne(() => Order, (order) => order.items)
+  @JoinColumn({ name: 'order_id' })
+  order!: Order;
+
+  @ManyToOne(() => Product)
+  @JoinColumn({ name: 'product_id' })
+  product!: Product;
+
+  @Column({ type: 'int' }) qty!: number;
+  @Column({ name: 'price_cents', type: 'int' }) priceCents!: number;
+}
+```
+
+The table's key is the pair `(order_id, product_id)`, so the two `@PrimaryColumn`s form the composite key, and the relations share those same columns through
+`@JoinColumn`. The Express
+version joined these tables in SQL by hand; here the decorators say it once.
+
+## Loading relations
+<StepMeta short="Loading relations" kind="technique" />
+
+<Flow
+  label="Loading Ana's three orders one by one fires four queries; one load with relations fires a single joined query"
+  w={24}
+  h={9}
+  nodes={[
+    { id: 'svc', label: 'OrdersService', x: 0.5, y: 3.5, w: 5, h: 2, kind: 'server' },
+    { id: 'db', label: 'Postgres', x: 19, y: 3.5, w: 4, h: 2, kind: 'db' },
+  ]}
+  hops={[
+    { from: 'svc', to: 'db', label: 'orders of Ana', note: 'One query for the list: orders 42, 43 and 44.', tag: { db: '1 query' } },
+    { from: 'svc', to: 'db', label: 'items of 42', kind: 'data', note: 'Then one more query per order, to fetch its lines.', tag: { db: '2 queries' } },
+    { from: 'svc', to: 'db', label: 'items of 43', kind: 'data', note: 'Each query is cheap. The count is the problem.', tag: { db: '3 queries' } },
+    { from: 'svc', to: 'db', label: 'items of 44', kind: 'data', note: 'This is the N+1 trap: 1 query for the list, plus N for the N orders.', tag: { db: '4 queries' }, set: { db: 'hot' } },
+    { at: 'svc', note: 'With 100 orders it is 101 round trips, each paying network latency.', tag: { svc: '101 queries' } },
+    { from: 'svc', to: 'db', label: 'orders + JOIN', kind: 'data', note: 'Asking for the relations up front lets TypeORM fetch everything in one joined query.', tag: { db: '1 query', svc: '' }, set: { db: 'good' } },
+  ]}
+/>
+
+Relations are **not loaded** by default: `order.items` is `undefined` until you ask. Asking one order at a
+time is easy to write and slow to run:
+
+```ts
+const orders = await this.orders.find({ where: { user: { id: 1 } } });
+for (const order of orders) {
+  // 1 query for the list + 1 per order = 1 + N
+  order.items = await this.items.find({ where: { order: { id: order.id } } });
+}
+```
+
+Ana has 3 orders, so this runs 4 queries. With 100 orders it runs 101. The fix is to name the relations in
+the first call:
+
+```ts
+findOne(id: number): Promise<Order | null> {
+  return this.orders.findOne({
+    where: { id },
+    relations: { items: { product: true } },
+  });
+}
+```
+
+`relations: { items: { product: true } }` means: load the order, its items, and each item's product,
+in one joined query. For order 42 you get both lines, with the Mug and the Cap attached. Load only the
+relations the caller needs, because every join widens the result. Turn on query logging in development and
+count the statements per request: a list endpoint that prints one line per row has an N+1.
+
+## Transactions
+<StepMeta short="Transactions" kind="technique" />
+
+<Flow
+  label="dataSource.transaction opens one connection, runs every write through its manager, and rolls back when the callback throws"
+  w={24}
+  h={9}
+  nodes={[
+    { id: 'svc', label: 'OrdersService', x: 0.5, y: 3.5, w: 4.5, h: 2, kind: 'server' },
+    { id: 'mgr', label: 'manager', sub: 'EntityManager', x: 9.5, y: 3.5, w: 5, h: 2, kind: 'pattern' },
+    { id: 'db', label: 'Postgres', sub: 'one connection', x: 19, y: 3.5, w: 4, h: 2, kind: 'db' },
+  ]}
+  hops={[
+    { from: 'svc', to: 'mgr', label: 'transaction(cb)', note: 'The service passes a callback. TypeORM takes one connection and hands the callback a manager that uses it.' },
+    { from: 'mgr', to: 'db', label: 'BEGIN', kind: 'data', note: 'Everything from here on is in one transaction.', set: { db: 'active' } },
+    { from: 'mgr', to: 'db', label: 'INSERT order 42', kind: 'data', note: 'Writes go through the manager, so they share the connection.', tag: { db: 'uncommitted' } },
+    { from: 'mgr', to: 'db', label: 'INSERT items', kind: 'data', note: 'Still uncommitted: no other connection can see these rows.' },
+    { at: 'svc', note: 'Something throws inside the callback: a failed update, a rule broken, a bug.', tag: { svc: 'throws' }, set: { svc: 'hot' } },
+    { from: 'mgr', to: 'db', label: 'ROLLBACK', kind: 'error', note: 'TypeORM sees the exception and rolls back. Order 42 never existed.', tag: { db: 'clean', svc: '' }, set: { db: 'normal', svc: 'normal' } },
+    { from: 'mgr', to: 'svc', label: 'rethrows', kind: 'error', note: 'The same error reaches the caller, so Nest can answer with a proper status.' },
+  ]}
+/>
+
+How do you make the writes all-or-nothing? Wrap them in `dataSource.transaction`. The **DataSource** is
+TypeORM's connection object, and Nest injects it like any provider. The callback receives an **EntityManager**
+that is tied to one connection with a transaction open. If the callback returns, TypeORM commits. If it
+throws, TypeORM rolls back and rethrows.
+
+```ts
+@Injectable()
+export class OrdersService {
+  constructor(private readonly dataSource: DataSource) {}
+
+  place(userId: number, dto: CreateOrderDto): Promise<Order> {
+    return this.dataSource.transaction(async (manager) => {
+      const order = await this.buildOrder(manager, userId, dto);
+      await this.takeStock(manager, dto);
+      return manager.save(order);
+    });
+  }
+}
+```
+
+`place` has three parts: build the order from the request, take stock, and save. The next code block builds
+the order. Reads here use the manager too, via `manager.getRepository(Product)`.
+
+```ts
+private async buildOrder(
+  manager: EntityManager, userId: number, dto: CreateOrderDto,
+): Promise<Order> {
+  const products = manager.getRepository(Product);
+  const items: OrderItem[] = [];
+  for (const line of dto.items) {
+    const product = await products.findOneBy({ id: line.productId });
+    if (!product) throw new NotFoundException('Product not found');
+    const { priceCents } = product;
+    items.push(
+      Object.assign(new OrderItem(), { product, qty: line.qty, priceCents }),
+    );
+  }
+  const totalCents = items.reduce((sum, i) => sum + i.priceCents * i.qty, 0);
+  return Object.assign(new Order(), {
+    user: { id: userId }, status: 'pending', totalCents, items,
+  });
+}
+```
+
+For Ana's request this reads the Mug and the Cap, and builds two items and `totalCents: 2800`. Nothing is
+written yet. `manager.save(order)` inserts the order, and `cascade: true` from step 2 inserts the items in
+the same statement run. It all commits when `place` returns. The Express version did this with
+`client.query('BEGIN')`, a `try`, and `ROLLBACK` in a `catch`.
+
+## Locking stock
+<StepMeta short="Locking stock" kind="technique" />
+
+<Flow
+  label="Two checkouts want the last Mug: the first locks the row, the second waits, then reads stock 0"
+  w={24}
+  h={11}
+  nodes={[
+    { id: 'a', label: 'checkout A', x: 0.5, y: 0.5, w: 4, h: 2, kind: 'client' },
+    { id: 'b', label: 'checkout B', x: 0.5, y: 8, w: 4, h: 2, kind: 'client' },
+    { id: 'svc', label: 'OrdersService', x: 9, y: 4.5, w: 5, h: 2, kind: 'server' },
+    { id: 'db', label: 'Postgres', sub: 'Mug stock 1', x: 19, y: 4.5, w: 4, h: 2, kind: 'db' },
+  ]}
+  hops={[
+    { from: 'a', to: 'svc', label: 'POST 1 Mug', note: 'Two shoppers check out at the same moment. The Mug has stock 1.' },
+    { from: 'svc', to: 'db', label: 'FOR UPDATE', kind: 'data', note: 'A reads the Mug row with a write lock, inside its transaction.', tag: { db: 'locked by A' }, set: { db: 'active' } },
+    { from: 'b', to: 'svc', label: 'POST 1 Mug', note: 'B wants the same row.' },
+    { from: 'svc', to: 'db', label: 'FOR UPDATE', kind: 'data', note: 'B asks for the lock and has to wait. Without the lock, B would also read stock 1.', tag: { db: 'B waits' }, set: { db: 'hot' } },
+    { from: 'svc', to: 'db', label: 'stock 0, COMMIT', kind: 'data', note: 'A writes stock 0 and commits. The lock is released.', tag: { db: 'stock 0' }, set: { db: 'normal' } },
+    { from: 'db', to: 'svc', label: 'stock: 0', kind: 'data', note: 'Now B gets the row and sees the real number. The check stock < qty fails for B alone.' },
+  ]}
+/>
+
+What if two checkouts read stock 1 at the same moment? Both think the Mug is free, both write `stock - 1`, and the
+shop sells two Mugs it does not have. This is the race from the Backend lesson on
+[transactions](#/backend/transactions), and a transaction alone does not stop it. You need a **row lock**: the
+first transaction to read the row with `pessimistic_write` blocks every other writer until it commits.
+
+```ts
+private async takeStock(manager: EntityManager, dto: CreateOrderDto) {
+  const products = manager.getRepository(Product);
+  for (const line of dto.items) {
+    const product = await products.findOne({
+      where: { id: line.productId },
+      lock: { mode: 'pessimistic_write' },
+    });
+    if (!product || product.stock < line.qty) {
+      throw new OutOfStockError(line.productId);
+    }
+    await products.update(product.id, { stock: product.stock - line.qty });
+  }
+}
+```
+
+`lock` only works inside a transaction, which is why it takes the manager's repository. A loser throws
+`OutOfStockError`, a domain error that [Exceptions & Exception Filters](#/frameworks/nest-exception-filters) maps to a
+409. Lock several products in the same order every time (sorted by `productId`), or two orders that lock the
+Mug and the Cap in opposite orders can deadlock each other.
+
+The other option is to let one statement decide, with no lock held:
+
+```sql
+UPDATE products SET stock = stock - 1 WHERE id = 1 AND stock >= 1;
+```
+
+If it changes 0 rows, the Mug was already gone. This holds locks for less time, but you must check the number
+of affected rows. The lock reads more plainly, so this lesson keeps it.
+
+## Where the transaction lives
+<StepMeta short="Who owns it" kind="idea" />
+
+<Flow
+  label="The service opens the transaction and passes its manager down; a repository injected on its own uses another connection"
+  w={24}
+  h={10}
+  nodes={[
+    { id: 'svc', label: 'OrdersService', sub: 'owns the transaction', x: 0.5, y: 3.5, w: 5.5, h: 2, kind: 'pattern' },
+    { id: 'mgr', label: 'manager', sub: 'transaction connection', x: 10, y: 0.5, w: 5, h: 2, kind: 'server' },
+    { id: 'rep', label: 'Repository<Order>', sub: 'its own connection', x: 10, y: 7, w: 5, h: 2, kind: 'server' },
+    { id: 'db', label: 'Postgres', x: 19.5, y: 3.5, w: 4, h: 2, kind: 'db' },
+  ]}
+  hops={[
+    { from: 'svc', to: 'mgr', label: 'save(order)', note: 'Work passed through the manager belongs to the transaction.' },
+    { from: 'mgr', to: 'db', label: 'INSERT, uncommitted', kind: 'data', note: 'It waits for COMMIT or ROLLBACK.', tag: { db: 'in tx' } },
+    { from: 'svc', to: 'rep', label: 'save(audit)', note: 'A repository injected into the service is a different path.' },
+    { from: 'rep', to: 'db', label: 'INSERT, autocommit', kind: 'error', note: 'It commits at once, outside the transaction. A later rollback cannot undo it.', set: { db: 'hot' }, tag: { db: 'leaked row' } },
+    { at: 'svc', note: 'So the service passes the manager to everything that must join the transaction.', tag: { svc: 'owns manager' } },
+  ]}
+/>
+
+Which class should open the transaction? The **service**, because it knows the business operation ("place an
+order") that has to be atomic. A controller only translates HTTP, and a repository only knows one table.
+This is the Unit of Work idea from [Repository & Unit of Work](#/backend/dp-repository-uow), and the TypeORM
+`manager` is the unit.
+
+The rule that follows: inside `transaction(...)`, use the `manager`, never an injected `Repository<Order>`. The
+injected repository takes its own connection and commits on its own. If a rollback happens later, its rows stay.
+That bug is silent: the code reads correctly, and tests that never fail midway pass. In practice, helpers that
+may run in a transaction take the manager as a parameter, like `takeStock(manager, dto)` above.
+
+<Callout kind="watch-out">One transaction, one manager. A write made through any other object is not part of it.</Callout>
+
+## Migrations
+<StepMeta short="Migrations" kind="technique" />
+
+<Flow
+  label="The TypeORM CLI compares the entities with the database, writes a migration file, and a later run applies it"
+  w={24}
+  h={9}
+  nodes={[
+    { id: 'dev', label: 'developer', x: 0.5, y: 3.5, w: 4, h: 2, kind: 'client' },
+    { id: 'cli', label: 'typeorm CLI', sub: 'data-source.ts', x: 9.5, y: 3.5, w: 5, h: 2, kind: 'worker' },
+    { id: 'db', label: 'Postgres', x: 19, y: 3.5, w: 4, h: 2, kind: 'db' },
+  ]}
+  hops={[
+    { from: 'dev', to: 'cli', label: 'migration:generate', note: 'You added an orders entity. You ask the CLI for the SQL that gets the database there.' },
+    { from: 'cli', to: 'db', label: 'read schema', kind: 'data', note: 'It reads the current tables through the data source.' },
+    { at: 'cli', note: 'It diffs the entities against the tables and writes src/migrations/AddOrders.ts with up() and down().', tag: { cli: 'AddOrders.ts' } },
+    { at: 'dev', note: 'You read the generated SQL, because a diff can choose a drop where you meant a rename.', tag: { dev: 'review it' } },
+    { from: 'dev', to: 'cli', label: 'migration:run', note: 'Later, in CI or at deploy, the same files are applied in order.' },
+    { from: 'cli', to: 'db', label: 'run up()', kind: 'data', note: 'The database records which migrations ran, so each runs once.', set: { db: 'good' } },
+  ]}
+/>
+
+How does the schema change without `synchronize: true`? Through **migrations**: small files, each holding the SQL
+to move the schema one step (`up`) and to undo it (`down`). They live in git and run in order, once each. The
+Backend lesson on [migrations](#/backend/migrations) covers why. Here the CLI generates them from your entities.
+It needs a `data-source.ts` file, because it runs outside Nest and cannot see `AppModule`.
+
+```ts
+export default new DataSource({
+  type: 'postgres',
+  url: process.env.DATABASE_URL,
+  entities: ['src/**/*.entity.ts'],
+  migrations: ['src/migrations/*.ts'],
+});
+```
+
+```bash
+npx typeorm-ts-node-commonjs migration:generate \
+  src/migrations/AddOrders -d src/data-source.ts
+npx typeorm-ts-node-commonjs migration:run -d src/data-source.ts
+```
+
+The first command writes `AddOrders.ts` with the `CREATE TABLE` statements for `orders` and `order_items`.
+The second applies every migration that has not run yet. Read the generated file every time. The generator
+compares shapes, and a renamed column looks like a drop plus an add, which loses data. Set `DATABASE_URL` in the shell when you run these, because
+`data-source.ts` does not use `ConfigModule`. And `synchronize: true` never runs in production: it changes tables
+at boot with no review and no way back.
+
+## Placing an order
+<StepMeta short="POST /orders" kind="case" />
+
+<Flow
+  label="A second checkout for a Cap and the sold-out Mug rolls back its Cap update and ends in a 409"
+  w={24}
+  h={11}
+  nodes={[
+    { id: 'web', label: 'second checkout', x: 0.5, y: 1, w: 4.5, h: 2, kind: 'client' },
+    { id: 'svc', label: 'OrdersService', sub: 'place()', x: 9, y: 1, w: 5, h: 2, kind: 'server' },
+    { id: 'db', label: 'Postgres', sub: 'Cap 10, Mug 0', x: 19, y: 1, w: 4, h: 2, kind: 'db' },
+    { id: 'flt', label: 'OutOfStockFilter', sub: '@Catch', x: 9, y: 7.5, w: 5, h: 2, kind: 'pattern' },
+  ]}
+  hops={[
+    { from: 'web', to: 'svc', label: '1 Cap, 1 Mug', note: 'Ana committed the last Mug a moment ago. This order asks for 1 Cap and 1 Mug.' },
+    { from: 'svc', to: 'db', label: 'BEGIN, Cap -1', kind: 'data', note: 'takeStock handles the Cap first: it locks the row, sees 10, writes 9.', tag: { db: 'Cap 9 (tx)' }, set: { db: 'active' } },
+    { from: 'svc', to: 'db', label: 'lock Mug', kind: 'data', note: 'Next line: lock the Mug row and read its stock.' },
+    { at: 'svc', note: 'Stock 0 is less than 1, so takeStock throws OutOfStockError.', tag: { svc: 'throws' }, set: { svc: 'hot' } },
+    { from: 'svc', to: 'db', label: 'ROLLBACK', kind: 'error', note: 'transaction() rolls back. The Cap update disappears: nothing is half-written.', tag: { db: 'Cap 10', svc: '' }, set: { db: 'normal', svc: 'normal' } },
+    { from: 'svc', to: 'flt', label: 'OutOfStockError', kind: 'error', note: 'The domain error climbs out of the service to the filter.' },
+    { from: 'flt', to: 'web', label: '409 Conflict', kind: 'error', note: 'The client learns the Mug is gone, and the database is exactly as it was.' },
+  ]}
+/>
+
+What happens when the Mug (stock 1) sells out mid-checkout? Follow `POST /orders` for two shoppers. Ana's
+checkout takes the last Mug, commits, and gets `201 Created`. The second checkout asks for 1 Cap and 1 Mug. The
+validation pipe and the auth guard let it through, so the controller calls `OrdersService.place`:
+
+1. `transaction` opens, and `buildOrder` reads prices (Cap 1200, Mug 800) and sums `totalCents: 2000`.
+2. `takeStock` locks the Cap row (stock 10) and writes 9.
+3. It locks the Mug row, reads stock 0, and throws `OutOfStockError`.
+4. The transaction rolls back, so the Cap is back to 10, and no `orders` or `order_items` row was ever written.
+5. A filter maps the error to `409 Conflict` with `{ "statusCode": 409, "message": "Mug is out of stock",
+   "error": "Conflict" }`.
+
+Every piece of this lesson shows up: relations carry the items, the manager shares one connection, the lock
+serialises the Mug, and the rollback keeps the Cap honest. The customer can retry with a different order, and the shop's
+numbers stay true.
+
+## Recap
+<StepMeta short="Recap" kind="recap" />
+
+<Flow
+  label="Relations model the data, one transaction with locks protects the writes, and migrations evolve the schema"
+  w={24}
+  h={9}
+  nodes={[
+    { id: 'rel', label: 'relations', sub: 'ManyToOne, OneToMany', x: 0.5, y: 3.5, w: 3.6, h: 2, kind: 'server' },
+    { id: 'tx', label: 'transaction', sub: 'manager + lock', x: 6.8, y: 3.5, w: 3.6, h: 2, kind: 'pattern' },
+    { id: 'db', label: 'Postgres', x: 13.1, y: 3.5, w: 3.6, h: 2, kind: 'db' },
+    { id: 'mig', label: 'migrations', sub: 'generate, run', x: 19.4, y: 3.5, w: 3.6, h: 2, kind: 'worker' },
+  ]}
+  hops={[
+    { from: 'rel', to: 'tx', label: 'Order + items', kind: 'data', note: 'Load relations in one query, then save the order and its items together.' },
+    { from: 'tx', to: 'db', label: 'COMMIT', kind: 'data', note: 'All four writes apply, or none of them do.', set: { db: 'good' } },
+    { from: 'mig', to: 'db', label: 'run up()', kind: 'data', note: 'The schema changes only through reviewed files.' },
+    { at: 'tx', note: 'The service owns the transaction and passes the manager down.', tag: { tx: 'one manager' } },
+  ]}
+/>
+
+- An order is **several writes**, so place it in one transaction: all of them apply, or none.
+- **`@ManyToOne` and `@OneToMany`** map foreign keys. Ask for `relations` up front to avoid N+1.
+- **`dataSource.transaction(async (manager) => ...)`**: use the `manager`, never an injected repository inside it.
+- **`pessimistic_write`** (or a conditional `UPDATE`) stops two checkouts from selling one Mug twice.
+- **Migrations** change the schema from reviewed files. `synchronize: true` never runs in production.
+
+Next, [Authentication with JWT](#/frameworks/nest-authentication-jwt) uses the `users` table and signs shoppers in.

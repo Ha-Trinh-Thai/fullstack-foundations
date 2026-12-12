@@ -1,0 +1,442 @@
+---
+title: "Interceptors"
+order: 4
+group: "Pipeline Pieces"
+summary: "Wrap a handler before and after it runs: timing and logging, reshaping responses, timeouts, and hiding fields with ClassSerializerInterceptor, with just enough RxJS."
+minutes: 16
+level: intermediate
+status: ready
+learn:
+  - text: How intercept(context, next) wraps a handler, and what next.handle() returns
+    step: 2
+  - text: "The few RxJS operators an interceptor needs: pipe, tap, map, catchError, timeout"
+    step: 3
+  - text: How to write a timing interceptor that logs after the handler
+    step: 4
+  - text: How to turn a slow handler into a 408 with timeout
+    step: 6
+  - text: How ClassSerializerInterceptor hides passwordHash, and why plain objects escape it
+    step: 7
+  - text: How an interceptor can skip the handler and answer from a cache
+    step: 8
+---
+
+A [guard](#/frameworks/nest-guards) says yes or no before the handler. An **interceptor** does something
+different: it stands **around** the handler. It runs code before the handler, runs code after it, and
+can change what comes out. Timing, logging, response shapes, timeouts and caching all fit this form.
+
+Interceptors use **RxJS**, the stream library that Nest builds on. You need only five operators, and
+step 3 teaches them with the shop's numbers, so no RxJS experience is assumed. (If you know it from
+Angular, [RxJS & Signals](#/frameworks/ng-rxjs-interop) covers the library itself.)
+
+Every step has a **flow** on the stage. Boxes are the pieces, and the coloured messages are the
+request and its replies. It plays by itself; **Pause**, **Step** and **Replay** sit next to the note,
+and the dots under the note jump to any hop.
+
+## The same timing code everywhere
+<StepMeta short="Timing copies" kind="problem" />
+
+<Flow
+  label="Three handlers each time themselves and log in three different formats"
+  w={24}
+  h={10}
+  nodes={[
+    { id: 'c', label: 'web shop', x: 0.5, y: 3.9, w: 4.5, h: 2, kind: 'client' },
+    { id: 'a', label: 'createOrder', x: 9.5, y: 0.6, w: 5, h: 2, kind: 'server' },
+    { id: 'b', label: 'listProducts', x: 9.5, y: 3.9, w: 5, h: 2, kind: 'server' },
+    { id: 'd', label: 'getOrder', x: 9.5, y: 7.2, w: 5, h: 2, kind: 'server' },
+    { id: 'log', label: 'log', sub: 'one stream', x: 19, y: 3.9, w: 4.5, h: 2, kind: 'plain' },
+  ]}
+  hops={[
+    { from: 'c', to: 'a', label: 'POST /orders', note: 'The first handler starts a timer, does its work, and logs the time.' },
+    { from: 'a', to: 'log', label: 'create 214 ms', kind: 'data', note: 'It writes the time as "create 214 ms".', tag: { a: '3 lines' } },
+    { from: 'c', to: 'b', label: 'GET /products', note: 'The second handler has its own copy of the timer.' },
+    { from: 'b', to: 'log', label: 'list=12ms', kind: 'data', note: 'But it was written by someone else, so the format is "list=12ms".', tag: { b: '3 lines' } },
+    { from: 'd', to: 'log', label: 'took 3', kind: 'data', note: 'getOrder logs "took 3", with no unit. A dashboard cannot parse three formats.', tag: { d: '3 lines' }, set: { log: 'hot' } },
+  ]}
+/>
+
+What is wrong with timing inside each handler? Look at two of them:
+
+```ts
+@Post()
+async create(@Body() dto: CreateOrderDto) {
+  const started = Date.now();
+  const order = await this.orders.create(dto);
+  console.log(`create ${Date.now() - started} ms`);
+  return order;
+}
+
+@Get()
+async findAll() {
+  const t = Date.now();
+  const products = await this.products.findAll();
+  console.log(`list=${Date.now() - t}ms`);
+  return products;
+}
+```
+
+Each has the same three lines: start a clock, do the work, print the time. The shop has 8 routes, so
+that is 24 lines in 8 shapes. Output formats drift (`create 214 ms` against `list=12ms`). A thrown
+error skips the print, so the slowest calls, the failing ones, go unmeasured. And the real work is
+now buried inside code that is not about orders or products.
+
+The timer must run **before** the handler and **after** it. Middleware runs only before. You need a
+piece that **wraps** the call.
+
+## Around the handler
+<StepMeta short="Around" kind="idea" />
+
+<Flow
+  label="The interceptor runs code, calls next.handle() to run the handler, and then works on the result"
+  w={24}
+  h={9}
+  nodes={[
+    { id: 'c', label: 'client', x: 0.5, y: 3.5, w: 4, h: 2, kind: 'client' },
+    { id: 'i', label: 'interceptor', sub: 'intercept(context, next)', x: 8.5, y: 3.5, w: 6.5, h: 2, kind: 'pattern' },
+    { id: 'h', label: 'handler', sub: 'create()', x: 19.5, y: 3.5, w: 4, h: 2, kind: 'server' },
+  ]}
+  hops={[
+    { from: 'c', to: 'i', label: 'POST /orders', note: 'The guard said yes. Nest gives control to the interceptor instead of the handler.' },
+    { at: 'i', note: 'The code at the top of intercept runs before the handler. Here it notes the start time.', tag: { i: 'before' } },
+    { from: 'i', to: 'h', label: 'next.handle()', note: 'Calling next.handle() is what runs the handler. Nobody else will.' },
+    { from: 'h', to: 'i', label: 'order 42', kind: 'response', note: 'The result comes back to the interceptor as a stream with one value.', tag: { i: 'after' } },
+    { from: 'i', to: 'c', label: '201 Created', kind: 'response', note: 'The interceptor may pass the value on unchanged, or change it first.', set: { i: 'good' } },
+  ]}
+/>
+
+How can a piece run before and after one call? By being given the call as a value. Every interceptor
+implements one method:
+
+```ts
+intercept(context: ExecutionContext, next: CallHandler): Observable<any> {
+  // code here runs before the handler
+  return next.handle(); // calling handle() runs the handler
+}
+```
+
+`context` is the same `ExecutionContext` guards get, so you know the class and the handler.
+`next` is a **`CallHandler`**: an object with one method, `handle()`. `next.handle()` starts the
+handler and returns an **`Observable`** of whatever it returns. That is the stream you attach "after"
+code to (step 3).
+
+Two consequences make this form powerful. If you **never call** `next.handle()`, the handler never
+runs, and you answer with your own value (step 8). If you call it and add operators, you control
+everything that comes back: the value, a delay, an error.
+
+In plain words: `intercept` is a function that receives the handler as `next`, so it decides if and
+when it runs.
+
+## Just enough RxJS
+<StepMeta short="Just RxJS" kind="idea" />
+
+<Flow
+  label="One value, the total 2800, passes through tap, which logs it, and map, which turns it into dollars"
+  w={24}
+  h={9}
+  nodes={[
+    { id: 'h', label: 'handler', sub: 'returns 2800', x: 0, y: 3.5, w: 4, h: 2, kind: 'server' },
+    { id: 't', label: 'tap', sub: 'look, do not change', x: 6.7, y: 3.5, w: 4, h: 2, kind: 'pattern' },
+    { id: 'm', label: 'map', sub: 'change the value', x: 13.4, y: 3.5, w: 4, h: 2, kind: 'pattern' },
+    { id: 's', label: 'Nest', sub: 'subscribes, sends', x: 20, y: 3.5, w: 4, h: 2, kind: 'worker' },
+  ]}
+  hops={[
+    { from: 'h', to: 't', label: '2800', kind: 'data', note: 'An Observable is a stream of values over time. A handler gives a stream of exactly one value, or one error.' },
+    { at: 't', note: 'tap runs a side effect, such as a log line. The value 2800 passes on untouched.', tag: { t: 'logs 2800' } },
+    { from: 't', to: 'm', label: '2800', kind: 'data', note: 'Operators are chained in pipe(...). Each one receives what the one before sends.' },
+    { at: 'm', note: 'map changes each value. Here it divides the cents by 100.', tag: { m: '2800 to 28' } },
+    { from: 'm', to: 's', label: '28', kind: 'data', note: 'Nest subscribes to the final stream and sends the value as JSON. You never subscribe yourself.', set: { s: 'good' } },
+  ]}
+/>
+
+What is an Observable, in the one sense you need? A **stream** of values that arrive over time. A
+handler's stream carries one value, then ends. An **operator** is a function that takes a stream
+and returns a new one. You connect operators with `pipe`:
+
+```ts
+of(2800).pipe(
+  tap((cents) => console.log('total', cents)), // total 2800
+  map((cents) => cents / 100),
+).subscribe(console.log); // 28
+```
+
+`of(2800)` is a stream of the single value 2800 (from `rxjs`). `tap` and `map` come from
+`rxjs/operators`. The five you will use here:
+
+- **`tap(fn)`**: run `fn` for its side effect, and pass the value on unchanged. It runs only when a
+  value arrives, so not on an error.
+- **`map(fn)`**: replace each value with `fn(value)`.
+- **`catchError(fn)`**: handle an error from upstream. Return a new stream, or rethrow with
+  `throwError`.
+- **`timeout(ms)`**: raise an error if no value arrives within `ms`.
+- **`pipe(...)`**: chain them, left to right.
+
+In Nest you do not call `subscribe`. Nest subscribes to the stream your interceptor returns and
+sends the result. A stream that never reaches Nest means a request that never ends.
+
+## A timing interceptor
+<StepMeta short="Timing" kind="technique" />
+
+<Flow
+  label="The timing interceptor starts a clock, lets the handler run, and logs the elapsed time with tap"
+  w={24}
+  h={9}
+  nodes={[
+    { id: 'c', label: 'client', x: 0.5, y: 3.5, w: 4, h: 2, kind: 'client' },
+    { id: 'i', label: 'TimingInterceptor', sub: 'tap after next', x: 8.5, y: 3.5, w: 6.5, h: 2, kind: 'pattern' },
+    { id: 'h', label: 'OrdersController', sub: 'create()', x: 19, y: 3.5, w: 4.8, h: 2, kind: 'server' },
+  ]}
+  hops={[
+    { from: 'c', to: 'i', label: 'POST /orders', note: 'The request reaches the interceptor.' },
+    { at: 'i', note: 'It reads the clock: started = Date.now(), and builds the label OrdersController.create.', tag: { i: 'clock on' } },
+    { from: 'i', to: 'h', label: 'next.handle()', note: 'The handler runs. It needs 214 ms: one INSERT and two stock updates.' },
+    { from: 'h', to: 'i', label: 'order 42', kind: 'response', note: 'The value arrives in the stream. tap runs now and logs the time.', tag: { i: '214 ms' } },
+    { from: 'i', to: 'c', label: '201 Created', kind: 'response', note: 'tap changed nothing. The client gets the same order. The format is the same for every route.', set: { i: 'good' } },
+  ]}
+/>
+
+Here is the code from step 1, written once:
+
+```ts
+@Injectable()
+export class TimingInterceptor implements NestInterceptor {
+  private readonly logger = new Logger('Timing');
+
+  intercept(context: ExecutionContext, next: CallHandler): Observable<any> {
+    const started = Date.now();
+    const route = `${context.getClass().name}.${context.getHandler().name}`;
+    return next.handle().pipe(
+      tap(() => this.logger.log(`${route} ${Date.now() - started} ms`)),
+    );
+  }
+}
+```
+
+The two lines before `return` are the before-code: take the time, and name the route from the context
+(`OrdersController.create`). The `return` starts the handler and attaches `tap`, which prints
+`OrdersController.create 214 ms` when the order arrives. One format, every route.
+
+You bind it like any piece: `@UseInterceptors(TimingInterceptor)` on a route or class, or an
+`APP_INTERCEPTOR` provider for the whole app (see the
+[request lifecycle](#/frameworks/nest-request-lifecycle)). One limit: `tap` runs on success. A handler that
+throws skips it, so to time failures too, add `catchError` or `finalize`.
+
+## Reshaping the response
+<StepMeta short="Reshaping" kind="technique" />
+
+<Flow
+  label="The interceptor wraps the handler result in an object with a data field before it goes to the client"
+  w={24}
+  h={9}
+  nodes={[
+    { id: 'h', label: 'handler', sub: 'returns the order', x: 0.5, y: 3.5, w: 5, h: 2, kind: 'server' },
+    { id: 'i', label: 'EnvelopeInterceptor', sub: 'map(data)', x: 9, y: 3.5, w: 6.5, h: 2, kind: 'pattern' },
+    { id: 'c', label: 'web shop', sub: 'must unwrap data', x: 19.5, y: 3.5, w: 4.2, h: 2, kind: 'client' },
+  ]}
+  hops={[
+    { from: 'h', to: 'i', label: 'order 42', kind: 'data', note: 'The handler returns the plain order: id, status, totalCents.' },
+    { at: 'i', note: 'map wraps the value: the order becomes the data field of a new object.', tag: { i: 'wrapped' } },
+    { from: 'i', to: 'c', label: 'data: order', kind: 'response', note: 'Every response now has the same outer shape.' },
+    { at: 'c', note: 'Every client must read response.data. Errors keep their own shape, so clients handle two.', tag: { c: 'two shapes' }, set: { c: 'hot' } },
+  ]}
+/>
+
+Can an interceptor change the response itself? Yes, with `map`. A common use is an **envelope**:
+every success reply gets the same outer object.
+
+```ts
+return next.handle().pipe(map((data) => ({ data })));
+```
+
+```json
+{ "data": { "id": 42, "status": "pending", "totalCents": 2800 } }
+```
+
+The first line is the whole interceptor body. The JSON shows what the client now receives for
+order 42: the order is nested under `data`.
+
+Think before you add one. An envelope helps when you need a place for extra fields, such as paging
+information. It costs every client a line of unwrapping, and it makes success replies differ from
+error replies, since Nest's error body is `{ statusCode, message, error }` with no `data`. Many
+APIs do better returning the resource directly and keeping HTTP status codes for the outcome. Use
+`map` where it removes work, for example to rename a field.
+
+## Timeouts
+<StepMeta short="Timeouts" kind="technique" />
+
+<Flow
+  label="After 5000 ms with no result the interceptor stops waiting and replies 408, while the query keeps running"
+  w={24}
+  h={9}
+  nodes={[
+    { id: 'c', label: 'web shop', x: 0, y: 3.5, w: 4, h: 2, kind: 'client' },
+    { id: 'i', label: 'Timeout', sub: 'interceptor', x: 6.7, y: 3.5, w: 4, h: 2, kind: 'pattern' },
+    { id: 'h', label: 'handler', sub: 'create()', x: 13.4, y: 3.5, w: 4, h: 2, kind: 'server' },
+    { id: 'pg', label: 'Postgres', sub: 'slow query', x: 20, y: 3.5, w: 4, h: 2, kind: 'db' },
+  ]}
+  hops={[
+    { from: 'c', to: 'i', label: 'POST /orders', note: 'A request enters. The interceptor adds a 5000 ms limit with timeout(5000).' },
+    { from: 'i', to: 'h', label: 'next.handle()', note: 'The handler starts.' },
+    { from: 'h', to: 'pg', label: 'INSERT', kind: 'data', note: 'The database is locked by a long job and does not answer.', set: { pg: 'hot' } },
+    { at: 'i', note: '5000 ms pass with no value. timeout raises a TimeoutError inside the stream.', tag: { i: '5000 ms' } },
+    { from: 'i', to: 'c', label: '408 Timeout', kind: 'error', note: 'catchError turns it into a RequestTimeoutException. The client gets an answer instead of a hung page.', set: { i: 'good' } },
+    { at: 'pg', note: 'The query is still running. The timeout stops waiting for it, not working on it.', tag: { pg: 'still running' }, set: { pg: 'down' } },
+  ]}
+/>
+
+What if a handler hangs? Without a limit, the client waits until its own timeout. The `timeout`
+operator fails the stream after a time you set:
+
+```ts
+return next.handle().pipe(
+  timeout(5000),
+  catchError((err) => {
+    if (err instanceof TimeoutError) {
+      return throwError(() => new RequestTimeoutException());
+    }
+    return throwError(() => err);
+  }),
+);
+```
+
+`timeout(5000)` raises `TimeoutError` (from `rxjs`) when 5000 ms pass with no value. `catchError`
+checks the error type. A timeout becomes a `RequestTimeoutException`, which gives **408**. Anything
+else is rethrown unchanged with `throwError`, so a 404 stays a 404.
+
+<Callout kind="watch-out">The timeout stops the wait, not the work. The Postgres query keeps running after the 408. Use a statement timeout in the database for that.</Callout>
+
+## Serialization
+<StepMeta short="Serialization" kind="technique" />
+
+<Flow
+  label="ClassSerializerInterceptor removes passwordHash from a User instance but cannot see inside a plain object"
+  w={24}
+  h={10}
+  nodes={[
+    { id: 'h', label: 'UsersController', sub: 'findOne()', x: 0.5, y: 3.9, w: 5, h: 2, kind: 'server' },
+    { id: 'i', label: 'ClassSerializer', sub: 'interceptor', x: 9.5, y: 3.9, w: 5, h: 2, kind: 'pattern' },
+    { id: 'c', label: 'client', x: 19.5, y: 0.8, w: 4, h: 2, kind: 'client' },
+    { id: 'c2', label: 'client', x: 19.5, y: 7, w: 4, h: 2, kind: 'client' },
+  ]}
+  hops={[
+    { from: 'h', to: 'i', label: 'User instance', kind: 'data', note: 'The service returned a User class instance, as TypeORM does.' },
+    { at: 'i', note: 'The interceptor sees the Exclude marker on passwordHash and removes that field.', tag: { i: 'hash removed' } },
+    { from: 'i', to: 'c', label: 'id, email, role', kind: 'response', note: 'The client gets the user without the hash.', set: { c: 'good' } },
+    { from: 'h', to: 'i', label: 'plain object', kind: 'data', note: 'Now the handler returns a spread copy, { ...user }. It is a plain object, not a User.' },
+    { at: 'i', note: 'It only transforms class instances. This object has no markers, so nothing is removed.', tag: { i: 'no markers' }, set: { i: 'hot' } },
+    { from: 'i', to: 'c2', label: 'passwordHash', kind: 'error', note: 'The hash reaches the client. The code looked right, and the leak is silent.', set: { c2: 'down' } },
+  ]}
+/>
+
+How do you keep `passwordHash` out of a response? The `User` has `{ id, email, passwordHash, role }`,
+and no reply should include the hash. Mark the field, then turn on the interceptor:
+
+```ts
+export class User {
+  id: number;
+  email: string;
+  @Exclude()
+  passwordHash: string;
+  role: Role;
+}
+```
+
+```ts
+@UseInterceptors(ClassSerializerInterceptor)
+@Controller('users')
+export class UsersController {
+  @Get(':id')
+  findOne(@Param('id', ParseIntPipe) id: number) {
+    return this.users.findOne(id); // must be a User instance
+  }
+}
+```
+
+`@Exclude()` comes from `class-transformer`. `ClassSerializerInterceptor` is a Nest class that
+applies those markers to every response from this controller. Its mirror, `@Expose()`, adds
+computed fields.
+
+The trap is on the stage. The interceptor works only on **class instances**. A repository's
+`findOne` returns a `User`, so the hash is stripped. A raw `pg` row, or `{ ...user }`, is a plain
+object with no markers, and the hash goes out unchanged. Check one response in a test after wiring
+this up ([Unit Tests](#/frameworks/nest-unit-testing)). A response type without the field is a safer second
+line of defence.
+
+## Skipping the handler
+<StepMeta short="Skip handler" kind="case" />
+
+<Flow
+  label="A memo interceptor calls the handler on the first request and answers the second from memory with of"
+  w={24}
+  h={9}
+  nodes={[
+    { id: 'c', label: 'web shop', x: 0.5, y: 3.5, w: 4, h: 2, kind: 'client' },
+    { id: 'i', label: 'MemoInterceptor', sub: 'Map by url', x: 8.5, y: 3.5, w: 6.5, h: 2, kind: 'pattern' },
+    { id: 'h', label: 'ProductsController', sub: 'findAll()', x: 19, y: 3.5, w: 4.8, h: 2, kind: 'server' },
+  ]}
+  hops={[
+    { from: 'c', to: 'i', label: 'GET /products', note: 'First request. The interceptor looks for /products in its Map and finds nothing.' },
+    { from: 'i', to: 'h', label: 'next.handle()', note: 'A miss, so it calls the handler.' },
+    { from: 'h', to: 'i', label: '3 products', kind: 'response', note: 'Mug, Cap, Tote. tap stores the list under the key /products.', tag: { i: 'stored' } },
+    { from: 'i', to: 'c', label: '200', kind: 'response', note: 'The first client gets the live answer.' },
+    { from: 'c', to: 'i', label: 'GET /products', note: 'Second request, a moment later.' },
+    { from: 'i', to: 'c', label: 'of(cached)', kind: 'response', note: 'A hit. It returns of(value) without calling next.handle(), so the handler never runs.', tag: { i: 'hit' }, set: { h: 'good' } },
+  ]}
+/>
+
+What if the interceptor already knows the answer? Then it returns its own stream and never calls
+`next.handle()`:
+
+```ts
+@Injectable()
+export class MemoInterceptor implements NestInterceptor {
+  private readonly hits = new Map<string, unknown>();
+
+  intercept(context: ExecutionContext, next: CallHandler): Observable<any> {
+    const key = context.switchToHttp().getRequest().url;
+    if (this.hits.has(key)) return of(this.hits.get(key));
+    return next.handle().pipe(tap((value) => this.hits.set(key, value)));
+  }
+}
+```
+
+On the stage, the first `GET /products` misses, runs the handler and stores the three products. The
+second hits, and `of(...)` answers with the stored list. The controller does no work, and no query
+reaches Postgres.
+
+This is a toy: one `Map` per process that never expires, keyed by URL alone. Nest ships a real version,
+`CacheInterceptor`, with a time to live and a shared store, which [Caching](#/frameworks/nest-caching) covers.
+The rules of cache keys and staleness are in [Caching in an App](#/backend/app-caching).
+
+## Recap
+<StepMeta short="Recap" kind="recap" />
+
+<Flow
+  label="An interceptor wraps the handler: before-code, the handler, then operators that change or watch the result"
+  w={24}
+  h={9}
+  nodes={[
+    { id: 'c', label: 'client', x: 0.5, y: 3.5, w: 4, h: 2, kind: 'client' },
+    { id: 'i', label: 'interceptor', sub: 'intercept(context, next)', x: 8.5, y: 3.5, w: 6.5, h: 2, kind: 'pattern' },
+    { id: 'h', label: 'handler', x: 19.5, y: 3.5, w: 4, h: 2, kind: 'server' },
+  ]}
+  hops={[
+    { from: 'c', to: 'i', label: 'request', note: 'It runs after the guard and before the pipes.' },
+    { from: 'i', to: 'h', label: 'next.handle()', note: 'Calling handle() runs the handler. Not calling it skips the handler.' },
+    { from: 'h', to: 'i', label: 'result', kind: 'response', note: 'tap watches, map reshapes, timeout and catchError handle slow and failing calls.' },
+    { from: 'i', to: 'c', label: 'response', kind: 'response', note: 'Use it for timing, envelopes, timeouts, hiding fields and caching.', set: { i: 'good' } },
+  ]}
+/>
+
+- An interceptor implements `intercept(context, next)`. `next.handle()` runs the handler and returns
+  an Observable of its result.
+- `tap` watches, `map` reshapes, `catchError` handles errors and `timeout` limits the wait. Nest
+  subscribes for you.
+- A timing interceptor times every route with one format. `RequestTimeoutException` gives 408, but
+  the work behind it keeps running.
+- `ClassSerializerInterceptor` applies `@Exclude()` and `@Expose()` to class instances only. Plain
+  objects escape it.
+- Not calling `next.handle()` skips the handler, the basis of `CacheInterceptor`.
+
+Next, [Custom Decorators & Metadata](#/frameworks/nest-custom-decorators) writes the decorators a guard or an
+interceptor reads.

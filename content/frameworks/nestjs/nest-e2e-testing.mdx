@@ -1,0 +1,478 @@
+---
+title: "End-to-End Tests"
+order: 2
+group: "Testing"
+summary: "Boot the whole shop API in a test: createNestApplication, supertest requests through guards and pipes, a real Postgres, and tokens for signed-in users."
+minutes: 17
+level: intermediate
+status: ready
+learn:
+  - text: Why a passing unit test can sit next to a route that fails with 500
+    step: 1
+  - text: How to boot the app in a test with createNestApplication, init and close
+    step: 2
+  - text: How one configureApp function keeps main.ts and the tests identical
+    step: 3
+  - text: How to log in once in beforeAll and reuse the Bearer token
+    step: 5
+  - text: How to give each test a clean database
+    step: 6
+  - text: How to cover 400, 401, 403 and 409 from the rules table
+    step: 7
+---
+
+A unit test calls a method. A real request travels through middleware, guards, interceptors, pipes, the
+handler and filters, and reaches Postgres. The [Unit Tests](#/frameworks/nest-unit-testing) lesson fakes everything
+around one class on purpose. This lesson does the opposite: it starts the **whole** app inside the test
+process and sends real HTTP requests at it. That is an **end-to-end test** ("e2e").
+
+The general case for API tests, and a real Postgres in a container, are in
+[API Testing](#/testing/api-testing) and
+[Unit & Integration Tests](#/backend/unit-integration-tests). Here you see what Nest adds: a test app
+built from your own `AppModule`.
+
+Every step has a **flow** on the stage. **Pause**, **Step** and **Replay** sit beside the note, and the
+dots under it jump to any hop.
+
+## Unit tests pass, the route 500s
+<StepMeta short="Green but broken" kind="problem" />
+
+<Flow
+  label="A unit test passes the user id by hand and stays green, while the real request has no user and ends in a 500"
+  w={24}
+  h={11}
+  nodes={[
+    { id: 'u', label: 'unit test', sub: 'calls the method', x: 0.5, y: 0.8, w: 4.5, h: 2, kind: 'worker' },
+    { id: 'c', label: 'a real client', sub: 'POST /orders', x: 0.5, y: 8, w: 4.5, h: 2, kind: 'client' },
+    { id: 'ctl', label: 'OrdersController', sub: 'create()', x: 9.5, y: 4.5, w: 5.5, h: 2, kind: 'server' },
+    { id: 'db', label: 'Postgres', sub: 'user_id NOT NULL', x: 19.5, y: 8, w: 4, h: 2, kind: 'db' },
+  ]}
+  hops={[
+    { from: 'u', to: 'ctl', label: 'create(1, dto)', note: 'The test passes the user id as an argument. No guard, no pipe, no filter ever runs.', tag: { u: 'green' }, set: { u: 'good' } },
+    { from: 'c', to: 'ctl', label: 'POST /orders', note: 'A real request goes through everything the test skipped. Someone added @Public() to this route by mistake, so the AuthGuard lets it pass without a token.' },
+    { at: 'ctl', note: 'CurrentUser reads request.user, which no guard set. The user id is undefined.', tag: { ctl: 'userId undefined' }, set: { ctl: 'hot' } },
+    { from: 'ctl', to: 'db', label: 'INSERT user_id NULL', kind: 'data', note: 'The insert reaches Postgres with no owner.' },
+    { from: 'db', to: 'c', label: '500 Internal', kind: 'error', note: 'The NOT NULL constraint fails, and Nest answers 500. The unit test never had a chance to notice.', set: { db: 'hot' } },
+  ]}
+/>
+
+Why did the suite stay green? Say `OrdersController.create` has a unit test that calls it directly:
+`controller.create(1, dto)`. The test supplies the user id, so it cannot find a bug in how the id
+**arrives**. In production the id comes from the guard, the guard comes from the route's metadata, and
+a stray `@Public()` removes it. Nothing in the unit test touches any of that.
+
+The same blind spot hides other things: a global `ValidationPipe` that is configured in `main.ts` and
+never in the test, an exception filter that is not registered, a DTO missing `@Type`, a route that
+shadows another. Each lives **between** the units. To find them, you need a test that goes through the
+real pipeline of [The Request Lifecycle](#/frameworks/nest-request-lifecycle).
+
+In plain words: unit tests check the pieces, and an e2e test checks that the pieces are connected.
+
+## The test app
+<StepMeta short="Test app" kind="technique" />
+
+<Flow
+  label="The test compiles AppModule, creates a Nest application from it, starts it with init and shuts it down with close"
+  w={24}
+  h={11}
+  nodes={[
+    { id: 't', label: 'test runner', sub: 'Jest', x: 0.5, y: 3.5, w: 4.5, h: 2, kind: 'worker' },
+    { id: 'm', label: 'AppModule', sub: '@Module', x: 9.5, y: 7.5, w: 5, h: 2, kind: 'plain' },
+    { id: 'app', label: 'Nest app', sub: 'NestExpressApplication', x: 19, y: 3.5, w: 4.8, h: 2, kind: 'server' },
+    { id: 'db', label: 'test Postgres', x: 19.5, y: 8.2, w: 4, h: 2, kind: 'db' },
+  ]}
+  hops={[
+    { from: 't', to: 'm', label: 'imports: [AppModule]', note: 'The test module imports your real AppModule: all feature modules, guards and providers.' },
+    { at: 'm', note: 'compile() builds the whole dependency graph, as at startup.', tag: { m: 'compiled' } },
+    { from: 'm', to: 'app', label: 'createNestApplication', note: 'moduleRef.createNestApplication() turns the module into an HTTP application. It is not listening on a port yet.' },
+    { from: 't', to: 'app', label: 'init()', note: 'init() runs the lifecycle hooks and registers the routes. It is the step that makes the app ready.', set: { app: 'good' } },
+    { from: 'app', to: 'db', label: 'connect', kind: 'data', note: 'The TypeORM module connects to the database during startup.', tag: { db: 'connected' } },
+    { from: 't', to: 'app', label: 'close()', note: 'After all tests, close() stops the app and releases the connection, so Jest can exit.', set: { app: 'normal' } },
+  ]}
+/>
+
+How do you start the app without a port? With a **testing module** that imports `AppModule`, the same
+tool as the unit tests, just with everything real. The file lives in `test/`, and its name ends in
+`.e2e-spec.ts`:
+
+```ts
+let app: NestExpressApplication;
+
+beforeAll(async () => {
+  const moduleRef = await Test.createTestingModule({
+    imports: [AppModule],
+  }).compile();
+
+  app = moduleRef.createNestApplication<NestExpressApplication>();
+  await app.init();
+});
+
+afterAll(() => app.close());
+```
+
+`createNestApplication()` builds the application object, and `init()` registers the routes and
+starts the lifecycle hooks, but opens no port: the requests in step 4 go straight to its HTTP server.
+`beforeAll` boots the app once for the whole file, which is much faster than once per test. `afterAll`
+closes it, and without that, the open database connection keeps Jest from finishing. `npm run test:e2e`
+runs these files with the config the CLI generated.
+
+## One setup for both
+<StepMeta short="configureApp" kind="solution" />
+
+<Flow
+  label="main.ts and the e2e test both call the same configureApp function, so the app under test has the same global pipe as production"
+  w={24}
+  h={10}
+  nodes={[
+    { id: 'main', label: 'main.ts', sub: 'production', x: 0.5, y: 0.8, w: 4.5, h: 2, kind: 'worker' },
+    { id: 'test', label: 'e2e test', sub: 'beforeAll', x: 0.5, y: 7, w: 4.5, h: 2, kind: 'worker' },
+    { id: 'cfg', label: 'configureApp', sub: 'app.setup.ts', x: 9.5, y: 3.9, w: 5, h: 2, kind: 'pattern' },
+    { id: 'app', label: 'Nest app', sub: 'global pipe', x: 19, y: 3.9, w: 4.8, h: 2, kind: 'server' },
+  ]}
+  hops={[
+    { from: 'main', to: 'cfg', label: 'configureApp(app)', note: 'Production bootstraps, then calls the shared function.' },
+    { from: 'cfg', to: 'app', label: 'ValidationPipe', kind: 'data', note: 'It registers the global pipe: whitelist, forbidNonWhitelisted, transform.', tag: { app: 'pipe set' } },
+    { from: 'test', to: 'cfg', label: 'configureApp(app)', note: 'The test calls the same function on its own app.', set: { cfg: 'active' } },
+    { from: 'cfg', to: 'app', label: 'same pipe', kind: 'data', note: 'Now a body with qty 11 is rejected by the test app exactly as in production.', set: { app: 'good' } },
+    { at: 'app', note: 'Guards and filters registered as APP_GUARD or APP_FILTER live in AppModule, so the test gets them for free.', tag: { app: 'APP_*' } },
+  ]}
+/>
+
+What does `main.ts` do that `AppModule` does not? Everything you call on `app` by hand:
+`app.useGlobalPipes(...)`, `app.enableCors(...)`, `app.use(helmet())`. A test that builds the app
+without `main.ts` skips those, and that is the blind spot of step 1. Move them into one function that
+both sides call:
+
+```ts
+export function configureApp(app: NestExpressApplication): void {
+  app.useGlobalPipes(
+    new ValidationPipe({
+      whitelist: true,
+      forbidNonWhitelisted: true,
+      transform: true,
+    }),
+  );
+}
+```
+
+```ts
+async function bootstrap() {
+  const app =
+    await NestFactory.create<NestExpressApplication>(AppModule);
+  configureApp(app);
+  await app.listen(process.env.PORT ?? 3000);
+}
+```
+
+`NestExpressApplication` comes from `@nestjs/platform-express`, and both sides create the app with that type.
+The test adds one line, `configureApp(app);`, between `createNestApplication()` and `init()`. The
+global pipe is the one from [Validation & DTOs](#/frameworks/nest-validation-dtos).
+
+Pieces registered **through providers** need no help. A guard, a filter or a pipe registered with
+`APP_GUARD`, `APP_FILTER` or `APP_PIPE` is part of `AppModule`, so the test app has it already. That is
+one more reason to prefer providers over `app.useGlobal...` where you can: the
+[request lifecycle](#/frameworks/nest-request-lifecycle) lists the trade-offs.
+
+## supertest
+<StepMeta short="supertest" kind="technique" />
+
+<Flow
+  label="supertest sends GET and POST requests to the app's HTTP server and asserts on the status and body"
+  w={24}
+  h={10}
+  nodes={[
+    { id: 't', label: 'test', x: 0.5, y: 3.5, w: 4, h: 2, kind: 'worker' },
+    { id: 'st', label: 'supertest', sub: 'request(server)', x: 9.5, y: 3.5, w: 5, h: 2, kind: 'pattern' },
+    { id: 'app', label: 'Nest app', sub: 'getHttpServer()', x: 19, y: 3.5, w: 4.8, h: 2, kind: 'server' },
+  ]}
+  hops={[
+    { from: 't', to: 'st', label: 'request(server)', note: 'The test wraps the app\'s HTTP server. supertest picks a free port itself, so tests never clash.' },
+    { from: 'st', to: 'app', label: 'GET /products/1', note: 'A real HTTP request goes through the whole pipeline. The catalogue is public, so no token is needed.' },
+    { from: 'app', to: 'st', label: '200 Mug', kind: 'response', note: 'The body is the Mug: id 1, priceCents 800.', set: { app: 'good' } },
+    { from: 'st', to: 't', label: 'expect(200)', kind: 'response', note: 'supertest fails the test when the status differs. Then the test checks the body.' },
+    { from: 't', to: 'st', label: 'POST, no token', note: 'Next: an order with no Authorization header.', set: { app: 'normal' } },
+    { from: 'st', to: 'app', label: 'POST /orders', note: 'The global AuthGuard looks for a token first.' },
+    { from: 'app', to: 'st', label: '401 Unauthorized', kind: 'error', note: 'The route is closed by default, so the answer is 401. A 500 or a 201 here would be a bug.' },
+  ]}
+/>
+
+How does a test send a request? With **supertest**, a small library that talks HTTP to a server and
+chains assertions. `app.getHttpServer()` gives it the server of the running app:
+
+```ts
+import request from 'supertest';
+
+it('shows the Mug', async () => {
+  const res = await request(app.getHttpServer()).get('/products/1').expect(200);
+  expect(res.body).toMatchObject({ id: 1, name: 'Mug', priceCents: 800 });
+});
+
+it('rejects an order without a token', () =>
+  request(app.getHttpServer())
+    .post('/orders')
+    .send({ items: [{ productId: 1, qty: 2 }] })
+    .expect(401));
+```
+
+`.expect(200)` asserts the status, and `res.body` is the parsed JSON. `toMatchObject` checks only the
+fields you name, so adding a field to the product later does not break the test. The second test shows
+the shape of an assertion that returns the supertest chain: Jest waits for it.
+
+Nothing here is mocked. The `GET` ran the `@Public()` marker, the controller, the service and the
+repository. The `POST` ran the `AuthGuard` and stopped there. A request that returns the wrong status
+has to pass through your code to do it.
+
+## Signed in
+<StepMeta short="Signed in" kind="technique" />
+
+<Flow
+  label="The test logs in once as Ana, keeps the token, and uses it to place an order that totals 2800 cents"
+  w={24}
+  h={10}
+  nodes={[
+    { id: 't', label: 'test', sub: 'beforeAll', x: 0.5, y: 3.5, w: 4, h: 2, kind: 'worker' },
+    { id: 'api', label: 'shop API', sub: 'real guard, real pipe', x: 9.5, y: 3.5, w: 5.5, h: 2, kind: 'server' },
+    { id: 'db', label: 'test Postgres', x: 19.5, y: 3.5, w: 4, h: 2, kind: 'db' },
+  ]}
+  hops={[
+    { from: 't', to: 'api', label: 'POST /auth/login', note: 'Once per file, the test logs in as ana@shop.test. This is the real login route, with a real password check.' },
+    { from: 'api', to: 't', label: 'accessToken', kind: 'response', note: 'The test keeps the token in a variable. It is valid for 15 minutes, longer than a test run.', tag: { t: 'ana token' } },
+    { from: 't', to: 'api', label: 'POST /orders', note: 'Every test that needs Ana sends Authorization: Bearer plus the stored token.' },
+    { at: 'api', note: 'The guard verifies the token, the pipe validates the body, and the service prices 2 Mugs and 1 Cap.', tag: { api: 'pipeline' } },
+    { from: 'api', to: 'db', label: 'INSERT order', kind: 'data', note: 'The order really lands in the test database.' },
+    { from: 'api', to: 't', label: '201, 2800', kind: 'response', note: '2 x 800 + 1200 = 2800 cents. The test asserts the status and the total.', set: { api: 'good' } },
+  ]}
+/>
+
+How does a test act as Ana? It logs in through the real endpoint, once, and keeps the token. You could
+fake the guard, but then the test no longer proves that signing in works. The unit-testing lesson
+explained why faking an `APP_GUARD` is awkward anyway. A real login avoids the problem:
+
+```ts
+let ana: string;
+let admin: string;
+
+const login = async (email: string, password: string) => {
+  const res = await request(app.getHttpServer())
+    .post('/auth/login')
+    .send({ email, password })
+    .expect(200);
+  return res.body.accessToken as string;
+};
+
+beforeAll(async () => {
+  ana = await login('ana@shop.test', 'ana-pass');
+  admin = await login('admin@shop.test', 'admin-pass');
+});
+```
+
+This goes after the app is created, in the same `beforeAll` or a second one. The passwords belong to
+the test database (step 6), not to production. Then every test sets the header:
+
+```ts
+it('places an order for 2 Mugs and 1 Cap', async () => {
+  const res = await request(app.getHttpServer())
+    .post('/orders')
+    .set('Authorization', `Bearer ${ana}`)
+    .send({ items: [{ productId: 1, qty: 2 }, { productId: 2, qty: 1 }] })
+    .expect(201);
+  expect(res.body.totalCents).toBe(2800);
+});
+```
+
+`.set(name, value)` adds the header. The token lasts 15 minutes, so one login per file is enough
+unless the suite runs longer. If it does, log in again in a `beforeEach`.
+
+## The database
+<StepMeta short="The database" kind="technique" />
+
+<Flow
+  label="Migrations build the schema and seed users once, and each test starts by truncating orders and resetting the Mug's stock"
+  w={24}
+  h={11}
+  nodes={[
+    { id: 'mig', label: 'migration:run', sub: 'once, before tests', x: 0.5, y: 0.8, w: 5, h: 2, kind: 'worker' },
+    { id: 'db', label: 'test Postgres', sub: 'shop_test', x: 19, y: 4.5, w: 4.8, h: 2, kind: 'db' },
+    { id: 't', label: 'beforeEach', sub: 'each test', x: 0.5, y: 8, w: 5, h: 2, kind: 'worker' },
+    { id: 'api', label: 'shop API', x: 9.5, y: 4.5, w: 5, h: 2, kind: 'server' },
+  ]}
+  hops={[
+    { from: 'mig', to: 'db', label: 'schema + seed', kind: 'data', note: 'The CLI applies every migration, so the test schema is exactly production\'s. It seeds Ana, the admin and three products.', tag: { db: 'seeded' } },
+    { from: 't', to: 'db', label: 'TRUNCATE orders', kind: 'data', note: 'Before each test the orders and order_items tables are emptied. No test sees another\'s orders.', tag: { db: 'no orders' } },
+    { from: 't', to: 'db', label: 'Mug stock = 5', kind: 'data', note: 'Stock changes with every order, so each test starts from a known number.' },
+    { from: 'api', to: 'db', label: 'INSERT order', kind: 'data', note: 'The test then places an order through the app.', tag: { db: '1 order' } },
+    { from: 't', to: 'db', label: 'TRUNCATE orders', kind: 'data', note: 'The next test starts clean again. The order from the last test is gone.', tag: { db: 'no orders' } },
+  ]}
+/>
+
+Where does the data live? In a **real Postgres** used only by tests, as in
+[A real Postgres for tests](#/backend/unit-integration-tests) (a throwaway container works well; that
+lesson covers Testcontainers, so this one does not). It needs the real schema. Point `DATABASE_URL` at
+it and run the migrations from
+[Relations, Transactions & Migrations](#/frameworks/nest-relations-transactions) before the suite:
+
+```bash
+DATABASE_URL=postgres://shop:shop@localhost:5433/shop_test \
+  npx typeorm-ts-node-commonjs migration:run -d src/data-source.ts
+```
+
+Users and products are seeded once: Ana, the admin, and the Mug, Cap and Tote. Tests that change data
+need a reset, because tests that share state fail in an order that depends on who ran first. Reset in
+`beforeEach`, through the same `DataSource` the app uses:
+
+```ts
+beforeEach(async () => {
+  const ds = app.get(DataSource);
+  await ds.query('TRUNCATE order_items, orders RESTART IDENTITY CASCADE');
+  await ds.query('UPDATE products SET stock = 5 WHERE id = 1');
+});
+```
+
+`app.get(DataSource)` fetches a provider from the running app. `TRUNCATE ... CASCADE` empties the
+order tables and keeps users and products. `RESTART IDENTITY` makes the first order of every test id 1.
+Resetting the Mug to 5 means a test can buy 2 and still have room, and a test that wants the sold-out
+case sets the stock to 1 itself. Run the files one after another (`--runInBand` in Jest) when they share
+one database, so a truncate in one file cannot hit another.
+
+## Negative cases
+<StepMeta short="Negative cases" kind="technique" />
+
+<Flow
+  label="One test per status in the rules table: 400 for qty 11, 401 with no token, 403 for Ana shipping, 409 for a sold-out Mug"
+  w={24}
+  h={11}
+  nodes={[
+    { id: 't', label: 'test', sub: 'one per row', x: 0.5, y: 4.5, w: 4, h: 2, kind: 'worker' },
+    { id: 'api', label: 'shop API', sub: 'guards, pipe, filter', x: 10, y: 4.5, w: 5.5, h: 2, kind: 'server' },
+  ]}
+  hops={[
+    { from: 't', to: 'api', label: 'qty 11', note: 'An order line with 11 Mugs, above the limit of 10.' },
+    { from: 'api', to: 't', label: '400 Bad Request', kind: 'error', note: 'The ValidationPipe rejects it before the handler runs: items.0.qty must not be greater than 10.', set: { api: 'hot' } },
+    { from: 't', to: 'api', label: 'no token', note: 'An order with no Authorization header.', set: { api: 'normal' } },
+    { from: 'api', to: 't', label: '401 Unauthorized', kind: 'error', note: 'The AuthGuard stops it.', set: { api: 'hot' } },
+    { from: 't', to: 'api', label: 'Ana ships 42', note: 'Ana sends PATCH /orders/42/status with a customer token.', set: { api: 'normal' } },
+    { from: 'api', to: 't', label: '403 Forbidden', kind: 'error', note: 'The RolesGuard says admin only.', set: { api: 'hot' } },
+    { from: 't', to: 'api', label: '2 Mugs, stock 1', note: 'The test sets the Mug\'s stock to 1, then orders 2.', set: { api: 'normal' } },
+    { from: 'api', to: 't', label: '409 Conflict', kind: 'error', note: 'OutOfStockError reaches the filter, which answers 409. The same row of the table, checked end to end.', set: { api: 'hot' } },
+  ]}
+/>
+
+What should an e2e suite cover? The failures, as much as the happy path. A path that works is easy to
+notice. A guard that stops guarding is silent. The table from
+[Authorization: Roles & Ownership](#/frameworks/nest-authorization-roles) lists role against route, and each cell
+is one short test. A small helper keeps them to a line:
+
+```ts
+const order = (token: string | null, qty: number) => {
+  const req = request(app.getHttpServer()).post('/orders');
+  if (token) req.set('Authorization', `Bearer ${token}`);
+  return req.send({ items: [{ productId: 1, qty }] });
+};
+
+it('400 for qty 11', () => order(ana, 11).expect(400));
+it('401 without a token', () => order(null, 1).expect(401));
+
+it('409 when the Mug is gone', async () => {
+  await app.get(DataSource).query('UPDATE products SET stock = 1 WHERE id = 1');
+  await order(ana, 2).expect(409);
+});
+```
+
+The first two tests cover the pipe (step 3's `configureApp`) and the guard. The third sets the Mug's stock
+to 1 and asks for 2, so the service throws `OutOfStockError` and the filter from
+[Exceptions & Exception Filters](#/frameworks/nest-exception-filters) makes it a 409. The fourth row of the stage,
+Ana shipping order 42, is the same pattern with `.patch('/orders/42/status')` and the Ana token. It
+expects 403, and the same request with the `admin` token expects 200.
+
+One status per test and a name that says which, so a failure reads like the sentence of the rule.
+Do not assert on whole error messages unless the text is part of the contract. The status and the one
+field you care about are enough.
+
+## Outside services
+<StepMeta short="Outside services" kind="case" />
+
+<Flow
+  label="The e2e module replaces the PAYMENTS provider with FakePayments, so a real order is placed without calling the payment provider"
+  w={24}
+  h={11}
+  nodes={[
+    { id: 't', label: 'test', x: 0.5, y: 8, w: 4, h: 2, kind: 'worker' },
+    { id: 'svc', label: 'OrdersService', sub: 'create()', x: 9.5, y: 4, w: 5, h: 2, kind: 'server' },
+    { id: 'tok', label: 'PAYMENTS', sub: 'token', x: 19, y: 0.5, w: 4.5, h: 2, kind: 'interface' },
+    { id: 'fake', label: 'FakePayments', sub: 'overrideProvider', x: 19, y: 6, w: 4.5, h: 2, kind: 'plain' },
+  ]}
+  hops={[
+    { from: 't', to: 'svc', label: 'POST /orders', note: 'The request runs through the real pipeline down to the service.' },
+    { from: 'svc', to: 'tok', label: 'charge(1, 2800)', note: 'The service asks for PAYMENTS, as it does in production.' },
+    { from: 'tok', to: 'fake', label: 'overridden', kind: 'data', note: 'In this test module the token is bound to FakePayments. The real payment provider is never contacted.', set: { fake: 'good' } },
+    { at: 'fake', note: 'The fake records the charge: order 1, 2800 cents. No card, no network, no flakiness.', tag: { fake: '[1, 2800]' } },
+    { from: 'svc', to: 't', label: '201 Created', kind: 'response', note: 'The response is the real one.' },
+    { from: 't', to: 'fake', label: 'moduleRef.get', note: 'The test reads the fake back and asserts that the shop charged exactly once, for 2800 cents.' },
+  ]}
+/>
+
+What about the parts you do not own: the payment provider, the email service, Redis? An e2e test must
+not call them: they are slow, they cost money, and they fail for reasons that are not your bug. Replace
+them with the same kind of fake as in the unit tests, but at the **module** level, with
+`overrideProvider`:
+
+```ts
+const moduleRef = await Test.createTestingModule({ imports: [AppModule] })
+  .overrideProvider(PAYMENTS).useClass(FakePayments)
+  .compile();
+
+app = moduleRef.createNestApplication<NestExpressApplication>();
+configureApp(app);
+await app.init();
+payments = moduleRef.get<FakePayments>(PAYMENTS);
+```
+
+`FakePayments` is the class from the unit-testing lesson. Everything else in `AppModule` is real: the
+guards, the pipe, the repositories, Postgres. Only the payment provider is swapped, so the test still
+exercises the whole path up to the edge of your system. `moduleRef.get(PAYMENTS)` returns the fake
+instance, and a test can assert `payments.charges` equals `[[1, 2800]]`.
+
+Fake what is outside your system and real what is inside it. For a mail queue or a cache the rule is the
+same: override the provider that talks to the other side. If you want to be sure the fake still
+matches the real service, a [contract test](#/testing/contract-testing) checks both against one
+description.
+
+## Recap
+<StepMeta short="Recap" kind="recap" />
+
+<Flow
+  label="The e2e test boots AppModule with the shared setup, sends requests with tokens, resets the database and fakes only what is outside"
+  w={24}
+  h={10}
+  nodes={[
+    { id: 't', label: 'e2e test', x: 0.2, y: 3.5, w: 3.6, h: 2, kind: 'worker' },
+    { id: 'app', label: 'AppModule', sub: 'real, configureApp', x: 6.5, y: 3.5, w: 4.8, h: 2, kind: 'server' },
+    { id: 'db', label: 'test Postgres', sub: 'reset each test', x: 14, y: 3.5, w: 4.2, h: 2, kind: 'db' },
+    { id: 'fake', label: 'fakes', sub: 'payments only', x: 20.5, y: 7.5, w: 3.3, h: 2, kind: 'plain' },
+  ]}
+  hops={[
+    { from: 't', to: 'app', label: 'request + token', note: 'A real HTTP request goes through guards, the pipe, the handler and the filters.' },
+    { from: 'app', to: 'db', label: 'real SQL', kind: 'data', note: 'The service uses the real repositories and the test database.' },
+    { from: 'app', to: 'fake', label: 'charge', kind: 'data', note: 'Outside services are overridden providers.', set: { fake: 'good' } },
+    { from: 'app', to: 't', label: 'status + body', kind: 'response', note: 'The test asserts on the status first, then on one field.' },
+  ]}
+/>
+
+An e2e test runs the app the way a client sees it.
+
+- A unit test cannot find a missing guard, a global pipe left out of the test, or a bad `@Public()`.
+  The gaps lie between units.
+- Build the app with `Test.createTestingModule({ imports: [AppModule] })`, then
+  `createNestApplication()`, `init()` in `beforeAll` and `close()` in `afterAll`.
+- Put every `app.use...` and `app.useGlobal...` call in `configureApp(app)`, and call it from `main.ts`
+  and from the test. Providers such as `APP_GUARD` come with `AppModule`.
+- `request(app.getHttpServer())` from supertest sends the requests, with `.set('Authorization', ...)`
+  and `.expect(status)`.
+- Log in through `/auth/login` once, and reuse the token. A real login also tests sign-in.
+- Use a real test Postgres with migrations, and reset the tables in `beforeEach`.
+- Cover the failures: 400 for qty 11, 401 without a token, 403 for Ana shipping, and 409 for a sold-out
+  Mug.
+- Override outside services such as payments with `overrideProvider(PAYMENTS).useClass(FakePayments)`.
+
+The testing module ends here. Next come integrations, starting with
+[OpenAPI with Swagger](#/frameworks/nest-openapi): docs for the routes you now test.

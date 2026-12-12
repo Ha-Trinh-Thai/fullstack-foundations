@@ -1,0 +1,365 @@
+---
+title: "Custom Decorators & Metadata"
+order: 5
+group: "Pipeline Pieces"
+summary: "Write the decorators the shop keeps repeating: a @CurrentUser parameter decorator, metadata decorators read by guards, and composed decorators with applyDecorators."
+minutes: 14
+level: advanced
+status: ready
+learn:
+  - text: Why a decorator only attaches metadata, and who reads it later
+    step: 2
+  - text: How to write a @CurrentUser() parameter decorator with createParamDecorator
+    step: 3
+  - text: How decorator data, such as @CurrentUser('sub'), picks one field
+    step: 4
+  - text: How SetMetadata and Reflector.createDecorator store typed metadata for a guard
+    step: 6
+  - text: How applyDecorators folds roles, guards and docs into one @Auth() decorator
+    step: 7
+---
+
+Three lessons in, the shop API already has guards, interceptors and a `@Roles(['admin'])` decorator. Every one of them
+leans on the same trick: a decorator that leaves a note for something else to read. This lesson opens that trick up and
+shows you how to write your own.
+
+Decorators here are the TypeScript kind you met in
+[Classes & Structural Typing](#/typescript/classes-structural) and
+[TypeScript Today](#/typescript/typescript-today): Nest uses the *legacy* decorators, switched on by
+`experimentalDecorators` in `tsconfig.json`. The [Guards](#/frameworks/nest-guards) lesson read a `@Public()` flag with
+`Reflector`. Here you write the other side.
+
+## req.user in every handler
+<StepMeta short="req.user" kind="problem" />
+
+<Flow
+  label="A handler reaches into the raw request to read the signed-in user, then casts it"
+  w={24}
+  h={10}
+  nodes={[
+    { id: 'c', label: 'client', x: 0.5, y: 6.5, w: 4, h: 2, kind: 'client' },
+    { id: 'ctl', label: 'OrdersController', sub: '@Req() req', x: 9.5, y: 1, w: 5.5, h: 2, kind: 'server' },
+    { id: 'svc', label: 'OrdersService', x: 19, y: 6.5, w: 4.5, h: 2, kind: 'server' },
+  ]}
+  hops={[
+    { from: 'c', to: 'ctl', label: 'GET /orders/42', note: 'Ana asks for order 42. The guard has already put her token payload on the request.' },
+    { at: 'ctl', note: 'The handler asks for the whole Express request, only to read one field from it.', tag: { ctl: 'req: any' } },
+    { at: 'ctl', note: 'req.user has no type, so every handler repeats a cast. A typo like req.usr compiles and fails at runtime.', tag: { ctl: 'as JwtUser' }, set: { ctl: 'hot' } },
+    { from: 'ctl', to: 'svc', label: 'findOne(42, user)', kind: 'data', note: 'Only after that line does the handler do its real job.' },
+    { from: 'svc', to: 'c', label: '200 order 42', kind: 'response', note: 'Ten handlers need the user, so ten handlers carry the same cast.', set: { ctl: 'normal' } },
+  ]}
+/>
+
+How should a handler get the signed-in user without digging through the request? Today it digs. After the [authentication guard](#/frameworks/nest-guards) runs, the user sits on `request.user`, and each handler that needs it asks for the whole request.
+
+```ts
+@Get(':id')
+findOne(@Req() req: Request, @Param('id') id: string) {
+  const user = (req as any).user as JwtUser; // untyped, repeated
+  return this.orders.findOne(Number(id), user);
+}
+```
+
+`@Req()` hands over Express's `Request` (the `Request` type comes from `express`). It has no `user` field, so you cast. The cast is a promise the compiler cannot check. In the stage, order 42 (2 Mugs + 1 Cap, 2800 cents) loads fine, but the handler has done work that is not about orders.
+
+You want to write `@CurrentUser() user` and get a typed value. Nest lets you do that with a **parameter decorator**, and the next step shows what a decorator is.
+
+## What a decorator is
+<StepMeta short="What it is" kind="idea" />
+
+<Flow
+  label="Decorators write metadata when the class is defined, and Nest reads it at startup"
+  w={24}
+  h={10}
+  nodes={[
+    { id: 'cls', label: 'OrdersController', sub: 'class definition', x: 0.5, y: 1, w: 5.5, h: 2, kind: 'server' },
+    { id: 'meta', label: 'metadata', sub: 'reflect-metadata', x: 9.5, y: 1, w: 5, h: 2, kind: 'plain' },
+    { id: 'nest', label: 'NestFactory', sub: 'at startup', x: 9.5, y: 6.5, w: 5, h: 2, kind: 'worker' },
+    { id: 'route', label: 'GET /orders/:id', sub: 'route table', x: 19, y: 6.5, w: 4.5, h: 2, kind: 'plain' },
+  ]}
+  hops={[
+    { at: 'cls', note: 'Node loads the file and runs the class definition. Each decorator is a function that runs right now, once.', tag: { cls: 'defined' } },
+    { from: 'cls', to: 'meta', label: 'route: GET :id', kind: 'data', note: '@Get(\':id\') does not handle anything. It stores a note about the method.' },
+    { from: 'cls', to: 'meta', label: 'design:paramtypes', kind: 'data', note: 'With emitDecoratorMetadata, TypeScript also stores the constructor parameter types.' },
+    { from: 'nest', to: 'meta', label: 'read notes', note: 'Later, NestFactory.create scans your classes and reads those notes.' },
+    { from: 'nest', to: 'route', label: 'register', kind: 'data', note: 'Only now does the route exist. The decorators only left the instructions.', set: { route: 'good' } },
+  ]}
+/>
+
+What is a decorator, in plain terms? It is a function that TypeScript calls **once, when the class is defined**, and hands the thing it decorates (the class, a method, a parameter). In Nest's legacy flavour, that function almost always writes a note, called **metadata**, onto the target. The library `reflect-metadata` stores the notes.
+
+Take `@Get(':id')`. It runs while Node loads the file and records "this method answers `GET :id`". It never sees a request. Nest reads the notes when `NestFactory.create` boots (the second half of the stage), builds the route table, and calls your method per request.
+
+So every Nest decorator is half of a pair: one side **writes** a note, another side **reads** it. `@Roles(['admin'])` writes, `RolesGuard` reads. A parameter decorator is the odd one: it writes a small function that Nest calls per request to produce the argument.
+
+In plain words: a decorator is a sticky note on your code, and Nest is the one that reads the notes.
+
+## createParamDecorator
+<StepMeta short="Param decorator" kind="technique" />
+
+<Flow
+  label="A guard sets request.user, then the CurrentUser decorator hands it to the handler as a typed argument"
+  w={24}
+  h={10}
+  nodes={[
+    { id: 'c', label: 'client', x: 0.5, y: 6.5, w: 4, h: 2, kind: 'client' },
+    { id: 'g', label: 'AuthGuard', sub: 'sets request.user', x: 0.5, y: 1, w: 5, h: 2, kind: 'plain' },
+    { id: 'cu', label: '@CurrentUser()', sub: 'param decorator', x: 10, y: 1, w: 5, h: 2, kind: 'pattern' },
+    { id: 'ctl', label: 'OrdersController', x: 19, y: 6.5, w: 4.5, h: 2, kind: 'server' },
+  ]}
+  hops={[
+    { from: 'c', to: 'g', label: 'GET /orders/42', note: 'The request carries Ana\'s Bearer token.' },
+    { at: 'g', note: 'The guard verifies the token and stores the payload on request.user.', tag: { g: 'user set' } },
+    { from: 'g', to: 'cu', label: 'request.user', kind: 'data', note: 'Before it calls the handler, Nest runs the decorator\'s function for that parameter.' },
+    { at: 'cu', note: 'The function reads request.user from the ExecutionContext and returns it.', tag: { cu: 'JwtUser' } },
+    { from: 'cu', to: 'ctl', label: 'user: JwtUser', kind: 'data', note: 'The handler receives a typed value. It never touches the request.' },
+    { from: 'ctl', to: 'c', label: '200 order 42', kind: 'response', note: 'The handler body shrank to the lines about orders.' },
+  ]}
+/>
+
+How do you build `@CurrentUser()`? With `createParamDecorator`, a helper from `@nestjs/common`. You give it a factory function. Nest calls the factory every time the handler runs, and whatever it returns becomes the argument.
+
+```ts
+export const CurrentUser = createParamDecorator(
+  (data: keyof JwtUser | undefined, ctx: ExecutionContext) => {
+    const user = ctx.switchToHttp().getRequest().user;
+    return data ? user?.[data] : user;
+  },
+);
+```
+
+The factory gets two arguments. `ctx` is the `ExecutionContext` (Nest's view of "the thing being handled"); `switchToHttp().getRequest()` returns the HTTP request. `data` is whatever you wrote inside the parentheses, next step. With no data, the whole user comes back.
+
+Using it:
+
+```ts
+@Get(':id')
+findOne(@Param('id') id: string, @CurrentUser() user: JwtUser) {
+  return this.orders.findOne(Number(id), user);
+}
+```
+
+`JwtUser` is `{ sub: number; email: string; role: Role }`, the JWT payload. For Ana it is `{ sub: 1, email: 'ana@shop.test', role: 'customer' }`. The decorator does not verify anything: the guard must have run first, or `user` is `undefined`.
+
+## Decorator data
+<StepMeta short="Data argument" kind="technique" />
+
+<Flow
+  label="CurrentUser called with the string sub returns only the user id"
+  w={24}
+  h={10}
+  nodes={[
+    { id: 'c', label: 'client', x: 0.5, y: 6.5, w: 4, h: 2, kind: 'client' },
+    { id: 'ctl', label: 'OrdersController', sub: '@CurrentUser(\'sub\')', x: 9.5, y: 1, w: 6, h: 2, kind: 'server' },
+    { id: 'cu', label: '@CurrentUser()', x: 9.5, y: 6.5, w: 5, h: 2, kind: 'pattern' },
+    { id: 'svc', label: 'OrdersService', x: 19, y: 1, w: 4.5, h: 2, kind: 'server' },
+  ]}
+  hops={[
+    { from: 'c', to: 'ctl', label: 'POST /orders', note: 'Ana places an order. The handler only needs her id, not her e-mail or role.' },
+    { from: 'ctl', to: 'cu', label: 'data: sub', kind: 'data', note: 'The text in the parentheses reaches the factory as its first argument, data.' },
+    { at: 'cu', note: 'data is \'sub\', so the factory returns user[\'sub\'] instead of the whole object.', tag: { cu: 'sub: 1' } },
+    { from: 'cu', to: 'ctl', label: '1', kind: 'data', note: 'The argument arrives as a plain number.' },
+    { from: 'ctl', to: 'svc', label: 'create(1, dto)', note: 'The service gets Ana\'s id and nothing else it does not need.' },
+    { from: 'svc', to: 'c', label: '201 order 42', kind: 'response', note: 'Order 42 is stored for user 1.', set: { svc: 'good' } },
+  ]}
+/>
+
+Why take data at all? Most handlers need one field. `@CurrentUser('sub')` returns just the user id, so the handler does not hold a whole user object it never uses.
+
+```ts
+@Post()
+create(
+  @Body() dto: CreateOrderDto,
+  @CurrentUser('sub') userId: number,
+) {
+  return this.orders.create(userId, dto);
+}
+```
+
+The factory's first parameter is typed `keyof JwtUser | undefined`. That type is the point: `@CurrentUser('sub')` compiles, `@CurrentUser('subb')` does not. In the stage, Ana's payload holds `sub: 1`, so the factory returns `1` and the service receives `create(1, dto)`.
+
+The return type of a parameter decorator is not checked against your parameter type. If you write `@CurrentUser('email') userId: number`, TypeScript accepts it. Name the parameter after the field to keep them honest.
+
+## Pipes on custom params
+<StepMeta short="Pipes" kind="technique" />
+
+<Flow
+  label="The custom decorator's value reaches ValidationPipe, which only checks it when validateCustomDecorators is on"
+  w={24}
+  h={10}
+  nodes={[
+    { id: 'cu', label: '@CurrentUser()', x: 0.5, y: 1, w: 5, h: 2, kind: 'pattern' },
+    { id: 'vp', label: 'ValidationPipe', sub: 'global', x: 10, y: 1, w: 5, h: 2, kind: 'pattern' },
+    { id: 'ctl', label: 'OrdersController', x: 19, y: 6.5, w: 4.5, h: 2, kind: 'server' },
+  ]}
+  hops={[
+    { from: 'cu', to: 'vp', label: 'user object', kind: 'data', note: 'Nest treats a custom parameter like @Body() or @Param(): pipes run on its value.' },
+    { at: 'vp', note: 'Without the flag, ValidationPipe skips values from custom decorators. The user passes unchecked.', tag: { vp: 'skipped' } },
+    { at: 'vp', note: 'With validateCustomDecorators: true, the pipe validates them like any other argument.', tag: { vp: 'validate' }, set: { vp: 'active' } },
+    { from: 'vp', to: 'ctl', label: 'checked user', kind: 'data', note: 'The handler receives the same value, now validated.', set: { ctl: 'good' } },
+  ]}
+/>
+
+Does a pipe still run on a value that came from your decorator? Yes. Nest treats a custom parameter like the built-in `@Body()` and `@Param()`: pipes bound to the handler or the app see it. There is one catch for validation. `ValidationPipe` ignores custom decorators unless you turn it on:
+
+```ts
+app.useGlobalPipes(
+  new ValidationPipe({ validateCustomDecorators: true }),
+);
+```
+
+Pipes themselves are the subject of [Pipes & Transformation](#/frameworks/nest-pipes), and the DTO rules are in [Validation & DTOs](#/frameworks/nest-validation-dtos). For `@CurrentUser()` you rarely need this: the guard already verified the token. It matters when a decorator reads something the client controls, such as a header.
+
+## Metadata decorators
+<StepMeta short="Metadata" kind="technique" />
+
+<Flow
+  label="A Roles decorator stores admin on the handler, and RolesGuard reads it with Reflector"
+  w={24}
+  h={10}
+  nodes={[
+    { id: 'c', label: 'client', x: 0.5, y: 1, w: 4, h: 2, kind: 'client' },
+    { id: 'rg', label: 'RolesGuard', x: 10, y: 1, w: 5, h: 2, kind: 'pattern' },
+    { id: 'ctl', label: 'ProductsController', sub: '@Roles([\'admin\'])', x: 18.5, y: 1, w: 5.2, h: 2, kind: 'server' },
+    { id: 'ref', label: 'Reflector', x: 10, y: 6.5, w: 5, h: 2, kind: 'plain' },
+  ]}
+  hops={[
+    { at: 'ctl', note: '@Roles([\'admin\']) ran when the class was defined and stored roles: admin on update().', tag: { ctl: 'roles: admin' } },
+    { from: 'c', to: 'rg', label: 'PATCH /products/2', note: 'A request for the Cap arrives. The guard must know which roles this method wants.' },
+    { from: 'rg', to: 'ref', label: 'get(Roles, handler)', kind: 'data', note: 'The guard asks Reflector for the Roles note on the handler it got from the context.' },
+    { from: 'ref', to: 'rg', label: 'roles: admin', kind: 'data', note: 'Because Roles was made with createDecorator, the answer is typed as Role[] or undefined.' },
+    { from: 'rg', to: 'ctl', label: 'allowed', kind: 'response', note: 'The user is an admin, so the guard returns true and the request goes on.', set: { rg: 'good' } },
+  ]}
+/>
+
+How does a guard know what a route wants? A **metadata decorator** stores a value, and the guard reads it with `Reflector` (a Nest helper for reading those notes). There are two ways to write one. The typed way is `Reflector.createDecorator`:
+
+```ts
+export const Roles = Reflector.createDecorator<Role[]>();
+
+@Roles(['admin'])
+@Patch(':id')
+update(@Param('id') id: string, @Body() dto: UpdateProductDto) {
+  return this.products.update(Number(id), dto);
+}
+```
+
+`Roles` is now both a decorator and a key. The type argument `Role[]` means `@Roles('admin')` (a string, not an array) fails to compile. The guard reads it with `this.reflector.get(Roles, context.getHandler())` and gets `Role[] | undefined`.
+
+The older way is `SetMetadata` with a string key you export and share yourself:
+
+```ts
+export const IS_PUBLIC_KEY = 'isPublic';
+export const Public = () => SetMetadata(IS_PUBLIC_KEY, true);
+```
+
+The guard reads it with `getAllAndOverride<boolean>(IS_PUBLIC_KEY, ...)`, as in [Guards](#/frameworks/nest-guards). Nothing ties the string to its type: a typo in the key silently returns `undefined`. Prefer `createDecorator` for new code. The check itself, comparing the user's role with `['admin']`, is in [Authorization: Roles & Ownership](#/frameworks/nest-authorization-roles).
+
+## applyDecorators
+<StepMeta short="Compose" kind="solution" />
+
+<Flow
+  label="One Auth decorator expands into Roles metadata, two guards and an OpenAPI bearer note"
+  w={24}
+  h={10}
+  nodes={[
+    { id: 'ctl', label: 'ProductsController', sub: '@Auth(\'admin\')', x: 0.5, y: 4, w: 5.5, h: 2, kind: 'server' },
+    { id: 'auth', label: 'Auth()', sub: 'applyDecorators', x: 9.5, y: 4, w: 4.5, h: 2, kind: 'pattern' },
+    { id: 'r', label: 'Roles', sub: '[\'admin\']', x: 18.5, y: 0.5, w: 5, h: 2, kind: 'plain' },
+    { id: 'u', label: 'UseGuards', sub: 'AuthGuard, RolesGuard', x: 18.5, y: 4, w: 5, h: 2, kind: 'plain' },
+    { id: 'b', label: 'ApiBearerAuth', x: 18.5, y: 7.5, w: 5, h: 2, kind: 'plain' },
+  ]}
+  hops={[
+    { at: 'ctl', note: 'Every admin route used to carry three decorators, in a fixed order. Now it carries one.', tag: { ctl: '1 line' } },
+    { from: 'ctl', to: 'auth', label: '@Auth(\'admin\')', note: 'TypeScript runs your Auth function when the class is defined.' },
+    { from: 'auth', to: ['r', 'u', 'b'], label: 'apply', kind: 'data', note: 'applyDecorators applies the three decorators, in the order you list them.' },
+    { at: 'u', note: 'AuthGuard is listed before RolesGuard on purpose: RolesGuard needs request.user.', tag: { u: 'order' } },
+    { at: 'b', note: 'The docs get a padlock on the route for free, from the same line.', set: { b: 'good' } },
+  ]}
+/>
+
+What if three decorators always travel together? Then write them once. `applyDecorators` takes decorators and returns one that applies them all. Every admin route in the shop has the same three: the roles note, the two guards, and the OpenAPI padlock (`ApiBearerAuth` from `@nestjs/swagger`, see [OpenAPI with Swagger](#/frameworks/nest-openapi)).
+
+```ts
+export function Auth(...roles: Role[]) {
+  return applyDecorators(
+    Roles(roles),
+    UseGuards(AuthGuard, RolesGuard),
+    ApiBearerAuth(),
+  );
+}
+```
+
+Now `POST /products`, `PATCH /products/:id` and `PATCH /orders/:id/status` each say `@Auth('admin')`. In the stage, one line fans out to the three `apply` messages. Guards listed in `UseGuards` run in the order you list them, left to right. This variant is for apps that do not register the guards globally. The shop does later, with `APP_GUARD` in [Authentication with JWT](#/frameworks/nest-authentication-jwt) and [Authorization and roles](#/frameworks/nest-authorization-roles), so there it only needs `@Roles`.
+
+The gain is not only fewer lines. When the rule changes, say a second admin tier, you change `Auth` once instead of hunting down every route.
+
+## Too much magic
+<StepMeta short="Magic" kind="case" />
+
+<Flow
+  label="A composed decorator lists the guards in the wrong order, so RolesGuard runs before AuthGuard and crashes with a 500"
+  w={24}
+  h={9}
+  nodes={[
+    { id: 'c', label: 'client', x: 0.5, y: 3.5, w: 4, h: 2, kind: 'client' },
+    { id: 'rg', label: 'RolesGuard', sub: 'listed first', x: 9.5, y: 3.5, w: 5, h: 2, kind: 'pattern' },
+    { id: 'ag', label: 'AuthGuard', sub: 'listed second', x: 19, y: 3.5, w: 4.5, h: 2, kind: 'pattern' },
+  ]}
+  hops={[
+    { from: 'c', to: 'rg', label: 'PATCH /products/2', note: 'admin@shop.test sends a valid token. Someone wrote UseGuards(RolesGuard, AuthGuard) inside Auth().' },
+    { at: 'rg', note: 'RolesGuard runs first. AuthGuard has not set request.user yet, so there is no role to read.', tag: { rg: 'user: undefined' }, set: { rg: 'hot' } },
+    { from: 'rg', to: 'c', label: '500 Server Error', kind: 'error', note: 'Reading the role of undefined throws a TypeError. Every admin gets a 500 with a valid token, and nothing in the route shows why.' },
+    { at: 'ag', note: 'AuthGuard never runs. The bug lives in a helper that no handler mentions.', tag: { ag: 'never ran' }, set: { ag: 'down' } },
+    { at: 'rg', note: 'The fix is one swap inside Auth(). Test the composed decorator once, with a real request.', tag: { rg: 'swap order' }, set: { rg: 'normal', ag: 'normal' } },
+  ]}
+/>
+
+What does a custom decorator cost? It hides work. A reader who sees `@Auth('admin')` cannot tell which guards run or in what order without opening `Auth`. The stage shows the usual failure: the two guards are listed in the wrong order, so `RolesGuard` runs while `request.user` is still `undefined`. Reading its role throws a `TypeError`, and the client sees a 500, not a 403.
+
+```ts
+export function Auth(...roles: Role[]) {
+  // wrong: RolesGuard runs first and finds no request.user
+  return applyDecorators(UseGuards(RolesGuard, AuthGuard), Roles(roles));
+}
+```
+
+Keep the magic small with three rules:
+
+- Decorators describe **where and who**: a user, a role, a public route. They do not hold business rules.
+- A rule such as "orders over 10 units need approval" belongs in `OrdersService`, where a unit test can reach it.
+- Name composed decorators for what they promise (`Auth`), and write one test that sends a real request through them.
+
+<Callout kind="watch-out" title="Hidden behaviour">
+A decorator that changes data, for example one that cuts a price by 10%, makes the 2800 cent order 42 cost 2520 and nobody can find out why. Put it in the service and call it by name.
+</Callout>
+
+## Recap
+<StepMeta short="Recap" kind="recap" />
+
+<Flow
+  label="The decorator pipeline: metadata is written at definition and read at request time"
+  w={24}
+  h={10}
+  nodes={[
+    { id: 'cls', label: 'ProductsController', sub: '@Auth(\'admin\')', x: 0.5, y: 1, w: 5.5, h: 2, kind: 'server' },
+    { id: 'meta', label: 'metadata', sub: 'roles: admin', x: 10, y: 1, w: 5, h: 2, kind: 'plain' },
+    { id: 'g', label: 'RolesGuard', sub: 'Reflector', x: 19, y: 1, w: 4.5, h: 2, kind: 'pattern' },
+    { id: 'cu', label: '@CurrentUser()', sub: 'param', x: 10, y: 6.5, w: 5, h: 2, kind: 'pattern' },
+    { id: 'h', label: 'handler', sub: 'update()', x: 19, y: 6.5, w: 4.5, h: 2, kind: 'server' },
+  ]}
+  hops={[
+    { from: 'cls', to: 'meta', label: 'write notes', kind: 'data', note: 'At definition, decorators store metadata: a role list, guards, docs.' },
+    { from: 'g', to: 'meta', label: 'read notes', kind: 'data', note: 'At request time, a guard reads the note with Reflector.' },
+    { from: 'g', to: 'cu', label: 'request.user', kind: 'data', note: 'A parameter decorator turns request.user into a typed argument.' },
+    { from: 'cu', to: 'h', label: 'userId: 2', kind: 'data', note: 'The handler gets just what it asked for, here the admin\'s id.' },
+    { at: 'h', note: 'Three habits: type the metadata, compose what travels together, keep business rules in services.', tag: { h: 'clean' }, set: { h: 'good' } },
+  ]}
+/>
+
+- A decorator runs once, when the class is defined. It writes metadata, and Nest or a guard reads it later.
+- `createParamDecorator` builds a typed parameter such as `@CurrentUser()`. Its `data` argument, as in `@CurrentUser('sub')`, picks one field.
+- Pipes run on custom parameters, and `ValidationPipe` needs `validateCustomDecorators: true` to check them.
+- `Reflector.createDecorator<Role[]>()` gives typed metadata. `SetMetadata` with a string key works but has no type.
+- `applyDecorators` bundles what always travels together. List guards in the order they must run.
+- Keep rules in services. A decorator says who and where, not what the shop does.

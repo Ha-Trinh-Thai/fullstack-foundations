@@ -1,0 +1,464 @@
+---
+title: "Authorization: Roles & Ownership"
+order: 5
+group: "Auth"
+summary: "Decide what a signed-in user may do: a @Roles decorator and RolesGuard, ownership checks for orders, 403 versus 404, and when to reach for policies."
+minutes: 16
+level: intermediate
+status: ready
+learn:
+  - text: The difference between authentication (401) and authorization (403)
+    step: 2
+  - text: How @Roles and a RolesGuard keep admin-only routes closed
+    step: 3
+  - text: Why AuthGuard must run before RolesGuard, and how to guarantee it
+    step: 4
+  - text: How to check that an order belongs to the caller inside the service
+    step: 5
+  - text: When to answer 404 instead of 403 so you do not reveal what exists
+    step: 6
+  - text: When a can(user, action, order) policy beats scattered if statements
+    step: 7
+---
+
+[Authentication with JWT](#/frameworks/nest-authentication-jwt) ended with a global `AuthGuard`: every request
+now carries a verified user on `request.user`, shaped as `{ sub, email, role }`. That answers "who is
+calling?". It does not answer "may this person do this?". Ana is signed in, and she should not be able
+to ship her own order.
+
+This lesson adds the second check. It stays small: one decorator, one guard, one check in a service. For
+the general theory (RBAC, ABAC, relationship-based rules), read
+[Authorization](#/system-design/authorization). Here you apply it to the shop API.
+
+Every step has a **flow** on the stage. **Pause**, **Step** and **Replay** sit beside the note, and the
+dots under it jump to any hop.
+
+## A customer ships an order
+<StepMeta short="Ana ships" kind="problem" />
+
+<Flow
+  label="Ana is signed in, so the AuthGuard passes her PATCH, and order 42 is marked shipped"
+  w={24}
+  h={10}
+  nodes={[
+    { id: 'ana', label: 'Ana', sub: 'customer', x: 0.5, y: 3.5, w: 4, h: 2, kind: 'client' },
+    { id: 'guard', label: 'AuthGuard', sub: 'who is it?', x: 7.2, y: 0.2, w: 4.5, h: 1.6, kind: 'plain' },
+    { id: 'ctl', label: 'OrdersController', sub: 'PATCH status', x: 14, y: 3.5, w: 4, h: 2, kind: 'server' },
+    { id: 'db', label: 'Postgres', sub: 'orders', x: 21, y: 3.5, w: 2.8, h: 2, kind: 'db' },
+  ]}
+  hops={[
+    { from: 'ana', to: 'guard', label: 'PATCH /orders/42', note: 'Ana sends status shipped, with her valid Bearer token.' },
+    { at: 'guard', note: 'The token verifies: user 1, role customer. Authentication succeeds, and that is all this guard checks.', tag: { guard: 'Ana, valid' } },
+    { from: 'guard', to: 'ctl', label: 'true', kind: 'response', note: 'Nothing asks what a customer may do, so the request goes on.' },
+    { from: 'ctl', to: 'db', label: 'UPDATE shipped', kind: 'data', note: 'The status of order 42 changes from pending to shipped, before the shop has even taken payment.', set: { db: 'hot' }, tag: { db: 'shipped' } },
+    { from: 'ctl', to: 'ana', label: '200 shipped', kind: 'response', note: 'Ana has just acted as the warehouse.', set: { ctl: 'hot' } },
+  ]}
+/>
+
+What stops a shopper from calling the admin routes? Today, nothing. `PATCH /orders/:id/status` should be
+for admins, who mark an order `shipped` or `delivered`. The guard from the last lesson only checks that
+the token is valid, and Ana's is. She can ship her own order, and she can also `POST /products` and
+change the Mug's price from 800 cents to 1.
+
+The rule is short: **only an admin changes an order's status**. It has to be enforced on the server,
+because a hidden button in the web shop protects nothing. Anyone can send the request by hand.
+
+In plain words: a valid login is not permission.
+
+## Who vs what
+<StepMeta short="Who vs what" kind="idea" />
+
+<Flow
+  label="No token stops at the AuthGuard with 401, a customer passes it and stops at the RolesGuard with 403, an admin reaches the handler"
+  w={24}
+  h={11}
+  nodes={[
+    { id: 'c', label: 'caller', x: 0.5, y: 4, w: 3.5, h: 2, kind: 'client' },
+    { id: 'a', label: 'AuthGuard', sub: 'who are you?', x: 7.5, y: 0.5, w: 4.5, h: 2, kind: 'plain' },
+    { id: 'r', label: 'RolesGuard', sub: 'may you?', x: 13.5, y: 7.5, w: 4.5, h: 2, kind: 'pattern' },
+    { id: 'h', label: 'updateStatus', sub: 'admin only', x: 20.3, y: 4, w: 3.5, h: 2, kind: 'server' },
+  ]}
+  hops={[
+    { from: 'c', to: 'a', label: 'PATCH, no token', note: 'First caller sends no token at all.' },
+    { from: 'a', to: 'c', label: '401 Unauthorized', kind: 'error', note: 'The server does not know who this is. 401 means: identify yourself.', set: { a: 'hot' } },
+    { from: 'c', to: 'a', label: 'PATCH as Ana', note: 'Second caller: Ana, role customer.', set: { a: 'normal' } },
+    { from: 'a', to: 'r', label: 'request.user', kind: 'data', note: 'Ana is identified, so the request passes to the roles check.' },
+    { from: 'r', to: 'c', label: '403 Forbidden', kind: 'error', note: 'The server knows exactly who she is, and the answer is no. 403 means: you may not.', set: { r: 'hot' } },
+    { from: 'c', to: 'a', label: 'PATCH as admin', note: 'Third caller: admin@shop.test, role admin.', set: { r: 'normal' } },
+    { from: 'a', to: 'r', label: 'request.user', kind: 'data', note: 'Identified again.' },
+    { from: 'r', to: 'h', label: 'true', kind: 'response', note: 'The role is allowed, so the handler runs.', set: { h: 'good' } },
+  ]}
+/>
+
+What is the difference between the two failures? They sound alike and mean different things.
+
+| Check | Question | Fails with | Thrown by |
+|---|---|---|---|
+| **Authentication** | Who are you? | 401 Unauthorized | `AuthGuard` |
+| **Authorization** | May you do this? | 403 Forbidden | `RolesGuard`, services |
+
+A 401 can be fixed by the caller: log in, or send the token. A 403 cannot. Logging in again as Ana
+changes nothing, because Ana is not allowed. That is why they are separate checks with separate
+statuses, and why a client treats them differently (401 shows the sign-in page, 403 shows "not
+allowed").
+
+The stage runs three callers through both guards. They run in this order: authentication first, because
+authorization needs the user. Step 4 shows what happens when the order is wrong.
+
+Two kinds of rule exist in the shop, and they use different tools:
+
+- **Role rules** depend on the kind of user, not on the data: "only an admin may `POST /products`".
+  A guard with metadata handles them (step 3).
+- **Ownership rules** depend on the row: "only the owner of order 42 may read it". The guard does not
+  have the order, so the service checks it (step 5).
+
+## @Roles and RolesGuard
+<StepMeta short="Roles guard" kind="technique" />
+
+<Flow
+  label="A Roles decorator stores admin on the handler, and the RolesGuard compares it with the role in request.user"
+  w={24}
+  h={10}
+  nodes={[
+    { id: 'ana', label: 'Ana', sub: 'customer', x: 0.5, y: 3.5, w: 4, h: 2, kind: 'client' },
+    { id: 'g', label: 'RolesGuard', sub: 'roles.guard.ts', x: 9.5, y: 3.5, w: 5, h: 2, kind: 'pattern' },
+    { id: 'ref', label: 'Reflector', sub: 'metadata reader', x: 9.5, y: 8.2, w: 5, h: 1.8, kind: 'worker' },
+    { id: 'h', label: 'updateStatus', sub: '@Roles admin', x: 19, y: 3.5, w: 4.5, h: 2, kind: 'server' },
+  ]}
+  hops={[
+    { from: 'ana', to: 'g', label: 'PATCH status', note: 'The AuthGuard already put Ana on the request: role customer.' },
+    { from: 'g', to: 'ref', label: 'roles for handler', note: 'The guard cannot see the decorator. It asks the Reflector for the roles stored on this handler and its class.' },
+    { from: 'ref', to: 'g', label: 'roles: admin', kind: 'data', note: 'The Reflector returns the array that @Roles stored.' },
+    { at: 'g', note: 'The list has admin only, and the user is a customer. includes gives false.', tag: { g: 'customer' } },
+    { from: 'g', to: 'ana', label: '403 Forbidden', kind: 'error', note: 'Nest turns false into 403. The handler never runs.', set: { g: 'hot' } },
+    { at: 'h', note: 'Routes with no @Roles have no list, so the guard returns true for any signed-in user.', tag: { h: 'guarded' } },
+  ]}
+/>
+
+How do you mark a route as admin-only without writing a check in the handler? The
+[Guards](#/frameworks/nest-guards) lesson previewed it: store the allowed roles as metadata, and read them in a
+guard. Here is the finished pair. First the decorator, typed with `Role`, which is
+`'customer' | 'admin'`:
+
+```ts
+export const Roles = Reflector.createDecorator<Role[]>();
+
+@Patch(':id/status')
+@Roles(['admin'])
+updateStatus(
+  @Param('id', ParseIntPipe) id: number,
+  @Body() dto: UpdateStatusDto,
+) {
+  return this.orders.setStatus(id, dto.status);
+}
+```
+
+`UpdateStatusDto` holds one field, `status: OrderStatus`. Put the same `@Roles(['admin'])` on
+`POST /products` and `PATCH /products/:id`. Now the guard that reads it:
+
+```ts
+@Injectable()
+export class RolesGuard implements CanActivate {
+  constructor(private readonly reflector: Reflector) {}
+
+  canActivate(context: ExecutionContext): boolean {
+    const roles = this.reflector.getAllAndOverride(Roles, [
+      context.getHandler(),
+      context.getClass(),
+    ]);
+    if (!roles) return true; // no @Roles: any signed-in user
+    const { user } = context.switchToHttp().getRequest();
+    return roles.includes(user.role);
+  }
+}
+```
+
+`getAllAndOverride` looks at the handler first and then the class, so a `@Roles` on a controller
+covers all its routes and a method can override it. Ana's role is `customer`, `['admin'].includes('customer')`
+is `false`, and Nest answers 403. For `admin@shop.test` the role is `admin` and the handler runs.
+
+The default matters. A route without `@Roles` passes any signed-in user, because the guard returns
+`true` when it finds no list. That fits `POST /orders`, which every customer may call. The
+authentication guard from the last lesson stays closed by default. This guard is open by default, so a
+route that needs admins must say so.
+
+## Guard order
+<StepMeta short="Guard order" kind="technique" />
+
+<Flow
+  label="Registered the wrong way round, the RolesGuard runs before request.user exists and crashes with 500; in the right order the AuthGuard comes first"
+  w={24}
+  h={11}
+  nodes={[
+    { id: 'c', label: 'admin', sub: 'admin@shop.test', x: 0.5, y: 4.5, w: 4.5, h: 2, kind: 'client' },
+    { id: 'r', label: 'RolesGuard', sub: 'needs request.user', x: 9, y: 0.5, w: 5.5, h: 2, kind: 'pattern' },
+    { id: 'a', label: 'AuthGuard', sub: 'sets request.user', x: 9, y: 8.5, w: 5.5, h: 2, kind: 'plain' },
+    { id: 'h', label: 'updateStatus', x: 19, y: 4.5, w: 4.5, h: 2, kind: 'server' },
+  ]}
+  hops={[
+    { from: 'c', to: 'r', label: 'PATCH status', note: 'Wrong order: RolesGuard is registered first, so it sees the request first.' },
+    { at: 'r', note: 'request.user does not exist yet. Reading user.role on undefined throws a TypeError.', tag: { r: 'user undefined' }, set: { r: 'hot' } },
+    { from: 'r', to: 'c', label: '500 Internal', kind: 'error', note: 'A valid admin gets a server error, and the cause is the order of two lines.' },
+    { from: 'c', to: 'a', label: 'PATCH status', note: 'Right order: AuthGuard first.', set: { r: 'normal' }, tag: { r: '' } },
+    { from: 'a', to: 'r', label: 'request.user', kind: 'data', note: 'It verifies the token and sets request.user, then the next guard runs.' },
+    { from: 'r', to: 'h', label: 'true', kind: 'response', note: 'The role is admin, so the handler runs.', set: { h: 'good' } },
+  ]}
+/>
+
+What decides which guard runs first? The order you register them in. Several `APP_GUARD` providers run
+in the order they appear, and the Guards lesson warned about it. Put both in one module's list, so
+the order is visible in one place:
+
+```ts
+providers: [
+  AuthService,
+  { provide: APP_GUARD, useClass: AuthGuard },
+  { provide: APP_GUARD, useClass: RolesGuard },
+],
+```
+
+This goes in `AuthModule`, next to the `AuthGuard` entry from the last lesson. `AuthGuard` is first, so
+`request.user` exists when `RolesGuard` reads it. If you swap the two lines, an admin gets a 500
+instead of a 200, as the stage shows. Do not spread the two registrations over several modules:
+the order then depends on which module Nest loads first.
+
+With `@UseGuards`, the order is the argument order, left to right. A global guard also runs before
+any guard on a controller or route, so a global `AuthGuard` plus `@UseGuards(RolesGuard)` on one
+controller is correct as well. The [request lifecycle](#/frameworks/nest-request-lifecycle) lists the order
+for global, controller and route levels.
+
+<Callout kind="watch-out">`RolesGuard` should never run before `AuthGuard`. If you test the order, an admin token that returns 500 is the symptom.</Callout>
+
+## Ownership
+<StepMeta short="Ownership" kind="technique" />
+
+<Flow
+  label="The service loads order 42 and compares its owner with the caller: Ana passes, a second customer gets 403"
+  w={24}
+  h={10}
+  nodes={[
+    { id: 'web', label: 'web shop', x: 0.5, y: 3.5, w: 4.5, h: 2, kind: 'client' },
+    { id: 'ctl', label: 'OrdersController', sub: 'findOne', x: 9.5, y: 3.5, w: 5, h: 2, kind: 'server' },
+    { id: 'svc', label: 'OrdersService', sub: 'ownership check', x: 19, y: 3.5, w: 4.5, h: 2, kind: 'pattern' },
+    { id: 'db', label: 'Postgres', x: 19.5, y: 8.2, w: 4, h: 1.8, kind: 'db' },
+  ]}
+  hops={[
+    { from: 'web', to: 'ctl', label: 'GET /orders/42', note: 'Ana asks for her order. @CurrentUser gives the controller her JwtUser.' },
+    { from: 'ctl', to: 'svc', label: 'findOne(42, user)', note: 'The controller passes the id and the user. The rule about owners is business logic, so it lives in the service.' },
+    { from: 'svc', to: 'db', label: 'load order 42', kind: 'data', note: 'The query also loads the order\'s user.', tag: { db: 'owner: 1' } },
+    { at: 'svc', note: 'The owner is user 1 and the caller is sub 1. They match.', tag: { svc: 'owner' }, set: { svc: 'good' } },
+    { from: 'svc', to: 'ctl', label: 'order 42', kind: 'response', note: 'The order goes back, and the controller answers 200.' },
+    { from: 'web', to: 'ctl', label: 'Ben: GET 42', note: 'Now Ben, another customer with user id 3, asks for the same order.', set: { svc: 'normal' } },
+    { at: 'svc', note: 'Owner 1 is not 3, and Ben is not an admin. The service refuses.', tag: { svc: 'not owner' }, set: { svc: 'hot' } },
+    { from: 'svc', to: 'ctl', label: '403 Forbidden', kind: 'error', note: 'A ForbiddenException travels up, and Nest answers 403.' },
+  ]}
+/>
+
+How do you stop Ben from reading Ana's order? No `@Roles` can do it, because both are customers. The
+decision needs the order, and the guard has not loaded it. So the **service** checks, right after it
+loads the row. The rule: an order may be read by its owner or by an admin.
+
+```ts
+async findOne(id: number, user: JwtUser): Promise<Order> {
+  const order = await this.orders.findOne({
+    where: { id },
+    relations: { user: true },
+  });
+  if (!order) throw new NotFoundException(`Order ${id} not found`);
+  const isOwner = order.user.id === user.sub;
+  if (!isOwner && user.role !== 'admin') throw new ForbiddenException();
+  return order;
+}
+```
+
+`this.orders` is the `Repository<Order>` from
+[Databases with TypeORM](#/frameworks/nest-typeorm-entities), and `relations: { user: true }` loads the owner so
+the check can read `order.user.id`. For Ana, `order.user.id` is 1 and `user.sub` is 1. For Ben it is 1
+against 3, so he is not the owner and is not an admin.
+
+Why the service and not the controller? The same rule must hold when another caller reuses
+`findOne`: a queue job, a gateway, a test. Putting it with the data keeps one copy, as in the
+layers of [Layered Architecture](#/backend/dp-layered). Handlers stay thin, as they did when
+`@CurrentUser()` took over the request plumbing.
+
+## 403 or 404
+<StepMeta short="403 or 404" kind="idea" />
+
+<Flow
+  label="Another customer gets the same 404 for Ana's order 42 as for an order that does not exist"
+  w={24}
+  h={10}
+  nodes={[
+    { id: 'ben', label: 'Ben', sub: 'customer', x: 0.5, y: 3.5, w: 4, h: 2, kind: 'client' },
+    { id: 'svc', label: 'OrdersService', sub: 'findOne', x: 9.5, y: 3.5, w: 5, h: 2, kind: 'pattern' },
+    { id: 'db', label: 'Postgres', sub: 'orders', x: 19.5, y: 3.5, w: 4, h: 2, kind: 'db' },
+  ]}
+  hops={[
+    { from: 'ben', to: 'svc', label: 'GET /orders/42', note: 'Ben probes order 42, which belongs to Ana.' },
+    { from: 'svc', to: 'db', label: 'order 42 for Ben', kind: 'data', note: 'The service looks for an order with id 42 and owner 3.' },
+    { at: 'svc', note: 'The order exists, but not for Ben, so the check treats it as missing.', tag: { svc: 'not his' } },
+    { from: 'svc', to: 'ben', label: '404 Not Found', kind: 'error', note: 'Message: Order 42 not found. Nothing says that 42 exists.', set: { svc: 'hot' } },
+    { from: 'ben', to: 'svc', label: 'GET /orders/999', note: 'Order 999 does not exist at all.', set: { svc: 'normal' }, tag: { svc: '' } },
+    { from: 'svc', to: 'db', label: 'order 999 for Ben', kind: 'data', note: 'The query finds no row.' },
+    { from: 'svc', to: 'ben', label: '404 Not Found', kind: 'error', note: 'The answer has the same status and the same shape. Ben cannot tell the two cases apart.' },
+  ]}
+/>
+
+Is 403 always the right answer for "not yours"? Not for ids. A 403 on `GET /orders/42` tells Ben that
+order 42 **exists**. With ids that count up, he can try 1, 2, 3, and learn how many orders the shop
+has and which ids are taken. That is a small leak and a real one.
+
+So for resources that belong to someone, answer **404** to everyone who may not see them. To Ben,
+Ana's order and a missing order look the same. The change is two lines in the service:
+
+```ts
+const allowed = order && (order.user.id === user.sub || user.role === 'admin');
+if (!allowed) throw new NotFoundException(`Order ${id} not found`);
+```
+
+The check itself did not change, only the exception. A second shape does away with the check: put the
+owner in the query, so the row is never loaded for the wrong caller.
+
+```ts
+const where =
+  user.role === 'admin' ? { id } : { id, user: { id: user.sub } };
+const order = await this.orders.findOne({ where, relations: { user: true } });
+if (!order) throw new NotFoundException(`Order ${id} not found`);
+```
+
+For an admin, `where` is `{ id: 42 }`. For a customer it also pins the owner, so the query returns 1
+row for Ana and none for Ben. Both give 404 for a miss, and no second check can be forgotten.
+
+Use 403 when the route is not secret, as in the step 3 case: that `PATCH /orders/:id/status` exists is
+no secret, and a customer who calls it should learn that she may not. Use 404 when the existence of
+the thing is the secret.
+
+## Policies
+<StepMeta short="Policies" kind="solution" />
+
+<Flow
+  label="OrdersService asks a single can function whether a user may read, ship or cancel an order, and the answers differ by role and status"
+  w={24}
+  h={10}
+  nodes={[
+    { id: 'svc', label: 'OrdersService', x: 0.5, y: 3.5, w: 5, h: 2, kind: 'server' },
+    { id: 'can', label: 'can()', sub: 'policies.ts', x: 10, y: 3.5, w: 5, h: 2, kind: 'pattern' },
+    { id: 'o', label: 'order 42', sub: 'Ana, pending', x: 19.5, y: 3.5, w: 4, h: 2, kind: 'plain' },
+  ]}
+  hops={[
+    { from: 'svc', to: 'can', label: 'Ana, read, 42', note: 'The service asks one function instead of repeating ifs.' },
+    { from: 'can', to: 'o', label: 'owner?', kind: 'data', note: 'The policy needs the order\'s owner and its status.' },
+    { at: 'can', note: 'Ana owns it, and reading is allowed for owners.', tag: { can: 'true' }, set: { can: 'good' } },
+    { from: 'svc', to: 'can', label: 'Ana, ship, 42', note: 'Now the question is whether Ana may ship.', set: { can: 'normal' } },
+    { at: 'can', note: 'Only an admin may ship. A customer never does, even for her own order.', tag: { can: 'false' }, set: { can: 'hot' } },
+    { from: 'svc', to: 'can', label: 'admin, ship, 42', note: 'An admin asks.', set: { can: 'normal' } },
+    { at: 'can', note: 'The admin rule is a single line at the top.', tag: { can: 'true' }, set: { can: 'good' } },
+  ]}
+/>
+
+What happens as the rules grow? Say a customer may also cancel her own order, but only while it is
+`pending`. Rules then depend on the user **and** the action **and** the row, and `if` statements
+spread over services and controllers. A **policy** puts them in one pure function:
+
+```ts
+type Action = 'read' | 'ship' | 'cancel';
+
+export function can(user: JwtUser, action: Action, order: Order): boolean {
+  if (user.role === 'admin') return true;
+  const owns = order.user.id === user.sub;
+  if (action === 'read') return owns;
+  if (action === 'cancel') return owns && order.status === 'pending';
+  return false; // customers never ship
+}
+```
+
+The function has no Nest in it, no database and no `async`. For Ana and order 42 (pending): `read`
+gives `true`, `cancel` gives `true`, `ship` gives `false`. Once the order is `shipped`, `cancel`
+gives `false`. The service calls it after loading the order,
+`if (!order || !can(user, 'read', order)) throw new NotFoundException(...)`, and a plain function is the
+easiest thing to unit test.
+
+When the rules outgrow one function (many roles, per-field rules, rules stored as data), a library such
+as CASL (`@casl/ability`) gives you an `Ability` object with the same idea: ask `can(action, subject)`.
+For the shop's two roles, the function above is enough.
+
+## A rules table
+<StepMeta short="Rules table" kind="case" />
+
+<Flow
+  label="A test runner walks the rules table row by row against the running API and compares each status"
+  w={24}
+  h={10}
+  nodes={[
+    { id: 'run', label: 'test runner', sub: 'one test per cell', x: 0.5, y: 3.5, w: 5, h: 2, kind: 'worker' },
+    { id: 'api', label: 'shop API', sub: 'guards + service', x: 10.5, y: 3.5, w: 5, h: 2, kind: 'server' },
+    { id: 'tbl', label: 'rules table', sub: 'role x route', x: 19.5, y: 8, w: 4, h: 2, kind: 'plain' },
+  ]}
+  hops={[
+    { from: 'tbl', to: 'run', label: 'expected status', kind: 'data', note: 'The table is the specification, and each cell becomes one test.' },
+    { from: 'run', to: 'api', label: 'PATCH as Ana', note: 'Row: PATCH /orders/42/status with Ana\'s token.' },
+    { from: 'api', to: 'run', label: '403', kind: 'error', note: 'Expected 403, got 403. The cell passes.', tag: { run: 'pass' } },
+    { from: 'run', to: 'api', label: 'GET 42 as Ben', note: 'Row: GET /orders/42 with Ben\'s token.', tag: { run: '' } },
+    { from: 'api', to: 'run', label: '404', kind: 'error', note: 'Expected 404, got 404. Pass.' },
+    { from: 'run', to: 'api', label: 'PATCH as admin', note: 'Row: the same PATCH with the admin token.' },
+    { from: 'api', to: 'run', label: '200', kind: 'response', note: 'Expected 200. A change to any rule now breaks a named test.', set: { run: 'good' } },
+  ]}
+/>
+
+How do you know every route enforces what you meant? Write the rules down as a table of role against
+route, and let the table become the tests. Ben is a second customer (user 3, `ben@shop.test`):
+
+| Route | Anonymous | Ana (customer) | Ben (customer) | Admin |
+|---|---|---|---|---|
+| `GET /products` | 200 | 200 | 200 | 200 |
+| `POST /products` | 401 | 403 | 403 | 201 |
+| `POST /orders` | 401 | 201 | 201 | 201 |
+| `GET /orders/42` | 401 | 200 | 404 | 200 |
+| `PATCH /orders/42/status` | 401 | 403 | 403 | 200 |
+
+Read a few cells aloud. Anonymous callers get 401 everywhere except the public catalogue, which is
+step 6 of the last lesson. A customer who tries an admin route gets 403. Ben reading Ana's order gets
+404 (step 6), and Ana gets 200 on the same URL. The admin gets 201 and 200 where they matter.
+
+This table is the work list for [End-to-End Tests](#/frameworks/nest-e2e-testing): each cell is one request with
+one `expect(status)`. A new route adds one row, and a changed rule fails the test that names it. Guards
+are easy to loosen by accident, and this is the cheapest net you can put under them.
+
+## Recap
+<StepMeta short="Recap" kind="recap" />
+
+<Flow
+  label="AuthGuard identifies, RolesGuard checks the role, the service checks ownership, and each failure has its own status"
+  w={24}
+  h={10}
+  nodes={[
+    { id: 'c', label: 'caller', x: 0.5, y: 3.5, w: 3.2, h: 2, kind: 'client' },
+    { id: 'a', label: 'AuthGuard', sub: '401', x: 6.5, y: 3.5, w: 3.2, h: 2, kind: 'plain' },
+    { id: 'r', label: 'RolesGuard', sub: '403', x: 12.5, y: 3.5, w: 3.2, h: 2, kind: 'pattern' },
+    { id: 's', label: 'service', sub: '404 / 403', x: 18.5, y: 3.5, w: 3.2, h: 2, kind: 'server' },
+  ]}
+  hops={[
+    { from: 'c', to: 'a', label: 'request', note: 'Step one: who is it? No valid token ends here with 401.' },
+    { from: 'a', to: 'r', label: 'request.user', kind: 'data', note: 'The identity is on the request.' },
+    { from: 'r', to: 's', label: 'true', kind: 'response', note: 'Step two: does the role allow the route? A customer on an admin route ends here with 403.', set: { s: 'good' } },
+    { at: 's', note: 'Step three: does this row belong to the caller? If not, 404, or a policy says no.', tag: { s: 'owner' } },
+  ]}
+/>
+
+Authorization decides what a known user may do, and it comes after authentication.
+
+- 401 means "I do not know you" and comes from the `AuthGuard`. 403 means "I know you, and no" and comes
+  from a `RolesGuard` or a service.
+- `@Roles(['admin'])` is metadata made with `Reflector.createDecorator<Role[]>()`. The `RolesGuard`
+  reads it with `getAllAndOverride` and compares it with `request.user.role`. No `@Roles` means any
+  signed-in user.
+- Register `AuthGuard` before `RolesGuard`. The other way round gives a 500, because `request.user` is
+  not set yet.
+- Ownership rules need the row, so they live in the service: the owner or an admin may read order 42.
+- Answer 404 where the existence of a row is the secret, so ids cannot be probed.
+- Past two or three rules, put them in one pure `can(user, action, order)` function. CASL exists for
+  larger rule sets.
+- Turn the role-by-route table into end-to-end tests.
+
+Next, [Unit Tests with the Testing Module](#/frameworks/nest-unit-testing) starts the testing module: you test
+the guard, the service and the rules you just wrote.

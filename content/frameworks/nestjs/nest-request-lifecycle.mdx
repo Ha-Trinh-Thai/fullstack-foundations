@@ -1,0 +1,436 @@
+---
+title: "The Request Lifecycle"
+order: 1
+group: "Pipeline Pieces"
+summary: "Follow one request through Nest: middleware, guards, interceptors, pipes, the handler and exception filters, in what order, and where each one is bound."
+minutes: 15
+level: intermediate
+status: ready
+learn:
+  - text: Why checks that every route needs should not live in the handler
+    step: 1
+  - text: The order of the pipeline, from middleware to exception filters
+    step: 2
+  - text: What job each of the five pieces does, and what it can see
+    step: 3
+  - text: The four binding levels and the order inside a level, in and out
+    step: 5
+  - text: What ExecutionContext tells a guard, interceptor or filter
+    step: 6
+  - text: Why APP_GUARD gets dependency injection and useGlobalGuards does not
+    step: 7
+---
+
+A request to `POST /orders` does a lot before your handler starts: who is calling, is the body valid,
+how long did this take. Plain Express answers with a chain of functions you line up by hand, as in
+[Chain of Responsibility & Middleware](#/backend/dp-chain-middleware). Nest splits the chain into **five
+kinds of pieces**, each with one job and a fixed place in the order. This lesson is the map. The next
+seven lessons of this module build one piece each.
+
+The network side (DNS, TCP, TLS) is in [How a Request Travels](#/system-design/request-lifecycle).
+Here the request is already inside your process.
+
+Every step has a **flow** on the stage. Boxes are the pieces, and the coloured messages are the request
+and its replies. It plays by itself; **Pause**, **Step** and **Replay** sit next to the note, and the
+dots under the note jump to any hop.
+
+## Where does this check go?
+<StepMeta short="Where?" kind="problem" />
+
+<Flow
+  label="One handler does authentication, validation, timing and error mapping before and around the order logic"
+  w={24}
+  h={10}
+  nodes={[
+    { id: 'c', label: 'client', x: 0.5, y: 2, w: 4, h: 2, kind: 'client' },
+    { id: 'h', label: 'OrdersController', sub: 'create(): 40 lines', x: 9.5, y: 2, w: 5.5, h: 2, kind: 'server' },
+    { id: 'o', label: 'cancelOrder', sub: 'same 30 lines again', x: 9.5, y: 6.5, w: 5.5, h: 2, kind: 'server' },
+    { id: 'pg', label: 'Postgres', x: 19.5, y: 2, w: 4, h: 2, kind: 'db' },
+  ]}
+  hops={[
+    { from: 'c', to: 'h', label: 'POST /orders', note: 'One request arrives at one handler.' },
+    { at: 'h', note: 'First 6 lines: read the token and verify it. That is authentication.', tag: { h: 'auth' } },
+    { at: 'h', note: 'Next 8 lines: check that items is an array of valid lines.', tag: { h: 'validation' } },
+    { at: 'h', note: 'It also times the call and logs it, and wraps the work in try and catch to map errors.', tag: { h: 'timing, errors' } },
+    { from: 'h', to: 'pg', label: 'INSERT order', kind: 'data', note: 'Only 6 of the 40 lines are about orders.', set: { pg: 'good' } },
+    { at: 'o', note: 'cancelOrder needs the same four concerns. Each handler pastes its own copy.', tag: { o: 'copy' }, set: { o: 'hot' } },
+  ]}
+/>
+
+Why does an order handler grow to 40 lines when creating an order takes 6? Because every route
+needs the same four things around the real work: prove who is calling, check the input, measure the
+time, turn failures into HTTP statuses. Here is `POST /orders` with all of it inline:
+
+```ts
+@Post('orders')
+async create(@Req() req: Request, @Body() body: any) {
+  const started = Date.now();
+  const token = req.headers.authorization?.split(' ')[1];
+  if (!token) throw new UnauthorizedException();
+  const user = await this.jwt.verifyAsync(token);
+  if (!Array.isArray(body.items)) throw new BadRequestException();
+  try {
+    const order = await this.orders.create(user.sub, body.items);
+    this.logger.log(`POST /orders ${Date.now() - started} ms`);
+    return order;
+  } catch (e) {
+    if (e instanceof OutOfStockError) throw new ConflictException(e.message);
+    throw e;
+  }
+}
+```
+
+The line `this.orders.create(...)` is the order logic. Everything else is the same in `cancelOrder`, and
+in the 8 routes of the shop. Copies drift: one forgets the token check, another logs in a different
+format. The handler is also hard to test, since each test needs a token, a timer and a body.
+
+Nest moves these concerns out of the handler and into **pipeline pieces**. A request passes through
+the pieces in a fixed order, so you attach a concern once and Nest runs it for you.
+
+## The order
+<StepMeta short="The order" kind="idea" />
+
+<Flow
+  label="A request enters through middleware, guard, interceptor and pipe, reaches the handler, and a throw jumps to the exception filter"
+  w={24}
+  h={10}
+  nodes={[
+    { id: 'c', label: 'client', x: 0.5, y: 6.5, w: 3.8, h: 2, kind: 'client' },
+    { id: 'm', label: 'middleware', x: 0.5, y: 1.5, w: 3.8, h: 2, kind: 'plain' },
+    { id: 'g', label: 'guard', x: 7, y: 1.5, w: 3.8, h: 2, kind: 'pattern' },
+    { id: 'i', label: 'interceptor', x: 13.5, y: 1.5, w: 3.8, h: 2, kind: 'pattern' },
+    { id: 'p', label: 'pipe', x: 20, y: 1.5, w: 3.8, h: 2, kind: 'pattern' },
+    { id: 'h', label: 'handler', x: 20, y: 6.5, w: 3.8, h: 2, kind: 'server' },
+    { id: 'f', label: 'exception filter', x: 13.5, y: 6.5, w: 3.8, h: 2, kind: 'pattern' },
+  ]}
+  zones={[
+    { x: 0.2, y: 0.2, w: 23.8, h: 4.2, title: 'before the handler' },
+  ]}
+  hops={[
+    { from: 'c', to: 'm', label: 'POST /orders', note: 'Middleware sees the request first, before Nest knows which handler it will reach.' },
+    { from: 'm', to: 'g', label: 'req, res', note: 'The guard is the first piece that knows the target. It says yes or no.' },
+    { from: 'g', to: 'i', label: 'true', kind: 'response', note: 'On yes, the interceptor starts. Its before-code runs now and its after-code runs later.' },
+    { from: 'i', to: 'p', label: 'arguments', kind: 'data', note: 'Pipes convert and validate the handler arguments, as late as possible.' },
+    { from: 'p', to: 'h', label: 'CreateOrderDto', kind: 'data', note: 'Only a valid, converted argument reaches your code.' },
+    { from: 'h', to: 'i', label: 'result', kind: 'response', note: 'The result travels back through the interceptor, which can still change it.' },
+    { from: 'i', to: 'c', label: '201 Created', kind: 'response', note: 'The reply leaves. Order 42 is 2 Mugs and 1 Cap: 2 x 800 + 1200 = 2800 cents.' },
+    { from: 'h', to: 'f', label: 'throw', kind: 'error', note: 'A throw anywhere skips ahead to the exception filters. They build the error reply.' },
+  ]}
+/>
+
+What order does Nest use? One line to remember:
+
+**request → middleware → guards → interceptors (before) → pipes → handler → interceptors (after) → exception filters → response**
+
+Follow it on `POST /orders`. A shopper posts 2 Mugs and 1 Cap. **Middleware** runs first, on the raw
+request. The **guard** checks the token. The **interceptor** starts a timer. The **pipe** turns the
+body into a `CreateOrderDto` and checks `qty` is 1 to 10. The **handler** creates order 42 for
+2 × 800 + 1200 = 2800 cents. On the way out, the interceptor stops its timer, and the 201 goes back.
+Exception filters only run when something throws, anywhere along the way.
+
+Why this order? Cheap and broad checks come first. A request without a token should not cost a body
+parse, so guards come before pipes. Pipes run late, right before the handler, because they work on
+the handler's arguments. Interceptors sit around the handler so they can measure it and still change
+what it returns.
+
+## One job each
+<StepMeta short="One job each" kind="idea" />
+
+<Flow
+  label="Five pieces, each with a different job and a different view of the request"
+  w={24}
+  h={10}
+  nodes={[
+    { id: 'c', label: 'request', sub: 'POST /orders', x: 0.5, y: 0.1, w: 4.5, h: 2, kind: 'client' },
+    { id: 'm', label: 'middleware', sub: 'sees raw req and res', x: 10, y: 0.3, w: 6.5, h: 1.6, kind: 'plain' },
+    { id: 'g', label: 'guard', sub: 'says yes or no', x: 10, y: 2.4, w: 6.5, h: 1.6, kind: 'pattern' },
+    { id: 'i', label: 'interceptor', sub: 'wraps the handler', x: 10, y: 4.5, w: 6.5, h: 1.6, kind: 'pattern' },
+    { id: 'p', label: 'pipe', sub: 'converts arguments', x: 10, y: 6.6, w: 6.5, h: 1.6, kind: 'pattern' },
+    { id: 'f', label: 'exception filter', sub: 'shapes errors', x: 10, y: 8.7, w: 6.5, h: 1.2, kind: 'pattern' },
+  ]}
+  hops={[
+    { from: 'c', to: 'm', label: 'raw request', note: 'Middleware is the Express idea unchanged: a function of req, res and next.', set: { m: 'active' } },
+    { at: 'g', note: 'A guard answers one question: may this request go on? It knows the class and method that will run.', tag: { g: 'yes or no' }, set: { m: 'normal', g: 'active' } },
+    { at: 'i', note: 'An interceptor runs code before and after the handler, and can change the result.', tag: { i: 'before, after' }, set: { g: 'normal', i: 'active' } },
+    { at: 'p', note: 'A pipe turns the string "7" into the number 7, or throws a 400.', tag: { p: '"7" to 7' }, set: { i: 'normal', p: 'active' } },
+    { at: 'f', note: 'A filter turns a thrown error into the reply the client sees, such as 409.', tag: { f: 'error to 409' }, set: { p: 'normal', f: 'active' } },
+  ]}
+/>
+
+Why five pieces and not one kind of function? Because the jobs need different inputs and give
+different outputs, and keeping them apart makes each easy to name and test.
+
+- **Middleware** is a function of `req`, `res` and `next`. It sees the raw request and knows nothing
+  about the route. Use it for request ids and raw-body work. See [Middleware](#/frameworks/nest-middleware).
+- **Guards** return a yes or a no. They know which handler will run, so they can read decorators. See
+  [Guards](#/frameworks/nest-guards).
+- **Interceptors** wrap the handler. Before it runs they can start a timer; afterwards they can map the
+  result. See [Interceptors](#/frameworks/nest-interceptors).
+- **Pipes** transform or validate one argument at a time. See [Pipes & Transformation](#/frameworks/nest-pipes).
+- **Exception filters** catch what was thrown and shape the reply. See
+  [Exceptions & Exception Filters](#/frameworks/nest-exception-filters).
+
+In plain words: middleware prepares, a guard decides, an interceptor wraps, a pipe converts, a filter
+reports.
+
+## Binding levels
+<StepMeta short="Binding levels" kind="technique" />
+
+<Flow
+  label="A pipe bound at four levels, from the whole app down to one parameter, with the arguments passing each level in turn"
+  w={24}
+  h={9}
+  nodes={[
+    { id: 'g', label: 'global', sub: 'main.ts', x: 0, y: 3.5, w: 4, h: 2, kind: 'plain' },
+    { id: 'c', label: 'controller', sub: 'OrdersController', x: 6.7, y: 3.5, w: 4, h: 2, kind: 'server' },
+    { id: 'r', label: 'route', sub: 'findOne()', x: 13.4, y: 3.5, w: 4, h: 2, kind: 'server' },
+    { id: 'a', label: 'parameter', sub: 'id', x: 20, y: 3.5, w: 4, h: 2, kind: 'pattern' },
+  ]}
+  hops={[
+    { at: 'g', note: 'app.useGlobalPipes(...) in main.ts covers every route in the app.', tag: { g: 'all routes' } },
+    { from: 'g', to: 'c', label: 'arguments', kind: 'data', note: 'A pipe bound on the controller class covers its routes only.', tag: { c: 'class' } },
+    { from: 'c', to: 'r', label: 'arguments', kind: 'data', note: 'A pipe on a method covers that route only.', tag: { r: 'method' } },
+    { from: 'r', to: 'a', label: 'arguments', kind: 'data', note: 'A pipe in a parameter decorator covers that one argument, here the id.', tag: { a: 'ParseIntPipe' } },
+    { at: 'a', note: 'The order is wide to narrow: global, controller, route, then parameter.', set: { a: 'good' } },
+  ]}
+/>
+
+Where do you attach a piece? At one of up to four **binding levels**, from widest to narrowest:
+**global** (the whole app), **controller** (every route of a class), **route** (one method), and for
+pipes also **parameter** (one argument). A decorator binds guards, interceptors, pipes and
+filters: `@UseGuards`, `@UseInterceptors`, `@UsePipes`, `@UseFilters`.
+
+```ts
+@Controller('orders')
+@UseGuards(AuthGuard) // controller level: every route below
+export class OrdersController {
+  @Get(':id')
+  @UseInterceptors(TimingInterceptor) // route level: this method only
+  findOne(@Param('id', ParseIntPipe) id: number) {} // parameter level
+}
+```
+
+The stage follows the pipe case. `AuthGuard` guards every `OrdersController` route. `TimingInterceptor`
+times `findOne` only. `ParseIntPipe` converts just the `id`, so `GET /orders/42` gives the number 42.
+The global level lives in `main.ts`:
+
+```ts
+const app = await NestFactory.create(AppModule);
+app.useGlobalPipes(new ValidationPipe({ whitelist: true, transform: true }));
+await app.listen(process.env.PORT ?? 3000);
+```
+
+Pick the narrowest level that covers what you need. A rule that every route needs belongs at the
+global level. A rule that two routes need belongs on the route.
+
+## Order within a level
+<StepMeta short="Order inside" kind="technique" />
+
+<Flow
+  label="Three interceptors run global, controller, route on the way in and route, controller, global on the way out"
+  w={24}
+  h={9}
+  nodes={[
+    { id: 'g', label: 'global', sub: 'LoggingInterceptor', x: 0, y: 3.5, w: 4, h: 2, kind: 'pattern' },
+    { id: 'c', label: 'controller', sub: 'ClassSerializer…', x: 6.7, y: 3.5, w: 4, h: 2, kind: 'pattern' },
+    { id: 'r', label: 'route', sub: 'TimingInterceptor', x: 13.4, y: 3.5, w: 4, h: 2, kind: 'pattern' },
+    { id: 'h', label: 'handler', sub: 'create()', x: 20, y: 3.5, w: 4, h: 2, kind: 'server' },
+  ]}
+  hops={[
+    { from: 'g', to: 'c', label: 'before', note: 'On the way in the widest level goes first: global, then controller.' },
+    { from: 'c', to: 'r', label: 'before', note: 'Then the route level, the closest to the handler.' },
+    { from: 'r', to: 'h', label: 'call', note: 'The handler runs once, in the middle.' },
+    { from: 'h', to: 'r', label: 'result', kind: 'response', note: 'On the way out the order reverses. The route interceptor sees the result first.', set: { r: 'good' } },
+    { from: 'r', to: 'c', label: 'after', kind: 'response', note: 'Then the controller one: an onion, just like the Express middleware that calls next().', set: { c: 'good' } },
+    { from: 'c', to: 'g', label: 'after', kind: 'response', note: 'The global interceptor has the last word on the response.', set: { g: 'good' } },
+  ]}
+/>
+
+What if the same kind of piece is bound at several levels? The order inside is fixed:
+
+- **Guards**: global, then controller, then route. Several guards at one level run in the order you list
+  them.
+- **Interceptors, before the handler**: global, controller, route. **After** the handler the order
+  reverses: route, controller, global. The stage shows this onion: the first interceptor in is the last
+  one out.
+- **Pipes**: global, controller, route, parameter. Several pipes on one parameter run left to right.
+- **Exception filters**: route first, then controller, then global. The **first filter that catches the
+  error wins**, so a route filter can override a global one. This runs in the opposite direction to
+  the others, from narrow to wide.
+
+A worked case: global `LoggingInterceptor`, controller `ClassSerializerInterceptor`, route
+`TimingInterceptor`. The before-code runs logging, serializer, timing. The after-code runs timing,
+serializer, logging. A timer on the route therefore measures only the handler, and a timer in the
+global interceptor measures the handler and the two interceptors inside it.
+
+## ExecutionContext
+<StepMeta short="Context" kind="technique" />
+
+<Flow
+  label="A guard asks the ExecutionContext for the class, the handler and the HTTP request"
+  w={24}
+  h={10}
+  nodes={[
+    { id: 'g', label: 'guard', sub: 'or interceptor, filter', x: 0.5, y: 3.5, w: 5, h: 2, kind: 'pattern' },
+    { id: 'x', label: 'ExecutionContext', sub: 'one per call', x: 9.5, y: 3.5, w: 5.5, h: 2, kind: 'worker' },
+    { id: 't', label: 'OrdersController', sub: 'class and method', x: 19, y: 0.6, w: 4.8, h: 2, kind: 'server' },
+    { id: 'q', label: 'Express request', sub: 'and response', x: 19, y: 6.4, w: 4.8, h: 2, kind: 'plain' },
+  ]}
+  edges={[
+    { from: 'x', to: 't', label: 'wraps', dashed: true },
+    { from: 'x', to: 'q', label: 'wraps', dashed: true },
+  ]}
+  hops={[
+    { from: 'g', to: 'x', label: 'getClass()', note: 'A guard has no req parameter. It asks the context what is being called.' },
+    { from: 'x', to: 'g', label: 'OrdersController', kind: 'data', note: 'The class that owns the route.' },
+    { from: 'g', to: 'x', label: 'getHandler()', note: 'Then the method itself, so the guard can read its decorators.' },
+    { from: 'x', to: 'g', label: 'create', kind: 'data', note: 'The reference to the method create, not a call to it.' },
+    { from: 'g', to: 'x', label: 'switchToHttp()', note: 'The same guard class can serve WebSockets or microservices, so you pick the HTTP view first.' },
+    { from: 'x', to: 'g', label: 'request', kind: 'data', note: 'getRequest() on that view returns the Express request.' },
+  ]}
+/>
+
+How does a piece learn what it is protecting? Through an **`ExecutionContext`**, an object Nest
+passes to guards and interceptors that describes the current call. Exception filters get its base
+type, **`ArgumentsHost`**, which has the same `switchToHttp()` method.
+
+```ts
+const request = context.switchToHttp().getRequest();
+const response = context.switchToHttp().getResponse();
+const target = context.getClass(); // OrdersController
+const method = context.getHandler(); // create
+const kind = context.getType(); // 'http', 'ws' or 'rpc'
+```
+
+`getClass()` and `getHandler()` return the class and the method, as references. Hand them to the
+Reflector and you read the decorators on them ([Guards](#/frameworks/nest-guards), step 5). `getType()` says
+whether this call is HTTP, a WebSocket message (`'ws'`) or a microservice message (`'rpc'`), for
+guards that serve more than one. Plain middleware gets no context. It sees only `req`, `res` and
+`next`, which is why it cannot know the handler.
+
+## APP_GUARD vs useGlobalGuards
+<StepMeta short="Global binding" kind="technique" />
+
+<Flow
+  label="A guard made with new in main.ts has no dependencies, while one registered as APP_GUARD is built by the injector"
+  w={24}
+  h={10}
+  nodes={[
+    { id: 'main', label: 'main.ts', sub: 'useGlobalGuards', x: 0.5, y: 0.8, w: 5, h: 2, kind: 'worker' },
+    { id: 'g1', label: 'new AuthGuard()', sub: 'no container', x: 10, y: 0.8, w: 5.5, h: 2, kind: 'pattern' },
+    { id: 'mod', label: 'AppModule', sub: '@Module', x: 0.5, y: 6.5, w: 5, h: 2, kind: 'plain' },
+    { id: 'inj', label: 'injector', x: 10, y: 6.5, w: 5.5, h: 2, kind: 'worker' },
+    { id: 'g2', label: 'AuthGuard', sub: 'via APP_GUARD', x: 19, y: 6.5, w: 4.8, h: 2, kind: 'pattern' },
+  ]}
+  hops={[
+    { from: 'main', to: 'g1', label: 'new', note: 'In main.ts you build the guard yourself, before the app exists.' },
+    { at: 'g1', note: 'It needs a JwtService. The container has one, but this object was made outside it.', tag: { g1: 'no JwtService' }, set: { g1: 'down' } },
+    { from: 'mod', to: 'inj', label: 'APP_GUARD', note: 'A provider with the APP_GUARD token tells Nest to bind the guard globally.' },
+    { from: 'inj', to: 'g2', label: 'JwtService', kind: 'data', note: 'The injector builds the guard and passes its constructor arguments.' },
+    { at: 'g2', note: 'The guard has its dependencies and is bound to every route.', tag: { g2: 'injected' }, set: { g2: 'good' } },
+  ]}
+/>
+
+Two ways bind a guard to the whole app, and they differ in one thing: dependency injection. In
+`main.ts` you can write:
+
+```ts
+app.useGlobalGuards(new AuthGuard(jwt)); // where does jwt come from?
+```
+
+The `new` happens outside the container, so you must supply every constructor argument yourself. A
+guard that needs `JwtService` and `ConfigService` is awkward there. The provider form has no such
+problem:
+
+```ts
+providers: [{ provide: APP_GUARD, useClass: AuthGuard }],
+```
+
+`APP_GUARD`, `APP_INTERCEPTOR`, `APP_PIPE` and `APP_FILTER` come from `@nestjs/core`. Nest builds
+the class like any provider, injects its dependencies, and binds it globally. Use the provider form
+whenever the piece has dependencies, which is nearly always. The `main.ts` form stays handy for
+pieces with none, such as `new ValidationPipe({ whitelist: true })`.
+
+<Callout kind="watch-out">`useGlobalGuards` in main.ts is outside every module. A guard that needs a provider belongs in `APP_GUARD`.</Callout>
+
+## POST /orders end to end
+<StepMeta short="End to end" kind="case" />
+
+<Flow
+  label="POST /orders passes request-id middleware, AuthGuard, TimingInterceptor and ValidationPipe, then the handler throws and a filter returns 409"
+  w={24}
+  h={10}
+  nodes={[
+    { id: 'c', label: 'Ana', sub: 'web shop', x: 0.5, y: 6.5, w: 3.8, h: 2, kind: 'client' },
+    { id: 'm', label: 'RequestId', sub: 'middleware', x: 0.5, y: 1.5, w: 3.8, h: 2, kind: 'plain' },
+    { id: 'g', label: 'AuthGuard', sub: 'guard', x: 7, y: 1.5, w: 3.8, h: 2, kind: 'pattern' },
+    { id: 'i', label: 'TimingInterceptor', x: 13.5, y: 1.5, w: 3.8, h: 2, kind: 'pattern' },
+    { id: 'p', label: 'ValidationPipe', sub: 'pipe', x: 20, y: 1.5, w: 3.8, h: 2, kind: 'pattern' },
+    { id: 'h', label: 'OrdersService', sub: 'handler', x: 20, y: 6.5, w: 3.8, h: 2, kind: 'server' },
+    { id: 'f', label: 'OutOfStockFilter', sub: 'filter', x: 13.5, y: 6.5, w: 3.8, h: 2, kind: 'pattern' },
+  ]}
+  hops={[
+    { from: 'c', to: 'm', label: 'POST /orders', note: 'Ana orders 2 Mugs. The Mug has stock 1, so this order cannot succeed.' },
+    { at: 'm', note: 'The middleware puts an x-request-id on the request, so every log line of this call can share it.', tag: { m: 'id a1b2' } },
+    { from: 'm', to: 'g', label: 'req, res', note: 'The guard reads the Bearer token.' },
+    { from: 'g', to: 'i', label: 'user: ana', kind: 'data', note: 'The token is valid. The guard stored the user on the request and says true.' },
+    { from: 'i', to: 'p', label: 'start timer', kind: 'data', note: 'The interceptor notes the start time and lets the call go on.' },
+    { from: 'p', to: 'h', label: 'CreateOrderDto', kind: 'data', note: 'qty 2 is between 1 and 10, so the body is valid. A qty of 11 would have stopped here with 400.' },
+    { from: 'h', to: 'f', label: 'OutOfStockError', kind: 'error', note: 'OrdersService finds stock 1 for a request of 2 and throws. The filter that catches this type takes over.', set: { h: 'down' } },
+    { from: 'f', to: 'c', label: '409 Conflict', kind: 'error', note: 'The filter maps the domain error to 409. The error body, not a stack trace, goes to Ana.', set: { f: 'good' } },
+  ]}
+/>
+
+What happens to one real request? Follow the stage: Ana posts `{ items: [{ productId: 1, qty: 2 }] }`.
+The Mug has `stock: 1`.
+
+1. **Middleware** adds the request id `a1b2`.
+2. **`AuthGuard`** verifies the Bearer token and sets `request.user` to Ana.
+3. **`TimingInterceptor`** records the start time.
+4. **`ValidationPipe`** checks the body. `qty: 2` passes, since the limit is 1 to 10.
+5. **The handler** calls `OrdersService`, which throws `OutOfStockError`: stock 1, wanted 2.
+6. **`OutOfStockFilter`** catches that class and replies with 409.
+
+The reply body follows Nest's default error shape. The domain error has no idea what HTTP is, and the
+filter does the mapping at the edge:
+
+```json
+{ "statusCode": 409, "message": "Mug is out of stock", "error": "Conflict" }
+```
+
+Try changing one thing. With `qty: 11` the pipe throws a `BadRequestException` at step 4, and the
+handler never runs. Without the token, the guard throws at step 2, and the pipe never runs. Every stop
+is a different piece, and each lives in one place.
+
+## Recap
+<StepMeta short="Recap" kind="recap" />
+
+<Flow
+  label="The whole pipeline in one line, with each piece's job"
+  w={24}
+  h={9}
+  nodes={[
+    { id: 'm', label: 'middleware', sub: 'prepare', x: 0.2, y: 3.5, w: 3.8, h: 2, kind: 'plain' },
+    { id: 'g', label: 'guard', sub: 'decide', x: 6.7, y: 3.5, w: 3.8, h: 2, kind: 'pattern' },
+    { id: 'i', label: 'interceptor', sub: 'wrap', x: 13.2, y: 3.5, w: 3.8, h: 2, kind: 'pattern' },
+    { id: 'p', label: 'pipe', sub: 'convert', x: 19.7, y: 3.5, w: 3.8, h: 2, kind: 'pattern' },
+  ]}
+  hops={[
+    { from: 'm', to: 'g', label: 'req, res', note: 'Middleware runs before Nest knows the handler.' },
+    { from: 'g', to: 'i', label: 'true', kind: 'response', note: 'A guard stops the request early with 401 or 403.' },
+    { from: 'i', to: 'p', label: 'arguments', kind: 'data', note: 'An interceptor wraps the handler, before and after.' },
+    { at: 'p', note: 'A pipe converts one argument, then the handler runs. A throw anywhere goes to a filter.', tag: { p: 'then handler' } },
+  ]}
+/>
+
+- The order is middleware, guards, interceptors, pipes, handler, interceptors on the way out, then
+  exception filters.
+- Each piece has one job: middleware prepares, a guard decides, an interceptor wraps, a pipe converts,
+  a filter reports.
+- Bind a piece globally, on a controller, on a route or on a parameter. Inside a level, guards and
+  pipes go wide to narrow, interceptors unwind, and filters go narrow to wide.
+- `ExecutionContext` gives `getClass()`, `getHandler()`, `getType()` and `switchToHttp()`.
+- Use `APP_GUARD` and its siblings when a piece needs dependencies. `app.useGlobal...` has no
+  container.
+
+Next, [Middleware](#/frameworks/nest-middleware) is the first piece and the closest to Express.

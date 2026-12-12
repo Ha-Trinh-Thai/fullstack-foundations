@@ -1,0 +1,406 @@
+---
+title: "Security Essentials"
+order: 8
+group: "Production"
+summary: "Harden the shop API: rate limiting with @nestjs/throttler, helmet headers, CORS for the web shop, proxies, input limits, and errors that leak nothing."
+minutes: 14
+level: intermediate
+status: ready
+learn:
+  - text: Why login needs a rate limit, and how ThrottlerModule and ThrottlerGuard give a 429
+    step: 2
+  - text: How to set a stricter limit on one route and skip a limit on another
+    step: 3
+  - text: What helmet and enableCors each protect, and why CORS is not authentication
+    step: 5
+  - text: Why every client looks like one IP behind a proxy until trust proxy is set
+    step: 6
+  - text: How body limits, whitelisting and query parameters keep input in bounds
+    step: 7
+  - text: How to keep stack traces and database details out of error responses
+    step: 8
+---
+
+The shop API now has guards, validation and JWT sign-in. That covers who may do what. It says nothing about
+**how often**, **from where**, or **what the response gives away**. A few small settings cover most of
+that gap, and each one takes a few lines in Nest. The system-design view of limits is in
+[Rate Limiting](#/system-design/rate-limiting). This lesson shows the Nest settings, in the order a
+request meets them.
+
+Each step has a **flow** on the stage. Boxes are shoppers, an attacker, a proxy and Nest objects, and the
+messages are requests and replies. **Pause**, **Step** and **Replay** sit next to the note.
+
+## Login under attack
+<StepMeta short="Under attack" kind="problem" />
+
+<Flow
+  label="A script sends password guesses for ana@shop.test, and every guess costs a database read and a password hash"
+  w={24}
+  h={10}
+  nodes={[
+    { id: 'bot', label: 'attacker', sub: 'one script', x: 0.5, y: 3.8, w: 4.5, h: 2.2, kind: 'client' },
+    { id: 'auth', label: 'AuthService', sub: 'POST /auth/login', x: 9.5, y: 3.8, w: 5.5, h: 2.2, kind: 'server' },
+    { id: 'db', label: 'Postgres', sub: 'users', x: 19.5, y: 3.8, w: 4, h: 2.2, kind: 'db' },
+  ]}
+  hops={[
+    { from: 'bot', to: 'auth', label: 'guess 1', note: 'The script tries ana@shop.test with a common password. Nothing in the app says "slow down".' },
+    { from: 'auth', to: 'db', label: 'findByEmail', kind: 'data', note: 'Each guess reads the user row.' },
+    { at: 'auth', note: 'Then it hashes the guess to compare. A good hash is slow on purpose, about 100 ms of CPU per check.', tag: { auth: '100 ms' }, set: { auth: 'hot' } },
+    { from: 'auth', to: 'bot', label: '401 Unauthorized', kind: 'error', note: 'Wrong. The script sends guess 2 straight away.' },
+    { at: 'bot', note: '10,000 guesses an hour is under 3 a second, easy for one laptop. They burn 1,000 seconds of server CPU, and one of them may be right.', tag: { bot: '10,000 / h' } },
+  ]}
+/>
+
+What stops someone from guessing passwords all day? Today, nothing. Say a script targets
+`ana@shop.test` and makes 10,000 guesses in an hour. Each guess is a valid request that passes
+validation, so the app treats it like any login. Two things go wrong. A common password may match, and
+the hash that protects stored passwords ([Password hashing](#/backend/password-hashing)) is slow by
+design, so every guess spends about 100 ms of CPU. 10,000 guesses cost 1,000 seconds of it. The same
+trick works with a flood of valid-looking requests against any route.
+
+The defence is **rate limiting**: allow each client only so many requests in a time window, and refuse
+the rest. This lesson covers six small defences, with limits first because login needs them most.
+
+In plain words: let a client try, but not ten thousand times.
+
+## Rate limiting
+<StepMeta short="Rate limiting" kind="technique" />
+
+<Flow
+  label="ThrottlerGuard counts requests per client in a 60 second window and answers 429 once the limit of 10 is passed"
+  w={24}
+  h={10}
+  nodes={[
+    { id: 'c', label: 'client', sub: 'one IP', x: 0.5, y: 3.8, w: 4.5, h: 2.2, kind: 'client' },
+    { id: 'g', label: 'ThrottlerGuard', sub: 'APP_GUARD', x: 9.5, y: 3.8, w: 5.5, h: 2.2, kind: 'pattern' },
+    { id: 'h', label: 'AuthController', sub: 'handler', x: 19.5, y: 3.8, w: 4, h: 2.2, kind: 'server' },
+  ]}
+  hops={[
+    { from: 'c', to: 'g', label: 'request 1', note: 'The guard looks up a counter for this client and window. It is 0, so the request may pass.' },
+    { from: 'g', to: 'h', label: 'true', kind: 'response', note: 'The counter is now 1 of 10 and the handler runs.', tag: { g: '1 of 10' }, set: { h: 'good' } },
+    { at: 'g', note: 'Requests 2 to 10 pass the same way. The counter climbs to 10.', tag: { g: '10 of 10' } },
+    { from: 'c', to: 'g', label: 'request 11', note: 'The eleventh request inside the same 60 seconds.', set: { h: 'normal' } },
+    { from: 'g', to: 'c', label: '429 Too Many', kind: 'error', note: 'The guard answers 429 itself. The handler, the database and the hash never run.', set: { g: 'hot' } },
+    { at: 'g', note: 'When the 60 second window ends, the counter resets and the client may try again.', tag: { g: '0 of 10' }, set: { g: 'normal' } },
+  ]}
+/>
+
+How do you add a limit in Nest? With `@nestjs/throttler`. You register the module with the rules, and bind its
+guard to the whole app:
+
+```ts
+@Module({
+  imports: [ThrottlerModule.forRoot([{ ttl: 60_000, limit: 10 }])],
+  providers: [{ provide: APP_GUARD, useClass: ThrottlerGuard }],
+})
+export class AppModule {}
+```
+
+`forRoot` takes an **array** of rules, called throttlers. This one says: at most `limit: 10` requests per
+`ttl: 60_000`. The `ttl` is in **milliseconds**, so `60_000` is one minute. A `ttl: 60` would mean 60
+milliseconds, a common mistake. `ThrottlerGuard` is bound with `APP_GUARD`, as in
+[Guards](#/frameworks/nest-guards), so it runs before every handler. The counter is kept per client, identified by IP
+address by default. Request 11 in the window gets **429 Too Many Requests**, and the guard stops the
+request before validation or the handler.
+
+The default storage is **memory in the process**. With 3 instances, each keeps its own counters, and
+an attacker gets 30 guesses a minute instead of 10. For many instances, use a shared store
+(see docs.nestjs.com for the Redis storage).
+
+## Per-route limits
+<StepMeta short="Per route" kind="technique" />
+
+<Flow
+  label="Login gets a strict limit of 5 a minute, the health check is skipped, and other routes use the default of 10"
+  w={24}
+  h={11}
+  nodes={[
+    { id: 'c', label: 'clients', x: 0.5, y: 4, w: 4, h: 2.2, kind: 'client' },
+    { id: 'g', label: 'ThrottlerGuard', x: 9, y: 4, w: 5.5, h: 2.2, kind: 'pattern' },
+    { id: 'login', label: 'POST /auth/login', sub: '@Throttle: 5', x: 18.5, y: 0.6, w: 5, h: 2.2, kind: 'server' },
+    { id: 'orders', label: 'POST /orders', sub: 'default: 10', x: 18.5, y: 4, w: 5, h: 2.2, kind: 'server' },
+    { id: 'health', label: 'GET /health', sub: '@SkipThrottle', x: 18.5, y: 8.2, w: 5, h: 2.2, kind: 'server' },
+  ]}
+  hops={[
+    { from: 'c', to: 'g', label: 'POST /auth/login', note: 'The guard reads the metadata on the handler first. Login has its own, stricter rule.' },
+    { from: 'g', to: 'login', label: '5 per minute', kind: 'data', note: 'Five guesses a minute is plenty for a human who forgot a password, and useless for a script.', tag: { g: 'limit 5' } },
+    { from: 'c', to: 'g', label: 'POST /orders', note: 'Ordering has no special rule.' },
+    { from: 'g', to: 'orders', label: '10 per minute', kind: 'data', note: 'It falls back to the module default.', tag: { g: 'limit 10' } },
+    { from: 'c', to: 'g', label: 'GET /health', note: 'The load balancer polls the health check every few seconds, from one IP.' },
+    { from: 'g', to: 'health', label: 'skipped', kind: 'response', note: 'SkipThrottle excludes it, or the balancer would soon be rate limited and the instance marked down.', set: { health: 'good' } },
+  ]}
+/>
+
+Should every route share one limit? No. Login should be stricter than reading the catalogue, and some routes
+should not be limited at all. The throttler reads decorators for this:
+
+```ts
+@Controller('auth')
+export class AuthController {
+  @Post('login')
+  @HttpCode(HttpStatus.OK)
+  @Throttle({ default: { limit: 5, ttl: 60_000 } })
+  login(@Body() dto: LoginDto) {}
+}
+
+@SkipThrottle()
+@Controller('health')
+export class HealthController {}
+```
+
+`@HttpCode(HttpStatus.OK)` makes login answer 200 instead of the 201 a `POST` gets, because a login creates
+nothing. `@Throttle` overrides the rule named `default`, the name a rule without a name gets in `forRoot`, for this
+one route: 5 per minute. `@SkipThrottle()` on a class or method turns limiting off. The guard finds both
+the way [Guards](#/frameworks/nest-guards) found `@Public()`, through metadata on the handler and class.
+
+Pick the numbers from the route's job, not from a template. A login limit counts attempts that fail and
+succeed alike, so 5 a minute is a reasonable cap. A limit on `POST /orders` should be well above what a
+shopper does and well below what a script does. When the guard rejects, the response carries a
+`Retry-After` hint, so a polite client can wait.
+
+## helmet
+<StepMeta short="helmet" kind="technique" />
+
+<Flow
+  label="helmet middleware adds security headers to every response before it leaves the API"
+  w={24}
+  h={10}
+  nodes={[
+    { id: 'c', label: 'browser', x: 0.5, y: 3.8, w: 4.5, h: 2.2, kind: 'client' },
+    { id: 'h', label: 'helmet()', sub: 'app.use', x: 9.5, y: 3.8, w: 5, h: 2.2, kind: 'pattern' },
+    { id: 'ctl', label: 'ProductsController', sub: 'GET /products', x: 18.5, y: 3.8, w: 5, h: 2.2, kind: 'server' },
+  ]}
+  hops={[
+    { from: 'c', to: 'h', label: 'GET /products', note: 'helmet is Express middleware. It runs first, for every request, in main.ts.' },
+    { from: 'h', to: 'ctl', label: 'next()', note: 'It does not change the request. It only prepares headers for the reply.', set: { h: 'active' } },
+    { from: 'ctl', to: 'h', label: 'products JSON', kind: 'data', note: 'The handler returns data as before.' },
+    { at: 'h', note: 'The response gets headers such as X-Content-Type-Options: nosniff and Strict-Transport-Security. The X-Powered-By header, which names Express, is removed.', tag: { h: '+ headers' } },
+    { from: 'h', to: 'c', label: '200 + headers', kind: 'response', note: 'The browser now refuses some risky behaviour on its own, such as guessing a file type.', set: { h: 'good' } },
+  ]}
+/>
+
+What do response headers have to do with security? **Headers** tell the browser how careful to be with the
+page. `X-Content-Type-Options: nosniff` stops it from guessing that a JSON reply is a script.
+`Strict-Transport-Security` says "use HTTPS only for this site". Each is one line, and you would forget half
+of them. The `helmet` package sets a sensible set at once. It is Express middleware, so you add it in
+`main.ts`:
+
+```ts
+const app = await NestFactory.create(AppModule);
+app.use(helmet());
+await app.listen(process.env.PORT ?? 3000);
+```
+
+`helmet` is a default export from the `helmet` package. It removes `X-Powered-By`, so a scanner no longer
+learns the framework for free, and adds the other headers on every response. Because it is global
+middleware, it has no dependency injection, as in [Middleware](#/frameworks/nest-middleware).
+
+For a JSON API most of the value is small and cheap. Headers matter more for HTML pages, where a
+Content-Security-Policy limits which scripts may run. helmet is hygiene, not a replacement for
+authentication. [Headers & Cookies](#/backend/headers-cookies) explains the headers themselves.
+
+## CORS
+<StepMeta short="CORS" kind="technique" />
+
+<Flow
+  label="The browser asks permission with a preflight request, and only the shop origin is allowed to read the answer"
+  w={24}
+  h={10}
+  nodes={[
+    { id: 'b', label: 'browser', sub: 'shop.example', x: 0.5, y: 3.8, w: 4.5, h: 2.2, kind: 'client' },
+    { id: 'cors', label: 'enableCors', sub: 'origin allow-list', x: 9.5, y: 3.8, w: 5, h: 2.2, kind: 'pattern' },
+    { id: 'api', label: 'OrdersController', sub: 'POST /orders', x: 18.5, y: 3.8, w: 5, h: 2.2, kind: 'server' },
+  ]}
+  hops={[
+    { from: 'b', to: 'cors', label: 'OPTIONS /orders', note: 'The page at shop.example calls api.shop.example, another origin. The browser first sends a preflight: may I?' },
+    { at: 'cors', note: 'The origin https://shop.example is on the list, so the API answers with the allow headers.', tag: { cors: 'origin ok' } },
+    { from: 'cors', to: 'b', label: '204 + allow', kind: 'response', note: 'The browser reads the headers and decides the real request may go.', set: { cors: 'good' } },
+    { from: 'b', to: 'cors', label: 'POST /orders', note: 'The real request carries the Bearer token or cookie, because credentials are allowed.' },
+    { from: 'cors', to: 'api', label: 'next', note: 'The handler runs. A page from evil.example would have been blocked by its own browser at the preflight.', set: { api: 'good' } },
+  ]}
+/>
+
+Why can a script on another website not call your API with the visitor's login? Because browsers apply the
+**same-origin policy**: a page may read answers only from its own origin (scheme, host and port).
+**CORS**, cross-origin resource sharing, is how a server opens that door for chosen origins. The browser
+asks first with an `OPTIONS` request (the **preflight**), and the server's headers say who may read.
+
+```ts
+app.enableCors({
+  origin: 'https://shop.example',
+  credentials: true,
+});
+```
+
+`origin` is the allow-list, here the web shop only. `credentials: true` lets the browser send cookies and
+`Authorization` with those requests. A wildcard `*` origin is not accepted together with credentials, and
+should not be your habit anyway.
+
+Two limits to remember. CORS is enforced by **browsers**. `curl` or a server ignores it, so it never
+replaces authentication. And it only controls who may *read* a response, which is the shopper's
+protection from other sites, not the API's protection from the internet. The same idea is why the gateway
+of [WebSockets & Gateways](#/frameworks/nest-websockets) takes its own `cors` option.
+
+## Behind a proxy
+<StepMeta short="Behind a proxy" kind="case" />
+
+<Flow
+  label="The load balancer hides the real client IP, so every shopper shares one limit until trust proxy is set"
+  w={24}
+  h={10}
+  nodes={[
+    { id: 'ana', label: 'Ana', sub: '203.0.113.9', x: 0.5, y: 0.8, w: 4.5, h: 2, kind: 'client' },
+    { id: 'lee', label: 'Lee', sub: '198.51.100.4', x: 0.5, y: 7.2, w: 4.5, h: 2, kind: 'client' },
+    { id: 'lb', label: 'load balancer', sub: '10.0.0.5', x: 9, y: 4, w: 5, h: 2, kind: 'external' },
+    { id: 'api', label: 'ThrottlerGuard', sub: 'in the API', x: 18.5, y: 4, w: 5, h: 2, kind: 'pattern' },
+  ]}
+  hops={[
+    { from: 'ana', to: 'lb', label: 'request', note: 'Production traffic does not reach Nest directly. A load balancer terminates HTTPS first.' },
+    { from: 'lee', to: 'lb', label: 'request', note: 'Lee comes from a different address.' },
+    { from: 'lb', to: 'api', label: 'from 10.0.0.5', note: 'Both arrive at Nest from the balancer, so the socket address is always 10.0.0.5.' },
+    { at: 'api', note: 'The guard counts per IP, and there is only one IP. 500 shoppers share a limit of 10, so shoppers soon get 429.', tag: { api: '10.0.0.5' }, set: { api: 'hot' } },
+    { from: 'lb', to: 'api', label: 'x-forwarded-for', kind: 'data', note: 'The balancer also adds the real address in a header. With trust proxy set to 1, Nest believes the last hop and reads it.', set: { api: 'normal' } },
+    { at: 'api', note: 'Now Ana counts as 203.0.113.9 and Lee as 198.51.100.4, each with their own 10.', tag: { api: 'per client' }, set: { api: 'good' } },
+  ]}
+/>
+
+What if the API sits behind a load balancer or a platform proxy? Then every request arrives from **the
+proxy's** address, and `request.ip` is that address for everybody. Say the balancer is `10.0.0.5`.
+The limiter sees one client, and a shared limit of 10 a minute locks out the shop. An attacker would be
+limited together with every honest shopper.
+
+The proxy passes the real address in the `X-Forwarded-For` header, and Express reads it only when told to
+trust the proxy:
+
+```ts
+const app = await NestFactory.create<NestExpressApplication>(AppModule);
+app.set('trust proxy', 1);
+```
+
+`NestExpressApplication` is the Express-specific app type, needed for `app.set`. The number `1` means "trust
+one hop": the address the nearest proxy reports. Use the exact count of proxies you own. Too high a
+number, or `true`, lets a client forge `X-Forwarded-For` and pick any IP it likes, which defeats the
+limit. Too low, and you are back to one shared IP. Test it after each deploy: log `request.ip` for a known
+client.
+
+<Callout kind="watch-out">Set trust proxy to the number of proxies you run, and no more. A forged X-Forwarded-For header from the client then has no effect.</Callout>
+
+## Input limits
+<StepMeta short="Input limits" kind="technique" />
+
+<Flow
+  label="The body parser refuses a 9 MB body with 413, the ValidationPipe strips unknown fields, and SQL gets parameters"
+  w={24}
+  h={11}
+  nodes={[
+    { id: 'c', label: 'client', x: 0.5, y: 4, w: 4, h: 2.2, kind: 'client' },
+    { id: 'bp', label: 'body parser', sub: 'size limit', x: 9.5, y: 0.6, w: 5, h: 2.2, kind: 'worker' },
+    { id: 'vp', label: 'ValidationPipe', sub: 'whitelist', x: 9.5, y: 8, w: 5, h: 2.2, kind: 'pattern' },
+    { id: 'db', label: 'Postgres', sub: 'parameters', x: 19.5, y: 4, w: 4, h: 2.2, kind: 'db' },
+  ]}
+  hops={[
+    { from: 'c', to: 'bp', label: '9 MB body', note: 'A script sends a huge JSON body to exhaust memory.' },
+    { from: 'bp', to: 'c', label: '413 Too Large', kind: 'error', note: 'The parser refuses to read past its size limit. 100 kB is the default for Express JSON bodies.', set: { bp: 'hot' } },
+    { from: 'c', to: 'vp', label: 'isAdmin: true', note: 'A small body, but with a field the DTO does not have.', set: { bp: 'normal' } },
+    { from: 'vp', to: 'c', label: '400 Bad Request', kind: 'error', note: 'With forbidNonWhitelisted the unknown property is rejected, and with only whitelist it is dropped.' },
+    { from: 'c', to: 'vp', label: 'name: Mug\' --', note: 'A search term with SQL syntax in it. Validation cannot know it is dangerous.' },
+    { from: 'vp', to: 'db', label: 'name = $1', kind: 'data', note: 'The query sends the value as a parameter, separate from the SQL text, so it stays plain data.', set: { db: 'good' } },
+  ]}
+/>
+
+How do you keep input inside bounds? Three layers, each from an earlier lesson, now seen as security.
+
+First, **size**. A body of 9 MB costs memory before any validation runs. Express refuses JSON bodies above
+100 kB by default with 413, which already suits a shop whose largest request is an order of 10 items.
+Raise it only for a route that needs it, such as an upload (see docs.nestjs.com for the body-size option).
+
+Second, **shape**. The global `ValidationPipe` from [Validation & DTOs](#/frameworks/nest-validation-dtos) with
+`whitelist: true` and `forbidNonWhitelisted: true` rejects fields you did not declare, so
+`isAdmin: true` never reaches `UsersService`. `@Max(10)` on the quantity keeps a 10,000-Mug order out.
+
+Third, **meaning**. A valid string can still be an attack when you paste it into SQL. Always pass user
+values as parameters:
+
+```ts
+qb.where(`p.name = '${name}'`); // unsafe: the value becomes SQL text
+qb.where('p.name = :name', { name }); // safe: sent as a parameter
+```
+
+The first line lets a search for `Mug' OR '1'='1` change the query. The second sends the same text
+as a plain value. This holds for the query builder, for raw SQL and for `pg` alike
+([SQL basics](#/backend/sql-basics)). Validation shapes input, and parameters make the shape safe.
+
+## Errors that leak
+<StepMeta short="Leaks" kind="idea" />
+
+<Flow
+  label="A database failure is logged in full on the server, while the client receives only a generic 500"
+  w={24}
+  h={11}
+  nodes={[
+    { id: 'c', label: 'client', x: 0.5, y: 3.8, w: 4.5, h: 2.2, kind: 'client' },
+    { id: 'ex', label: 'exception layer', sub: 'Nest', x: 9.5, y: 3.8, w: 5, h: 2.2, kind: 'pattern' },
+    { id: 'svc', label: 'OrdersService', sub: 'throws', x: 18.5, y: 3.8, w: 5, h: 2.2, kind: 'server' },
+    { id: 'log', label: 'Logger', sub: 'server side', x: 9.5, y: 8.8, w: 5, h: 2, kind: 'plain' },
+  ]}
+  hops={[
+    { at: 'svc', note: 'POST /orders reaches the service, and Postgres is briefly unreachable.', tag: { svc: 'db down' } },
+    { from: 'svc', to: 'ex', label: 'QueryFailedError', kind: 'error', note: 'A query fails. The error holds the SQL text, the table name and maybe the connection details.' },
+    { from: 'ex', to: 'log', label: 'full error', kind: 'data', note: 'Log everything here: message, stack and request id. Only your team can read it.', set: { log: 'good' } },
+    { from: 'ex', to: 'c', label: '500 generic', kind: 'error', note: 'The client gets { statusCode: 500, message: Internal server error }. No stack and no SQL.', tag: { ex: 'no details' } },
+    { at: 'c', note: 'The shopper sees a vague failure and can retry. An attacker learns nothing about tables or code.', tag: { c: 'nothing leaked' } },
+  ]}
+/>
+
+What does a failing request tell the outside world? An error is a rich message to whoever causes it. A
+stack trace names your files and libraries. A database error names tables and columns. A login that says
+"no user with this email" tells an attacker which emails are customers. Each detail is a map for the next
+attempt.
+
+Nest's default is already safe for unknown errors: they become a 500 with the body
+`{ "statusCode": 500, "message": "Internal server error" }`, and the real error goes to the log. Keep it
+that way:
+
+```json
+{ "statusCode": 500, "message": "Internal server error" }
+```
+
+Three rules follow. Do not write your own filter that puts `exception.message` or `stack` in the response
+for errors you did not plan. Map known domain errors to their own status, as in
+[Exceptions & Exception Filters](#/frameworks/nest-exception-filters), and log the rest in a catch-all. Send the
+**same** `401` for an unknown email and for a wrong password in `POST /auth/login`. And do not log
+secrets: passwords, tokens and card numbers stay out of the log, just as they stay out of the response.
+
+## Recap
+<StepMeta short="Recap" kind="recap" />
+
+<Flow
+  label="A request passes the proxy setting, helmet and CORS, the throttler, validation, and a safe error layer"
+  w={24}
+  h={10}
+  nodes={[
+    { id: 'c', label: 'client', x: 0.3, y: 3.8, w: 3.8, h: 2.2, kind: 'client' },
+    { id: 'mw', label: 'helmet + CORS', sub: 'main.ts', x: 6.8, y: 3.8, w: 3.8, h: 2.2, kind: 'plain' },
+    { id: 'th', label: 'ThrottlerGuard', sub: '429', x: 13.3, y: 3.8, w: 3.8, h: 2.2, kind: 'pattern' },
+    { id: 'h', label: 'pipe + handler', sub: '400, safe 500', x: 19.8, y: 3.8, w: 3.8, h: 2.2, kind: 'server' },
+  ]}
+  hops={[
+    { from: 'c', to: 'mw', label: 'request', note: 'With trust proxy set, the IP is the real one.' },
+    { from: 'mw', to: 'th', label: 'headers set', kind: 'data', note: 'helmet and CORS have run. The throttler counts this client.' },
+    { from: 'th', to: 'h', label: 'under limit', kind: 'response', note: 'Within the limit, validation and the handler decide the rest.', set: { h: 'good' } },
+    { at: 'h', note: 'Failures leave as 400 for bad input and a generic 500 for the rest, with details only in the logs.', tag: { h: 'no leaks' } },
+  ]}
+/>
+
+Six small settings take the shop API from "works" to "survives the internet".
+
+- `ThrottlerModule.forRoot([{ ttl: 60_000, limit: 10 }])` plus a global `ThrottlerGuard` gives 429. The
+  `ttl` is in milliseconds. `@Throttle` tightens one route, and `@SkipThrottle()` exempts one.
+- `app.use(helmet())` adds security headers and hides `X-Powered-By`.
+- `app.enableCors({ origin, credentials: true })` lets the web shop's browser read responses. CORS is not
+  authentication.
+- Behind a proxy, set `trust proxy` to the exact number of proxies, or every client shares one IP.
+- Limit body size, whitelist DTO fields, and pass values to SQL as parameters.
+- Return a generic 500, one 401 for any failed login, and keep details in the logs.
+
+Next, [Production-Ready Nest](#/frameworks/nest-production-ready) adds logs, health checks and a deployable build.

@@ -1,0 +1,385 @@
+---
+title: "Pipes & Transformation"
+order: 6
+group: "Input & Errors"
+summary: "Turn raw strings into the values your handlers expect: built-in Parse pipes, defaults, a custom pipe, a schema pipe, and where pipes bind."
+minutes: 14
+level: intermediate
+status: ready
+learn:
+  - text: Why every route parameter arrives as a string, and what a pipe does about it
+    step: 2
+  - text: How ParseIntPipe turns '7' into 7 and rejects 'abc' with a 400
+    step: 3
+  - text: How DefaultValuePipe fills a missing query value, and why pipes run left to right
+    step: 5
+  - text: How to write a custom pipe with PipeTransform
+    step: 6
+  - text: How a schema pipe validates a whole body, and where pipes bind
+    step: 8
+---
+
+A URL is text. `GET /products/7` carries the characters `7`, not the number. Somewhere between the socket and your
+handler, text has to become the values your code expects, or be refused. In Nest that job belongs to **pipes**.
+
+A pipe sits just before the handler, after [guards](#/frameworks/nest-guards) and [interceptors](#/frameworks/nest-interceptors), as the
+[request lifecycle](#/frameworks/nest-request-lifecycle) showed. This lesson covers the built-in pipes and two you write. The
+big one, `ValidationPipe`, has its own lesson: [Validation & DTOs](#/frameworks/nest-validation-dtos).
+
+## id is a string
+<StepMeta short="id is text" kind="problem" />
+
+<Flow
+  label="GET /products/abc reaches Postgres as a string, and the database rejects it with a 500"
+  w={24}
+  h={10}
+  nodes={[
+    { id: 'c', label: 'client', x: 0.5, y: 6.5, w: 4, h: 2, kind: 'client' },
+    { id: 'ctl', label: 'ProductsController', sub: '@Param(\'id\') id: string', x: 9, y: 1, w: 6.5, h: 2, kind: 'server' },
+    { id: 'db', label: 'Postgres', x: 19, y: 6.5, w: 4.5, h: 2, kind: 'db' },
+  ]}
+  hops={[
+    { from: 'c', to: 'ctl', label: 'GET /products/abc', note: 'A typo, or a scanner, sends text where a number belongs.' },
+    { at: 'ctl', note: 'The handler gets id as the string abc. TypeScript says string, and that is true: nothing checked it.', tag: { ctl: 'id: abc' } },
+    { from: 'ctl', to: 'db', label: 'WHERE id = $1', kind: 'data', note: 'The service passes it straight to the query.' },
+    { from: 'db', to: 'ctl', label: 'invalid input', kind: 'error', note: 'Postgres cannot read abc as an integer and throws.', set: { db: 'hot' } },
+    { from: 'ctl', to: 'c', label: '500 Server Error', kind: 'error', note: 'The client made a mistake, but the answer says the server broke.', set: { ctl: 'down' } },
+  ]}
+/>
+
+What goes wrong when a handler trusts a route parameter? Route parameters, query values and headers always arrive as **strings**. The type annotation `id: string` is honest. A handler that wants a number has to convert, and a handler that forgets lets text reach the database.
+
+```ts
+@Get(':id')
+findOne(@Param('id') id: string) {
+  return this.products.findOne(id); // id is '7', never 7
+}
+```
+
+It also hides arithmetic bugs. Add one to the Mug's id and see:
+
+```ts
+const id = '1';              // the Mug, as it arrives in the URL
+console.log(id + 1);         // '11', not 2
+console.log(Number(id) + 1); // 2
+```
+
+For `GET /products/abc`, the query fails inside Postgres and the client sees a 500. A bad id is the caller's mistake, so the answer should be a 400. You want the conversion and the refusal in one reusable piece, outside the handler.
+
+## What a pipe does
+<StepMeta short="Pipe idea" kind="idea" />
+
+<Flow
+  label="A pipe converts the string 7 into a number for the handler, or answers 400 for abc"
+  w={24}
+  h={10}
+  nodes={[
+    { id: 'c', label: 'client', x: 0.5, y: 6.5, w: 4, h: 2, kind: 'client' },
+    { id: 'p', label: 'ParseIntPipe', sub: 'transform()', x: 10, y: 1, w: 5, h: 2, kind: 'pattern' },
+    { id: 'h', label: 'ProductsController', sub: 'findOne(id)', x: 18.5, y: 6.5, w: 5.2, h: 2, kind: 'server' },
+  ]}
+  hops={[
+    { from: 'c', to: 'p', label: 'GET /products/7', note: 'Nest finds the handler, then runs the pipe on each argument it will pass in.' },
+    { at: 'p', note: 'The pipe gets the string 7 and returns the number 7.', tag: { p: '"7" to 7' } },
+    { from: 'p', to: 'h', label: 'id: 7', kind: 'data', note: 'Whatever the pipe returns becomes the argument. The handler sees a number.', set: { h: 'good' } },
+    { from: 'h', to: 'c', label: '200 Mug', kind: 'response', note: 'The Mug (id 1) would be returned the same way.' },
+    { from: 'c', to: 'p', label: 'GET /products/abc', note: 'Now the bad request.' },
+    { from: 'p', to: 'c', label: '400 Bad Request', kind: 'error', note: 'The pipe throws. The handler is never called, and the database never hears about it.', set: { p: 'hot', h: 'normal' } },
+  ]}
+/>
+
+A **pipe** is a class with one method, `transform(value, metadata)`. Nest calls it for each handler argument, just before the handler runs. The pipe does one of two things: it returns a value, and that value replaces the argument, or it throws, and the request ends with an error.
+
+Two jobs fit that shape. **Transformation** converts input (`'7'` to `7`). **Validation** checks input and throws when it is wrong. A pipe can do both at once.
+
+Pipes run per argument, not per request. A handler with `@Param('id')`, `@Query('page')` and `@Body()` has three arguments, so each one can have its own pipes. That is why the stage shows the pipe working on the single value `id`.
+
+Express has no equivalent: you write a conversion line in each handler, or a middleware that rewrites `req.params`. A pipe keeps the conversion next to the parameter it belongs to.
+
+## Parse pipes
+<StepMeta short="Parse pipes" kind="technique" />
+
+<Flow
+  label="ParseIntPipe turns 7 into a number and the Mug is loaded, while abc is refused before the handler"
+  w={24}
+  h={10}
+  nodes={[
+    { id: 'c', label: 'client', x: 0.5, y: 6.5, w: 4, h: 2, kind: 'client' },
+    { id: 'p', label: 'ParseIntPipe', x: 10, y: 1, w: 5, h: 2, kind: 'pattern' },
+    { id: 'ctl', label: 'ProductsController', x: 19, y: 6.5, w: 4.5, h: 2, kind: 'server' },
+    { id: 'db', label: 'Postgres', x: 19, y: 1, w: 4.5, h: 2, kind: 'db' },
+  ]}
+  hops={[
+    { from: 'c', to: 'p', label: 'GET /products/abc', note: 'First the bad id. The pipe checks that the text is a whole number.' },
+    { from: 'p', to: 'c', label: '400 Bad Request', kind: 'error', note: 'The message says: Validation failed (numeric string is expected).', set: { p: 'hot' } },
+    { from: 'c', to: 'p', label: 'GET /products/1', note: 'Now the Mug\'s id.', set: { p: 'normal' } },
+    { from: 'p', to: 'ctl', label: 'id: 1', kind: 'data', note: 'The string 1 becomes the number 1. The handler is declared id: number, and now that is true.' },
+    { from: 'ctl', to: 'db', label: 'WHERE id = 1', kind: 'data', note: 'The query gets a real integer.' },
+    { from: 'ctl', to: 'c', label: '200 Mug', kind: 'response', note: 'The Mug: 800 cents.', set: { ctl: 'good' } },
+  ]}
+/>
+
+Which pipes come with Nest? The common ones turn text into one type: `ParseIntPipe`, `ParseFloatPipe`, `ParseBoolPipe`, `ParseUUIDPipe`, `ParseEnumPipe` and `ParseArrayPipe`. You pass the class as the second argument of the parameter decorator.
+
+```ts
+@Get(':id')
+findOne(@Param('id', ParseIntPipe) id: number) {
+  return this.products.findOne(id);
+}
+```
+
+Nest creates the pipe for you, and `id` is now a real `number`. `GET /products/abc` never reaches the method. The client gets Nest's standard error body:
+
+```json
+{
+  "statusCode": 400,
+  "message": "Validation failed (numeric string is expected)",
+  "error": "Bad Request"
+}
+```
+
+The same pipe fits `@Query('page', ParseIntPipe)` and `@Headers`. In the stage, the `abc` request ends at the pipe, and only `1` reaches Postgres.
+
+In plain words: the Parse pipes turn `'1'` into `1`, or stop the request with a 400.
+
+## Options
+<StepMeta short="Options" kind="technique" />
+
+<Flow
+  label="A ParseIntPipe built with an option answers 406 instead of 400"
+  w={24}
+  h={9}
+  nodes={[
+    { id: 'c', label: 'client', x: 0.5, y: 3.5, w: 4, h: 2, kind: 'client' },
+    { id: 'p', label: 'ParseIntPipe', sub: 'new ParseIntPipe(opts)', x: 9, y: 3.5, w: 6.5, h: 2, kind: 'pattern' },
+    { id: 'h', label: 'ProductsController', x: 19, y: 3.5, w: 4.5, h: 2, kind: 'server' },
+  ]}
+  hops={[
+    { from: 'c', to: 'p', label: 'GET /products/abc', note: 'Same bad request as before.', tag: { p: 'default: 400' } },
+    { at: 'p', note: 'With the class form, Nest builds the pipe with its defaults. Every failure is a 400.' },
+    { at: 'p', note: 'With new ParseIntPipe(options), you build it yourself and choose the status.', tag: { p: 'status: 406' } },
+    { from: 'p', to: 'c', label: '406 Not Acceptable', kind: 'error', note: 'The pipe throws with the status you set. The handler still never runs.', set: { p: 'hot' } },
+    { at: 'h', note: 'Use an instance only when you need an option. The class form is shorter and lets Nest inject dependencies.', tag: { h: 'not reached' } },
+  ]}
+/>
+
+What if you want a different status? Pass an instance with options instead of the class. `errorHttpStatusCode` sets the status of the error the pipe throws.
+
+```ts
+const parseId = new ParseIntPipe({
+  errorHttpStatusCode: HttpStatus.NOT_ACCEPTABLE,
+});
+
+@Get(':id')
+findOne(@Param('id', parseId) id: number) {
+  return this.products.findOne(id);
+}
+```
+
+`HttpStatus.NOT_ACCEPTABLE` is 406. You could also pick `HttpStatus.NOT_FOUND`, if you prefer to say a bad id points at nothing. The pipes have a few more options, listed at docs.nestjs.com.
+
+The difference is who builds the pipe. Pass the **class** (`ParseIntPipe`) and Nest creates it, so it can inject providers into it. Pass an **instance** (`new ParseIntPipe(...)`) and you built it, so Nest cannot inject anything, but you set the options.
+
+## DefaultValuePipe
+<StepMeta short="Defaults" kind="technique" />
+
+<Flow
+  label="A missing page value becomes 1 in DefaultValuePipe, then ParseIntPipe checks it, left to right"
+  w={24}
+  h={10}
+  nodes={[
+    { id: 'c', label: 'client', x: 0.5, y: 6.5, w: 4, h: 2, kind: 'client' },
+    { id: 'dv', label: 'DefaultValuePipe', sub: '(1)', x: 5, y: 1, w: 5.5, h: 2, kind: 'pattern' },
+    { id: 'pi', label: 'ParseIntPipe', x: 14.5, y: 1, w: 5, h: 2, kind: 'pattern' },
+    { id: 'ctl', label: 'ProductsController', x: 19, y: 6.5, w: 4.5, h: 2, kind: 'server' },
+  ]}
+  hops={[
+    { from: 'c', to: 'dv', label: 'GET /products', note: 'No ?page in the URL, so the value is undefined.' },
+    { at: 'dv', note: 'The first pipe sees undefined and returns 1 instead.', tag: { dv: 'page: 1' } },
+    { from: 'dv', to: 'pi', label: 'page: 1', kind: 'data', note: 'Pipes run left to right. The output of one is the input of the next.' },
+    { at: 'pi', note: 'ParseIntPipe gets a value, a number it can keep.', tag: { pi: 'number' } },
+    { from: 'pi', to: 'ctl', label: 'page: 1', kind: 'data', note: 'The handler receives page 1 whether or not the client sent one.', set: { ctl: 'good' } },
+    { from: 'ctl', to: 'c', label: '200 page 1', kind: 'response', note: 'With ?page=3 the first pipe passes 3 along unchanged. If you swap the pipes, ParseIntPipe sees undefined first and answers 400.' },
+  ]}
+/>
+
+How do you make a query value optional? `DefaultValuePipe` replaces `undefined` (or `null`) with a value you give it. Put it first, then the pipe that converts:
+
+```ts
+@Get()
+findAll(
+  @Query('page', new DefaultValuePipe(1), ParseIntPipe) page: number,
+) {
+  return this.products.findPage(page);
+}
+```
+
+Pipes in the list run left to right. `GET /products` gives `page = 1`. `GET /products?page=3` gives `'3'`, which `DefaultValuePipe` leaves alone and `ParseIntPipe` turns into `3`. If you reverse the order, `ParseIntPipe` sees `undefined` first and fails with a 400.
+
+`DefaultValuePipe` needs `new`, because it takes the default as a constructor argument. `ParseIntPipe` as a class needs nothing, so Nest builds it.
+
+## A custom pipe
+<StepMeta short="Custom pipe" kind="technique" />
+
+<Flow
+  label="ParseSortPipe accepts price or name and answers 400 for anything else"
+  w={24}
+  h={10}
+  nodes={[
+    { id: 'c', label: 'client', x: 0.5, y: 6.5, w: 4, h: 2, kind: 'client' },
+    { id: 'p', label: 'ParseSortPipe', sub: 'implements PipeTransform', x: 8.5, y: 1, w: 7, h: 2, kind: 'pattern' },
+    { id: 'h', label: 'ProductsController', x: 19, y: 6.5, w: 4.5, h: 2, kind: 'server' },
+  ]}
+  hops={[
+    { from: 'c', to: 'p', label: 'sort=cost', note: 'GET /products?sort=cost. The shop sorts by price or by name, and cost is neither.' },
+    { at: 'p', note: 'The pipe compares the value with the two allowed words.', tag: { p: 'not allowed' } },
+    { from: 'p', to: 'c', label: '400 Bad Request', kind: 'error', note: 'It throws BadRequestException, so the client learns which values it may send.', set: { p: 'hot' } },
+    { from: 'c', to: 'p', label: 'sort=price', note: 'The corrected request.', set: { p: 'normal' } },
+    { from: 'p', to: 'h', label: 'sort: price', kind: 'data', note: 'The pipe returns the value. The handler can trust that it is one of two words.', set: { h: 'good' } },
+    { from: 'h', to: 'c', label: '200 by price', kind: 'response', note: 'Mug 800, Cap 1200, Tote 2000: cheapest first.' },
+  ]}
+/>
+
+What if no built-in fits? Write one. A custom pipe is an `@Injectable()` class that implements `PipeTransform`. This one accepts only the two sort keys the shop supports.
+
+```ts
+@Injectable()
+export class ParseSortPipe implements PipeTransform {
+  transform(value: unknown, metadata: ArgumentMetadata) {
+    if (value === 'price' || value === 'name') return value;
+    throw new BadRequestException(
+      `${metadata.data} must be price or name`,
+    );
+  }
+}
+```
+
+`value` is the raw argument. `metadata` describes where it came from: `metadata.data` is the name inside the decorator, here `sort`. The method returns the value to pass on, or throws. Use it like a built-in pipe:
+
+```ts
+@Get()
+findAll(@Query('sort', ParseSortPipe) sort: 'price' | 'name') {
+  return this.products.findAll(sort);
+}
+```
+
+`sort=cost` gives a 400 with the message `sort must be price or name`. A missing `sort` also arrives as `undefined` and fails, so put `new DefaultValuePipe('name')` in front if the parameter is optional.
+
+## A schema pipe
+<StepMeta short="Schema pipe" kind="solution" />
+
+<Flow
+  label="A ZodValidationPipe checks the whole order body against a schema and rejects qty 11"
+  w={24}
+  h={10}
+  nodes={[
+    { id: 'c', label: 'client', x: 0.5, y: 6.5, w: 4, h: 2, kind: 'client' },
+    { id: 'p', label: 'ZodValidationPipe', sub: 'createOrderSchema', x: 8.5, y: 1, w: 7, h: 2, kind: 'pattern' },
+    { id: 'h', label: 'OrdersController', x: 19, y: 6.5, w: 4.5, h: 2, kind: 'server' },
+  ]}
+  hops={[
+    { from: 'c', to: 'p', label: 'POST qty: 2', note: 'An order body with 2 Mugs, as JSON.' },
+    { at: 'p', note: 'The pipe runs schema.safeParse(body) and gets a success.', tag: { p: 'parsed' }, set: { p: 'good' } },
+    { from: 'p', to: 'h', label: 'parsed body', kind: 'data', note: 'The handler receives the parsed result, with the schema\'s types.' },
+    { from: 'h', to: 'c', label: '201 Created', kind: 'response', note: 'Order 42 is created.' },
+    { from: 'c', to: 'p', label: 'POST qty: 11', note: 'The same route with 11 Mugs. The limit is 10 per line.', set: { p: 'normal' } },
+    { from: 'p', to: 'c', label: '400 Bad Request', kind: 'error', note: 'safeParse fails, and the pipe turns the issues into one 400.', set: { p: 'hot' } },
+  ]}
+/>
+
+What about a whole body? The same two-line idea works with a schema library. The pipe below is a class you write, as the Nest docs do: it receives a Zod schema and checks the value against it. [Runtime Validation with Zod & Valibot](#/typescript/runtime-validation) shows the schema side.
+
+```ts
+export class ZodValidationPipe implements PipeTransform {
+  constructor(private readonly schema: ZodType) {}
+
+  transform(value: unknown) {
+    const result = this.schema.safeParse(value);
+    if (result.success) return result.data;
+    throw new BadRequestException(result.error.issues);
+  }
+}
+```
+
+`safeParse` returns a success or a failure and never throws. On success the pipe returns the parsed data. On failure it throws a 400 with the issue list. Bind it with `@UsePipes`:
+
+```ts
+@Post()
+@UsePipes(new ZodValidationPipe(createOrderSchema))
+create(@Body() body: CreateOrderInput) {
+  return this.orders.create(body);
+}
+```
+
+`createOrderSchema` says a line has `productId` (an integer) and `qty` (1 to 10). `qty: 2` passes. `qty: 11` fails. `CreateOrderInput` is the type inferred from the schema, so type and rule come from one place. The next lesson uses DTO classes instead; both are valid, and a project usually picks one.
+
+## Where pipes bind
+<StepMeta short="Binding" kind="case" />
+
+<Flow
+  label="Pipes run from the global one down to the parameter pipe before the handler"
+  w={24}
+  h={11}
+  zones={[
+    { x: 0, y: 0.3, w: 24, h: 3.8, title: 'pipes run outer to inner' },
+  ]}
+  nodes={[
+    { id: 'c', label: 'client', x: 0.5, y: 7.5, w: 4, h: 2, kind: 'client' },
+    { id: 'g', label: 'ValidationPipe', sub: 'global', x: 0.5, y: 1.5, w: 5, h: 2, kind: 'pattern' },
+    { id: 'r', label: 'ZodValidationPipe', sub: '@UsePipes on a route', x: 9, y: 1.5, w: 6.5, h: 2, kind: 'pattern' },
+    { id: 'pm', label: 'ParseSortPipe', sub: 'one parameter', x: 18.5, y: 1.5, w: 5, h: 2, kind: 'pattern' },
+    { id: 'h', label: 'ProductsController', x: 19, y: 7.5, w: 4.5, h: 2, kind: 'server' },
+  ]}
+  hops={[
+    { from: 'c', to: 'g', label: 'GET /products', note: 'The global pipe is bound once, in main.ts or with APP_PIPE. It sees every argument of every route.' },
+    { from: 'g', to: 'r', label: 'arguments', kind: 'data', note: 'Next come the pipes of the controller, then of the route, such as @UsePipes.' },
+    { from: 'r', to: 'pm', label: 'arguments', kind: 'data', note: 'Last come pipes written inside a parameter decorator, closest to the value.' },
+    { from: 'pm', to: 'h', label: 'sort: price', kind: 'data', note: 'The handler gets what the whole stack returned.', set: { h: 'good' } },
+    { from: 'h', to: 'c', label: '200 OK', kind: 'response', note: 'One global ValidationPipe covers the app, and the narrow pipes handle the exceptions.' },
+  ]}
+/>
+
+Where do you attach a pipe? There are four levels: the whole app (global), a controller, a route and a single parameter. They run from the outside in, in that order. A pipe at a wider level sees the argument first.
+
+Bind a global pipe in `main.ts`, or as a provider so Nest can inject into it:
+
+```ts
+app.useGlobalPipes(new ValidationPipe());
+```
+
+```ts
+providers: [{ provide: APP_PIPE, useClass: ValidationPipe }],
+```
+
+The first needs no module but cannot use dependency injection, because you built it with `new`. The second, with `APP_PIPE` from `@nestjs/core`, lets Nest build the pipe and inject what it needs.
+
+A good shop API binds **one global `ValidationPipe`** and uses narrow pipes (`ParseIntPipe`, `ParseSortPipe`) at single parameters. The global pipe's options, `whitelist` and `transform`, are in [Validation & DTOs](#/frameworks/nest-validation-dtos). `@UsePipes` on a route is for a rule that applies to that one route only, such as the Zod schema above.
+
+## Recap
+<StepMeta short="Recap" kind="recap" />
+
+<Flow
+  label="The pipe stage: raw strings in, typed values out, or a 400"
+  w={24}
+  h={10}
+  nodes={[
+    { id: 'c', label: 'client', x: 0.5, y: 6.5, w: 4, h: 2, kind: 'client' },
+    { id: 'pi', label: 'ParseIntPipe', sub: 'id', x: 6, y: 1, w: 5, h: 2, kind: 'pattern' },
+    { id: 'zp', label: 'ZodValidationPipe', sub: 'body', x: 14.5, y: 1, w: 6.5, h: 2, kind: 'pattern' },
+    { id: 'h', label: 'handler', sub: 'typed arguments', x: 19, y: 6.5, w: 4.5, h: 2, kind: 'server' },
+  ]}
+  hops={[
+    { from: 'c', to: 'pi', label: 'id: \'1\'', note: 'A string comes in, from the URL.' },
+    { from: 'pi', to: 'zp', label: 'id: 1', kind: 'data', note: 'A parameter pipe turns it into a number, or throws a 400.' },
+    { at: 'zp', note: 'A schema pipe checks the body, which is also text that became JSON.', tag: { zp: 'qty ok' } },
+    { from: 'zp', to: 'h', label: 'id, body', kind: 'data', note: 'The handler receives values that already match their types.', set: { h: 'good' } },
+    { from: 'h', to: 'c', label: '201 Created', kind: 'response', note: 'Conversion and refusal both lived outside the handler.' },
+  ]}
+/>
+
+- Route parameters, query values and headers arrive as strings. A pipe transforms an argument or throws before the handler runs.
+- `ParseIntPipe` and its siblings convert and reject with a 400. `errorHttpStatusCode` changes the status.
+- `DefaultValuePipe` fills a missing value. Pipes in a list run left to right.
+- A custom pipe implements `PipeTransform` and returns a value or throws `BadRequestException`.
+- A schema pipe checks a whole body in one place.
+- Pipes bind globally, on a controller, on a route or on a parameter, running from outer to inner. Use one global `ValidationPipe`.
