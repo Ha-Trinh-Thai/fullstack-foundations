@@ -1,0 +1,335 @@
+---
+title: "Context Managers & with"
+order: 6
+group: "Inheritance & Protocols"
+summary: "Guarantee cleanup with with: the enter and exit protocol, exceptions inside the block, contextlib.contextmanager, suppress and ExitStack, and async context managers."
+minutes: 14
+level: intermediate
+status: ready
+learn:
+  - text: Why cleanup code needs a guarantee, and what try/finally does
+    step: 1
+  - text: What with calls on the object, and in which order
+    step: 2
+  - text: How to write a context manager as a class
+    step: 3
+  - text: What happens to an exception raised inside the block
+    step: 4
+  - text: How contextlib.contextmanager turns a generator into a context manager
+    step: 5
+  - text: Which helpers handle several resources, and how async with differs
+    step: 6
+---
+
+A batch job resizes 500 photos. Each one needs a file opened, a timer started, maybe a lock taken. Every one of those must be **undone** at the end, even when the resize fails halfway. A **context manager** is an object that sets something up when a block starts and tears it down when the block ends, however it ends.
+
+The example is that photo-resizing job. Files are simulated with small classes, so nothing touches the disk. Press **Replay**, **Pause** or **Step** under each Flow to follow it hop by hop.
+
+## The file left open
+<StepMeta short="Left open" kind="problem" />
+
+<Flow
+  label='A job opens a photo, the resize raises an error, and the close call after it never runs, leaving the file open'
+  w={24}
+  h={10.5}
+  nodes={[
+    { id: 'job', label: 'resize job', x: 0.5, y: 4, w: 4.5, h: 2, kind: 'client' },
+    { id: 'rs', label: 'resize()', sub: 'raises on bad.jpg', x: 19, y: 0.8, w: 4.8, h: 2, kind: 'worker' },
+    { id: 'fh', label: 'bad.jpg', sub: 'file handle', x: 19, y: 8, w: 4.5, h: 2, kind: 'db' },
+  ]}
+  hops={[
+    { from: 'job', to: 'fh', label: 'open(bad.jpg)', note: 'The job opens the file. The operating system now holds a resource for it.', set: { fh: 'active' }, tag: { fh: 'open' } },
+    { from: 'job', to: 'rs', label: 'resize(fh)', note: 'The job hands the file to the resize step.' },
+    { from: 'rs', to: 'job', label: 'ValueError', kind: 'error', note: 'The file is corrupt, so resize raises. The error leaves the job at once.', set: { rs: 'down' } },
+    { at: 'job', note: 'The close call sits after the resize, so it never runs. Python skips every line between the error and the next handler.' },
+    { at: 'fh', note: 'The handle stays open. After 500 photos, a few failures can use up the process\'s file limit.', set: { fh: 'hot' }, tag: { fh: 'leaked' } },
+  ]}
+/>
+
+What happens to cleanup code when something fails before it? It is skipped. Imagine `photo = open_photo(name)`, then `resize(photo)`, then `photo.close()`. If `resize` raises `ValueError`, the exception jumps straight out of the function, and `photo.close()` never executes.
+
+The classic fix is `try` with `finally`. A `finally` block runs whether the `try` body finished, raised or returned. Put `photo.close()` there, and the file closes in all cases. It works, but every caller must remember to write it, and the cleanup sits far from the line that created the resource. Forgetting one `finally` leaks one file. The next step shows the language feature that moves that pattern into the object itself.
+
+## with and its protocol
+<StepMeta short="with protocol" kind="idea" />
+
+<Flow
+  label='The with statement calls enter on the object, runs the block, and always calls exit, even when the block raises'
+  w={24}
+  h={11}
+  nodes={[
+    { id: 'blk', label: 'with block', sub: 'your lines', x: 0.5, y: 5.5, w: 4.5, h: 2, kind: 'client' },
+    { id: 'py', label: 'interpreter', sub: 'runs with', x: 9.5, y: 5.5, w: 4.5, h: 2, kind: 'worker' },
+    { id: 'job', label: 'Job()', sub: 'enter + exit', x: 19, y: 0.8, w: 4.5, h: 2, kind: 'pattern' },
+  ]}
+  hops={[
+    { from: 'py', to: 'job', label: '__enter__()', note: 'On the way into the block, with calls enter on the object. Setup happens here.', set: { job: 'active' } },
+    { from: 'job', to: 'blk', label: 'job', kind: 'response', note: 'Whatever enter returns is bound to the name after as. Here it returns itself.', tag: { blk: 'job bound' } },
+    { from: 'blk', to: 'py', label: 'ValueError', kind: 'error', note: 'The second resize raises inside the block.', set: { blk: 'down' } },
+    { from: 'py', to: 'job', label: '__exit__(...)', note: 'Before the error travels any further, with calls exit and hands it the exception details.', set: { job: 'hot' } },
+    { at: 'job', note: 'Exit does the teardown. It returns None, so the exception carries on.', tag: { job: 'closed' } },
+    { from: 'py', to: 'blk', label: 'ValueError', kind: 'error', note: 'The original error then continues to whoever catches it.' },
+  ]}
+/>
+
+What does `with` actually do? Python's **context manager protocol** is two special methods, looked up on the object's type. `__enter__(self)` runs when the block starts, and its return value is bound to the name after `as`. `__exit__(self, exc_type, exc, tb)` runs when the block ends. It receives the exception's class, the exception object and its traceback, or three `None` values when nothing went wrong.
+
+```python
+class Job:
+    def __enter__(self):
+        print('open')
+        return self
+
+    def __exit__(self, exc_type, exc, tb):
+        print('close', exc_type)
+
+    def resize(self, name):
+        if name == 'bad.jpg':
+            raise ValueError(name)
+        print('resized', name)
+
+with Job() as job:
+    job.resize('a.jpg')
+    job.resize('bad.jpg')  # raises ValueError
+```
+
+It prints `open`, `resized a.jpg` and then `close <class 'ValueError'>`, and only after that does the traceback appear. The exit call ran *before* the error left the block. The same guarantee written by hand looks like this:
+
+```python
+job = Job()
+job.__enter__()
+try:
+    job.resize('a.jpg')
+    job.resize('bad.jpg')
+finally:
+    job.__exit__(None, None, None)
+```
+
+This is the shape, not the exact rule: the real statement passes the actual exception details to `__exit__` and lets it swallow the error, which the next steps cover. In plain words: `with` is `try`/`finally` that lives in the object, so no caller can forget it.
+
+## A context manager class
+<StepMeta short="Timer class" kind="technique" />
+
+<Flow
+  label='Entering a Timer records the start time, the block sleeps, and leaving stores the elapsed time on the object for later use'
+  w={24}
+  h={10.5}
+  nodes={[
+    { id: 'code', label: 'your code', x: 0.5, y: 4, w: 4.5, h: 2, kind: 'client' },
+    { id: 'tm', label: 'Timer', sub: 'start, elapsed', x: 10, y: 4, w: 4.5, h: 2, kind: 'pattern' },
+    { id: 'clk', label: 'perf_counter', sub: 'time module', x: 19, y: 4, w: 4.8, h: 2, kind: 'external' },
+  ]}
+  hops={[
+    { from: 'code', to: 'tm', label: 'with Timer()', note: 'The with statement builds the Timer and calls enter.' },
+    { from: 'tm', to: 'clk', label: 'perf_counter()', note: 'Enter asks the clock for the start time.' },
+    { from: 'clk', to: 'tm', label: '10.00', kind: 'data', note: 'The reading is kept on the object as start.', tag: { tm: 'start 10.00' } },
+    { at: 'code', note: 'The block runs. Here a time.sleep(0.1) stands in for resizing one photo.' },
+    { from: 'tm', to: 'clk', label: 'perf_counter()', note: 'On the way out, exit reads the clock again.' },
+    { from: 'clk', to: 'tm', label: '10.10', kind: 'data', note: 'Exit stores the difference as elapsed.', tag: { tm: 'elapsed 0.1' }, set: { tm: 'good' } },
+    { from: 'tm', to: 'code', label: 't.elapsed', kind: 'response', note: 'The object outlives the block, so you read the result afterwards.' },
+  ]}
+/>
+
+How do you write your own? Give a class the two methods. A `Timer` times the block it wraps:
+
+```python
+import time
+
+class Timer:
+    def __enter__(self):
+        self.start = time.perf_counter()
+        return self
+
+    def __exit__(self, exc_type, exc, tb):
+        self.elapsed = time.perf_counter() - self.start
+
+with Timer() as t:
+    time.sleep(0.1)  # stands in for resizing one photo
+print(f'{t.elapsed:.1f}s')  # 0.1s
+```
+
+`__enter__` records the start and returns `self`, so `t` is the timer. `__exit__` runs when the block ends and stores `elapsed`. `t` still exists after the block, which is why the last line can read it. `time.perf_counter()` is a clock meant for measuring short spans. The exit method also runs if the block raises, so the time of a failed resize is recorded too. The method takes the three exception arguments even though `Timer` ignores them, because `with` always passes them.
+
+## Exceptions inside the block
+<StepMeta short="Exceptions" kind="idea" />
+
+<Flow
+  label='When exit returns True the exception stops at the with statement, and when it returns None the exception continues outward'
+  w={24}
+  h={11.5}
+  nodes={[
+    { id: 'blk', label: 'block', sub: 'raises', x: 0.5, y: 4.8, w: 4.5, h: 2, kind: 'client' },
+    { id: 'ex', label: '__exit__', sub: 'decides', x: 10, y: 4.8, w: 4.5, h: 2, kind: 'pattern' },
+    { id: 'quiet', label: 'after the with', sub: 'program goes on', x: 18.5, y: 0.5, w: 5, h: 2, kind: 'plain' },
+    { id: 'out', label: 'caller', sub: 'sees the error', x: 18.5, y: 9, w: 5, h: 2, kind: 'plain' },
+  ]}
+  hops={[
+    { from: 'blk', to: 'ex', label: 'ZeroDivisionError', kind: 'error', note: 'The block raises. The interpreter calls exit with the exception\'s class, value and traceback.', set: { blk: 'down' } },
+    { at: 'ex', note: 'Exit inspects what it was given. It could log it, convert it or decide to hide it.', set: { ex: 'hot' } },
+    { from: 'ex', to: 'quiet', label: 'return True', kind: 'response', note: 'A true return value means "I handled it". The exception is swallowed and the code after the with runs.', set: { quiet: 'good' } },
+    { from: 'blk', to: 'ex', label: 'ZeroDivisionError', kind: 'error', note: 'Now the usual case, with the same error.', set: { quiet: 'normal' } },
+    { from: 'ex', to: 'out', label: 'return None', kind: 'error', note: 'None (the default, when exit has no return line) means "not handled". The same exception continues outward.', set: { out: 'down' } },
+  ]}
+/>
+
+Can the context manager decide what happens to an error? Yes. When the block raises, `__exit__` receives its details, and the **return value** decides the outcome. A true value says "handled": Python drops the exception and runs the line after the `with`. `None` or `False` says "not handled": the exception continues as if `with` were not there.
+
+A manager that returns `True` from `__exit__` and runs `1 / 0` inside prints nothing and lets the program continue. That is powerful and dangerous: a swallowed error leaves no trace. Almost every context manager returns `None`, and a swallowing one should check the exception type first (`exc_type is FileNotFoundError`) so that it hides only what it means to.
+
+Raising a *new* exception inside `__exit__` replaces the old one. Python chains them, so the traceback still shows the original as the cause. Never re-raise the same exception yourself: return a false value and Python passes it on.
+
+## contextlib.contextmanager
+<StepMeta short="@contextmanager" kind="technique" />
+
+<Flow
+  label='A generator with one yield becomes a context manager: code before yield is the enter part, code after it is the exit part'
+  w={24}
+  h={11}
+  nodes={[
+    { id: 'blk', label: 'with block', x: 0.5, y: 5.5, w: 4.5, h: 2, kind: 'client' },
+    { id: 'cm', label: '@contextmanager', sub: 'contextlib', x: 9.5, y: 5.5, w: 5.5, h: 2, kind: 'pattern' },
+    { id: 'gen', label: 'batch()', sub: 'generator', x: 19, y: 0.8, w: 4.5, h: 2, kind: 'plain' },
+  ]}
+  hops={[
+    { from: 'blk', to: 'cm', label: 'with batch(june)', note: 'The decorator wraps the generator in an object that has enter and exit.' },
+    { from: 'cm', to: 'gen', label: 'next()', note: 'Enter starts the generator and runs it up to the yield. That prints start june.', set: { gen: 'active' } },
+    { from: 'gen', to: 'blk', label: 'JUNE', kind: 'data', note: 'The yielded value becomes the name after as. The generator now sleeps at the yield.', tag: { gen: 'paused' } },
+    { at: 'blk', note: 'The block runs while the generator waits.' },
+    { from: 'blk', to: 'cm', label: 'block ends', note: 'On the way out, exit resumes the generator after its yield.' },
+    { from: 'cm', to: 'gen', label: 'resume', note: 'If the block raised, the error is thrown into the generator at the yield, so try/finally around it catches it.', set: { gen: 'good' }, tag: { gen: 'end june' } },
+  ]}
+/>
+
+Writing a class for a short setup and teardown is a lot of text. `contextlib.contextmanager` is a decorator that builds the object from a **generator function**: a function with `yield` that pauses and later resumes ([Generators](#/python/py-generators) covers them). Everything before the `yield` is the enter part, the yielded value is what `as` receives, and everything after is the exit part.
+
+```python
+from contextlib import contextmanager
+
+@contextmanager
+def batch(name):
+    print('start', name)
+    try:
+        yield name.upper()
+    finally:
+        print('end', name)
+
+with batch('june') as label:
+    print(label)
+```
+
+It prints `start june`, `JUNE`, `end june`. The `try`/`finally` around `yield` matters: if the block raises, Python throws the exception into the generator at the `yield`. Without `finally`, the code after `yield` would be skipped and the cleanup lost. Use a generator for short managers, and a class when the object needs methods, state to read later (like `Timer.elapsed`) or reuse.
+
+## Helpers
+<StepMeta short="Helpers" kind="technique" />
+
+<Flow
+  label='ExitStack enters several context managers one after another and exits them in reverse order when the block ends'
+  w={24}
+  h={11}
+  nodes={[
+    { id: 'code', label: 'your code', x: 0.5, y: 4.4, w: 4.5, h: 2, kind: 'client' },
+    { id: 'st', label: 'ExitStack', sub: 'contextlib', x: 9.5, y: 4.4, w: 4.5, h: 2, kind: 'pattern' },
+    { id: 'a', label: 'photo a', sub: 'opened first', x: 19, y: 0.8, w: 4.5, h: 2, kind: 'db' },
+    { id: 'b', label: 'photo b', sub: 'opened second', x: 19, y: 8, w: 4.5, h: 2, kind: 'db' },
+  ]}
+  hops={[
+    { from: 'code', to: 'st', label: 'enter_context(a)', note: 'You hand the stack a manager. It enters it and remembers to exit it later.' },
+    { from: 'st', to: 'a', label: '__enter__()', note: 'The first file opens.', set: { a: 'active' }, tag: { a: 'open' } },
+    { from: 'code', to: 'st', label: 'enter_context(b)', note: 'A loop can add as many as the batch has files. The count is only known at run time.' },
+    { from: 'st', to: 'b', label: '__enter__()', note: 'The second file opens.', set: { b: 'active' }, tag: { b: 'open' } },
+    { from: 'st', to: 'b', label: '__exit__()', note: 'When the block ends, the stack unwinds like a stack of plates: last in, first out.', set: { b: 'good' }, tag: { b: 'closed' } },
+    { from: 'st', to: 'a', label: '__exit__()', note: 'The first file closes last. If closing b had failed, a would still close.', set: { a: 'good' }, tag: { a: 'closed' } },
+  ]}
+/>
+
+What do you do when the standard library already has the manager you need? Four helpers cover most cases.
+
+- `suppress(FileNotFoundError)` swallows only the listed exceptions: `with suppress(FileNotFoundError): os.remove(path)`.
+- `closing(thing)` wraps an object that has a `close()` method but no `with` support, and calls `close()` at the end.
+- `chdir(path)` (Python 3.11 and later) changes the current directory inside the block and restores it after.
+- `ExitStack` handles a number of managers that is not known in advance, as the Flow shows: call `stack.enter_context(...)` in a loop, and every one is exited in reverse order.
+
+A fixed number of managers fits in one `with`. Since Python 3.10 you can wrap them in parentheses and spread them over lines: `with (open_a() as a, open_b() as b):`. They enter left to right and exit right to left, so `b` is closed before `a`.
+
+## async with
+<StepMeta short="async with" kind="technique" />
+
+<Flow
+  label='async with awaits the enter coroutine, runs the block, and awaits the exit coroutine, letting the event loop run other tasks meanwhile'
+  w={24}
+  h={11}
+  nodes={[
+    { id: 'task', label: 'main()', sub: 'coroutine', x: 0.5, y: 4.4, w: 4.5, h: 2, kind: 'client' },
+    { id: 'loop', label: 'event loop', sub: 'runs other tasks', x: 9.5, y: 8.5, w: 5, h: 2, kind: 'worker' },
+    { id: 'pool', label: 'pool()', sub: 'async manager', x: 19, y: 4.4, w: 4.5, h: 2, kind: 'pattern' },
+  ]}
+  hops={[
+    { from: 'task', to: 'pool', label: '__aenter__()', note: 'async with awaits the enter method. It may need to wait for a connection, so it is a coroutine.', set: { pool: 'active' } },
+    { from: 'loop', to: 'task', label: 'wake up', kind: 'event', note: 'While the setup waits, the loop is free to run other tasks. That is the reason this form exists.' },
+    { at: 'task', note: 'The block runs. Inside it you can use await.' },
+    { from: 'task', to: 'pool', label: '__aexit__()', note: 'On the way out, the exit method is awaited as well, because closing may also wait (flushing, a network goodbye).' },
+    { at: 'pool', note: 'The pool closes, even if the block raised.', set: { pool: 'good' }, tag: { pool: 'closed' } },
+  ]}
+/>
+
+What if setup or teardown must wait, for example for a database connection? A plain `__enter__` would block the whole program. An **async context manager** defines `__aenter__` and `__aexit__` as coroutines, and you use it with `async with` inside an `async def` function. The loop can run other work during each wait. [Asyncio](#/python/py-asyncio) explains coroutines and the loop.
+
+You rarely write the class. `contextlib.asynccontextmanager` works like `contextmanager`, with an `async def` generator that has one `yield` inside `try`/`finally`. Use `async with` for managers that are async; a plain `with` on one fails, because it has no `__enter__`.
+
+## Locks and transactions
+<StepMeta short="Locks, commits" kind="case" />
+
+<Flow
+  label='A with block on a database connection commits when the block ends cleanly and rolls back when it raises, but the connection stays open'
+  w={24}
+  h={11.5}
+  nodes={[
+    { id: 'code', label: 'your code', x: 0.5, y: 4.8, w: 4.5, h: 2, kind: 'client' },
+    { id: 'conn', label: 'connection', sub: 'sqlite3', x: 10, y: 4.8, w: 4.5, h: 2, kind: 'pattern' },
+    { id: 'tbl', label: 'photos table', sub: 'on disk', x: 19, y: 0.8, w: 4.8, h: 2, kind: 'db' },
+    { id: 'rb', label: 'rolled back', sub: 'no rows saved', x: 19, y: 8.8, w: 4.8, h: 2, kind: 'plain' },
+  ]}
+  hops={[
+    { from: 'code', to: 'conn', label: 'with conn:', note: 'The connection is itself a context manager, but its job is the transaction, not the connection.' },
+    { from: 'conn', to: 'tbl', label: 'INSERT', kind: 'data', note: 'The block writes a row. Nothing is permanent yet.' },
+    { from: 'conn', to: 'tbl', label: 'commit', note: 'The block ended cleanly, so exit commits and the row is saved.', set: { tbl: 'good' } },
+    { from: 'code', to: 'conn', label: 'with conn: (raises)', note: 'A second block raises after its insert.', set: { code: 'hot' } },
+    { from: 'conn', to: 'rb', label: 'rollback', kind: 'error', note: 'Exit sees an exception, so it rolls the insert back. The error still propagates.', set: { rb: 'down' } },
+    { at: 'conn', note: 'The connection is still open. A with on a sqlite3 connection does not close it, so call close() yourself or wrap it in closing().', tag: { conn: 'still open' } },
+  ]}
+/>
+
+Two everyday uses show why the guarantee matters.
+
+**Locks.** `threading.Lock` is a context manager. `with lock:` acquires it on entry and releases it on exit, even if the block raises. Written by hand, a forgotten `release()` after an exception leaves every other thread waiting forever. A short check: inside the block `lock.locked()` is `True`, and after it, `False`.
+
+**Transactions.** A `sqlite3` connection used in `with` commits when the block ends cleanly and rolls back when it raises. The surprise is that it does **not** close the connection: after the block it is still open. If you create a connection per job, also wrap it in `closing(...)` or call `close()`. The general lesson is to read what a library's `__exit__` really does before relying on it.
+
+## What with guarantees
+<StepMeta short="Recap" kind="recap" />
+
+<Flow
+  label='Enter sets up, the block runs, and exit tears down on every path, with the return value of exit deciding whether an error survives'
+  w={24}
+  h={10.5}
+  nodes={[
+    { id: 'en', label: '__enter__', sub: 'set up', x: 0.5, y: 4, w: 4.5, h: 2, kind: 'pattern' },
+    { id: 'bl', label: 'block', sub: 'your lines', x: 10, y: 4, w: 4.5, h: 2, kind: 'client' },
+    { id: 'ex', label: '__exit__', sub: 'tear down', x: 19, y: 4, w: 4.5, h: 2, kind: 'pattern' },
+  ]}
+  hops={[
+    { from: 'en', to: 'bl', label: 'as value', kind: 'data', note: 'Enter runs first, and its result is what as binds.' },
+    { from: 'bl', to: 'ex', label: 'done or error', note: 'The block ends in either way, and exit runs on both paths.' },
+    { at: 'ex', note: 'Returning a true value swallows an exception. The default None lets it go on.', set: { ex: 'good' } },
+    { at: 'en', note: 'Generators, ExitStack and async with are all ways of writing this same pair.', tag: { en: 'one idea' } },
+  ]}
+/>
+
+- `with` calls `__enter__` on the way in and `__exit__` on the way out, on every path.
+- `as` binds whatever `__enter__` returns, often `self`.
+- `__exit__` receives the exception's details; a true return value swallows the error, `None` lets it continue.
+- `@contextmanager` builds one from a generator: setup, `yield`, then teardown in `finally`.
+- `suppress`, `closing`, `chdir` and `ExitStack` cover common cases, and parentheses join several managers.
+- `async with` awaits `__aenter__` and `__aexit__`. A `sqlite3` connection commits or rolls back in `with` but stays open.
+
+Next, [Attributes, Properties & Descriptors](#/python/py-attribute-lookup) looks at what happens behind `obj.name`.

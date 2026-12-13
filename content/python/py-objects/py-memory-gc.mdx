@@ -1,0 +1,301 @@
+---
+title: "Memory: References & Garbage Collection"
+order: 9
+group: "Under the Hood"
+summary: "How CPython frees memory: reference counting, the cycle collector, weak references for caches and back-links, the limits of getsizeof, and finding leaks with tracemalloc."
+minutes: 15
+level: advanced
+status: ready
+learn:
+  - text: Why a cache that holds strong references never shrinks
+    step: 1
+  - text: How reference counting frees an object, and what del really removes
+    step: 2
+  - text: Why a parent and child pointing at each other need the cycle collector
+    step: 3
+  - text: Why a del finalizer is a poor place for cleanup
+    step: 4
+  - text: How weak references keep caches and back-links from holding objects alive
+    step: 5
+  - text: How to measure sizes and find leaks with getsizeof and tracemalloc
+    step: 7
+---
+
+You never call `free` in Python, yet memory does get released. In **CPython**, the standard implementation, two mechanisms do it: counting references, and a collector for the cases counting cannot handle. Knowing both explains why some programs leak even though Python is "garbage collected".
+
+The examples are a thumbnail cache and a comment tree whose replies point back at their parent. The general idea of memory and pointers is in [Memory & Pointers](#/generic-cs/memory-and-pointers). Press **Replay**, **Pause** or **Step** under each Flow to follow it hop by hop.
+
+## A cache that never shrinks
+<StepMeta short="Growing cache" kind="problem" />
+
+<Flow
+  label='A thumbnail cache dict holds every image it has ever stored, so memory grows with each new photo even when nobody uses the old ones'
+  w={24}
+  h={10.5}
+  nodes={[
+    { id: 'app', label: 'photo viewer', x: 0.5, y: 4, w: 4.5, h: 2, kind: 'client' },
+    { id: 'c', label: 'CACHE', sub: 'dict: name to image', x: 10, y: 4, w: 4.8, h: 2, kind: 'cache' },
+    { id: 'img', label: 'thumbnails', sub: 'bytes objects', x: 19, y: 4, w: 4.8, h: 2, kind: 'plain' },
+  ]}
+  hops={[
+    { from: 'app', to: 'c', label: 'CACHE[name] = t', note: 'The viewer stores each thumbnail so it need not be made again.' },
+    { from: 'c', to: 'img', label: 'reference', kind: 'data', note: 'The dict now holds a reference to the thumbnail. As long as that reference exists, the thumbnail stays in memory.', tag: { img: '1 photo' } },
+    { at: 'app', note: 'The user scrolls on. The viewer forgets the old photo and never touches it again.' },
+    { at: 'c', note: 'The dict still points at it, so the thumbnail is still alive. Photo 500 means 500 thumbnails in memory.', set: { c: 'hot' }, tag: { img: '500 photos' } },
+    { at: 'img', note: 'Nothing is wrong with the garbage collector. The program asked to keep every object, and Python did.', set: { img: 'hot' } },
+  ]}
+/>
+
+Why does a cache grow forever? Each stored thumbnail is referenced by the dict, and Python only frees an object that nothing refers to. The viewer no longer needs photo 1, but the dict does not know that. This is the most common Python "leak": not lost memory, but memory something still points at.
+
+To fix it, you need the rule Python uses to decide that an object is unreachable. The next steps cover it: counting references, then cycles, then **weak references**, which let a cache point at an object without keeping it alive.
+
+## Reference counting
+<StepMeta short="Ref counting" kind="idea" />
+
+<Flow
+  label='Each object has a counter of the names pointing at it, binding a second name raises it, deleting a name lowers it, and at zero the object is freed'
+  w={24}
+  h={11}
+  nodes={[
+    { id: 'a', label: 'a', sub: 'name', x: 0.5, y: 0.8, w: 4, h: 2, kind: 'interface' },
+    { id: 'b', label: 'b', sub: 'name', x: 0.5, y: 8, w: 4, h: 2, kind: 'interface' },
+    { id: 'obj', label: 'Thumb(a)', sub: 'object', x: 18.5, y: 4.4, w: 5, h: 2, kind: 'plain' },
+  ]}
+  hops={[
+    { from: 'a', to: 'obj', label: 'a = Thumb(a)', kind: 'data', note: 'The name a refers to a new object. Its count is 1.', tag: { obj: 'count 1' } },
+    { from: 'b', to: 'obj', label: 'b = a', kind: 'data', note: 'A second name for the same object. No copy is made, the count goes to 2.', tag: { obj: 'count 2' } },
+    { at: 'b', note: 'del b removes the name b, not the object. The count drops back to 1 and the object lives on.', tag: { b: 'deleted', obj: 'count 1' } },
+    { at: 'a', note: 'del a removes the last name. The count reaches 0 and CPython frees the object at once.', tag: { a: 'deleted', obj: 'count 0' }, set: { obj: 'down' } },
+  ]}
+/>
+
+When does Python free an object? When its **reference count** reaches zero. Every object carries a counter of how many references point at it: names, items in a list or dict, attributes of other objects. Binding a name adds one; removing a reference subtracts one. At zero, CPython frees the object immediately, with no waiting for a "collection".
+
+```python
+import sys
+
+class Thumb:
+    def __init__(self, name):
+        self.name = name
+
+a = Thumb('a')
+base = sys.getrefcount(a)
+b = a
+print(sys.getrefcount(a) - base)  # 1
+del b
+print(sys.getrefcount(a) - base)  # 0
+```
+
+`sys.getrefcount(a)` reports one more than you might expect, because passing `a` to the function creates a temporary reference, and exact totals differ between Python versions. So the code subtracts a baseline and shows only **changes**: `b = a` adds 1, `del b` takes it away. `del` deletes a *name*, never an object; the object goes only when the count it leaves behind is zero. In plain words: an object lives while something refers to it.
+
+## Cycles
+<StepMeta short="Cycles" kind="idea" />
+
+<Flow
+  label='A comment and its reply point at each other, so after the program drops its names both keep a count of 1, and only the cycle collector frees them'
+  w={24}
+  h={11.5}
+  nodes={[
+    { id: 'name', label: 'root, reply', sub: 'your names', x: 0.5, y: 4.8, w: 4.5, h: 2, kind: 'interface' },
+    { id: 'root', label: 'Comment root', sub: 'children list', x: 18.5, y: 0.5, w: 5, h: 2, kind: 'plain' },
+    { id: 'rep', label: 'Comment reply', sub: 'parent link', x: 18.5, y: 9, w: 5, h: 2, kind: 'plain' },
+    { id: 'gc', label: 'gc', sub: 'cycle collector', x: 9.5, y: 4.8, w: 4.5, h: 2, kind: 'worker' },
+  ]}
+  hops={[
+    { from: 'root', to: 'rep', label: 'children', kind: 'data', note: 'The root keeps its replies in a list, so root refers to reply.', tag: { rep: 'count 2' } },
+    { from: 'rep', to: 'root', label: 'parent', kind: 'data', note: 'The reply keeps a link back to its parent, so reply refers to root. The two now form a cycle.', tag: { root: 'count 2' } },
+    { at: 'name', note: 'del root, reply removes your two names. Each object loses one reference.', tag: { name: 'deleted', root: 'count 1', rep: 'count 1' } },
+    { at: 'root', note: 'Both counts are 1, held only by each other. Neither reaches 0, so counting alone frees neither. They are unreachable but alive.', set: { root: 'hot', rep: 'hot' } },
+    { from: 'gc', to: ['root', 'rep'], label: 'collect', note: 'The cycle collector traces which objects can still be reached from your program. These cannot, so it frees both.', set: { root: 'down', rep: 'down', gc: 'active' } },
+  ]}
+/>
+
+Is counting enough? No. If a comment refers to its replies and every reply refers back to its parent, the counts never reach zero after you drop your own names: each object is kept alive by the other. This is a **reference cycle**.
+
+CPython adds a second mechanism, the **cycle collector** in the `gc` module. It runs from time to time, looks at objects that can contain references (lists, dicts, instances), and frees groups that nothing outside the group can reach. It is **generational**: young objects are checked often and old ones rarely, because most objects die young. The exact trigger thresholds are an internal detail that changes between versions.
+
+You can run it yourself with `gc.collect()`, which returns the number of unreachable objects it found. For the two comments it frees both. The takeaway: cycles are cleaned up, but later and in bursts, so the memory stays in use until the collector runs.
+
+## Finalizers
+<StepMeta short="Finalizers" kind="technique" />
+
+<Flow
+  label='The del method of an object runs when it is freed, which may be right away by counting, or later by the collector, so cleanup cannot depend on when'
+  w={24}
+  h={11.5}
+  nodes={[
+    { id: 'obj', label: 'Thumb', sub: 'defines __del__', x: 0.5, y: 4.8, w: 4.8, h: 2, kind: 'plain' },
+    { id: 'rc', label: 'ref count 0', sub: 'immediate', x: 18.5, y: 0.5, w: 5, h: 2, kind: 'worker' },
+    { id: 'gc', label: 'cycle collector', sub: 'some time later', x: 18.5, y: 9, w: 5, h: 2, kind: 'worker' },
+    { id: 'wr', label: 'weakref.finalize', sub: 'registered callback', x: 9.5, y: 4.8, w: 5.3, h: 2, kind: 'pattern' },
+  ]}
+  hops={[
+    { from: 'rc', to: 'obj', label: '__del__()', note: 'When counting frees the object, its del method runs at once. That is predictable in simple cases.', set: { obj: 'down' } },
+    { from: 'gc', to: 'obj', label: '__del__()', note: 'When the object was in a cycle, it runs whenever the collector gets to it: maybe much later, in no promised order.', set: { obj: 'hot' } },
+    { at: 'obj', note: 'The timing differs per implementation and per program. Other Python implementations may not call it until exit.' },
+    { from: 'obj', to: 'wr', label: 'prefer', note: 'A with block (see Context Managers) releases a resource at a known point. weakref.finalize runs a function when an object is freed, without keeping it alive.', set: { wr: 'good' } },
+  ]}
+/>
+
+Can you put cleanup in `__del__`? You can, and you should not rely on it. `__del__` is called when an object is about to be destroyed, but **when** that happens is not guaranteed. With plain counting it is prompt; inside a cycle it waits for the collector; at interpreter shutdown it may not run at all. An exception raised inside it is printed and ignored, not raised to your code.
+
+Two better tools exist. For a resource such as a file or a lock, use a `with` block, whose exit runs at a known line ([Context Managers & with](#/python/py-context-managers)). For "do something when this object disappears", register `weakref.finalize(obj, func, *args)`: it calls `func(*args)` once when `obj` is freed, or at exit, and does not keep `obj` alive. The callback must not refer to `obj` itself, or `obj` would never be freed.
+
+## Weak references
+<StepMeta short="Weak references" kind="technique" />
+
+<Flow
+  label='A weak reference does not raise the count, so a cache of weak values drops a thumbnail when the last strong name is deleted'
+  w={24}
+  h={11.5}
+  nodes={[
+    { id: 'name', label: 'thumb', sub: 'strong name', x: 0.5, y: 4.8, w: 4.5, h: 2, kind: 'interface' },
+    { id: 'obj', label: 'Thumb(t1)', sub: 'object', x: 18.5, y: 4.8, w: 4.8, h: 2, kind: 'plain' },
+    { id: 'wc', label: 'WeakValueDict', sub: 'the cache', x: 9.5, y: 0.5, w: 5, h: 2, kind: 'cache' },
+  ]}
+  hops={[
+    { from: 'name', to: 'obj', label: 'thumb = Thumb', kind: 'data', note: 'One strong reference, count 1.', tag: { obj: 'count 1' } },
+    { from: 'wc', to: 'obj', label: 'weak ref', kind: 'data', note: 'The cache stores a weak reference. It sees the object, but the count stays at 1.', tag: { wc: '1 entry' } },
+    { from: 'wc', to: 'name', label: 'hit', kind: 'response', note: 'While the object lives, a lookup returns it, so the cache does its job.', set: { name: 'good' } },
+    { at: 'name', note: 'del thumb removes the last strong name. The count reaches 0 and the object is freed. The weak reference did not hold it.', tag: { obj: 'freed', name: 'deleted' }, set: { obj: 'down' } },
+    { at: 'wc', note: 'The cache entry vanishes by itself, so the cache never holds more than what the rest of the program still uses.', tag: { wc: '0 entries' } },
+  ]}
+/>
+
+How can a cache avoid keeping its photos alive? With **weak references**. A `weakref.ref(obj)` points at an object without adding to its count; calling the reference returns the object, or `None` once it is gone. `weakref.WeakValueDictionary` is a dict whose values are weak: an entry disappears when its value is freed.
+
+```python
+import weakref
+
+class Thumb:
+    def __init__(self, name):
+        self.name = name
+
+cache = weakref.WeakValueDictionary()
+thumb = Thumb('t1')
+cache['t1'] = thumb
+print(len(cache))  # 1
+del thumb
+print(len(cache))  # 0
+```
+
+While `thumb` exists, the cache has one entry. After `del thumb` the count is zero, the object is freed, and the entry goes with it. Ordinary instances accept weak references (a class with `__slots__` needs a `'__weakref__'` slot, and built-in lists and dicts do not support them).
+
+The second use is a **back-link**. In the comment tree, store the parent as `weakref.ref(parent)` and the cycle is gone, so counting alone can free the tree. A property that calls the reference gives back the parent or `None`.
+
+## How big is an object?
+<StepMeta short="Object size" kind="technique" />
+
+<Flow
+  label='getsizeof reports only the list object itself, not the items it refers to, so a list of two big lists looks small'
+  w={24}
+  h={11}
+  nodes={[
+    { id: 'gs', label: 'getsizeof', sub: 'sys module', x: 0.5, y: 6, w: 4.5, h: 2, kind: 'worker' },
+    { id: 'outer', label: 'outer list', sub: '1 reference', x: 10, y: 0.8, w: 4.5, h: 2, kind: 'plain' },
+    { id: 'inner', label: 'inner list', sub: '1000 items', x: 19, y: 6, w: 4.5, h: 2, kind: 'plain' },
+  ]}
+  hops={[
+    { from: 'gs', to: 'outer', label: 'size?', note: 'You ask for the size of a list that holds one big inner list.' },
+    { from: 'outer', to: 'gs', label: '64 bytes', kind: 'response', note: 'The answer covers the outer list and its one pointer slot (3.13 on a 64-bit build; yours may differ).', tag: { outer: '64 B' } },
+    { from: 'outer', to: 'inner', label: 'refers to', kind: 'data', note: 'The inner list lives elsewhere. The outer one stores only its address.' },
+    { from: 'gs', to: 'inner', label: 'size?', note: 'Asking about the inner list directly gives the real cost.' },
+    { from: 'inner', to: 'gs', label: '8056 bytes', kind: 'response', note: 'A thousand pointers cost about 8 KB. The outer measurement missed all of it.', tag: { inner: '8056 B' }, set: { inner: 'hot' } },
+  ]}
+/>
+
+How much memory does an object use? `sys.getsizeof(obj)` is the starting point, but it is **shallow**: it counts the object itself, not the objects it refers to. A list holds references, so `sys.getsizeof([[0] * 1000])` is `64` on 3.13 while the inner list alone is `8056`.
+
+To know the full cost, add up the objects you can reach, or measure the whole process (the next step). Two more facts help. Small integers, `None` and `True` are shared, so a list of a million references to `0` does not hold a million integers. And `__slots__` saves the per-instance dict: for a one-attribute class, an ordinary instance plus its dict measured `344` bytes against `40` for the slotted one on 3.13 ([Attributes, Properties & Descriptors](#/python/py-attribute-lookup) shows the trade-off).
+
+## Finding leaks
+<StepMeta short="Finding leaks" kind="technique" />
+
+<Flow
+  label='tracemalloc takes a snapshot before and after the suspicious code, and comparing them lists the lines that allocated memory still in use'
+  w={24}
+  h={11}
+  nodes={[
+    { id: 'tm', label: 'tracemalloc', sub: 'stdlib tracer', x: 0.5, y: 4.4, w: 4.8, h: 2, kind: 'worker' },
+    { id: 'code', label: 'viewer code', sub: 'suspect', x: 10, y: 0.8, w: 4.8, h: 2, kind: 'client' },
+    { id: 'cmp', label: 'compare_to', sub: 'diff of snapshots', x: 19, y: 4.4, w: 4.8, h: 2, kind: 'pattern' },
+  ]}
+  hops={[
+    { at: 'tm', note: 'start() makes Python record where each allocation happens, at a cost in speed. Use it while investigating.', set: { tm: 'active' } },
+    { from: 'tm', to: 'cmp', label: 'snapshot before', kind: 'data', note: 'The first snapshot is the baseline.' },
+    { from: 'tm', to: 'code', label: 'run it', note: 'The suspect code runs, for example loading 100 photos.' },
+    { from: 'tm', to: 'cmp', label: 'snapshot after', kind: 'data', note: 'The second snapshot is taken once it finishes.' },
+    { from: 'cmp', to: 'tm', label: 'top lines', kind: 'response', note: 'The diff ranks source lines by how much memory they added and kept. The top line is the line to read first.', set: { cmp: 'good' }, tag: { cmp: '+100 blocks' } },
+  ]}
+/>
+
+How do you find which line keeps memory alive? The standard library's `tracemalloc` records where objects were allocated. Take a snapshot before and after the suspect work, then compare them. This fits the cache in step 1: take a snapshot, load some photos, take another and see where the growth comes from.
+
+```python
+import tracemalloc
+
+tracemalloc.start()
+before = tracemalloc.take_snapshot()
+
+thumbs = [bytes(1000) for _ in range(100)]  # stands in for the cache
+
+after = tracemalloc.take_snapshot()
+top = after.compare_to(before, 'lineno')[0]
+print(top.count_diff)  # 101 on 3.13: 100 bytes objects and the list
+print(top.size_diff)   # about 100,000 bytes more than before
+```
+
+`compare_to` groups the difference by source line and sorts it with the largest growth first. Here the list-building line tops it, with roughly 100 kB more in use. Print `top` itself to see the file name and line number. In a real app you would look at the first few entries and follow them back to a container such as `CACHE` that keeps references. `gc.get_objects()` and `gc.get_referrers(obj)` list what points at a suspect.
+
+## Immortal objects and free threading
+<StepMeta short="Immortal objects" kind="idea" />
+
+<Flow
+  label='Immortal objects such as None and small integers have a fixed reference count that never changes, and the free-threaded build keeps counts differently'
+  w={24}
+  h={11}
+  nodes={[
+    { id: 'code', label: 'your code', x: 0.5, y: 4.4, w: 4.5, h: 2, kind: 'client' },
+    { id: 'none', label: 'None', sub: 'immortal (3.12)', x: 10, y: 0.8, w: 4.8, h: 2, kind: 'plain' },
+    { id: 'ft', label: 'free-threaded build', sub: 'PEP 703', x: 18.5, y: 8, w: 5.3, h: 2, kind: 'worker' },
+  ]}
+  hops={[
+    { from: 'code', to: 'none', label: 'x = None', note: 'Binding the name would normally add one to the count.' },
+    { at: 'none', note: 'Since Python 3.12 (PEP 683), None, True, False and small integers are immortal: their count is fixed and never changes.', tag: { none: 'fixed count' }, set: { none: 'good' } },
+    { from: 'code', to: 'ft', label: 'python3.13t', note: 'In the experimental free-threaded build, threads run in parallel with no GIL.' },
+    { at: 'ft', note: 'Counting must then be safe across threads, so that build counts references differently. Your code does not change.', set: { ft: 'active' } },
+  ]}
+/>
+
+Is the count always plain addition? For a few objects it is not. Since Python 3.12, **immortal objects** (PEP 683) such as `None`, `True` and small integers have a fixed count: `sys.getrefcount(1)` prints a huge constant (`4294967295` on 3.13) that never moves. This avoids pointless writes to memory shared by every part of the program.
+
+The experimental free-threaded build (PEP 703, `python3.13t`) removes the global interpreter lock and changes how counts are kept so several threads can touch them safely. You do not change your code for it; the behaviour described in this lesson stays. [Threads & the GIL](#/python/py-threads-gil) covers the lock itself.
+
+## Memory in short
+<StepMeta short="Recap" kind="recap" />
+
+<Flow
+  label='Reference counting frees most objects at once, the cycle collector frees cycles later, and weak references and tracemalloc keep memory in check'
+  w={24}
+  h={10.5}
+  nodes={[
+    { id: 'rc', label: 'ref counting', sub: 'frees at zero', x: 0.5, y: 4, w: 4.8, h: 2, kind: 'worker' },
+    { id: 'gc', label: 'cycle collector', sub: 'frees cycles', x: 10, y: 4, w: 4.8, h: 2, kind: 'worker' },
+    { id: 'wr', label: 'weak refs', sub: 'do not keep alive', x: 19, y: 4, w: 4.8, h: 2, kind: 'pattern' },
+  ]}
+  hops={[
+    { from: 'rc', to: 'gc', label: 'cycles left', note: 'Counting cannot free a cycle, so the collector steps in.' },
+    { from: 'gc', to: 'wr', label: 'avoid cycles', note: 'Weak references break cycles and stop caches from keeping objects.' },
+    { at: 'wr', note: 'getsizeof is shallow, and tracemalloc points at the lines that hold memory.', set: { wr: 'good' } },
+  ]}
+/>
+
+- Python frees an object when nothing refers to it: a container that holds a reference keeps it alive.
+- `del` removes a name; the reference count reaching 0 frees the object at once.
+- Cycles keep counts above 0, so the generational cycle collector (`gc.collect()`) frees them later.
+- `__del__` has no promised timing; use `with` or `weakref.finalize`.
+- `weakref.ref` and `WeakValueDictionary` point at objects without keeping them alive: caches and parent links.
+- `sys.getsizeof` is shallow; `tracemalloc` snapshots compared point at leaking lines.
+
+This is the end of the Objects module. Next comes iteration: [Iterators & the Iteration Protocol](#/python/py-iterators).

@@ -1,0 +1,344 @@
+---
+title: "asyncio in Practice: TaskGroups, Timeouts & Limits"
+order: 7
+group: "Concurrency"
+summary: "Structured concurrency in asyncio: TaskGroup and exception groups, timeouts, cancellation, limiting concurrency with a Semaphore, worker queues, and seeing what's running."
+minutes: 16
+level: advanced
+status: ready
+learn:
+  - text: Why a TaskGroup beats loose tasks and how it reports failures
+    step: 2
+  - text: How to put a deadline on work with timeout and wait_for
+    step: 3
+  - text: How cancellation arrives as CancelledError and how to clean up
+    step: 4
+  - text: How a Semaphore limits how many tasks run at once
+    step: 5
+  - text: How to feed workers from an asyncio.Queue and stop them
+    step: 6
+  - text: How to combine TaskGroup, Semaphore and timeout in one crawler
+    step: 8
+---
+
+[asyncio: Coroutines & the Event Loop](#/python/py-asyncio) showed how to run many waits at once with `create_task` and `gather`. Real programs also need to handle failure, deadlines and politeness. This lesson covers the tools that do that, built on the idea of **structured concurrency**: tasks live inside a block, and the block does not end until they do.
+
+The example is a polite web crawler. The pages are simulated with `asyncio.sleep`. Press **Replay**, **Pause** or **Step** under each Flow to follow it hop by hop.
+
+## The crawler that leaks tasks
+<StepMeta short="Leaking tasks" kind="problem" />
+
+<Flow
+  label='One fetch fails while the others keep running in the background and the error is lost'
+  w={24}
+  h={10.5}
+  nodes={[
+    { id: 'main', label: 'crawl()', sub: 'gather, no group', x: 0.5, y: 3.8, w: 4.5, h: 2, kind: 'client' },
+    { id: 'ok', label: 'fetch /about', sub: 'still running', x: 10, y: 0.5, w: 5, h: 2, kind: 'plain' },
+    { id: 'bad', label: 'fetch /broken', sub: 'raises', x: 10, y: 7.5, w: 5, h: 2, kind: 'plain' },
+    { id: 'log', label: 'nobody', sub: 'watching the rest', x: 19.5, y: 3.8, w: 4.2, h: 2, kind: 'external' },
+  ]}
+  hops={[
+    { from: 'main', to: ['ok', 'bad'], label: 'start', kind: 'event', note: 'The crawler starts a fetch for every page as a separate task.', set: { ok: 'active', bad: 'active' } },
+    { from: 'bad', to: 'main', label: 'ConnectionError', kind: 'error', note: 'One page fails. gather raises its error from the await, so the crawl stops here.', set: { bad: 'down' } },
+    { from: 'main', to: 'log', label: 'gives up', kind: 'error', note: 'The crawler stops waiting and moves on, but the other fetches were never told to stop.', set: { main: 'down' } },
+    { from: 'ok', to: 'log', label: 'result ignored', note: 'They keep running in the background. Their results, and any errors they hit later, go nowhere.', set: { ok: 'hot' } },
+  ]}
+/>
+
+A crawler fetches a list of pages with `gather`. One page raises `ConnectionError`. The `await` raises, the function exits, and the other fetches **keep running**. They were never cancelled, nobody collects their results, and if one of them fails later, the error is easy to lose. Tasks that outlive the code that started them are a leak. The fix is a rule: no task may outlive the block that created it.
+
+## TaskGroup
+<StepMeta short="TaskGroup" kind="technique" />
+
+<Flow
+  label='A TaskGroup block starts tasks, cancels the siblings when one fails, and raises all failures together as an ExceptionGroup'
+  w={24}
+  h={11.5}
+  nodes={[
+    { id: 'tg', label: 'TaskGroup', sub: 'async with block', x: 0.5, y: 3.5, w: 5, h: 2, kind: 'pattern' },
+    { id: 'a', label: 'fetch /', x: 10, y: 0.5, w: 4.5, h: 2, kind: 'plain' },
+    { id: 'b', label: 'fetch /broken', x: 10, y: 4.5, w: 4.5, h: 2, kind: 'plain' },
+    { id: 'c', label: 'fetch /about', x: 10, y: 8.5, w: 4.5, h: 2, kind: 'plain' },
+    { id: 'h', label: 'except*', sub: 'handles the group', x: 0.5, y: 8.5, w: 4.7, h: 2, kind: 'interface' },
+  ]}
+  hops={[
+    { from: 'tg', to: ['a', 'b', 'c'], label: 'create_task', kind: 'event', note: 'Each create_task call starts a child inside the group. The block will not end until all children end.', set: { a: 'active', b: 'active', c: 'active' } },
+    { from: 'b', to: 'tg', label: 'ConnectionError', kind: 'error', note: 'One child fails.', set: { b: 'down' } },
+    { from: 'tg', to: ['a', 'c'], label: 'cancel', kind: 'event', note: 'The group cancels the siblings that are still running, so nothing is left behind.', set: { a: 'down', c: 'down' } },
+    { from: 'tg', to: 'h', label: 'ExceptionGroup', kind: 'error', note: 'When all children have stopped, the block raises one ExceptionGroup holding every failure.', set: { tg: 'down' } },
+    { at: 'h', note: 'except* ConnectionError picks out the matching errors from the group. Others would still propagate.', set: { h: 'good' } },
+  ]}
+/>
+
+`asyncio.TaskGroup` (Python 3.11) is that rule as a feature. You open it with `async with`, start tasks with `group.create_task`, and the block waits for all of them. If a child fails, the group **cancels the other children** and raises an **`ExceptionGroup`** with the failures, because several children can fail at once.
+
+```python
+import asyncio
+
+async def fetch(page: str) -> str:
+    await asyncio.sleep(0.1)
+    if page == "/broken":
+        raise ConnectionError(page)
+    return f"<html>{page}</html>"
+
+async def crawl(pages: list[str]) -> None:
+    try:
+        async with asyncio.TaskGroup() as group:
+            tasks = [group.create_task(fetch(p)) for p in pages]
+    except* ConnectionError as eg:
+        print("failed:", [str(e) for e in eg.exceptions])
+    else:
+        print([t.result() for t in tasks])
+
+asyncio.run(crawl(["/", "/broken", "/about"]))   # failed: ['/broken']
+asyncio.run(crawl(["/", "/about"]))              # both pages
+```
+
+`except*` is the syntax for handling an exception group. It matches the exceptions of the given type **inside** the group and hands you a smaller group with `.exceptions`. Exception groups and `except*` are covered in [Exceptions](#/python/py-exceptions). Even a single failure arrives wrapped in a group, so the code that catches it must use `except*`. When the `async with` block ends normally, every task has finished, so `t.result()` is safe.
+
+## Timeouts
+<StepMeta short="Timeouts" kind="technique" />
+
+<Flow
+  label='A timeout block cancels the slow fetch when the time is up and raises TimeoutError at the block'
+  w={24}
+  h={10.5}
+  nodes={[
+    { id: 'code', label: 'your coroutine', x: 0.5, y: 3.8, w: 5, h: 2, kind: 'client' },
+    { id: 'to', label: 'asyncio.timeout(2)', sub: 'a deadline', x: 9, y: 3.8, w: 6, h: 2, kind: 'pattern' },
+    { id: 'slow', label: 'fetch /slow', sub: 'would take 5 s', x: 19, y: 0.5, w: 4.7, h: 2, kind: 'plain' },
+    { id: 'clock', label: 'event loop', sub: 'keeps the timer', x: 19, y: 7.5, w: 4.7, h: 2, kind: 'worker' },
+  ]}
+  hops={[
+    { from: 'code', to: 'to', label: 'async with', note: 'Entering the block sets a deadline two seconds from now.', tag: { to: '2 s' } },
+    { from: 'to', to: 'slow', label: 'await fetch', note: 'The slow fetch runs inside the block and will not finish in time.', set: { slow: 'active' } },
+    { from: 'clock', to: 'to', label: '2 s passed', kind: 'event', note: 'The loop notices the deadline has passed.', set: { to: 'hot' } },
+    { from: 'to', to: 'slow', label: 'cancel', kind: 'event', note: 'The block cancels the fetch at its current await.', set: { slow: 'down' } },
+    { from: 'to', to: 'code', label: 'TimeoutError', kind: 'error', note: 'The cancellation turns into TimeoutError at the edge of the block, which you catch outside it.', set: { to: 'down' } },
+  ]}
+/>
+
+A fetch that never answers would hang a crawler forever, so put a deadline on it. `async with asyncio.timeout(seconds)` (3.11) cancels whatever is running inside the block when the time is up, and raises `TimeoutError`. `asyncio.wait_for(coro, timeout)` does the same for one awaitable.
+
+```python
+import asyncio
+
+async def fetch(page: str) -> str:
+    await asyncio.sleep(5)        # a very slow page
+    return page
+
+async def main() -> None:
+    try:
+        async with asyncio.timeout(2):
+            await fetch("/slow")
+    except TimeoutError:
+        print("gave up after 2 s")
+    try:
+        await asyncio.wait_for(fetch("/slow"), timeout=0.1)
+    except TimeoutError:
+        print("wait_for gave up")
+
+asyncio.run(main())
+```
+
+Use the `timeout` block when one deadline covers several steps, and `wait_for` for a single call. The `TimeoutError` is raised **outside** the block, so the `except` goes around the `async with`, not inside it. A timeout can only cut in at an `await`: a task that computes without awaiting cannot be interrupted, which is the blocking problem from the last lesson.
+
+## Cancellation
+<StepMeta short="Cancellation" kind="idea" />
+
+<Flow
+  label='Cancel makes CancelledError appear at the awaiting line, cleanup runs in finally, and the error is raised again so the task ends as cancelled'
+  w={24}
+  h={11}
+  nodes={[
+    { id: 'owner', label: 'owner', sub: 'calls task.cancel()', x: 0.5, y: 4.5, w: 4.5, h: 2, kind: 'client' },
+    { id: 'task', label: 'fetch task', sub: 'waiting at an await', x: 9, y: 4.5, w: 5.5, h: 2, kind: 'plain' },
+    { id: 'fin', label: 'finally block', sub: 'cleanup', x: 19, y: 0.8, w: 4.7, h: 2, kind: 'interface' },
+    { id: 'end', label: 'cancelled', sub: 'task.cancelled()', x: 19, y: 8.2, w: 4.7, h: 2, kind: 'plain' },
+  ]}
+  hops={[
+    { from: 'owner', to: 'task', label: 'cancel()', kind: 'event', note: 'cancel only asks. The task is stopped at its next chance, which is an await.', set: { task: 'active' } },
+    { at: 'task', note: 'The exception is raised inside the task, at the await where it was waiting.', set: { task: 'hot' } },
+    { from: 'task', to: 'fin', label: 'clean up', note: 'Close files and release things in finally, or catch the error, tidy up and raise it again.', set: { fin: 'good' } },
+    { from: 'fin', to: 'end', label: 're-raise', kind: 'error', note: 'Swallowing the error would hide the cancellation and break timeouts and task groups, which rely on it.', set: { end: 'down' } },
+    { from: 'end', to: 'owner', label: 'awaiting it', kind: 'event', note: 'Awaiting a cancelled task raises CancelledError in the owner too, which is how the news travels.' },
+  ]}
+/>
+
+How does a timeout or a failing sibling stop a task? By **cancellation**. `task.cancel()` asks the task to stop. The loop raises `asyncio.CancelledError` **inside** the task, at the `await` it is waiting on. If the task does nothing about it, the error ends the task, and `task.cancelled()` becomes true.
+
+Two rules follow. First, `CancelledError` is a `BaseException`, not an `Exception` (since Python 3.8), so a plain `except Exception:` does not catch it. A bare `except:` does, and swallows it, which is a bug. Second, **clean up in `finally`**, or catch it, tidy up and **raise it again**.
+
+```python
+async def fetch(page: str) -> str:
+    try:
+        await asyncio.sleep(10)
+    except asyncio.CancelledError:
+        print("cleaning up", page)
+        raise                      # always re-raise
+    finally:
+        print("released", page)
+    return page
+```
+
+Cancelling this task at its sleep prints `cleaning up /x` and then `released /x`, and the task ends as cancelled. Code that swallows the error leaves a "cancelled" task running, so timeouts and task groups stop working correctly.
+
+## Limiting concurrency
+<StepMeta short="Semaphore" kind="technique" />
+
+<Flow
+  label='A semaphore with five slots lets five fetches in and holds the other fifteen until a slot is freed'
+  w={24}
+  h={11}
+  nodes={[
+    { id: 'tasks', label: '20 fetch tasks', sub: 'all started', x: 0.5, y: 4.5, w: 5, h: 2, kind: 'plain' },
+    { id: 'sem', label: 'Semaphore(5)', sub: '5 slots', x: 9.5, y: 4.5, w: 5, h: 2, kind: 'pattern' },
+    { id: 'in', label: 'inside the block', sub: 'at most 5', x: 19, y: 0.8, w: 4.7, h: 2, kind: 'worker' },
+    { id: 'wait', label: 'waiting', sub: 'the other 15', x: 19, y: 8.2, w: 4.7, h: 2, kind: 'queue' },
+  ]}
+  hops={[
+    { from: 'tasks', to: 'sem', label: 'async with', note: 'Every task enters the semaphore block before it fetches.', tag: { sem: '5 free' } },
+    { from: 'sem', to: 'in', label: '5 enter', kind: 'event', note: 'Five tasks get a slot and start their fetch.', set: { in: 'hot' }, tag: { sem: '0 free' } },
+    { from: 'sem', to: 'wait', label: '15 wait', kind: 'event', note: 'The rest suspend at the block. Waiting costs nothing, because the loop runs other tasks meanwhile.', set: { wait: 'active' } },
+    { from: 'in', to: 'sem', label: 'one done', kind: 'response', note: 'Leaving the block frees a slot, even if the fetch raised.', tag: { sem: '1 free' } },
+    { from: 'sem', to: 'wait', label: 'next in', kind: 'event', note: 'The longest-waiting task takes the slot. The number inside never goes above five.', set: { in: 'good' } },
+  ]}
+/>
+
+Start 20 fetches at once and you hit the site with 20 requests together, which is rude and sometimes blocked. An `asyncio.Semaphore(5)` is a counter of free slots. `async with gate:` takes a slot on entry and returns it on exit. When all five are taken, the next task waits.
+
+```python
+import asyncio
+
+LIMIT = 5
+
+async def fetch(page: str, gate: asyncio.Semaphore) -> str:
+    async with gate:              # at most 5 fetches inside this block
+        await asyncio.sleep(0.1)  # simulated page load
+        return page
+
+async def main() -> None:
+    gate = asyncio.Semaphore(LIMIT)
+    pages = [f"/page/{n}" for n in range(20)]
+    async with asyncio.TaskGroup() as group:
+        for page in pages:
+            group.create_task(fetch(page, gate))
+
+asyncio.run(main())
+```
+
+All 20 tasks exist from the start, but only five are inside the block at any moment. We checked this by counting tasks inside the block: the peak was 5 on 3.13. Create the semaphore **inside** a running coroutine, as here, and pass it down. The limit is on concurrency, not on speed, so for a rate such as "two requests a second" you would add a short `asyncio.sleep` too.
+
+## Worker queues
+<StepMeta short="Worker queues" kind="technique" />
+
+<Flow
+  label='A producer puts pages on an asyncio queue, two workers take them and mark each done, and join returns when all are done'
+  w={24}
+  h={11}
+  nodes={[
+    { id: 'prod', label: 'main', sub: 'puts 6 pages', x: 0.5, y: 4.5, w: 4.5, h: 2, kind: 'client' },
+    { id: 'q', label: 'asyncio.Queue', sub: 'pages to fetch', x: 9.5, y: 4.5, w: 5, h: 2, kind: 'queue' },
+    { id: 'w1', label: 'worker 1', x: 19, y: 0.8, w: 4.5, h: 2, kind: 'worker' },
+    { id: 'w2', label: 'worker 2', x: 19, y: 8.2, w: 4.5, h: 2, kind: 'worker' },
+  ]}
+  hops={[
+    { from: 'prod', to: 'q', label: 'put x6', kind: 'data', note: 'Six pages are queued. This fits when pages are found while crawling, so the full list is not known at the start.', tag: { q: '6 pages' } },
+    { from: 'q', to: ['w1', 'w2'], label: 'get()', kind: 'data', note: 'Each worker loops on get(). An empty queue makes the worker wait without blocking the loop.', set: { w1: 'active', w2: 'active' } },
+    { from: 'w1', to: 'q', label: 'task_done()', kind: 'response', note: 'After finishing a page, a worker calls task_done. The queue counts the unfinished jobs.', tag: { q: '5 left' } },
+    { from: 'prod', to: 'q', label: 'join()', note: 'join waits until every put job has had a task_done. It returns once the count reaches zero.', tag: { q: '0 left' } },
+    { from: 'q', to: ['w1', 'w2'], label: 'shutdown()', kind: 'event', note: 'From Python 3.13, queue.shutdown() makes waiting get calls raise QueueShutDown, so workers can stop cleanly.', set: { w1: 'good', w2: 'good' } },
+  ]}
+/>
+
+A semaphore limits a fixed set of tasks. When work arrives over time, such as links found on pages, use a fixed number of **workers** reading from an `asyncio.Queue`. The workers loop on `await queue.get()`, process an item, then call `queue.task_done()`. The producer puts items in, and `await queue.join()` returns when every item has had its `task_done()`.
+
+How do the workers stop? Before 3.13 the usual way was to put one sentinel per worker, or to cancel the workers once `join` returned. From **Python 3.13**, `queue.shutdown()` is built in: after it, `get` raises `asyncio.QueueShutDown` once the queue is empty, and a worker can catch it and return. On 3.13 a run with six items and two workers ended with both workers printing `stop`.
+
+The queue also gives you **backpressure**: `Queue(maxsize=50)` makes `put` wait when 50 items are pending, so a fast producer cannot flood memory. Workers fix how many things run at once, and the queue holds the rest.
+
+## Seeing what runs
+<StepMeta short="Seeing tasks" kind="technique" />
+
+<Flow
+  label='Debug mode warns about slow callbacks and unawaited coroutines, and a command line tool can list the tasks of a running process'
+  w={24}
+  h={10.5}
+  nodes={[
+    { id: 'code', label: 'crawler', sub: 'asyncio.run(debug=True)', x: 0.5, y: 3.8, w: 6.5, h: 2, kind: 'client' },
+    { id: 'dbg', label: 'debug mode', sub: 'checks as it runs', x: 10.5, y: 0.5, w: 5, h: 2, kind: 'pattern' },
+    { id: 'warn', label: 'warnings', sub: 'logged', x: 19.5, y: 0.5, w: 4.2, h: 2, kind: 'external' },
+    { id: 'ps', label: 'python -m asyncio ps', sub: 'by PID, 3.14', x: 10.5, y: 7.5, w: 6.5, h: 2, kind: 'external' },
+  ]}
+  hops={[
+    { from: 'code', to: 'dbg', label: 'debug=True', note: 'Pass debug=True to asyncio.run, or set PYTHONASYNCIODEBUG=1 in the environment, to switch it on.', tag: { dbg: 'on' } },
+    { from: 'dbg', to: 'warn', label: 'slow callback', kind: 'event', note: 'Debug mode logs a warning when a task holds the loop too long, which finds blocking calls.', set: { warn: 'hot' } },
+    { from: 'dbg', to: 'warn', label: 'never awaited', kind: 'event', note: 'It also reports coroutines that were created but never awaited, with where they were made.' },
+    { from: 'ps', to: 'code', label: 'list tasks', kind: 'request', note: 'In Python 3.14, python -m asyncio ps PID lists the tasks of a running process, and pstree PID shows who awaits whom.', set: { ps: 'active' } },
+    { from: 'code', to: 'ps', label: 'task table', kind: 'response', note: 'Run it against a crawler that seems stuck to see which await each task waits at.', set: { ps: 'good' } },
+  ]}
+/>
+
+When a crawler seems stuck or slow, look before guessing. **Debug mode** is the first tool: `asyncio.run(main(), debug=True)` or the environment variable `PYTHONASYNCIODEBUG=1`. It logs a warning when a callback runs for too long, which points at blocking calls, and it reports coroutines that were never awaited.
+
+From **Python 3.14** you can also inspect a process that is already running, from outside. `python -m asyncio ps PID` prints a table of its tasks, and `python -m asyncio pstree PID` prints the await tree. Both are 3.14 features and need no change to the program. On older versions use debug mode and logging.
+
+## The polite crawler
+<StepMeta short="Putting it together" kind="case" />
+
+<Flow
+  label='The crawler wraps each fetch in a semaphore and a timeout inside a TaskGroup, so concurrency is limited, hung pages end, and failures are reported together'
+  w={24}
+  h={12.5}
+  nodes={[
+    { id: 'tg', label: 'TaskGroup', sub: 'owns every task', x: 0.5, y: 4.8, w: 5, h: 2, kind: 'pattern' },
+    { id: 'sem', label: 'Semaphore(5)', sub: 'politeness', x: 9, y: 0.3, w: 5, h: 2, kind: 'pattern' },
+    { id: 'to', label: 'timeout(2)', sub: 'no hangs', x: 9, y: 4.8, w: 5, h: 2, kind: 'pattern' },
+    { id: 'f', label: 'fetch(page)', sub: 'simulated', x: 9, y: 9.8, w: 5, h: 2, kind: 'plain' },
+    { id: 'out', label: 'except*', sub: 'one report', x: 0.5, y: 9.8, w: 4.7, h: 2, kind: 'interface' },
+  ]}
+  hops={[
+    { from: 'tg', to: 'sem', label: 'task per page', note: 'The group starts one task per page, so no task can outlive the block.' },
+    { from: 'sem', to: 'to', label: 'slot taken', kind: 'event', note: 'Only five tasks pass the semaphore at a time, and the others wait their turn without using the loop.', tag: { sem: '5 in' } },
+    { from: 'to', to: 'f', label: 'await fetch', note: 'The deadline starts only once a task has its slot, so waiting in line does not use up the two seconds.', set: { f: 'active' } },
+    { from: 'f', to: 'to', label: 'html or error', kind: 'response', note: 'A page that answers returns its HTML. A page that hangs is cut off by the timeout, and one that fails raises.', set: { f: 'good' } },
+    { from: 'to', to: 'tg', label: 'TimeoutError', kind: 'error', note: 'A failure reaches the group, which cancels the other fetches and waits until they have stopped.', set: { tg: 'down' } },
+    { from: 'tg', to: 'out', label: 'ExceptionGroup', kind: 'error', note: 'All failures arrive together, so you can log each one and decide what to do.', set: { out: 'good' } },
+  ]}
+/>
+
+The three tools do different jobs, and they nest. The **TaskGroup** is the outer layer: it owns every task, and no task leaks. Inside each task, the **semaphore** limits how many fetches run at once, and the **timeout** inside the semaphore limits how long each one may take. Putting the timeout inside the `async with gate:` block means the two seconds start after the task has its slot, not while it queues. Put it outside and a long queue would turn into timeouts.
+
+We ran a version with a semaphore of 3, a timeout of one second and four pages on 3.13, and it returned all four pages. When one page raises, the group cancels the others and the `except*` receives the group, as in step 2. If you want a failed page to count as a result instead of ending the crawl, catch its error inside the fetch function and return a value, as `gather(..., return_exceptions=True)` did.
+
+Check each choice against the goal. Use a group when failure of one should end the whole job. Use a semaphore when the target needs protecting. Use a timeout on every network wait.
+
+## Structured concurrency in short
+<StepMeta short="Recap" kind="recap" />
+
+<Flow
+  label='A TaskGroup owns tasks, a semaphore limits them, a timeout bounds them, and cancellation flows down while failures flow up'
+  w={24}
+  h={10}
+  nodes={[
+    { id: 'tg', label: 'TaskGroup', sub: 'owns tasks', x: 0.5, y: 1, w: 4.7, h: 2, kind: 'pattern' },
+    { id: 'tasks', label: 'tasks', sub: 'limited and timed', x: 10, y: 1, w: 4.7, h: 2, kind: 'worker' },
+    { id: 'caller', label: 'caller', sub: 'except*', x: 0.5, y: 7, w: 4.7, h: 2, kind: 'client' },
+  ]}
+  hops={[
+    { from: 'tg', to: 'tasks', label: 'create_task', note: 'Tasks start inside the group, with a Semaphore and timeouts inside each one.' },
+    { from: 'tasks', to: 'tg', label: 'failure', kind: 'error', note: 'A failure travels up to the group.', set: { tasks: 'down' } },
+    { from: 'tg', to: 'tasks', label: 'cancel', kind: 'event', note: 'Siblings get CancelledError at their next await and clean up in finally.' },
+    { from: 'tg', to: 'caller', label: 'ExceptionGroup', kind: 'error', note: 'Only when everything has stopped does the group raise to you.', set: { caller: 'good' } },
+  ]}
+/>
+
+- `asyncio.TaskGroup` runs tasks inside a block, cancels siblings on failure and raises an `ExceptionGroup`, which you catch with `except*`.
+- `asyncio.timeout(seconds)` and `wait_for` end slow work with `TimeoutError`.
+- Cancellation arrives as `CancelledError` at an `await`. It is a `BaseException`: clean up in `finally` and re-raise.
+- `asyncio.Semaphore(n)` caps how many tasks run at once.
+- `asyncio.Queue` with `task_done` and `join` feeds a fixed set of workers, and `shutdown()` (3.13) stops them.
+- Debug mode and, in 3.14, `python -m asyncio ps PID` show what is running.
+
+That ends the concurrency group. Next, [Profiling & Performance](#/python/py-performance) shows how to measure before you reach for any of it.

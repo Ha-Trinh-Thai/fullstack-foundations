@@ -1,0 +1,333 @@
+---
+title: "asyncio: Coroutines & the Event Loop"
+order: 6
+group: "Concurrency"
+summary: "Wait for many things at once on one thread: async def and await, coroutines versus tasks, the event loop, gather, and why one blocking call freezes everything."
+minutes: 16
+level: advanced
+status: ready
+learn:
+  - text: That calling an async def function returns a coroutine that does nothing until awaited
+    step: 2
+  - text: How the event loop switches between tasks only at an await
+    step: 3
+  - text: How create_task runs coroutines at the same time, and why to keep the task
+    step: 4
+  - text: How gather collects results in order and handles failures
+    step: 5
+  - text: Why a blocking call freezes every task, and how to_thread helps
+    step: 6
+  - text: When asyncio beats threads and what it costs
+    step: 8
+---
+
+`asyncio` waits for many things at once on a **single thread**. You write code that looks sequential, and the runtime switches between the waiting pieces. If you know the idea from JavaScript, it is the same one: [The Event Loop](#/frontend/event-loop), [Promises & async/await](#/frontend/promises-async) and [The Node.js Event Loop](#/backend/node-event-loop) cover it. Here we stay on the Python side.
+
+The example is a status checker for 20 websites. The network wait is simulated with `asyncio.sleep`. Press **Replay**, **Pause** or **Step** under each Flow to follow it hop by hop.
+
+## Twenty checks, one at a time
+<StepMeta short="One at a time" kind="problem" />
+
+<Flow
+  label='Twenty checks that each wait one second run one after another, so the whole run takes twenty seconds of mostly waiting'
+  w={24}
+  h={9.5}
+  nodes={[
+    { id: 'loop', label: 'for loop', sub: 'check, then next', x: 0.5, y: 3.5, w: 4.5, h: 2, kind: 'client' },
+    { id: 'site', label: 'site 1', sub: 'replies in 1 s', x: 10, y: 3.5, w: 4.5, h: 2, kind: 'external' },
+    { id: 'idle', label: 'your program', sub: 'doing nothing', x: 19, y: 3.5, w: 4.7, h: 2, kind: 'plain' },
+  ]}
+  hops={[
+    { from: 'loop', to: 'site', label: 'check(1)', note: 'The loop asks the first site and waits for the answer before it asks the second.' },
+    { from: 'site', to: 'idle', label: '1 s later', kind: 'event', note: 'For that second the program computes nothing. It is only waiting.', set: { idle: 'hot' }, tag: { idle: 'waiting' } },
+    { from: 'site', to: 'loop', label: 'up', kind: 'response', note: 'The answer arrives, and only now does the loop move on to site 2.', tag: { loop: '1 of 20' } },
+    { at: 'loop', note: 'Twenty sites at one second each is twenty seconds, even though nothing needed to be sequential.', set: { loop: 'down' }, tag: { loop: '20 s' } },
+  ]}
+/>
+
+A loop that checks 20 sites in turn takes 20 times 1 s, about 20 seconds, almost all of it spent waiting. The checks do not depend on each other, so nothing forces that order. [Threads](#/python/py-threads-gil) could overlap them. `asyncio` is the other way: one thread, with the waits overlapped by a loop that switches between tasks.
+
+## Coroutines
+<StepMeta short="Coroutines" kind="idea" />
+
+<Flow
+  label='Calling an async def function returns a coroutine object that does nothing, and awaiting it inside asyncio.run makes it run and return'
+  w={24}
+  h={11}
+  nodes={[
+    { id: 'code', label: 'your code', x: 0.5, y: 4.5, w: 4.5, h: 2, kind: 'client' },
+    { id: 'fn', label: 'check', sub: 'async def', x: 9.5, y: 0.8, w: 4.5, h: 2, kind: 'interface' },
+    { id: 'co', label: 'coroutine', sub: 'not started', x: 9.5, y: 8.2, w: 4.5, h: 2, kind: 'plain' },
+    { id: 'run', label: 'asyncio.run', sub: 'starts a loop', x: 19, y: 4.5, w: 4.7, h: 2, kind: 'worker' },
+  ]}
+  hops={[
+    { from: 'code', to: 'fn', label: 'check(site)', note: 'This looks like a call, but the body does not run.' },
+    { from: 'fn', to: 'co', label: 'coroutine', kind: 'data', note: 'An async def function returns a coroutine object at once. It is a paused computation, nothing more.', tag: { co: 'does nothing' } },
+    { from: 'code', to: 'run', label: 'run(main())', note: 'asyncio.run starts an event loop and runs the coroutine you give it until it is done, then closes the loop.', set: { run: 'active' } },
+    { from: 'run', to: 'co', label: 'await', kind: 'event', note: 'Awaiting a coroutine runs its body. Inside, await asyncio.sleep(1) pauses it for a second.', set: { co: 'active' } },
+    { from: 'co', to: 'code', label: 'example.org: up', kind: 'response', note: 'When the body finishes, await gives back its return value.', set: { co: 'good' } },
+  ]}
+/>
+
+Mark a function `async def` and it becomes a **coroutine function**. Calling it does not run the body. It returns a **coroutine object**, which is a computation waiting to be started. Inside another coroutine, `await` starts it, runs it until it returns, and gives you the result. At the top, `asyncio.run(main())` starts the loop and runs your first coroutine.
+
+```python
+import asyncio
+
+async def check(site: str) -> str:
+    await asyncio.sleep(1)        # simulated network wait
+    return f"{site}: up"
+
+coro = check("example.org")
+print(type(coro).__name__)        # coroutine, nothing has run yet
+
+async def main() -> None:
+    print(await coro)             # example.org: up
+
+asyncio.run(main())
+```
+
+The first print shows `coroutine`, and nothing waited. If you call `check(...)` and never await it, Python warns that the coroutine was never awaited, because the body never ran. That is the most common first bug.
+
+## The event loop
+<StepMeta short="Event loop" kind="idea" />
+
+<Flow
+  label='The event loop runs one task until it hits an await, then switches to another ready task, and wakes sleepers when their time is up'
+  w={24}
+  h={11.5}
+  nodes={[
+    { id: 'loop', label: 'event loop', sub: 'one thread', x: 9.5, y: 4.5, w: 5, h: 2, kind: 'worker' },
+    { id: 'a', label: 'task A', sub: 'check site 1', x: 0.5, y: 0.8, w: 4.5, h: 2, kind: 'plain' },
+    { id: 'b', label: 'task B', sub: 'check site 2', x: 0.5, y: 8.2, w: 4.5, h: 2, kind: 'plain' },
+    { id: 'timer', label: 'timers', sub: 'who wakes when', x: 19, y: 4.5, w: 4.7, h: 2, kind: 'queue' },
+  ]}
+  hops={[
+    { from: 'loop', to: 'a', label: 'run', note: 'The loop picks a ready task and runs it. Nothing else runs meanwhile, since there is only one thread.', set: { a: 'active' } },
+    { from: 'a', to: 'loop', label: 'await sleep', kind: 'event', note: 'The task reaches an await that cannot finish yet and hands control back. This is the only place the loop can switch.', set: { a: 'normal' } },
+    { from: 'loop', to: 'timer', label: 'wake A in 1 s', note: 'The loop records that A is waiting for a timer, which costs almost nothing.', tag: { timer: 'A: 1 s' } },
+    { from: 'loop', to: 'b', label: 'run', note: 'Now B gets its turn, so both waits are in progress at the same time.', set: { b: 'active' }, tag: { timer: '2 timers' } },
+    { from: 'timer', to: 'loop', label: 'time is up', kind: 'event', note: 'When the second has passed, the loop marks A and B as ready again and runs them in turn.', set: { a: 'good', b: 'good' } },
+  ]}
+/>
+
+The **event loop** is a scheduler that lives on one thread. It keeps a list of tasks, runs one until it reaches an `await` that must wait, and then runs the next ready one. Because switches happen only at `await`, the scheduling is **cooperative**: a task gives up control by awaiting, and nothing interrupts it otherwise. That is different from threads, where the interpreter can switch at almost any moment.
+
+This has a good side and a bad side. A piece of code with no `await` in it cannot be interrupted, so you rarely need locks for simple shared state. But a task that does not await, or that computes for a long time, **holds up every other task**. Step 6 shows that.
+
+## Tasks
+<StepMeta short="Tasks" kind="technique" />
+
+<Flow
+  label='create_task schedules a coroutine on the loop and returns at once, so two checks wait at the same time and finish after about one second'
+  w={24}
+  h={11}
+  nodes={[
+    { id: 'main', label: 'main', sub: 'a coroutine', x: 0.5, y: 4.5, w: 4.5, h: 2, kind: 'client' },
+    { id: 'loop', label: 'event loop', x: 9.5, y: 4.5, w: 5, h: 2, kind: 'worker' },
+    { id: 't1', label: 'task 1', sub: 'a.example', x: 19, y: 0.8, w: 4.5, h: 2, kind: 'plain' },
+    { id: 't2', label: 'task 2', sub: 'b.example', x: 19, y: 8.2, w: 4.5, h: 2, kind: 'plain' },
+  ]}
+  hops={[
+    { from: 'main', to: 'loop', label: 'create_task x2', note: 'create_task wraps a coroutine in a Task and schedules it. It returns straight away, without waiting.', tag: { loop: '2 scheduled' } },
+    { from: 'loop', to: ['t1', 't2'], label: 'start', kind: 'event', note: 'The loop starts each task when main next awaits. Both reach their sleep and wait together.', set: { t1: 'hot', t2: 'hot' } },
+    { from: 'main', to: 'loop', label: 'await first', note: 'Main awaits the first task, which hands control to the loop so the tasks can run.' },
+    { from: 't1', to: 'main', label: 'a.example: up', kind: 'response', note: 'After about one second the first task is done.', set: { t1: 'good' } },
+    { from: 't2', to: 'main', label: 'b.example: up', kind: 'response', note: 'The second finished at nearly the same time, because its wait was already running. The total is about 1 s, not 2.', set: { t2: 'good' }, tag: { main: 'about 1 s' } },
+  ]}
+/>
+
+A bare `await check(...)` runs one coroutine and waits for it, so two of them in a row still take 2 s. To overlap them, wrap each in a **task**. `asyncio.create_task(coro)` schedules the coroutine on the loop and returns a `Task` immediately.
+
+```python
+import asyncio
+import time
+
+async def check(site: str) -> str:
+    await asyncio.sleep(1)
+    return f"{site}: up"
+
+async def main() -> None:
+    start = time.perf_counter()
+    first = asyncio.create_task(check("a.example"))
+    second = asyncio.create_task(check("b.example"))
+    print("both started")           # printed before either finishes
+    print(await first)
+    print(await second)
+    print(f"{time.perf_counter() - start:.1f}s")   # about 1.0s, not 2.0s
+
+asyncio.run(main())
+```
+
+On 3.13 this printed `both started`, the two results, and about `1.0s`. Keep a reference to every task you create, here in `first` and `second`. The loop holds only a weak reference to tasks, so a task that nothing else points to can be garbage-collected before it finishes. Keeping the variable, or putting the tasks in a list, prevents that.
+
+## gather
+<StepMeta short="gather" kind="technique" />
+
+<Flow
+  label='gather starts all the coroutines as tasks, waits for them all, and returns the results in the order given even if they finish in another order'
+  w={24}
+  h={11}
+  nodes={[
+    { id: 'main', label: 'main', x: 0.5, y: 4.5, w: 4, h: 2, kind: 'client' },
+    { id: 'g', label: 'gather', sub: 'wraps each in a task', x: 9, y: 4.5, w: 5.5, h: 2, kind: 'pattern' },
+    { id: 'ok', label: 'check up', sub: 'returns a string', x: 19, y: 0.8, w: 4.7, h: 2, kind: 'plain' },
+    { id: 'bad', label: 'check down', sub: 'raises', x: 19, y: 8.2, w: 4.7, h: 2, kind: 'plain' },
+  ]}
+  hops={[
+    { from: 'main', to: 'g', label: 'gather(*checks)', note: 'One await for the whole batch. gather turns every coroutine into a task for you.' },
+    { from: 'g', to: ['ok', 'bad'], label: 'start', kind: 'event', note: 'All tasks start together, as with create_task.', set: { ok: 'active', bad: 'active' } },
+    { from: 'ok', to: 'g', label: 'str', kind: 'response', note: 'One check returns normally.', set: { ok: 'good' } },
+    { from: 'bad', to: 'g', label: 'ConnectionError', kind: 'error', note: 'Another raises. With return_exceptions=True the error is kept as a value instead of ending the whole gather.', set: { bad: 'down' } },
+    { from: 'g', to: 'main', label: 'list in order', kind: 'response', note: 'The list matches the order of the arguments, with the exception in the failed one\'s slot.', tag: { g: 'ordered' }, set: { main: 'good' } },
+  ]}
+/>
+
+When you have many coroutines and want all the results, `asyncio.gather` is the short form. It takes coroutines, runs them as tasks, waits for all, and returns a list **in the order you passed them**, not the order they finish.
+
+```python
+import asyncio
+
+async def check(site: str) -> str:
+    await asyncio.sleep(0.1)
+    if site == "down.example":
+        raise ConnectionError(site)
+    return f"{site}: up"
+
+async def main() -> None:
+    sites = ["a.example", "down.example", "c.example"]
+    results = await asyncio.gather(
+        *(check(s) for s in sites), return_exceptions=True
+    )
+    for site, result in zip(sites, results):
+        print(site, "->", repr(result))
+
+asyncio.run(main())
+```
+
+On 3.13 the middle line prints `ConnectionError('down.example')`: the exception object sits in the list like any other result. Without `return_exceptions=True`, the first exception is raised from the `await`, and the other tasks keep running in the background with nobody watching them. The next lesson, [asyncio in Practice](#/python/py-asyncio-patterns), shows `TaskGroup`, which handles that case better. For how exceptions work in general, see [Exceptions](#/python/py-exceptions).
+
+## Blocking the loop
+<StepMeta short="Blocking" kind="case" />
+
+<Flow
+  label='A time.sleep inside a coroutine blocks the single thread so no other task runs, while to_thread moves the wait to a worker thread'
+  w={24}
+  h={11.5}
+  nodes={[
+    { id: 'loop', label: 'event loop', sub: 'one thread', x: 9.5, y: 4.5, w: 5, h: 2, kind: 'worker' },
+    { id: 'bad', label: 'task with time.sleep', sub: 'blocks', x: 0.5, y: 0.8, w: 6.5, h: 2, kind: 'plain' },
+    { id: 'others', label: '19 other tasks', sub: 'cannot run', x: 0.5, y: 8.5, w: 6, h: 2, kind: 'plain' },
+    { id: 'thr', label: 'worker thread', sub: 'to_thread', x: 19, y: 4.5, w: 4.7, h: 2, kind: 'worker' },
+  ]}
+  hops={[
+    { from: 'loop', to: 'bad', label: 'run', note: 'The loop starts a task whose body calls time.sleep instead of awaiting.', set: { bad: 'hot' } },
+    { at: 'bad', note: 'time.sleep does not give control back. The whole thread sleeps, and the loop with it.', tag: { bad: 'blocked' } },
+    { from: 'loop', to: 'others', label: 'frozen', kind: 'error', note: 'No other task can start or wake up. Twenty such checks take about 20 seconds again.', set: { others: 'down', loop: 'down' } },
+    { from: 'bad', to: 'thr', label: 'to_thread(fn)', note: 'asyncio.to_thread runs a blocking function on another thread and lets you await it.', set: { loop: 'normal', thr: 'active' } },
+    { from: 'thr', to: 'loop', label: 'result', kind: 'response', note: 'Meanwhile the loop stays free to run the other tasks. The result comes back when the thread is done.', set: { others: 'good', thr: 'good' } },
+  ]}
+/>
+
+Now the classic mistake. Put `time.sleep(0.5)` in a coroutine instead of `await asyncio.sleep(0.5)` and the **whole loop** stops, because there is only one thread and `time.sleep` never yields. Every other task waits.
+
+```python
+import asyncio
+import time
+
+async def check(site: str) -> str:
+    time.sleep(0.5)               # blocks the whole loop
+    return site
+
+async def check_ok(site: str) -> str:
+    await asyncio.to_thread(time.sleep, 0.5)
+    return site
+```
+
+Gathering four of each took about 2.0 s for `check` and 0.5 s for `check_ok` on 3.13: the blocking version ran its four waits one after another. The same freeze happens with any slow call that does not await, such as a blocking HTTP client, a big file read or a long computation.
+
+Two ways out. Use a library written for `asyncio`, which awaits instead of blocking (for example `aiohttp` or `httpx`, named here only). Or, when you only have a blocking function, run it with `asyncio.to_thread`, which uses a thread from [the thread lesson](#/python/py-threads-gil). Heavy computing needs processes instead, since a thread would still hold the GIL.
+
+## async for and async with
+<StepMeta short="async for, with" kind="technique" />
+
+<Flow
+  label='An async for loop awaits the next item each time round, and an async with block awaits its setup and teardown, so the loop can run other tasks in between'
+  w={24}
+  h={11}
+  nodes={[
+    { id: 'code', label: 'your coroutine', x: 0.5, y: 4.5, w: 5, h: 2, kind: 'client' },
+    { id: 'it', label: 'async iterator', sub: 'awaits each item', x: 10, y: 0.8, w: 5, h: 2, kind: 'interface' },
+    { id: 'cm', label: 'async context manager', sub: 'awaits enter and exit', x: 9, y: 8.2, w: 7, h: 2, kind: 'interface' },
+    { id: 'loop', label: 'event loop', x: 19.5, y: 4.5, w: 4.2, h: 2, kind: 'worker' },
+  ]}
+  hops={[
+    { from: 'code', to: 'it', label: 'async for', note: 'The loop asks the iterator for the next item, and that step may itself have to wait, for a page of results for instance.' },
+    { from: 'it', to: 'loop', label: 'awaiting', kind: 'event', note: 'While the iterator waits, other tasks run. A plain for loop could not give control away.', set: { it: 'active' } },
+    { from: 'it', to: 'code', label: 'item', kind: 'data', note: 'The next item arrives and the loop body runs.', set: { it: 'good' } },
+    { from: 'code', to: 'cm', label: 'async with', note: 'Entering the block awaits the manager\'s setup, such as opening a connection.', set: { cm: 'active' } },
+    { from: 'cm', to: 'code', label: 'resource', kind: 'response', note: 'On leaving the block the teardown is awaited too, even when an error is raised.', set: { cm: 'good' } },
+  ]}
+/>
+
+Some loops and `with` blocks need to wait in the middle. `async for` loops over an **async iterator**: each step is awaited, so other tasks can run between items. `async with` uses an **async context manager** whose entry and exit are awaited, for example to open and close a connection. They are the asynchronous versions of the iterators and context managers you met earlier, in [Iterators & the Iteration Protocol](#/python/py-iterators) and [Context Managers & with](#/python/py-context-managers).
+
+An `async def` function that contains `yield` is an **async generator**, the simplest way to write an async iterator. You will see `async with` in the next lesson, in `asyncio.timeout`, `asyncio.TaskGroup` and `asyncio.Semaphore`, which are all async context managers. Both forms only work inside an `async def`.
+
+## asyncio or threads?
+<StepMeta short="Or threads?" kind="idea" />
+
+<Flow
+  label='Thousands of waits are cheap as tasks on one loop but costly as threads, and every function that awaits must itself be async'
+  w={24}
+  h={11}
+  nodes={[
+    { id: 'tasks', label: '10,000 tasks', sub: 'small objects', x: 0.5, y: 0.8, w: 5, h: 2, kind: 'plain' },
+    { id: 'threads', label: '10,000 threads', sub: 'OS resources', x: 0.5, y: 8.2, w: 5.5, h: 2, kind: 'plain' },
+    { id: 'loop', label: 'one event loop', sub: 'explicit switches', x: 10, y: 4.5, w: 5.5, h: 2, kind: 'worker' },
+    { id: 'sync', label: 'sync function', sub: 'cannot await', x: 19, y: 4.5, w: 4.7, h: 2, kind: 'client' },
+  ]}
+  hops={[
+    { from: 'tasks', to: 'loop', label: 'cheap', kind: 'data', note: 'Each waiting task is a small Python object, so very many fit on one loop.', set: { tasks: 'good' } },
+    { from: 'threads', to: 'loop', label: 'costly', kind: 'error', note: 'Each thread is an operating system resource with its own stack. Thousands of them are heavy.', set: { threads: 'hot' } },
+    { at: 'loop', note: 'Switches happen only at await, so the places where state can change under you are easy to see in the code.', tag: { loop: 'visible switches' } },
+    { from: 'loop', to: 'sync', label: 'await?', kind: 'request', note: 'A normal function cannot await. Code that waits tends to turn async all the way up its call chain.' },
+    { from: 'sync', to: 'loop', label: 'make it async', kind: 'response', note: 'That spreading is the main cost of asyncio.', set: { sync: 'hot' } },
+  ]}
+/>
+
+When is `asyncio` better than a thread pool? Three reasons.
+
+- **Cost per wait.** A waiting task is a small object. A waiting thread is an OS thread. For thousands of simultaneous connections, tasks scale where threads strain.
+- **Explicit switch points.** A task can lose control only at an `await`, so the lines between awaits behave as one atomic step. That makes much shared state simpler, though not all of it: state that is read before an `await` and written after can still change in between.
+- **Cancellation and timeouts** are built in, as the next lesson shows.
+
+The costs are real too. **Async spreads**: a function that awaits must be `async def`, and so must its callers, up to `asyncio.run`. You need async-aware libraries or `to_thread` for anything that blocks. A CPU-bound task still blocks the loop. For modest numbers of waits in ordinary code, a [thread pool](#/python/py-threads-gil) is often simpler. Pick `asyncio` when you have many waits, or when the libraries you need already use it.
+
+## asyncio in short
+<StepMeta short="Recap" kind="recap" />
+
+<Flow
+  label='Coroutines are scheduled as tasks on the event loop, which switches at awaits and gathers the results'
+  w={24}
+  h={10}
+  nodes={[
+    { id: 'co', label: 'coroutines', sub: 'async def', x: 0.5, y: 3.5, w: 4.7, h: 2, kind: 'plain' },
+    { id: 'loop', label: 'event loop', sub: 'switches at await', x: 9.5, y: 3.5, w: 5.2, h: 2, kind: 'worker' },
+    { id: 'res', label: 'results', sub: 'gather, in order', x: 19, y: 3.5, w: 4.7, h: 2, kind: 'plain' },
+  ]}
+  hops={[
+    { from: 'co', to: 'loop', label: 'create_task', note: 'Wrapping a coroutine in a task lets it run at the same time as others.' },
+    { at: 'loop', note: 'The loop runs a task until an await, then another. A blocking call here would freeze all of them.', set: { loop: 'active' } },
+    { from: 'loop', to: 'res', label: 'gather', kind: 'response', note: 'gather returns the results in the order given.', set: { res: 'good' } },
+  ]}
+/>
+
+- `async def` returns a coroutine that does nothing until it is awaited, or run through `asyncio.run` or a task.
+- The event loop is one thread that switches between tasks only at `await`.
+- `create_task` makes coroutines run at the same time, and you must keep a reference to each task.
+- `gather` returns results in order, and with `return_exceptions=True` it returns failures as values.
+- A blocking call such as `time.sleep` freezes every task. Use async libraries or `asyncio.to_thread`.
+- `asyncio` is best for many cheap waits, at the cost of async spreading through the code.
+
+Next, [asyncio in Practice](#/python/py-asyncio-patterns) adds TaskGroups, timeouts and limits.

@@ -1,0 +1,341 @@
+---
+title: "Threads & the GIL"
+order: 4
+group: "Concurrency"
+summary: "What threads can and cannot speed up in Python: the global interpreter lock, I/O-bound versus CPU-bound work, ThreadPoolExecutor, races and locks, and the free-threaded build."
+minutes: 16
+level: advanced
+status: ready
+learn:
+  - text: Why a CPU-bound loop gains nothing from more threads in the default build
+    step: 2
+  - text: Which waits release the GIL, and why threads still speed up I/O-bound work
+    step: 3
+  - text: How to run many waits at once with ThreadPoolExecutor
+    step: 4
+  - text: Why counter += 1 can lose updates, and how a Lock fixes it
+    step: 5
+  - text: What the free-threaded build changes, and what it does not
+    step: 7
+  - text: How to choose between threads, asyncio, processes and native code
+    step: 8
+---
+
+Threads are the first tool most people reach for when a program is slow. In Python they work very well for some jobs and not at all for others, and the reason is one lock inside the interpreter. This lesson covers CPython, the standard implementation. For threads and processes in general, see [Processes & Threads](#/backend/processes-threads) and [Concurrency Models](#/backend/concurrency-models).
+
+The example is a photo service: downloading photos (simulated with `time.sleep`) and checksumming them in a plain Python loop. Press **Replay**, **Pause** or **Step** under each Flow to follow it hop by hop.
+
+## Four threads, no speed-up
+<StepMeta short="No speed-up" kind="problem" />
+
+<Flow
+  label='A checksum loop split over four threads takes about as long as running it four times in a row'
+  w={24}
+  h={10}
+  nodes={[
+    { id: 'main', label: 'main thread', sub: 'starts 4 threads', x: 0.5, y: 3.5, w: 5, h: 2, kind: 'client' },
+    { id: 't1', label: 'thread 1', sub: 'checksum loop', x: 10, y: 0.5, w: 4.5, h: 2, kind: 'worker' },
+    { id: 't2', label: 'thread 2', sub: 'checksum loop', x: 10, y: 3.5, w: 4.5, h: 2, kind: 'worker' },
+    { id: 't3', label: 'thread 3', sub: 'checksum loop', x: 10, y: 6.5, w: 4.5, h: 2, kind: 'worker' },
+    { id: 'clock', label: 'stopwatch', sub: 'time.perf_counter', x: 19, y: 3.5, w: 4.5, h: 2, kind: 'plain' },
+  ]}
+  hops={[
+    { from: 'main', to: ['t1', 't2', 't3'], label: 'start()', note: 'The main thread starts one thread per chunk of photos. A fourth works the same way and is left off the drawing.' },
+    { at: ['t1', 't2', 't3'], note: 'All of them run a pure Python loop: arithmetic on every byte. Nothing in it waits for anything.', set: { t1: 'hot', t2: 'hot', t3: 'hot' } },
+    { from: 't2', to: 'clock', label: 'all joined', kind: 'event', note: 'Each thread was busy the whole time, yet the total is about the same as one thread doing all four chunks.', tag: { clock: 'about 1x' } },
+    { at: 'main', note: 'Expect roughly the same time, not a four-fold speed-up. The exact figure varies by machine.', set: { main: 'down' } },
+  ]}
+/>
+
+You have four cores and a loop that checksums 400 photos. Split the photos into four chunks, give each to a `threading.Thread`, and `join` them all. On CPython the run takes about as long as doing the four chunks one after another. Add a fifth thread and nothing improves either.
+
+On the Python 3.13 laptop used for this lesson, four `burn` loops took about 0.6 s in a row and about 0.6 s on four threads. Your numbers will differ, but the shape will not. The threads are not broken. Something lets only one of them compute at a time.
+
+## The GIL
+<StepMeta short="The GIL" kind="idea" />
+
+<Flow
+  label='Four threads share one lock, so only one runs bytecode at a time and the lock passes on after the switch interval'
+  w={24}
+  h={11}
+  nodes={[
+    { id: 't1', label: 'thread 1', x: 0.5, y: 0.5, w: 4, h: 2, kind: 'worker' },
+    { id: 't2', label: 'thread 2', x: 0.5, y: 4.5, w: 4, h: 2, kind: 'worker' },
+    { id: 't3', label: 'thread 3', x: 0.5, y: 8.5, w: 4, h: 2, kind: 'worker' },
+    { id: 'gil', label: 'the GIL', sub: 'one lock', x: 10, y: 4.5, w: 4.5, h: 2, kind: 'pattern' },
+    { id: 'vm', label: 'bytecode loop', sub: 'one runs at a time', x: 18.5, y: 4.5, w: 5, h: 2, kind: 'worker' },
+  ]}
+  hops={[
+    { from: 't1', to: 'gil', label: 'take', note: 'Thread 1 asks for the lock and gets it.', set: { t1: 'active' }, tag: { gil: 'held by 1' } },
+    { from: 'gil', to: 'vm', label: 'run bytecode', kind: 'event', note: 'Only the thread holding the lock runs Python bytecode. That is what the global interpreter lock means.' },
+    { from: 't2', to: 'gil', label: 'wait', note: 'Threads 2 and 3 are ready to run but must wait for the lock.', set: { t2: 'hot', t3: 'hot' } },
+    { at: 'gil', note: 'A waiting thread asks the holder to let go after the switch interval, 5 ms by default. sys.getswitchinterval() returns 0.005.', tag: { gil: '5 ms passed' } },
+    { from: 't1', to: 'gil', label: 'release', kind: 'response', note: 'Thread 1 puts the lock back and goes to the end of the queue.', set: { t1: 'normal' } },
+    { from: 'gil', to: 't2', label: 'your turn', kind: 'event', note: 'Thread 2 takes over. The lock moves between threads, so the work is shared but never done in parallel.', set: { t2: 'active' }, tag: { gil: 'held by 2' } },
+  ]}
+/>
+
+Why would an interpreter do this? In CPython, memory is managed by reference counting ([Memory: References & Garbage Collection](#/python/py-memory-gc)). Every object carries a count that changes whenever a name binds to it. If two threads changed one count at the same moment, the count could go wrong and the object be freed too early. The **global interpreter lock**, or GIL, is the simple fix: one lock, and only the thread holding it runs bytecode.
+
+This describes the default build of CPython. Other implementations differ, and so does the free-threaded build in step 7. A busy thread does not hold the lock forever. A waiting thread asks for it, and the holder gives it up after the switch interval, 5 ms in CPython. You can read it with `sys.getswitchinterval()`, which returns `0.005`. So Python threads **interleave**: they take turns on one core at a time.
+
+## Waiting releases it
+<StepMeta short="Waits release" kind="idea" />
+
+<Flow
+  label='A thread that starts a wait releases the GIL, another thread computes meanwhile, and the first takes the lock back when its wait ends'
+  w={24}
+  h={10.5}
+  nodes={[
+    { id: 'dl', label: 'thread A', sub: 'sleeping', x: 0.5, y: 0.8, w: 4.5, h: 2, kind: 'worker' },
+    { id: 'gil', label: 'the GIL', x: 10, y: 4.3, w: 4.5, h: 2, kind: 'pattern' },
+    { id: 'sum', label: 'thread B', sub: 'computing', x: 0.5, y: 7.8, w: 4.5, h: 2, kind: 'worker' },
+    { id: 'os', label: 'the OS', sub: 'timer, socket, disk', x: 19, y: 0.8, w: 4.7, h: 2, kind: 'external' },
+  ]}
+  hops={[
+    { from: 'dl', to: 'os', label: 'sleep(1)', note: 'Thread A starts waiting. The operating system will wake it later, so it has nothing to compute.', set: { dl: 'active' } },
+    { from: 'dl', to: 'gil', label: 'release', kind: 'response', note: 'Before it blocks, A hands the lock back. Sleeping, socket reads and file reads do this, and so do many C extensions.', tag: { gil: 'free' } },
+    { from: 'gil', to: 'sum', label: 'take', kind: 'event', note: 'Thread B picks the lock up at once and runs bytecode while A waits.', set: { sum: 'hot' }, tag: { gil: 'held by B' } },
+    { from: 'os', to: 'dl', label: 'wait over', kind: 'event', note: 'A second later the OS wakes A. It needs the lock again before it may run Python code.', tag: { dl: 'ready' } },
+    { from: 'dl', to: 'gil', label: 'ask', note: 'A queues for the lock like any other thread. Waiting costs no lock time; only computing does.', set: { dl: 'hot' } },
+  ]}
+/>
+
+If only one thread runs at a time, why use threads at all? Because most real programs spend their time **waiting**: for a server, a disk, a timer. While a thread waits, it does not need the lock, so it releases it. Blocking calls such as `time.sleep`, socket reads and file reads do this, and so do many C extensions that do heavy work outside Python.
+
+So there are two kinds of slow work. **I/O-bound** work spends its time waiting, and threads help a lot: ten one-second downloads can overlap. **CPU-bound** work in pure Python spends its time computing bytecode, and threads give nothing, as step 1 showed. Whether a particular C extension releases the lock is up to that extension, so check its documentation before you count on it.
+
+## ThreadPoolExecutor
+<StepMeta short="Thread pool" kind="technique" />
+
+<Flow
+  label='The main thread hands ten downloads to a pool of threads, which overlap their waits and return results in order'
+  w={24}
+  h={10.5}
+  nodes={[
+    { id: 'main', label: 'your code', sub: 'pool.map', x: 0.5, y: 4, w: 4.5, h: 2, kind: 'client' },
+    { id: 'pool', label: 'ThreadPoolExecutor', sub: '10 workers', x: 9, y: 4, w: 6, h: 2, kind: 'pattern' },
+    { id: 'w1', label: 'worker', sub: 'download(0)', x: 19, y: 0.5, w: 4.5, h: 2, kind: 'worker' },
+    { id: 'w2', label: 'worker', sub: 'download(1)', x: 19, y: 7.5, w: 4.5, h: 2, kind: 'worker' },
+  ]}
+  hops={[
+    { from: 'main', to: 'pool', label: 'map(download, ids)', note: 'One call submits ten jobs. The pool owns the threads, so you never start or join them yourself.' },
+    { from: 'pool', to: ['w1', 'w2'], label: 'run', note: 'Each worker takes a job. The rest of the ten go to whichever worker is free.', set: { w1: 'active', w2: 'active' } },
+    { at: ['w1', 'w2'], note: 'Each worker sleeps 0.5 s, which stands for a network wait. The sleeps overlap because sleeping releases the GIL.', tag: { w1: '0.5 s', w2: '0.5 s' } },
+    { from: 'w1', to: 'pool', label: 'photo-0.jpg', kind: 'response', note: 'Results come back to the pool as each job finishes.', set: { w1: 'good' } },
+    { from: 'pool', to: 'main', label: 'list of names', kind: 'response', note: 'map yields results in input order, and the whole batch took about 0.5 s instead of 5.', tag: { main: 'about 0.5 s' } },
+  ]}
+/>
+
+How do you run ten waits at once without managing ten threads by hand? Use `concurrent.futures.ThreadPoolExecutor`. The download is simulated with `time.sleep`.
+
+```python
+import time
+from concurrent.futures import ThreadPoolExecutor
+
+def download(photo_id: int) -> str:
+    time.sleep(0.5)          # simulated network wait
+    return f"photo-{photo_id}.jpg"
+
+start = time.perf_counter()
+with ThreadPoolExecutor(max_workers=10) as pool:
+    names = list(pool.map(download, range(10)))
+print(names[0], f"{time.perf_counter() - start:.1f}s")
+# photo-0.jpg 0.5s   (about 0.5 s, not 5 s)
+```
+
+`pool.map` works like the built-in `map` but runs the calls on the pool, and it returns results **in input order**. The `with` block waits for every job and shuts the pool down. If a job raises, the exception comes out when you read that job's result.
+
+When you want results as they finish, or want to keep a handle on each job, use `submit` and `as_completed`.
+
+```python
+from concurrent.futures import ThreadPoolExecutor, as_completed
+
+with ThreadPoolExecutor(max_workers=4) as pool:
+    futures = {pool.submit(download, n): n for n in (3, 1, 2)}
+    for future in as_completed(futures):
+        print(futures[future], future.result())
+```
+
+`submit` returns a `Future` straight away. `as_completed` yields each future when it is done, so the print order follows the finish order, not the submit order. `future.result()` returns the value or re-raises the exception from the worker thread.
+
+## Races still happen
+<StepMeta short="Races" kind="case" />
+
+<Flow
+  label='Two threads read the same like count, both add one and both write back, so one update is lost until a lock makes the steps take turns'
+  w={24}
+  h={11}
+  nodes={[
+    { id: 'a', label: 'thread A', x: 0.5, y: 0.8, w: 4.5, h: 2, kind: 'worker' },
+    { id: 'val', label: 'likes', sub: 'shared int', x: 10, y: 4.5, w: 4.5, h: 2, kind: 'plain' },
+    { id: 'b', label: 'thread B', x: 0.5, y: 8.2, w: 4.5, h: 2, kind: 'worker' },
+    { id: 'lock', label: 'Lock', sub: 'one holder', x: 19, y: 4.5, w: 4.5, h: 2, kind: 'pattern' },
+  ]}
+  hops={[
+    { from: 'val', to: 'a', label: 'reads 0', kind: 'data', note: 'A reads the current value and is about to add one.', tag: { val: '0' } },
+    { from: 'val', to: 'b', label: 'reads 0', kind: 'data', note: 'The interpreter switches threads before A writes. B reads the same old value.' },
+    { from: 'a', to: 'val', label: 'writes 1', kind: 'data', note: 'A writes back zero plus one.', tag: { val: '1' } },
+    { from: 'b', to: 'val', label: 'writes 1', kind: 'error', note: 'B also writes one. Two likes were counted, but the total went up by one: an update was lost.', set: { val: 'down' } },
+    { from: 'a', to: 'lock', label: 'acquire', note: 'With a lock, A takes it before it reads. B must wait at its own acquire until A is done.', set: { lock: 'hot', val: 'normal' }, tag: { val: '0', lock: 'held by A' } },
+    { from: 'lock', to: 'b', label: 'after release', kind: 'event', note: 'B now reads 1 and writes 2. The read-modify-write steps took turns, so no update is lost.', set: { val: 'good' }, tag: { val: '2' } },
+  ]}
+/>
+
+The GIL does not make your code thread-safe. It protects the interpreter's own data. It does not protect a sequence of steps that you wrote. The statement `counter += 1` is not atomic across threads: it reads the value, adds one and stores it, and the interpreter may switch threads between those steps. Whether you see lost updates in a given run depends on the Python version and on timing, so a program can pass a hundred runs and still be wrong.
+
+The next sample spells out the read and the write and calls `time.sleep(0)`, which offers the GIL to another thread. That makes the race easy to see. The first version is unsafe, the second takes a `Lock`.
+
+```python
+import threading
+import time
+
+likes = 0
+lock = threading.Lock()
+
+def like_unsafe() -> None:
+    global likes
+    current = likes          # read
+    time.sleep(0)            # a switch can happen here
+    likes = current + 1      # write back a stale value
+
+def like_safe() -> None:
+    global likes
+    with lock:               # one thread at a time inside
+        current = likes
+        time.sleep(0)
+        likes = current + 1
+```
+
+```python
+def run(task) -> int:
+    global likes
+    likes = 0
+    threads = [threading.Thread(target=task) for _ in range(1000)]
+    for t in threads:
+        t.start()
+    for t in threads:
+        t.join()
+    return likes
+
+print(run(like_unsafe))   # often below 1000, but varies
+print(run(like_safe))     # always 1000
+```
+
+On 3.13 the unsafe run printed values such as 998 and 993 here, but many runs still printed 1000, and the result varied from run to run. Treat that as the point: a race is a bug that often does not show. `with lock:` acquires on entry and releases on exit, even if an exception is raised. Keep the locked region as short as you can, because every other thread waits outside it.
+
+## Handing work over
+<StepMeta short="Queues" kind="technique" />
+
+<Flow
+  label='A producer puts photo names on a queue, a worker thread takes them one by one, and a stop marker ends the worker'
+  w={24}
+  h={9.5}
+  nodes={[
+    { id: 'prod', label: 'producer', sub: 'main thread', x: 0.5, y: 3.5, w: 4.5, h: 2, kind: 'client' },
+    { id: 'q', label: 'queue.Queue', sub: 'thread-safe', x: 10, y: 3.5, w: 4.5, h: 2, kind: 'queue' },
+    { id: 'work', label: 'worker', sub: 'daemon or joined', x: 19, y: 3.5, w: 4.5, h: 2, kind: 'worker' },
+  ]}
+  hops={[
+    { from: 'prod', to: 'q', label: 'put(a.jpg)', kind: 'data', note: 'The producer never touches the worker directly. It only puts jobs on the queue.', tag: { q: '1 job' } },
+    { from: 'q', to: 'work', label: 'get()', kind: 'data', note: 'The worker blocks in get until a job arrives. Blocking releases the GIL, so waiting for work is cheap.', set: { work: 'active' }, tag: { q: '0 jobs' } },
+    { at: 'work', note: 'It processes the photo. No lock is needed, because only this thread owns the job now.' },
+    { from: 'prod', to: 'q', label: 'put(None)', kind: 'data', note: 'A sentinel value, here None, tells the worker there is no more work. Producers choose the signal.' },
+    { from: 'q', to: 'work', label: 'None', kind: 'event', note: 'The worker sees the sentinel, leaves its loop and finishes. The producer can then join it.', set: { work: 'good' } },
+  ]}
+/>
+
+Locks protect shared data. Often the safer design is to **not share it**: threads pass work through a `queue.Queue`. Its `put` and `get` are thread-safe, so no lock of your own is needed. One thread puts photo names on the queue, a worker loops on `get()`, and each job belongs to exactly one thread at a time.
+
+The worker needs a way to stop. A sentinel such as `None` works: the producer puts it last and the worker breaks out of its loop when it sees it. Then `thread.join()` waits for the worker to finish. `Queue(maxsize=n)` makes `put` block when the queue is full, which slows a fast producer down to the worker's pace.
+
+A thread created with `daemon=True` does not keep the program alive: when the main thread ends, daemon threads are stopped abruptly, in the middle of whatever they were doing. Use daemons only for background chores you can afford to cut off. For anything that writes files or holds a resource, signal it to stop and `join` it. Python also has `queue.Queue.task_done()` and `join()` for waiting until every job is processed. The same idea returns in [asyncio](#/python/py-asyncio-patterns) with `asyncio.Queue`.
+
+## The free-threaded build
+<StepMeta short="Free-threaded" kind="idea" />
+
+<Flow
+  label='In the default build threads share one lock, while the free-threaded build runs two threads on two cores and an unmarked extension brings the lock back'
+  w={24}
+  h={11.5}
+  nodes={[
+    { id: 'def', label: 'default build', sub: 'python3.13', x: 0.5, y: 0.8, w: 5, h: 2, kind: 'plain' },
+    { id: 'ft', label: 'free-threaded build', sub: 'python3.13t', x: 0.5, y: 4.5, w: 5.5, h: 2, kind: 'plain' },
+    { id: 'gil', label: 'GIL', sub: 'optional (PEP 703)', x: 10.5, y: 4.5, w: 5, h: 2, kind: 'pattern' },
+    { id: 'ext', label: 'C extension', sub: 'not marked safe', x: 10.5, y: 9, w: 5, h: 2, kind: 'external' },
+    { id: 'out', label: 'two threads', sub: 'on two cores', x: 19, y: 4.5, w: 4.7, h: 2, kind: 'worker' },
+  ]}
+  hops={[
+    { from: 'def', to: 'gil', label: 'always on', note: 'The default build always has the GIL, as in the earlier steps.', set: { gil: 'hot' } },
+    { from: 'ft', to: 'gil', label: 'no GIL', kind: 'event', note: 'PEP 703 made the lock optional in a separate build. In 3.13 that build is experimental.', set: { gil: 'normal' }, tag: { gil: 'off' } },
+    { from: 'gil', to: 'out', label: 'parallel', kind: 'event', note: 'Without the lock, two threads can run Python bytecode at the same time on two cores.', set: { out: 'good' } },
+    { from: 'ext', to: 'gil', label: 'import', kind: 'error', note: 'Importing a C extension that is not marked as safe turns the GIL back on, with a warning.', set: { gil: 'hot' }, tag: { gil: 'back on' } },
+    { at: 'ft', note: 'PYTHON_GIL=0 or -X gil=0 forces it off anyway. sys._is_gil_enabled() tells you the state.' },
+  ]}
+/>
+
+The GIL is not a law of nature, and it may stop being the default one day. [PEP 703](https://peps.python.org/pep-0703/) lets CPython be built **without** the lock. In Python 3.13 that **free-threaded build** is experimental and is installed as `python3.13t`. In 3.14 it is officially supported, but it is still a separate, optional build, not the default. Call `sys._is_gil_enabled()` to see which mode you are in.
+
+Three limits matter. First, C extensions must opt in. Importing one that is not marked as safe turns the GIL back on with a warning, unless you set `PYTHON_GIL=0` or pass `-X gil=0`. Second, single-threaded code runs somewhat slower on the free-threaded build, and this lesson makes no claim about by how much. Third, losing the lock removes a safety net, not a duty: `counter += 1` is still not atomic across threads, so step 5's `Lock` and step 6's queue matter just as much.
+
+For a project, that means: write code that is correct under threads either way, check that your dependencies work in the free-threaded build before you rely on it, and expect the picture to keep changing. For anything newer, check the What's New page on docs.python.org.
+
+## Choosing
+<StepMeta short="Choosing" kind="solution" />
+
+<Flow
+  label='A task is routed by what it waits for: many waits go to threads or asyncio, heavy computing goes to processes or native code'
+  w={24}
+  h={11}
+  nodes={[
+    { id: 'task', label: 'slow task', sub: 'where is the time?', x: 0.5, y: 4.5, w: 5, h: 2, kind: 'client' },
+    { id: 'io', label: 'threads or asyncio', sub: 'many waits', x: 10, y: 0.8, w: 6, h: 2, kind: 'worker' },
+    { id: 'cpu', label: 'processes or native', sub: 'heavy computing', x: 10, y: 8.2, w: 6.5, h: 2, kind: 'worker' },
+    { id: 'one', label: 'plain loop', sub: 'few items, fast enough', x: 19, y: 4.5, w: 4.7, h: 2, kind: 'plain' },
+  ]}
+  hops={[
+    { from: 'task', to: 'io', label: 'waiting', note: 'If the program waits on networks, disks or timers, overlapping the waits is the win. Threads do that with little code.', set: { io: 'good' } },
+    { from: 'task', to: 'cpu', label: 'computing', note: 'If it burns CPU in Python code, split it over processes, or move the hot loop into native code. Each process has its own GIL.', set: { cpu: 'good' } },
+    { from: 'task', to: 'one', label: 'small', note: 'If the whole thing already takes a blink, measure first. A pool adds code and bugs for no gain.' },
+    { at: 'io', note: 'Thousands of waits at once are cheaper on one thread with asyncio than on thousands of threads.', tag: { io: 'asyncio scales' } },
+  ]}
+/>
+
+Start with what the time is spent on, not with the tool.
+
+- **Many waits, modest numbers** (tens of downloads, a few database calls): `ThreadPoolExecutor`. It is small and works with ordinary blocking code.
+- **Very many waits** (thousands of connections): [asyncio](#/python/py-asyncio) keeps each wait as a cheap object instead of a thread.
+- **Heavy computing in pure Python**: [processes](#/python/py-multiprocessing), each with its own interpreter and GIL. Or move the hot loop to native code, which [Profiling & Performance](#/python/py-performance) names.
+- **Unsure**: measure with a profiler before adding any concurrency.
+
+Do not stop at the choice. Whatever you pick, share as little state as you can, prefer queues to locks, and give every thread a way to stop.
+
+## Threads and the GIL in short
+<StepMeta short="Recap" kind="recap" />
+
+<Flow
+  label='Waiting work flows through threads, computing work waits for the GIL, and shared state needs a lock or a queue'
+  w={24}
+  h={10}
+  nodes={[
+    { id: 'work', label: 'your work', x: 0.5, y: 3.5, w: 4.5, h: 2, kind: 'client' },
+    { id: 'gil', label: 'GIL', sub: 'default build', x: 10, y: 0.8, w: 4.5, h: 2, kind: 'pattern' },
+    { id: 'pool', label: 'thread pool', sub: 'overlaps waits', x: 10, y: 6.8, w: 4.5, h: 2, kind: 'worker' },
+    { id: 'safe', label: 'Lock or Queue', sub: 'for shared state', x: 19, y: 3.5, w: 4.7, h: 2, kind: 'queue' },
+  ]}
+  hops={[
+    { from: 'work', to: 'gil', label: 'computing', note: 'Pure Python computing takes turns on the lock. More threads do not add speed.', tag: { gil: 'one at once' } },
+    { from: 'work', to: 'pool', label: 'waiting', note: 'Waiting releases the lock, so a pool overlaps the waits and finishes sooner.', set: { pool: 'good' } },
+    { from: 'pool', to: 'safe', label: 'shared data', kind: 'data', note: 'Anything threads share must be guarded, because the GIL does not protect your own steps.' },
+    { from: 'safe', to: 'work', label: 'correct result', kind: 'response', note: 'The result is the same every run.', set: { work: 'good' } },
+  ]}
+/>
+
+- In the default CPython build, one thread runs bytecode at a time. The switch interval is 5 ms.
+- Waiting (sleep, sockets, file reads) and many C extensions release the GIL, so threads speed up I/O-bound work but not pure Python CPU-bound work.
+- `ThreadPoolExecutor` with `map`, `submit` and `as_completed` runs jobs without hand-managed threads.
+- `counter += 1` is not atomic across threads. Guard shared data with a `Lock` or pass work through `queue.Queue`.
+- The free-threaded build (experimental in 3.13, supported in 3.14, still optional) makes the GIL optional. Extensions must opt in, and locks are still needed.
+- Threads or asyncio for waiting, processes or native code for computing.
+
+Next, [Processes & concurrent.futures](#/python/py-multiprocessing) uses every core for CPU-bound work.
