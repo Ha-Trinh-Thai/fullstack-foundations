@@ -1,0 +1,332 @@
+---
+title: "Async & Await"
+order: 6
+group: "Concurrency"
+summary: "Wait on many things with few threads: futures are lazy, async fn and await, why you need a runtime like tokio, spawning tasks, join and select, Pin in one paragraph, and never blocking the executor."
+minutes: 16
+level: advanced
+status: ready
+learn:
+  - text: That calling an async fn returns a lazy future that does nothing until awaited
+    step: 2
+  - text: Why Rust needs a runtime such as tokio, and how to add one
+    step: 3
+  - text: What the compiler builds from an async fn, and why Pin exists
+    step: 4
+  - text: How tokio::spawn runs tasks at the same time, and what Send + 'static asks of them
+    step: 5
+  - text: How join! and select! combine futures
+    step: 6
+  - text: Why a blocking call stalls the executor, and how spawn_blocking helps
+    step: 7
+---
+
+Async code waits for many things at once without one thread per wait. You write code that reads top to bottom, and a **runtime** switches between the pieces that are waiting. If you know the idea from JavaScript or Python, it is the same one: [Promises & async/await](#/frontend/promises-async) and [asyncio](#/python/py-asyncio) cover it. Rust differs in two ways: futures are lazy, and the standard library ships no runtime.
+
+The example is a weather tool that fetches forecasts for five cities. The network wait is simulated with `tokio::time::sleep`, so nothing here touches a real network. Press **Replay**, **Pause** or **Step** under each Flow to follow it hop by hop.
+
+## Five cities, one at a time
+<StepMeta short="One at a time" kind="problem" />
+
+<Flow
+  label='Five forecasts that each wait are fetched one after another, so the program mostly waits, and async lets the waits overlap'
+  w={24}
+  h={9.5}
+  nodes={[
+    { id: 'main', label: 'main', sub: 'five cities', x: 0.5, y: 3.5, w: 4.5, h: 2, kind: 'client' },
+    { id: 'city', label: 'one forecast', sub: 'waits 200 ms', x: 10, y: 3.5, w: 5, h: 2, kind: 'external' },
+    { id: 'idle', label: 'the thread', sub: 'sits idle', x: 19.2, y: 3.5, w: 4.3, h: 2, kind: 'plain' },
+  ]}
+  hops={[
+    { from: 'main', to: 'city', label: 'Oslo', note: 'The first request goes out. Nothing else can start until it returns.' },
+    { from: 'city', to: 'idle', label: 'waiting', kind: 'event', note: 'During the wait the thread does no work. A server doing this per request would need one thread per waiting request.', set: { idle: 'down' } },
+    { from: 'city', to: 'main', label: 'Oslo: 18 C', kind: 'response', note: 'Only now does the second city start. Five cities take five waits in a row.', set: { idle: 'normal' } },
+    { at: 'main', note: 'Async turns the waits into pauses that other work can fill, on a handful of threads.', set: { main: 'good' } },
+  ]}
+/>
+
+Why not just spawn a thread per city? You can, and for five cities it works. A server with ten thousand open connections cannot afford ten thousand threads, each with its own stack, and most of them would be waiting anyway. Async tasks are small values the runtime keeps in a queue, so waiting costs almost nothing. [Threads & Channels](#/rust/rs-threads-channels) covers the thread side.
+
+This lesson uses `tokio`, the most used runtime. Its code needs a crate from outside the standard library, which is rare in this track.
+
+## Futures are lazy
+<StepMeta short="Lazy futures" kind="idea" />
+
+<Flow
+  label='Calling an async fn only builds a future value, and the body starts running when the future is awaited'
+  w={24}
+  h={10}
+  nodes={[
+    { id: 'me', label: 'demo', sub: 'async fn', x: 0.5, y: 3.8, w: 4.5, h: 2, kind: 'client' },
+    { id: 'fut', label: 'future', sub: 'not started', x: 10, y: 6.8, w: 5, h: 2, kind: 'plain' },
+    { id: 'out', label: 'stdout', sub: 'printed lines', x: 10, y: 0.6, w: 5, h: 2, kind: 'db' },
+  ]}
+  hops={[
+    { from: 'me', to: 'fut', label: 'fetch_forecast()', kind: 'request', note: 'The call returns at once with a value that describes the work. No line of the body has run.', tag: { fut: 'not polled' } },
+    { from: 'me', to: 'out', label: 'created the future', kind: 'data', note: 'This line prints before anything from fetch_forecast, which proves the body has not started.' },
+    { from: 'me', to: 'fut', label: '.await', kind: 'request', note: 'Awaiting asks the runtime to run the future until it finishes.', set: { fut: 'active' }, tag: { fut: 'running' } },
+    { from: 'fut', to: 'out', label: 'fetching Oslo', kind: 'data', note: 'The body runs now, up to the sleep, where it pauses and lets other work use the thread.' },
+    { from: 'fut', to: 'me', label: 'Oslo: 18 C', kind: 'response', note: 'The sleep ends, the body returns its String and the await produces it.', set: { fut: 'good' }, tag: { fut: 'done' } },
+  ]}
+/>
+
+An `async fn` does not run when you call it. It returns a value that implements the `Future` trait, and that value is the work, waiting to start:
+
+```rust
+use std::time::Duration;
+
+async fn fetch_forecast(city: &str) -> String {
+    println!("fetching {city}");
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    format!("{city}: 18 C")
+}
+
+async fn demo() {
+    let pending = fetch_forecast("Oslo"); // nothing printed yet
+    println!("created the future");
+    let text = pending.await; // prints "fetching Oslo", then waits
+    println!("{text}"); // Oslo: 18 C
+}
+```
+
+The output order is `created the future`, `fetching Oslo`, `Oslo: 18 C`. The rule to remember is this: a future does nothing until it is awaited or handed to a runtime. In JavaScript a promise starts as soon as you create it; in Rust it does not. If you create a future and drop it, the work never happens, and the compiler warns that futures must be used.
+
+`.await` is only allowed inside an `async` function or block. That is why `demo` is `async` too. Something at the top has to start the chain, and that something is a runtime.
+
+## A runtime: tokio
+<StepMeta short="tokio" kind="technique" />
+
+<Flow
+  label='Cargo.toml adds tokio, the tokio main macro starts its runtime, and the runtime polls main and the futures it awaits until they finish'
+  w={24}
+  h={11}
+  nodes={[
+    { id: 'toml', label: 'Cargo.toml', sub: 'tokio, full', x: 0.5, y: 0.6, w: 4.5, h: 2, kind: 'plain' },
+    { id: 'main', label: 'main.rs', sub: 'tokio main', x: 0.5, y: 7.8, w: 4.5, h: 2, kind: 'plain' },
+    { id: 'rt', label: 'tokio runtime', sub: 'poll loop', x: 10, y: 4.2, w: 5, h: 2, kind: 'worker' },
+    { id: 'fut', label: 'main future', sub: 'five cities', x: 19.2, y: 4.2, w: 4.3, h: 2, kind: 'plain' },
+  ]}
+  hops={[
+    { from: 'toml', to: 'rt', label: 'depends on tokio', kind: 'data', note: 'std defines the Future trait but ships no runtime. The runtime is a crate you choose, so you add it as a dependency.', set: { rt: 'active' } },
+    { from: 'main', to: 'rt', label: 'tokio main', note: 'The attribute rewrites main into an ordinary fn main that builds a runtime and blocks on your async body.' },
+    { from: 'rt', to: 'fut', label: 'poll', kind: 'request', note: 'The runtime polls the future. Each poll runs the code until the next await that cannot finish yet.', set: { fut: 'active' } },
+    { from: 'fut', to: 'rt', label: 'pending', kind: 'response', note: 'The future says not ready. The runtime keeps it and could poll other tasks meanwhile.' },
+    { from: 'rt', to: 'fut', label: 'wake, poll again', kind: 'event', note: 'When the sleep finishes, it wakes the task. The runtime polls again and the code continues.' },
+    { from: 'fut', to: 'rt', label: 'ready', kind: 'response', note: 'The body finishes, the runtime returns from main and the program exits.', set: { fut: 'good' } },
+  ]}
+/>
+
+The dependency goes in `Cargo.toml`. `features = ["full"]` turns on every tokio feature, which is the easy choice while learning. You can also run `cargo add tokio --features full`.
+
+```toml
+[package]
+name = "forecasts"
+version = "0.1.0"
+edition = "2024"
+
+[dependencies]
+tokio = { version = "1", features = ["full"] }
+```
+
+`#[tokio::main]` lets `main` be `async`. This version awaits one city after another, so it takes the five waits in a row:
+
+```rust
+use std::time::Duration;
+use tokio::time::sleep;
+
+async fn fetch_forecast(city: &str) -> String {
+    sleep(Duration::from_millis(200)).await; // stands in for the network
+    format!("{city}: 18 C")
+}
+
+#[tokio::main]
+async fn main() {
+    for city in ["Oslo", "Lima", "Pune", "Cairo", "Perth"] {
+        let text = fetch_forecast(city).await;
+        println!("{text}");
+    }
+}
+```
+
+Awaiting is not the same as running at the same time. Each `.await` here finishes before the loop continues. The next steps make the five cities overlap.
+
+## State machines and Pin
+<StepMeta short="Under the hood" kind="idea" />
+
+<Flow
+  label='The compiler turns an async fn into a state machine that stores its locals between awaits, and Pin keeps that value in place once it has started'
+  w={24}
+  h={11}
+  nodes={[
+    { id: 'src', label: 'async fn', sub: 'your code', x: 0.5, y: 4.2, w: 4.5, h: 2, kind: 'plain' },
+    { id: 'rc', label: 'rustc', sub: 'rewrites it', x: 10, y: 4.2, w: 5, h: 2, kind: 'worker' },
+    { id: 'sm', label: 'state machine', sub: 'enum of states', x: 19.2, y: 0.8, w: 4.3, h: 2, kind: 'plain' },
+    { id: 'pin', label: 'Pin', sub: 'no moving', x: 19.2, y: 7.6, w: 4.3, h: 2, kind: 'pattern' },
+  ]}
+  hops={[
+    { from: 'src', to: 'rc', label: 'async fn', note: 'Each await is a point where the function may pause and later continue.' },
+    { from: 'rc', to: 'sm', label: 'build enum', kind: 'data', note: 'The compiler builds one enum with a state per await. Each state holds the locals still needed after it.', set: { sm: 'good' }, tag: { sm: 'state 1' } },
+    { from: 'sm', to: 'rc', label: 'poll', kind: 'request', note: 'A poll runs the state machine to its next await, then it returns pending with its state saved.', tag: { sm: 'state 2' } },
+    { from: 'sm', to: 'pin', label: 'self borrow', kind: 'event', note: 'A local may be borrowed by another local in the same future. That makes the future point at itself.', set: { sm: 'hot' } },
+    { from: 'pin', to: 'sm', label: 'stay put', kind: 'response', note: 'Moving the value would leave that internal pointer dangling, so Pin promises the value stays at one address once polled.', set: { pin: 'good' } },
+  ]}
+/>
+
+The compiler rewrites an `async fn` into an `enum` with one variant per `.await`, plus a variant for the start and one for done. Each variant stores the local variables that are still needed after that point. A `poll` call runs the machine until the next await that is not ready, saves the state and returns. Because the state is just data, a task is cheap: its size is the largest state, not a whole thread stack.
+
+Here is `Pin` in one paragraph. Inside an `async fn` you can borrow one local and keep the borrow across an `.await`, which means the future holds a reference to its own field. If the future were moved to a new address after that, the reference would point at the old place. `Pin<&mut Fut>` is a pointer that promises the future will not move again. The `Future::poll` method takes `self: Pin<&mut Self>` for that reason. You will rarely write `Pin` yourself: `.await`, `tokio::spawn` and `Box::pin` handle it.
+
+## Spawning tasks
+<StepMeta short="spawn" kind="technique" />
+
+<Flow
+  label='tokio spawn hands each forecast future to the runtime as its own task, so the five waits overlap and each JoinHandle returns its result when awaited'
+  w={24}
+  h={12}
+  nodes={[
+    { id: 'main', label: 'main', sub: 'five spawns', x: 0.5, y: 4.8, w: 4.5, h: 2, kind: 'client' },
+    { id: 'rt', label: 'tokio runtime', sub: 'worker threads', x: 10, y: 4.8, w: 5, h: 2, kind: 'worker' },
+    { id: 't1', label: 'task Oslo', sub: 'sleeping', x: 19.2, y: 1.2, w: 4.3, h: 2, kind: 'plain' },
+    { id: 't2', label: 'task Lima', sub: 'sleeping', x: 19.2, y: 8.4, w: 4.3, h: 2, kind: 'plain' },
+  ]}
+  hops={[
+    { from: 'main', to: 'rt', label: 'tokio::spawn x5', note: 'Each spawn puts a future into the runtime queue and returns a JoinHandle at once. Nothing waits yet.', tag: { rt: '5 tasks' } },
+    { from: 'rt', to: ['t1', 't2'], label: 'poll each', kind: 'request', note: 'The runtime polls every task. Each reaches its sleep and pauses, so all five waits run together.', set: { t1: 'active', t2: 'active' } },
+    { at: 'rt', note: 'The worker threads are free while tasks sleep. That is the gain over awaiting in a loop.' },
+    { from: 't1', to: 'main', label: 'Oslo: 18 C', kind: 'response', note: 'Awaiting a JoinHandle gives a Result, which is Err if the task panicked or was cancelled.', set: { t1: 'good' } },
+    { from: 't2', to: 'main', label: 'Lima: 18 C', kind: 'response', note: 'Awaiting the handles in order still collects results in order, even if the tasks finished in another order.', set: { t2: 'good', main: 'good' } },
+  ]}
+/>
+
+`tokio::spawn` takes a future, starts it as an independent task and returns a `JoinHandle<T>`. Awaiting the handle gives `Result<T, JoinError>`: `Err` means the task panicked or was cancelled. A spawned task starts running even if you never await its handle, and dropping the handle does not cancel it (it detaches the task).
+
+The future you pass must be `Send + 'static`, for the same two reasons as `thread::spawn`. `'static`: the task may outlive the function that spawned it, so it cannot borrow locals; use `async move` and pass owned data (a `String`, not a `&str` of a local). `Send`: the runtime may move the task to another worker thread between polls, so everything the future holds across an `.await` must be `Send`. An `Rc` held over an await makes the future not `Send`, and `tokio::spawn` rejects it at compile time. [Mutex, Arc, Atomics & Send/Sync](#/rust/rs-shared-state) explains the trait.
+
+## join! and select!
+<StepMeta short="join, select" kind="technique" />
+
+<Flow
+  label='Join waits for both futures and returns both results, while select returns the first to finish and drops the other'
+  w={24}
+  h={12}
+  nodes={[
+    { id: 'me', label: 'async fn', sub: 'caller', x: 0.5, y: 4.8, w: 4.5, h: 2, kind: 'client' },
+    { id: 'rt', label: 'tokio', sub: 'join and select', x: 10, y: 4.8, w: 5, h: 2, kind: 'pattern' },
+    { id: 'a', label: 'fetch Oslo', sub: 'future', x: 19.2, y: 1.2, w: 4.3, h: 2, kind: 'plain' },
+    { id: 'b', label: 'timeout', sub: 'sleep 100 ms', x: 19.2, y: 8.4, w: 4.3, h: 2, kind: 'plain' },
+  ]}
+  hops={[
+    { from: 'me', to: 'rt', label: 'join!(a, b)', note: 'join! polls both futures in the same task and waits for all of them.' },
+    { from: 'rt', to: ['a', 'b'], label: 'poll both', kind: 'request', note: 'Both run at once. No spawn is needed, but they share one task, so they do not run on two threads.', set: { a: 'active', b: 'active' } },
+    { from: 'rt', to: 'me', label: '(a, b)', kind: 'response', note: 'join! returns a tuple with one result per future, in the order you wrote them.', set: { a: 'good', b: 'good' } },
+    { from: 'me', to: 'rt', label: 'select!', note: 'select! waits for the first branch to finish.', set: { a: 'active', b: 'active' } },
+    { from: 'b', to: 'rt', label: 'timeout first', kind: 'event', note: 'The 100 ms sleep ends before the 200 ms fetch.', set: { b: 'good' } },
+    { from: 'rt', to: 'a', label: 'drop', kind: 'event', note: 'The losing future is dropped, which cancels it. Its work stops at the last await it reached.', set: { a: 'down' } },
+  ]}
+/>
+
+`tokio::join!` runs several futures at once and returns when all are done. `tokio::select!` returns when the first one is done. Both samples assume `fetch_forecast` and `use std::time::Duration` from before:
+
+```rust
+async fn both_cities() {
+    let (oslo, lima) = tokio::join!(
+        fetch_forecast("Oslo"),
+        fetch_forecast("Lima"),
+    );
+    println!("{oslo} / {lima}"); // after about one wait, not two
+}
+
+async fn forecast_or_give_up() {
+    tokio::select! {
+        text = fetch_forecast("Oslo") => println!("{text}"),
+        _ = tokio::time::sleep(Duration::from_millis(100)) => {
+            println!("too slow"); // runs: 100 ms is shorter than 200 ms
+        }
+    }
+}
+```
+
+Each `select!` branch reads `pattern = future => handler`. The branch that finishes first runs its handler, and the others are dropped. Dropping a future cancels it, so any work after its last `.await` never happens. Keep that in mind when a branch is halfway through writing something. A `select!` with a sleep branch is the usual way to add a timeout.
+
+## Do not block the executor
+<StepMeta short="Blocking" kind="technique" />
+
+<Flow
+  label='A blocking call holds a worker thread so its tasks cannot run, while spawn blocking moves the call to a separate thread pool'
+  w={24}
+  h={12}
+  nodes={[
+    { id: 'task', label: 'async task', sub: 'on a worker', x: 0.5, y: 4.8, w: 4.5, h: 2, kind: 'client' },
+    { id: 'rt', label: 'worker thread', sub: 'runs many tasks', x: 10, y: 4.8, w: 5, h: 2, kind: 'worker' },
+    { id: 'other', label: 'other tasks', sub: 'waiting to run', x: 19.2, y: 1.2, w: 4.3, h: 2, kind: 'plain' },
+    { id: 'pool', label: 'blocking pool', sub: 'extra threads', x: 19.2, y: 8.4, w: 4.3, h: 2, kind: 'worker' },
+  ]}
+  hops={[
+    { from: 'task', to: 'rt', label: 'thread::sleep', note: 'A call like std::thread::sleep or a long loop never reaches an await, so it never gives the thread back.', set: { rt: 'hot' } },
+    { from: 'rt', to: 'other', label: 'no polls', kind: 'error', note: 'Tasks queued on this worker cannot run until the blocking call returns. On a one-thread runtime every task stalls.', set: { other: 'down' } },
+    { from: 'task', to: 'pool', label: 'spawn_blocking', kind: 'request', note: 'spawn_blocking runs the closure on a thread from a separate pool made for blocking work.', set: { pool: 'active', rt: 'normal' } },
+    { from: 'rt', to: 'other', label: 'polling again', kind: 'event', note: 'The worker is free, so the other tasks run while the blocking call proceeds elsewhere.', set: { other: 'normal' } },
+    { from: 'pool', to: 'task', label: 'result', kind: 'response', note: 'Awaiting the JoinHandle returns the closure result when it finishes.', set: { pool: 'good', task: 'good' } },
+  ]}
+/>
+
+A task runs until it reaches an `.await` that is not ready. Between awaits, it owns the worker thread. So a call that blocks, such as `std::thread::sleep`, a big computation, a synchronous file read or a blocking lock, freezes every other task on that worker. The program is not wrong, just slow in strange ways, and a thread count of one makes it look hung.
+
+The fix for work that cannot be awaited is `tokio::task::spawn_blocking`. It takes a normal closure, runs it on a thread from a separate blocking pool, and returns a `JoinHandle` you can await. Prefer an async version where one exists: `tokio::time::sleep`, not `std::thread::sleep`. In this lesson the waits are `tokio::time::sleep` for that reason.
+
+<Callout kind="watch-out">A blocking call inside `async` compiles and often passes a small test, then stalls under load. If a function never awaits for a long time, move it to `spawn_blocking`.</Callout>
+
+## Async or threads?
+<StepMeta short="Async or threads" kind="idea" />
+
+<Flow
+  label='Work that mostly waits on many connections suits async tasks, while heavy computation suits threads, and the two combine through spawn blocking'
+  w={24}
+  h={11}
+  nodes={[
+    { id: 'job', label: 'your workload', sub: 'what is it doing?', x: 0.5, y: 4.2, w: 4.5, h: 2, kind: 'plain' },
+    { id: 'as', label: 'async tasks', sub: 'many waits', x: 10, y: 0.8, w: 5, h: 2, kind: 'worker' },
+    { id: 'th', label: 'threads', sub: 'heavy compute', x: 10, y: 7.6, w: 5, h: 2, kind: 'worker' },
+    { id: 'mix', label: 'both', sub: 'spawn blocking', x: 19.2, y: 4.2, w: 4.3, h: 2, kind: 'pattern' },
+  ]}
+  hops={[
+    { from: 'job', to: 'as', label: 'mostly waiting', note: 'Thousands of sockets, mostly idle: tasks are tiny and the runtime multiplexes them over few threads.', set: { as: 'good' } },
+    { from: 'job', to: 'th', label: 'mostly computing', note: 'Heavy computation keeps a core busy. Async gives no speed-up, and threads (or a pool) are the simpler tool.', set: { th: 'good' } },
+    { from: 'as', to: 'mix', label: 'plus blocking', kind: 'data', note: 'Real programs mix them: async for the I/O, spawn_blocking or threads for the heavy pieces.', set: { mix: 'active' } },
+    { from: 'th', to: 'mix', label: 'channel back', kind: 'data', note: 'Results come back through a channel or a JoinHandle.', set: { mix: 'good' } },
+  ]}
+/>
+
+Choose by what the program does most of the time. **Mostly waiting on many things** (network servers, many open connections, timers): async. Tasks are small, there is no thread per connection, and `join!` and `select!` compose waits well. **Mostly computing** (image tiles, parsing a big file): threads. Async adds no speed to CPU work, because only one poll runs per thread at a time. A program with a few connections and little else is simpler with threads, and the cost of async is real: a runtime dependency, `Send + 'static` bounds, and the blocking trap from the last step.
+
+Two newer pieces make async nicer to write. Since Rust 1.75, traits can have `async fn` methods. Since Rust 1.85, closures can be async (`async || {}`). This lesson did not need either. Streams, custom executors and `async` I/O details are out of scope here.
+
+## Async in short
+<StepMeta short="Recap" kind="recap" />
+
+<Flow
+  label='A future is lazy, a runtime polls it, tasks overlap waits, join and select combine them, and blocking calls must move off the executor'
+  w={24}
+  h={11}
+  nodes={[
+    { id: 'f', label: 'future', sub: 'lazy', x: 0.5, y: 4.2, w: 4.5, h: 2, kind: 'plain' },
+    { id: 'rt', label: 'runtime', sub: 'tokio polls', x: 10, y: 4.2, w: 5, h: 2, kind: 'worker' },
+    { id: 'tk', label: 'tasks', sub: 'spawn, join, select', x: 19.2, y: 0.8, w: 4.3, h: 2, kind: 'pattern' },
+    { id: 'bl', label: 'blocking work', sub: 'spawn_blocking', x: 19.2, y: 7.6, w: 4.3, h: 2, kind: 'plain' },
+  ]}
+  hops={[
+    { from: 'f', to: 'rt', label: '.await or spawn', kind: 'data', note: 'A future does nothing until awaited or spawned. The runtime is what polls it.', set: { rt: 'active' } },
+    { from: 'rt', to: 'tk', label: 'overlap waits', kind: 'request', note: 'Spawned tasks, join! and select! let many waits share a few threads.', set: { tk: 'good' } },
+    { from: 'rt', to: 'bl', label: 'move off', kind: 'request', note: 'Anything that blocks goes to spawn_blocking, so the workers keep polling.', set: { bl: 'good' } },
+  ]}
+/>
+
+- An `async fn` returns a future. It is lazy: nothing runs until it is awaited or spawned.
+- std has the `Future` trait but no runtime. Add one, usually tokio with `#[tokio::main]`.
+- The compiler turns each `async fn` into a state machine. `Pin` keeps a started future from moving.
+- `tokio::spawn` needs a `Send + 'static` future and returns a `JoinHandle` that gives a `Result`.
+- `join!` waits for all futures, `select!` takes the first and drops the rest. Dropping cancels.
+- A blocking call stalls its worker thread. Use async APIs, or `spawn_blocking`.
+- Async suits many waits, threads suit heavy computation, and real programs use both.
+
+Next, [Testing & Documentation](#/rust/rs-testing-docs) moves from running code to checking it: `cargo test`, doc tests and `cargo doc`.

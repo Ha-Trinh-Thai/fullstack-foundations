@@ -1,0 +1,357 @@
+---
+title: "Interior Mutability: Cell & RefCell"
+order: 2
+group: "Smart Pointers & Unsafe"
+summary: "Mutate through a shared reference when the compiler cannot see it is safe: Cell, RefCell and its run-time borrow checks, Rc of RefCell, OnceCell and LazyLock, and the panics to watch for."
+minutes: 15
+level: advanced
+status: ready
+learn:
+  - text: Why some code needs to change a value behind a shared reference
+    step: 1
+  - text: How UnsafeCell makes Cell and RefCell possible without breaking the rules
+    step: 2
+  - text: How to use Cell for small Copy values and RefCell for anything bigger
+    step: 3
+  - text: When a RefCell panics, and how try_borrow_mut avoids it
+    step: 5
+  - text: How Rc<RefCell<T>> gives several owners one mutable value
+    step: 6
+  - text: Which types are the thread-safe counterparts
+    step: 8
+---
+
+The borrowing rules say you may have many readers or one writer. Usually the compiler proves that at build time. Sometimes you know a change is safe and the compiler cannot see it. **Interior mutability** lets a value change behind a shared `&` reference, with the check moved into the type.
+
+The example is a mock mailer that records what it sent, plus a page visit counter. Press **Replay**, **Pause** or **Step** under each Flow. You should know [References & Borrowing](#/rust/rs-references-borrowing) and [Box, Rc & Arc](#/rust/rs-smart-pointers) first.
+
+## A mock that cannot write
+<StepMeta short="Mock mailer" kind="problem" />
+
+<Flow
+  label='A mock mailer must record each address it sends to, but its send method only has a shared reference, so pushing onto its Vec is rejected'
+  w={24}
+  h={11}
+  nodes={[
+    { id: 'test', label: 'test', sub: 'holds &mailer', x: 0.5, y: 4.6, w: 4.5, h: 2, kind: 'client' },
+    { id: 'send', label: 'send', sub: '&self, to', x: 10, y: 0.6, w: 5, h: 2, kind: 'interface' },
+    { id: 'vec', label: 'sent', sub: 'Vec of String', x: 10, y: 8.6, w: 5, h: 2, kind: 'plain' },
+    { id: 'rc', label: 'rustc', sub: 'borrow checker', x: 19.2, y: 4.6, w: 4.3, h: 2, kind: 'worker' },
+  ]}
+  hops={[
+    { from: 'test', to: 'send', label: 'send(&self, to)', note: 'The Mailer trait takes &self, so code can share one mailer and call it from many places.', tag: { send: '&self' } },
+    { from: 'send', to: 'vec', label: 'sent.push(..)', note: 'The mock wants to remember the address. push needs &mut Vec, and all we hold is a shared reference.' },
+    { from: 'rc', to: 'send', label: 'E0596', kind: 'error', note: 'Rejected: you cannot borrow a field as mutable through a shared reference.', set: { send: 'down', rc: 'down' } },
+    { at: 'vec', note: 'We need a type that allows the change behind &self and still keeps the rules. That is interior mutability.', set: { vec: 'good' }, tag: { vec: 'needs a cell' } },
+  ]}
+/>
+
+Say your code sends a welcome email through a `Mailer` trait with `fn send(&self, to: &str)`. In a test you swap the real mailer for a `MockMailer` that stores every address in a `Vec<String>`, so the test can check who was mailed.
+
+The trait fixed the signature: `&self`. Inside it, `self.sent.push(to.to_string())` needs `&mut self.sent`, and the compiler stops you with `E0596`: cannot borrow `self.sent` as mutable, as it is behind a `&` reference.
+
+You could change the trait to `&mut self`. That would force every caller to hold the mailer exclusively, which is wrong for something that several parts of a program share. The better move is a field that is allowed to change through `&`.
+
+## The rule bent, not broken
+<StepMeta short="UnsafeCell" kind="idea" />
+
+<Flow
+  label='A shared reference reaches a RefCell, which asks UnsafeCell for a raw pointer to its content, the one place in std where a shared reference may become a mutable one'
+  w={24}
+  h={11}
+  zones={[
+    { x: 8.5, y: 0.2, w: 15.3, h: 10.4, title: 'std library' },
+  ]}
+  nodes={[
+    { id: 'me', label: '&mailer', sub: 'a shared reference', x: 0.5, y: 4.6, w: 4.5, h: 2, kind: 'interface' },
+    { id: 'rc', label: 'RefCell', sub: 'checks at run time', x: 10, y: 4.6, w: 5, h: 2, kind: 'pattern' },
+    { id: 'uc', label: 'UnsafeCell', sub: 'the one opt-out', x: 19, y: 4.6, w: 4.5, h: 2, kind: 'plain' },
+  ]}
+  hops={[
+    { from: 'me', to: 'rc', label: 'borrow_mut()', note: 'You call a method that takes &self. The compiler is happy: nothing needs &mut.' },
+    { at: 'rc', note: 'Before touching the content, RefCell checks its own counter: is anyone else borrowing right now?', tag: { rc: 'flag: free' } },
+    { from: 'rc', to: 'uc', label: 'get()', note: 'Only UnsafeCell may turn a shared reference into a mutable raw pointer. The compiler knows this type is special.' },
+    { from: 'uc', to: 'rc', label: '*mut T', kind: 'response', note: 'RefCell wraps the pointer in a guard that makes sure the "one writer" rule holds while the guard lives.', set: { rc: 'hot' }, tag: { rc: 'flag: 1 writer' } },
+    { from: 'rc', to: 'me', label: 'RefMut guard', kind: 'response', note: 'You get the guard. When it drops, the flag is released. Same rule as before, checked later.', set: { rc: 'good' } },
+  ]}
+/>
+
+Interior mutability does not switch the borrow checker off. In Rust, `UnsafeCell<T>` is the only way to get a mutable pointer out of a shared reference, and the compiler treats it as special. Every other interior-mutable type is built on it: `Cell`, `RefCell`, `OnceCell`, `Mutex` and the atomics.
+
+Each type adds its own safety check around `UnsafeCell`. `Cell` never hands out a reference to its content, so nobody can hold one while it changes. `RefCell` counts borrows and refuses a conflicting one. The rule is the same as in [References & Borrowing](#/rust/rs-references-borrowing): many readers or one writer. What changes is **when** it is checked: at run time, by a counter in the type, instead of at build time by `rustc`.
+
+## Cell: get and set by copy
+<StepMeta short="Cell" kind="technique" />
+
+<Flow
+  label='A page owns a Cell counter, and each visit reads the old count and writes the new one through a shared reference, never lending out a reference to the content'
+  w={24}
+  h={11}
+  nodes={[
+    { id: 'page', label: 'page', sub: '&Page, not mut', x: 0.5, y: 4.6, w: 4.5, h: 2, kind: 'interface' },
+    { id: 'cell', label: 'visits', sub: 'Cell u32', x: 10, y: 4.6, w: 5, h: 2, kind: 'pattern' },
+    { id: 'out', label: 'prints', sub: 'home 2', x: 19.2, y: 8.6, w: 4.3, h: 2, kind: 'plain' },
+  ]}
+  hops={[
+    { from: 'page', to: 'cell', label: 'get()', note: 'get returns a copy of the number. No reference leaves the cell, so nobody can hold one.', tag: { cell: '0' } },
+    { from: 'cell', to: 'page', label: '0', kind: 'response', note: 'A plain u32 comes back. It is Copy, which is why get exists only for Copy types.' },
+    { from: 'page', to: 'cell', label: 'set(1)', note: 'set swaps in the new value. It takes &self, so the Page itself is never mutably borrowed.', set: { cell: 'hot' }, tag: { cell: '1' } },
+    { from: 'page', to: 'cell', label: 'set(2)', note: 'The second visit does the same: read 1, write 2.', tag: { cell: '2' } },
+    { from: 'page', to: 'out', label: 'title, visits', kind: 'data', note: 'The counter reads 2, even though page was never declared mut.', set: { cell: 'good' } },
+  ]}
+/>
+
+`Cell<T>` is the simplest cell. It holds a value and lets you swap it with `set` and read it with `get`, which **copies** the value out. Because `get` needs a copy, it is available for `T: Copy` only. For other types, `take` (leaves `Default`) and `replace` move the old value out.
+
+```rust
+use std::cell::Cell;
+
+struct Page {
+    title: String,
+    visits: Cell<u32>,
+}
+
+impl Page {
+    fn visit(&self) -> u32 {
+        self.visits.set(self.visits.get() + 1);
+        self.visits.get()
+    }
+}
+```
+
+`visit` takes `&self` and still changes `visits`. A caller uses it like this:
+
+```rust
+fn main() {
+    let page = Page { title: String::from("home"), visits: Cell::new(0) };
+    page.visit();
+    page.visit();
+    println!("{} {}", page.title, page.visits.get()); // home 2
+}
+```
+
+There is no run-time check and no cost beyond the copy. `Cell` is safe because you can never look inside it, only move values in and out. Reach for it for counters, flags and other small `Copy` data.
+
+## RefCell: borrow and borrow_mut
+<StepMeta short="RefCell" kind="technique" />
+
+<Flow
+  label='The mock mailer stores sent addresses in a RefCell Vec, and each send borrows it mutably for one statement, so the test can read the list afterwards'
+  w={24}
+  h={11}
+  nodes={[
+    { id: 'test', label: 'test', sub: 'owns the mock', x: 0.5, y: 4.6, w: 4.5, h: 2, kind: 'client' },
+    { id: 'send', label: 'send', sub: '&self, to', x: 10, y: 0.6, w: 5, h: 2, kind: 'interface' },
+    { id: 'cell', label: 'sent', sub: 'RefCell, heap Vec', x: 10, y: 8.6, w: 5, h: 2, kind: 'pattern' },
+    { id: 'chk', label: 'assert_eq', sub: 'reads the list', x: 19.2, y: 4.6, w: 4.3, h: 2, kind: 'worker' },
+  ]}
+  hops={[
+    { from: 'test', to: 'send', label: 'send(ana)', note: 'The test calls send twice through a shared reference.' },
+    { from: 'send', to: 'cell', label: 'borrow_mut()', note: 'The method asks the RefCell for exclusive access. The count is zero, so it succeeds.', set: { cell: 'hot' }, tag: { cell: '&mut x1' } },
+    { from: 'cell', to: 'send', label: 'guard dropped', kind: 'event', note: 'The guard is a temporary: it drops at the end of the statement and frees the cell again.', set: { cell: 'normal' }, tag: { cell: 'len 1' } },
+    { from: 'test', to: 'send', label: 'send(li)', note: 'The second call repeats it. The list now holds 2 addresses.', tag: { cell: 'len 2' } },
+    { from: 'test', to: 'cell', label: 'borrow()', note: 'The test asks for a shared borrow. Any number of these may be alive together.', tag: { cell: '& x1' } },
+    { from: 'cell', to: 'chk', label: 'len() is 2', kind: 'data', note: 'The assertion passes. The mock recorded who was mailed.', set: { chk: 'good' } },
+  ]}
+/>
+
+`RefCell<T>` is for values you cannot copy, such as a `Vec`. It lends out references, and it tracks them while the program runs. `borrow()` returns a `Ref<T>`, which acts like `&T`. `borrow_mut()` returns a `RefMut<T>`, which acts like `&mut T`. Each is a **guard**: while it lives, the `RefCell` counts it, and when it drops the count goes back.
+
+```rust
+use std::cell::RefCell;
+
+trait Mailer {
+    fn send(&self, to: &str);
+}
+
+struct MockMailer {
+    sent: RefCell<Vec<String>>,
+}
+
+impl Mailer for MockMailer {
+    fn send(&self, to: &str) {
+        self.sent.borrow_mut().push(to.to_string());
+    }
+}
+```
+
+`send` matches the trait's `&self` and still pushes. The test then checks the result:
+
+```rust
+fn main() {
+    let mailer = MockMailer { sent: RefCell::new(Vec::new()) };
+    mailer.send("ana@example.com");
+    mailer.send("li@example.com");
+    assert_eq!(mailer.sent.borrow().len(), 2);
+}
+```
+
+The `RefMut` made in `send` is a temporary, so it drops at the `;`. The later `borrow()` finds no writer, and works.
+
+## The panic you can cause
+<StepMeta short="Borrow panic" kind="technique" />
+
+<Flow
+  label='A second borrow_mut while the first guard is alive panics at run time, while try_borrow_mut returns an Err that the program can handle'
+  w={24}
+  h={11}
+  nodes={[
+    { id: 'code', label: 'your code', sub: 'two borrow_mut', x: 0.5, y: 4.6, w: 4.5, h: 2, kind: 'client' },
+    { id: 'cell', label: 'RefCell', sub: 'counts borrows', x: 10, y: 4.6, w: 5, h: 2, kind: 'pattern' },
+    { id: 'g1', label: 'first guard', sub: 'RefMut, alive', x: 10, y: 0, w: 5, h: 2, kind: 'interface' },
+    { id: 'pn', label: 'panic', sub: 'BorrowMutError', x: 19.2, y: 4.6, w: 4.3, h: 2, kind: 'worker' },
+  ]}
+  hops={[
+    { from: 'code', to: 'cell', label: 'borrow_mut()', note: 'The first call succeeds. The guard is stored in a variable, so it stays alive.', set: { cell: 'hot' }, tag: { cell: '&mut x1' } },
+    { from: 'cell', to: 'g1', label: 'RefMut', kind: 'response', note: 'The guard now holds the writer slot until its scope ends.', set: { g1: 'active' } },
+    { from: 'code', to: 'cell', label: 'borrow_mut()', note: 'A second call arrives while the first guard still lives.' },
+    { from: 'cell', to: 'pn', label: 'panic', kind: 'error', note: 'The counter says a writer already exists, so borrow_mut panics. The compiler could not see this; the program finds out while running.', set: { pn: 'down', cell: 'down' } },
+    { from: 'code', to: 'cell', label: 'try_borrow_mut()', note: 'The fix when failure is possible: ask without risking a panic.', set: { cell: 'hot' } },
+    { from: 'cell', to: 'code', label: 'Err(..)', kind: 'response', note: 'try_borrow_mut returns a Result. You choose what to do with the Err.', set: { cell: 'good' } },
+  ]}
+/>
+
+This is the price of `RefCell`. A conflicting borrow is not a compile error, it is a **panic**: two `borrow_mut()` guards alive at once, or `borrow_mut()` while a `borrow()` guard lives. The panic message names `BorrowMutError` (or `BorrowError` for the reverse).
+
+Most of these bugs look alike. You store a guard in a variable, call another method that borrows the same cell, and the two overlap. To avoid it:
+
+- Keep guards short. Borrow, do the work, let the temporary drop in the same statement.
+- Do not call code you do not control (a callback, a trait method) while holding a guard.
+- Use `try_borrow_mut()` or `try_borrow()` when a conflict is a case you expect. They return a `Result` instead of panicking.
+
+A panic in the mock mailer shows up in the test run, which is fine. The same panic in a long-running program is a bug in production. That is why [Working with the Borrow Checker](#/rust/rs-borrow-checker) tells you to reach for `RefCell` last.
+
+## Rc of RefCell: shared mutable state
+<StepMeta short="Rc and RefCell" kind="technique" />
+
+<Flow
+  label='Two owners hold the same Rc, and each changes the Vec inside its RefCell through borrow_mut, so a change made by one is seen by the other'
+  w={24}
+  h={11}
+  nodes={[
+    { id: 'log', label: 'log', sub: 'Rc, owner 1', x: 0.5, y: 0.6, w: 4.5, h: 2, kind: 'interface' },
+    { id: 'mail', label: 'for_mailer', sub: 'Rc, owner 2', x: 0.5, y: 8.6, w: 4.5, h: 2, kind: 'interface' },
+    { id: 'vec', label: 'entries', sub: 'RefCell, heap Vec', x: 10, y: 4.6, w: 5, h: 2, kind: 'pattern' },
+    { id: 'out', label: 'prints', sub: '2 entries', x: 19.2, y: 4.6, w: 4.3, h: 2, kind: 'plain' },
+  ]}
+  hops={[
+    { from: 'mail', to: 'vec', label: 'borrow_mut().push', note: 'The second owner appends one line. Rc gives shared ownership, RefCell gives the change.', tag: { vec: 'strong 2' }, set: { vec: 'hot' } },
+    { from: 'vec', to: 'mail', label: 'guard dropped', kind: 'event', note: 'The temporary guard ends at the semicolon, so the first owner may borrow next.', set: { vec: 'normal' } },
+    { from: 'log', to: 'vec', label: 'borrow_mut().push', note: 'The first owner appends another line to the same Vec.', set: { vec: 'hot' } },
+    { from: 'vec', to: 'log', label: 'guard dropped', kind: 'event', note: 'Released again.', set: { vec: 'normal' } },
+    { from: 'log', to: 'out', label: 'len() = 2', kind: 'data', note: 'Both writes are visible through either owner, because there is only one Vec.', set: { out: 'good' } },
+  ]}
+/>
+
+`Rc<T>` gives a value several owners, but shares it read-only. Put a `RefCell` inside and the owners can change it too. `Rc<RefCell<T>>` is the usual pair for shared mutable state on a single thread, like a graph node or a log several parts of a program append to.
+
+```rust
+use std::cell::RefCell;
+use std::rc::Rc;
+
+fn main() {
+    let log = Rc::new(RefCell::new(Vec::new()));
+    let for_mailer = Rc::clone(&log);
+
+    for_mailer.borrow_mut().push(String::from("sent to ana"));
+    log.borrow_mut().push(String::from("sent to li"));
+
+    println!("{} entries", log.borrow().len()); // 2 entries
+    println!("strong = {}", Rc::strong_count(&log)); // strong = 2
+}
+```
+
+`Rc::clone` copies the pointer and bumps the count, not the `Vec`. Both owners reach the same list. The `RefCell` still checks at run time, so the rules from the last step apply to every owner at once.
+
+## OnceCell, OnceLock and LazyLock
+<StepMeta short="Set once" kind="technique" />
+
+<Flow
+  label='A set-once cell starts empty, the first caller fills it by running an initialiser, and every later caller gets a shared reference to the stored value'
+  w={24}
+  h={11}
+  nodes={[
+    { id: 'a', label: 'first caller', sub: 'get_or_init', x: 0.5, y: 0.6, w: 4.5, h: 2, kind: 'client' },
+    { id: 'b', label: 'second caller', sub: 'get_or_init', x: 0.5, y: 8.6, w: 4.5, h: 2, kind: 'client' },
+    { id: 'cell', label: 'OnceCell', sub: 'empty at first', x: 10, y: 4.6, w: 5, h: 2, kind: 'pattern' },
+    { id: 'val', label: 'config', sub: 'the stored value', x: 19.2, y: 4.6, w: 4.3, h: 2, kind: 'plain' },
+  ]}
+  hops={[
+    { from: 'a', to: 'cell', label: 'get_or_init(f)', note: 'The cell is empty, so it runs the closure f once.', tag: { cell: 'empty' } },
+    { from: 'cell', to: 'val', label: 'store result', kind: 'data', note: 'The result is written once. The cell now never changes again.', set: { val: 'good', cell: 'hot' }, tag: { cell: 'set' } },
+    { from: 'cell', to: 'a', label: '&value', kind: 'response', note: 'The caller gets a shared reference. Nothing can change under it, so no guard is needed.' },
+    { from: 'b', to: 'cell', label: 'get_or_init(f)', note: 'A later caller finds the cell full.' },
+    { from: 'cell', to: 'b', label: '&value', kind: 'response', note: 'f is not run again: the same value comes back, with no run-time borrow counter.', set: { cell: 'good' } },
+  ]}
+/>
+
+Some values change exactly once: a setting read from the environment, a table built at start-up. Three types cover this, and none of them needs a guard, because after the first write the value never changes.
+
+- **`OnceCell<T>`** (in `std::cell`, stable since Rust 1.70) starts empty. `set` fills it once and `get_or_init(|| ...)` fills it on first use.
+- **`OnceLock<T>`** (in `std::sync`, since 1.70) is the thread-safe version. It can sit in a `static`, since its constructor is `const`.
+- **`LazyLock<T>`** (in `std::sync`, since Rust 1.80) holds the initialiser itself: `static CONFIG: LazyLock<...> = LazyLock::new(|| ...);`. The first access runs it, later accesses reuse the result. `LazyCell` is the single-thread twin.
+
+Prefer these to a `RefCell<Option<T>>`: no borrow counter, no panic, and the type says "set once".
+
+## Thread-safe counterparts
+<StepMeta short="Across threads" kind="case" />
+
+<Flow
+  label='Cell and RefCell are not Sync, so a program that shares state across threads switches to Mutex, RwLock or atomics, which do the same job with a thread-safe check'
+  w={24}
+  h={11}
+  nodes={[
+    { id: 'one', label: 'one thread', sub: 'Cell, RefCell', x: 0.5, y: 2.6, w: 4.5, h: 2, kind: 'plain' },
+    { id: 'many', label: 'many threads', sub: 'Mutex, atomics', x: 0.5, y: 6.6, w: 4.5, h: 2, kind: 'plain' },
+    { id: 'rc', label: 'rustc', sub: 'Send and Sync', x: 10, y: 4.6, w: 5, h: 2, kind: 'worker' },
+    { id: 'ok', label: 'shared-state', sub: 'next lesson', x: 19.2, y: 4.6, w: 4.3, h: 2, kind: 'pattern' },
+  ]}
+  hops={[
+    { from: 'one', to: 'rc', label: 'share across threads', note: 'Cell and RefCell keep a plain counter. Two threads updating it at once would corrupt it.', set: { one: 'hot' } },
+    { from: 'rc', to: 'one', label: 'not Sync', kind: 'error', note: 'The compiler refuses to share them across threads. This is the Sync trait at work.', set: { rc: 'down', one: 'down' } },
+    { from: 'many', to: 'rc', label: 'Mutex, atomic', note: 'Mutex and the atomic types do the same job as RefCell and Cell, with a thread-safe check.', set: { many: 'good' } },
+    { from: 'rc', to: 'ok', label: 'Sync, accepted', kind: 'response', note: 'They are Sync, so the compiler accepts them.', set: { rc: 'good', ok: 'good' } },
+  ]}
+/>
+
+`Cell` and `RefCell` are **not `Sync`**: their counters are plain numbers, and two threads sharing one would race. The compiler refuses to share them across threads. For threads, use the siblings:
+
+| Single thread | Several threads |
+|---|---|
+| `Cell<T>` | atomics such as `AtomicUsize` |
+| `RefCell<T>` | `Mutex<T>` or `RwLock<T>` |
+| `Rc<T>` | `Arc<T>` |
+| `OnceCell<T>`, `LazyCell<T>` | `OnceLock<T>`, `LazyLock<T>` |
+
+The `Mutex` version blocks a thread that must wait, instead of panicking. [Mutex, Arc, Atomics & Send/Sync](#/rust/rs-shared-state) covers them, and [Threads & Channels](#/rust/rs-threads-channels) shows how to start the threads.
+
+## Interior mutability in short
+<StepMeta short="Recap" kind="recap" />
+
+<Flow
+  label='Each interior-mutability type maps to a kind of data and a check: Cell copies, RefCell counts borrows, Rc of RefCell shares, set-once cells write once'
+  w={24}
+  h={11}
+  nodes={[
+    { id: 'c', label: 'Cell', sub: 'small Copy value', x: 0.5, y: 0.6, w: 4.5, h: 2, kind: 'plain' },
+    { id: 'r', label: 'RefCell', sub: 'any value', x: 0.5, y: 4.6, w: 4.5, h: 2, kind: 'plain' },
+    { id: 'o', label: 'OnceCell', sub: 'written once', x: 0.5, y: 8.6, w: 4.5, h: 2, kind: 'plain' },
+    { id: 'cc', label: 'copy in and out', sub: 'no reference given', x: 10, y: 0.6, w: 5, h: 2, kind: 'interface' },
+    { id: 'rr', label: 'borrow counter', sub: 'panics on conflict', x: 10, y: 4.6, w: 5, h: 2, kind: 'interface' },
+    { id: 'oo', label: 'set once', sub: 'then read only', x: 10, y: 8.6, w: 5, h: 2, kind: 'interface' },
+  ]}
+  hops={[
+    { from: 'c', to: 'cc', label: 'get, set', kind: 'data', note: 'Cell never lends a reference, so it needs no check at all.', set: { cc: 'good' } },
+    { from: 'r', to: 'rr', label: 'borrow_mut', kind: 'data', note: 'RefCell checks a counter and panics if the rule is broken.', set: { rr: 'hot' } },
+    { from: 'o', to: 'oo', label: 'get_or_init', kind: 'data', note: 'A set-once cell cannot change after the first write.', set: { oo: 'good' } },
+  ]}
+/>
+
+- Interior mutability changes a value behind `&`. `UnsafeCell` is the one primitive underneath all of it.
+- `Cell<T>` moves `Copy` values in and out with `get` and `set`. No references, no panics.
+- `RefCell<T>` hands out `Ref` and `RefMut` guards and counts them. A conflict panics, so keep guards short and use `try_borrow_mut` when failure is possible.
+- `Rc<RefCell<T>>` is shared mutable state on one thread.
+- `OnceCell`, `OnceLock` and `LazyLock` are for values written once.
+- None of these is thread-safe except `OnceLock` and `LazyLock`. Next to them sit `Mutex` and the atomics.
+
+Next, [Unsafe Rust](#/rust/rs-unsafe) shows what `UnsafeCell` really does, and what you take on when you write that kind of code yourself.

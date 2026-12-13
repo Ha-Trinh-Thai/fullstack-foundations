@@ -1,0 +1,349 @@
+---
+title: "Mutex, Arc, Atomics & Send/Sync"
+order: 5
+group: "Concurrency"
+summary: "Share state between threads safely: Arc of Mutex, lock guards and poisoning, RwLock, atomics, and the Send and Sync traits that turn data races into compile errors."
+minutes: 16
+level: advanced
+status: ready
+learn:
+  - text: Why Rc cannot cross a thread boundary, and what the compiler says
+    step: 2
+  - text: How to share and change a counter with Arc<Mutex<T>>
+    step: 3
+  - text: How lock guards unlock on drop, and why to keep them short
+    step: 4
+  - text: What poisoning is, and when RwLock beats Mutex
+    step: 5
+  - text: How to count without a lock using AtomicUsize::fetch_add
+    step: 6
+  - text: What Send and Sync mean, and what the compiler cannot prevent
+    step: 7
+---
+
+Channels move data from one thread to another. Often you want the opposite: several threads reading and changing **one** value. Other languages leave this to discipline and bugs follow. Rust makes the safe shapes easy and the unsafe shapes compile errors.
+
+The example is a box office. Four booking threads sell concert tickets and add to one shared count. For the general ideas see [Concurrency Models](#/backend/concurrency-models). You should know [Threads & Channels](#/rust/rs-threads-channels) and [Box, Rc & Arc](#/rust/rs-smart-pointers) first. Press **Replay**, **Pause** or **Step** under each Flow.
+
+## Four desks, one counter
+<StepMeta short="Shared count" kind="problem" />
+
+<Flow
+  label='Four booking threads each add to one shared ticket count, and without protection two of them can read the same old value and one sale is lost'
+  w={24}
+  h={12}
+  nodes={[
+    { id: 'a', label: 'desk A', sub: 'reads 10', x: 0.5, y: 0.2, w: 4.5, h: 2, kind: 'worker' },
+    { id: 'b', label: 'desk B', sub: 'reads 10', x: 0.5, y: 9, w: 4.5, h: 2, kind: 'worker' },
+    { id: 'n', label: 'sold', sub: 'u32 in memory', x: 10, y: 4.6, w: 5, h: 2, kind: 'plain' },
+    { id: 'rc', label: 'rustc', sub: 'would reject', x: 19.2, y: 4.6, w: 4.3, h: 2, kind: 'worker' },
+  ]}
+  hops={[
+    { from: 'n', to: 'a', label: '10', kind: 'response', note: 'Desk A reads the count: 10 tickets sold.', tag: { n: '10' } },
+    { from: 'n', to: 'b', label: '10', kind: 'response', note: 'Desk B reads it before A has written back. Both now hold the old value.' },
+    { from: 'a', to: 'n', label: 'write 11', kind: 'data', note: 'A writes 11.', tag: { n: '11' }, set: { n: 'hot' } },
+    { from: 'b', to: 'n', label: 'write 11', kind: 'data', note: 'B also writes 11. Two tickets were sold and the count rose by one: a data race.', set: { n: 'down' } },
+    { from: 'rc', to: 'n', label: 'E0499, E0277', kind: 'error', note: 'In Rust the unprotected version does not compile: the compiler refuses to share the number for writing. Locks are the way in.', set: { rc: 'good' } },
+  ]}
+/>
+
+Each sale does three things: read the count, add one, write it back. If two desks interleave, both read 10 and both write 11. One sale vanishes, and the bug only shows up under load.
+
+Safe Rust prevents this by construction. You cannot hand a plain `&mut u32` to two threads, and a shared `&u32` cannot be written. To share **and** change a value you need a type that orders the accesses. This lesson builds that in three layers: a pointer that several threads can own (`Arc`), a lock that admits one writer (`Mutex`), and atomics for single numbers.
+
+## Rc across threads fails
+<StepMeta short="Rc fails" kind="problem" />
+
+<Flow
+  label='Rc counts owners with a plain number, so sending it to another thread could corrupt the count, and spawn rejects it with E0277 because Rc is not Send'
+  w={24}
+  h={11}
+  nodes={[
+    { id: 'rc', label: 'Rc', sub: 'plain count', x: 0.5, y: 4.6, w: 4.5, h: 2, kind: 'pattern' },
+    { id: 'sp', label: 'thread::spawn', sub: 'needs Send', x: 10, y: 4.6, w: 5, h: 2, kind: 'worker' },
+    { id: 'ck', label: 'rustc', sub: 'trait check', x: 19.2, y: 0.6, w: 4.3, h: 2, kind: 'worker' },
+    { id: 'ar', label: 'Arc', sub: 'atomic count', x: 19.2, y: 8.6, w: 4.3, h: 2, kind: 'pattern' },
+  ]}
+  hops={[
+    { from: 'rc', to: 'sp', label: 'move clone', kind: 'data', note: 'You clone an Rc for each desk and move one into each thread.', set: { rc: 'hot' }, tag: { rc: 'count 2' } },
+    { from: 'sp', to: 'ck', label: 'Rc: Send?', note: 'spawn asks whether the closure may move to another thread: the Send trait.' },
+    { from: 'ck', to: 'sp', label: 'E0277', kind: 'error', note: 'Rc is not Send. Two threads changing its plain count at once could lose a clone, and free the data too early.', set: { sp: 'down', ck: 'down' } },
+    { from: 'sp', to: 'ar', label: 'use Arc', note: 'Arc is the same idea with an atomic count, safe to change from many threads.', set: { ar: 'good' } },
+    { from: 'ar', to: 'sp', label: 'Arc: Send', kind: 'response', note: 'Arc of a Send and Sync type is Send, so spawn accepts it.', set: { sp: 'good' } },
+  ]}
+/>
+
+The first idea is to wrap the count in `Rc<Mutex<u32>>` and give each thread a clone, as you would on one thread. The compiler stops you at `thread::spawn`:
+
+```text
+error[E0277]: `Rc<Mutex<u32>>` cannot be sent between threads safely
+  --> src/main.rs:8:36
+   |
+8  |         let handle = thread::spawn(move || {
+   |                      ------------- ^^^^^^^ `Rc<Mutex<u32>>` cannot be sent between threads safely
+   |                      |
+   |                      required by a bound introduced by this call
+   |
+   = help: the trait `Send` is not implemented for `Rc<Mutex<u32>>`
+```
+
+`Rc` keeps its reference count in a plain number. Two threads cloning or dropping at once could corrupt it, and free the data while another thread still uses it. So `Rc` does not implement `Send`, and `spawn` demands `Send`. The error comes at build time, before any thread runs.
+
+The fix is `Arc`, "atomically reference counted". It is the same API as `Rc`, but its counter uses atomic instructions that are safe to share.
+
+## Arc of Mutex
+<StepMeta short="Arc and Mutex" kind="solution" />
+
+<Flow
+  label='Four desk threads each hold an Arc to one Mutex, lock it for each sale, add one, and release it, so the final count is exactly 1000'
+  w={24}
+  h={12}
+  nodes={[
+    { id: 'main', label: 'main', sub: 'Arc::new(Mutex)', x: 0.5, y: 4.6, w: 4.5, h: 2, kind: 'client' },
+    { id: 'd1', label: 'desk 1', sub: 'Arc clone', x: 10, y: 0.2, w: 5, h: 2, kind: 'worker' },
+    { id: 'd2', label: 'desk 2', sub: 'Arc clone', x: 10, y: 9, w: 5, h: 2, kind: 'worker' },
+    { id: 'mx', label: 'sold', sub: 'Mutex of u32', x: 19.2, y: 4.6, w: 4.3, h: 2, kind: 'pattern' },
+  ]}
+  hops={[
+    { from: 'main', to: ['d1', 'd2'], label: 'move Arc clone', kind: 'data', note: 'main clones the Arc for each thread and moves the clone in. Arc::clone only bumps the atomic count.', tag: { mx: 'strong 3' } },
+    { from: 'd1', to: 'mx', label: 'lock()', note: 'Desk 1 locks. It gets a guard, and every other desk that calls lock now has to wait.', set: { mx: 'hot', d1: 'active' }, tag: { mx: 'locked' } },
+    { from: 'd2', to: 'mx', label: 'lock()', note: 'Desk 2 tries at the same time and blocks until the guard is gone.', set: { d2: 'down' } },
+    { from: 'mx', to: 'd1', label: 'guard dropped', kind: 'event', note: 'The guard unlocks when the statement ends. Now desk 2 may enter.', set: { mx: 'normal', d1: 'good', d2: 'active' }, tag: { mx: 'sold 250' } },
+    { from: 'main', to: 'mx', label: 'join, lock', note: 'main joins all four threads, then locks once to read the total.', set: { mx: 'good', d2: 'good' }, tag: { mx: '1000' } },
+  ]}
+/>
+
+`Arc<T>` gives several threads ownership of one value. `Mutex<T>` allows one thread at a time to touch it. Together, `Arc<Mutex<T>>` is the standard shape for shared, changing state:
+
+```rust
+use std::sync::{Arc, Mutex};
+use std::thread;
+
+fn main() {
+    let sold = Arc::new(Mutex::new(0u32));
+    let mut desks = Vec::new();
+
+    for _ in 0..4 {
+        let sold = Arc::clone(&sold);
+        desks.push(thread::spawn(move || {
+            for _ in 0..250 {
+                *sold.lock().unwrap() += 1;
+            }
+        }));
+    }
+    for desk in desks {
+        desk.join().unwrap();
+    }
+    println!("{}", *sold.lock().unwrap()); // 1000
+}
+```
+
+Each of the four threads sells 250 tickets, and the total is 1000 on every run. `lock()` returns a `Result` holding a `MutexGuard`; `unwrap` takes the guard (the next step covers when `lock` returns `Err`). The guard acts like `&mut u32`, so `*guard += 1` changes the number. The data lives *inside* the mutex: you cannot reach it without taking the lock.
+
+## Guards unlock on drop
+<StepMeta short="Short locks" kind="technique" />
+
+<Flow
+  label='A guard held across slow work blocks every other desk, while a guard dropped right after the update lets the others in at once'
+  w={24}
+  h={11}
+  nodes={[
+    { id: 'slow', label: 'long hold', sub: 'guard + sleep', x: 0.5, y: 0.6, w: 4.5, h: 2, kind: 'worker' },
+    { id: 'mx', label: 'Mutex', sub: 'one at a time', x: 10, y: 4.6, w: 5, h: 2, kind: 'pattern' },
+    { id: 'fast', label: 'short hold', sub: 'lock, add, drop', x: 0.5, y: 8.6, w: 4.5, h: 2, kind: 'worker' },
+    { id: 'wait', label: 'other desks', sub: 'blocked in lock', x: 19.2, y: 4.6, w: 4.3, h: 2, kind: 'client' },
+  ]}
+  hops={[
+    { from: 'slow', to: 'mx', label: 'lock, then sleep', note: 'This thread takes the lock and then does slow work with the guard still alive.', set: { mx: 'hot' }, tag: { mx: 'locked' } },
+    { from: 'wait', to: 'mx', label: 'lock()', note: 'Every other desk queues here for the whole sleep. The threads are no longer parallel.', set: { wait: 'down' } },
+    { from: 'fast', to: 'mx', label: 'lock, add', note: 'The better habit: take the lock, change the number, and let the guard drop in the same statement.', set: { fast: 'active' } },
+    { from: 'mx', to: 'fast', label: 'guard dropped', kind: 'event', note: 'Dropping the guard releases the lock. The time spent holding it is tiny.', set: { mx: 'good', fast: 'good', wait: 'active' }, tag: { mx: 'free' } },
+  ]}
+/>
+
+A `MutexGuard` unlocks when it is dropped. There is no `unlock()` method. In `*sold.lock().unwrap() += 1;` the guard is a temporary, so it drops at the semicolon.
+
+A guard stored in a variable lives until the end of its block. Two ways to end it earlier:
+
+- Put the guarded work in an inner block: `{ let mut n = sold.lock().unwrap(); *n += 1; }`.
+- Call `drop(guard)` explicitly.
+
+The rule of thumb: lock, change, release. Do slow things, such as sleeping, printing or waiting on a channel, **before** or **after** the lock, never during. A thread that holds a lock for 100 ms makes the other three desks wait 100 ms each, and the program is sequential again.
+
+## Poisoning and RwLock
+<StepMeta short="Poison, RwLock" kind="technique" />
+
+<Flow
+  label='A thread that panics while holding a Mutex poisons it so later lock calls return Err, while an RwLock admits many readers or one writer'
+  w={24}
+  h={11.5}
+  nodes={[
+    { id: 'bad', label: 'desk 3', sub: 'panics with guard', x: 0.5, y: 0.6, w: 4.5, h: 2, kind: 'worker' },
+    { id: 'mx', label: 'Mutex', sub: 'poisoned', x: 10, y: 0.6, w: 5, h: 2, kind: 'pattern' },
+    { id: 'next', label: 'next desk', sub: 'lock()', x: 19.2, y: 0.6, w: 4.3, h: 2, kind: 'client' },
+    { id: 'rw', label: 'RwLock', sub: 'readers or writer', x: 10, y: 8.6, w: 5, h: 2, kind: 'pattern' },
+    { id: 'rd', label: 'readers', sub: 'many at once', x: 0.5, y: 8.6, w: 4.5, h: 2, kind: 'client' },
+  ]}
+  hops={[
+    { from: 'bad', to: 'mx', label: 'panic', kind: 'error', note: 'The thread panics while the guard is alive. The data may be half-updated.', set: { bad: 'down', mx: 'down' }, tag: { mx: 'poisoned' } },
+    { from: 'next', to: 'mx', label: 'lock()', note: 'A later desk asks for the lock.' },
+    { from: 'mx', to: 'next', label: 'Err(Poison)', kind: 'response', note: 'lock returns Err. You decide: panic, or take the data anyway with into_inner on the error.', set: { next: 'hot' } },
+    { from: 'rd', to: 'rw', label: 'read() x3', note: 'An RwLock lets any number of readers in together, since reading changes nothing.', set: { rw: 'active', rd: 'active' }, tag: { rw: 'readers 3' } },
+    { from: 'rd', to: 'rw', label: 'write()', note: 'A writer waits for all readers to leave and then holds the lock alone.', set: { rw: 'hot' }, tag: { rw: 'writer' } },
+  ]}
+/>
+
+If a thread **panics while holding a `Mutex`**, the data may be half-updated. Rust marks the mutex **poisoned**. Every later `lock()` returns `Err(PoisonError)`. Calling `unwrap` on it panics, which spreads the failure on purpose. If you can repair the data, call `into_inner()` on the error to get the guard back and carry on.
+
+`RwLock<T>` is a lock with two modes. `read()` admits any number of readers at the same time. `write()` is exclusive and waits for the readers to leave. It suits data that many threads read and few change, such as a table of ticket prices. A plain `Mutex` is simpler and often as fast, because a lock held briefly does not have many readers waiting. Use `RwLock` when you measure a gain.
+
+## Atomics
+<StepMeta short="Atomics" kind="technique" />
+
+<Flow
+  label='Four threads call fetch_add on one AtomicUsize, each addition is a single indivisible CPU operation, and no lock or guard is involved'
+  w={24}
+  h={11}
+  nodes={[
+    { id: 'd1', label: 'desk 1', sub: 'fetch_add(1)', x: 0.5, y: 0.6, w: 4.5, h: 2, kind: 'worker' },
+    { id: 'd2', label: 'desk 2', sub: 'fetch_add(1)', x: 0.5, y: 8.6, w: 4.5, h: 2, kind: 'worker' },
+    { id: 'at', label: 'AtomicUsize', sub: 'in an Arc', x: 10, y: 4.6, w: 5, h: 2, kind: 'pattern' },
+    { id: 'out', label: 'load', sub: '1000', x: 19.2, y: 4.6, w: 4.3, h: 2, kind: 'plain' },
+  ]}
+  hops={[
+    { from: 'd1', to: 'at', label: 'fetch_add(1)', note: 'The add is one atomic CPU instruction: read, add and write cannot be interleaved.', set: { at: 'hot' }, tag: { at: '1' } },
+    { from: 'd2', to: 'at', label: 'fetch_add(1)', note: 'The other desk does the same at the same moment. The hardware serialises the two.', tag: { at: '2' } },
+    { at: 'at', note: 'No guard, no waiting, no poisoning. Atomics only work for single machine-word values like counters and flags.', set: { at: 'good' } },
+    { from: 'at', to: 'out', label: 'load()', kind: 'data', note: 'After join, load reads the total. SeqCst is the safe default ordering.', set: { out: 'good' }, tag: { at: '1000' } },
+  ]}
+/>
+
+For one number, a lock is more than you need. The `std::sync::atomic` types (`AtomicUsize`, `AtomicBool`, `AtomicU64` and more) do `fetch_add`, `load` and `store` as single indivisible operations. Each takes an `Ordering`. Use `SeqCst` unless you can explain why a weaker one is enough.
+
+```rust
+use std::sync::Arc;
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::thread;
+
+fn main() {
+    let sold = Arc::new(AtomicUsize::new(0));
+    let desks: Vec<_> = (0..4)
+        .map(|_| {
+            let sold = Arc::clone(&sold);
+            thread::spawn(move || {
+                for _ in 0..250 {
+                    sold.fetch_add(1, Ordering::SeqCst);
+                }
+            })
+        })
+        .collect();
+    for desk in desks {
+        desk.join().unwrap();
+    }
+    println!("{}", sold.load(Ordering::SeqCst)); // 1000
+}
+```
+
+The result matches the `Mutex` version, and `fetch_add` takes `&self`, so no `mut` and no guard. An atomic can also sit in a plain `static COUNTER: AtomicUsize`, with no `Arc` at all. Atomics cover a counter or a flag. A struct of several fields that must stay consistent still needs a `Mutex`.
+
+## Send and Sync
+<StepMeta short="Send, Sync" kind="idea" />
+
+<Flow
+  label='The compiler asks every type crossing a thread boundary whether it is Send or Sync, derives the answer from its fields, and a single non-thread-safe field fails the whole type'
+  w={24}
+  h={11.5}
+  nodes={[
+    { id: 'ty', label: 'your type', sub: 'fields decide', x: 0.5, y: 4.6, w: 4.5, h: 2, kind: 'plain' },
+    { id: 'se', label: 'Send', sub: 'may move across', x: 10, y: 0.6, w: 5, h: 2, kind: 'interface' },
+    { id: 'sy', label: 'Sync', sub: '&T may be shared', x: 10, y: 8.6, w: 5, h: 2, kind: 'interface' },
+    { id: 'rc', label: 'rustc', sub: 'auto traits', x: 19.2, y: 4.6, w: 4.3, h: 2, kind: 'worker' },
+  ]}
+  hops={[
+    { from: 'ty', to: 'se', label: 'moved to a thread?', note: 'Send means a value of the type can be moved to another thread. Arc, Mutex, String and Vec are Send.', set: { se: 'active' } },
+    { from: 'ty', to: 'sy', label: 'shared by &?', note: 'Sync means &T can be shared between threads. It holds exactly when &T is Send.', set: { sy: 'active' } },
+    { from: 'rc', to: 'ty', label: 'check fields', note: 'Send and Sync are auto traits: the compiler adds them when every field has them. You never write them for normal types.' },
+    { from: 'rc', to: 'ty', label: 'Rc, RefCell', kind: 'error', note: 'Rc is neither Send nor Sync. RefCell is Send but not Sync. One such field makes the whole type fail.', set: { ty: 'down', rc: 'down' } },
+    { from: 'rc', to: 'sy', label: 'Mutex, atomics', kind: 'response', note: 'Mutex and the atomics are Sync, so they may be shared behind an Arc.', set: { sy: 'good', se: 'good' } },
+  ]}
+/>
+
+Two marker traits sit behind every error in this lesson. They have no methods:
+
+- **`Send`**: a value of this type can be moved to another thread.
+- **`Sync`**: a shared reference `&T` can be used from several threads. `T` is `Sync` exactly when `&T` is `Send`.
+
+They are **auto traits**. The compiler implements them for any type whose fields all have them, so `struct Desk { sold: Arc<Mutex<u32>> }` is both automatically. One field without them removes them from the whole type.
+
+| Type | `Send` | `Sync` |
+|---|---|---|
+| `i32`, `String` | yes | yes |
+| `Vec<T>` | yes, if `T` is | yes, if `T` is |
+| `Rc<T>` | no | no |
+| `RefCell<T>`, `Cell<T>` | yes, if `T` is | no |
+| `Mutex<T>` | yes, if `T` is `Send` | yes, if `T` is `Send` |
+| `Arc<T>` | only if `T` is `Send + Sync` | only if `T` is `Send + Sync` |
+
+This is why `thread::spawn` can promise "no data races". Anything that crosses a thread boundary has to be `Send`, and anything shared has to be `Sync`, and the compiler checks both. A raw pointer is neither, so unsafe code that wraps one must say `unsafe impl Send`, as in [Unsafe Rust](#/rust/rs-unsafe).
+
+## What Rust cannot prevent
+<StepMeta short="Still possible" kind="case" />
+
+<Flow
+  label='Two desks lock two mutexes in opposite orders and wait on each other forever, and a check followed by a separate update sells the last ticket twice, both of which compile'
+  w={24}
+  h={11.5}
+  nodes={[
+    { id: 'a', label: 'desk A', sub: 'holds seats', x: 0.5, y: 0.6, w: 4.5, h: 2, kind: 'worker' },
+    { id: 'b', label: 'desk B', sub: 'holds payments', x: 0.5, y: 8.6, w: 4.5, h: 2, kind: 'worker' },
+    { id: 'm1', label: 'seats', sub: 'Mutex', x: 10, y: 0.6, w: 5, h: 2, kind: 'pattern' },
+    { id: 'm2', label: 'payments', sub: 'Mutex', x: 10, y: 8.6, w: 5, h: 2, kind: 'pattern' },
+    { id: 'rc', label: 'rustc', sub: 'compiles it', x: 19.2, y: 4.6, w: 4.3, h: 2, kind: 'worker' },
+  ]}
+  hops={[
+    { from: 'a', to: 'm1', label: 'lock seats', note: 'Desk A locks seats first.', set: { m1: 'hot', a: 'active' } },
+    { from: 'b', to: 'm2', label: 'lock payments', note: 'Desk B locks payments first, at the same moment.', set: { m2: 'hot', b: 'active' } },
+    { from: 'a', to: 'm2', label: 'wants payments', note: 'A now needs payments, which B holds. A waits.', set: { a: 'down' } },
+    { from: 'b', to: 'm1', label: 'wants seats', note: 'B needs seats, which A holds. Both wait forever: a deadlock.', set: { b: 'down' } },
+    { from: 'rc', to: 'm1', label: 'no error', kind: 'response', note: 'The compiler accepts this. It checks data races, not the order of locks.', set: { rc: 'good' } },
+  ]}
+/>
+
+Rust removes **data races**: two threads touching the same memory without ordering, with at least one writing. It does not remove every concurrency bug.
+
+- **Deadlock.** Desk A holds `seats` and waits for `payments`; desk B holds `payments` and waits for `seats`. Neither moves. Fix it by always taking locks in the same order, or by holding only one lock at a time.
+- **Logic race.** `if *seats.lock().unwrap() > 0 { *seats.lock().unwrap() -= 1; }` locks twice. Between the check and the update another desk can take the last seat, and it is sold twice. Fix it by holding **one** guard across both steps: `let mut left = seats.lock().unwrap();`.
+- **Lost progress.** A forgotten `join`, or a channel whose sender never drops, hangs a program with no error at all.
+
+None of these is a memory-safety bug, so the compiler stays quiet. Rust narrows the space where bugs can hide to your own logic, and that is a smaller space to test.
+
+## Shared state in short
+<StepMeta short="Recap" kind="recap" />
+
+<Flow
+  label='Each need maps to a type: Arc for shared ownership, Mutex for one writer, RwLock for many readers, atomics for a single number, and Send and Sync as the checks'
+  w={24}
+  h={11}
+  nodes={[
+    { id: 'n1', label: 'many owners', sub: 'across threads', x: 0.5, y: 0.6, w: 4.5, h: 2, kind: 'plain' },
+    { id: 'n2', label: 'change a struct', sub: 'one at a time', x: 0.5, y: 4.6, w: 4.5, h: 2, kind: 'plain' },
+    { id: 'n3', label: 'change a number', sub: 'a counter, a flag', x: 0.5, y: 8.6, w: 4.5, h: 2, kind: 'plain' },
+    { id: 't1', label: 'Arc', sub: 'atomic count', x: 10, y: 0.6, w: 5, h: 2, kind: 'pattern' },
+    { id: 't2', label: 'Mutex, RwLock', sub: 'guard, poison', x: 10, y: 4.6, w: 5, h: 2, kind: 'pattern' },
+    { id: 't3', label: 'atomics', sub: 'fetch_add, SeqCst', x: 10, y: 8.6, w: 5, h: 2, kind: 'pattern' },
+  ]}
+  hops={[
+    { from: 'n1', to: 't1', label: 'Arc::clone', kind: 'data', note: 'Rc fails the Send check, so use Arc.', set: { t1: 'good' } },
+    { from: 'n2', to: 't2', label: 'lock, change', kind: 'data', note: 'A guard gives access, and drops fast.', set: { t2: 'good' } },
+    { from: 'n3', to: 't3', label: 'fetch_add', kind: 'data', note: 'One atomic instruction, no lock.', set: { t3: 'good' } },
+  ]}
+/>
+
+- `Rc` is not `Send`, so `thread::spawn` rejects it with `E0277`. Use `Arc`.
+- `Arc<Mutex<T>>` is the standard shape: many owners, one writer at a time. The guard unlocks on drop, so keep it short.
+- A panic while holding a `Mutex` poisons it, and `lock()` then returns `Err`. `RwLock` allows many readers or one writer.
+- `AtomicUsize::fetch_add` counts without a lock; use `Ordering::SeqCst` unless you can explain another.
+- `Send` and `Sync` are auto traits that turn data races into compile errors.
+- Deadlocks and logic races are still yours to prevent: lock in one order, and hold one guard across a check and its update.
+
+Next, [Async & Await](#/rust/rs-async-await) waits on many things with few threads.

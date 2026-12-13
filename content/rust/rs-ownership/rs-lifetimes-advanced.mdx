@@ -1,0 +1,446 @@
+---
+title: "Lifetimes in Structs, 'static & Owned vs Borrowed"
+order: 7
+group: "Lifetimes"
+summary: "Structs that hold references, lifetimes on impl blocks, the two meanings of 'static, T: 'a bounds, and how to choose between owned, borrowed and Cow in an API."
+minutes: 16
+level: advanced
+status: ready
+learn:
+  - text: "Why a struct that holds a reference needs a lifetime parameter"
+    step: 2
+  - text: "How impl blocks declare the lifetime, and why a method can return a token that outlives its tokenizer"
+    step: 3
+  - text: "The two meanings of static: a reference that lives for the whole program, and a bound that says no short borrows"
+    step: 4
+  - text: "Why thread::spawn asks for a closure that is static"
+    step: 5
+  - text: "The trade-offs between a borrowed field and an owned field"
+    step: 6
+  - text: "How Cow and Into let an API borrow when it can and own when it must"
+    step: 7
+---
+
+[Lifetimes](#/rust/rs-lifetimes) put names on references in function signatures. This lesson goes where the names become mandatory: **structs that hold references**. It also covers the two meanings of `'static`, the bounds that mention lifetimes, and the choice every API makes between taking, borrowing and returning data.
+
+The example is a config tokenizer. It reads text such as `port = 8080` and hands out tokens (`port`, `=`, `8080`) that **borrow** from the input text instead of copying it.
+
+## Tokens without copies
+<StepMeta short="No copies" kind="problem" />
+
+<Flow
+  label='A token borrows its text from a source String instead of copying it, which saves an allocation but means the source must outlive the token'
+  w={24}
+  h={10}
+  nodes={[
+    { id: 'src', label: 'source', sub: 'String: port = 8080', x: 0.5, y: 3.5, w: 5.5, h: 2, kind: 'plain' },
+    { id: 'tok', label: 'Token', sub: 'text: &str, offset', x: 10, y: 3.5, w: 5, h: 2, kind: 'plain' },
+    { id: 'bc', label: 'borrow checker', sub: 'on MIR', x: 19, y: 3.5, w: 4.5, h: 2, kind: 'worker' },
+  ]}
+  hops={[
+    { at: 'src', note: 'The config text sits in one String of 11 bytes. It owns the heap buffer.', tag: { src: 'len 11' } },
+    { from: 'tok', to: 'src', label: '&source[0..4]', note: 'Instead of copying port into a new String, the token points at bytes 0 to 4 of the source.', tag: { src: '&×1' } },
+    { at: 'tok', note: 'The token is a pointer, a length and an offset: no allocation, however many tokens you make.', tag: { tok: 'no alloc' } },
+    { at: 'src', note: 'The catch: if the source is freed or changed while a token exists, the token points at garbage.' },
+    { from: 'bc', to: 'tok', label: 'who checks?', note: 'The compiler must know that a Token cannot outlive its source. A struct needs a way to say so.', set: { bc: 'active' } },
+  ]}
+/>
+
+Why not give every token its own `String`? A config file with 10,000 words would make 10,000 small heap allocations, and each copies bytes that are already in memory. A token that **borrows** is cheap: a pointer, a length and an offset.
+
+But the token now depends on the text it points into. If the source is freed while a token exists, the token dangles. In [Lifetimes](#/rust/rs-lifetimes), a function could name that dependency in its signature. A struct has no signature, so it needs a **lifetime parameter** on the type itself.
+
+## A struct with a lifetime
+<StepMeta short="Struct lifetime" kind="idea" />
+
+<Flow
+  label='A struct declares a lifetime parameter, its field borrows the source for that lifetime, and the compiler refuses to let the source be dropped while the token is used'
+  w={24}
+  h={10}
+  nodes={[
+    { id: 'src', label: 'source', sub: 'String owner', x: 0.5, y: 7, w: 4.5, h: 2, kind: 'interface' },
+    { id: 'tok', label: 'Token', sub: 'struct with \'a', x: 10, y: 1, w: 4.5, h: 2, kind: 'pattern' },
+    { id: 'bc', label: 'borrow checker', sub: 'on MIR', x: 19, y: 7, w: 4.5, h: 2, kind: 'worker' },
+  ]}
+  hops={[
+    { at: 'tok', note: 'struct Token with a lifetime parameter declares a name, \'a, much as a type parameter declares T.', tag: { tok: 'has \'a' } },
+    { from: 'tok', to: 'src', label: '&source[0..4]', note: 'The field text is a &\'a str: it borrows source, and \'a is the region where that borrow is valid.', tag: { src: '&×1' } },
+    { at: 'bc', note: 'The compiler now treats the whole Token like a borrow: a Token can be used only while \'a lasts, which is while source lives.', tag: { bc: 'Token inside source' } },
+    { at: 'src', note: 'Say your code calls drop(source) while the token is used later.' },
+    { from: 'bc', to: 'src', label: 'E0505', kind: 'error', note: 'Rejected: cannot move out of source because it is borrowed. The token can never dangle.', set: { tok: 'good' } },
+  ]}
+/>
+
+How do you tell the compiler that a field borrows? You declare a lifetime parameter on the struct and use it in the field's type.
+
+```rust
+#[derive(Debug)]
+struct Token<'a> {
+    text: &'a str,
+    offset: usize,
+}
+
+fn main() {
+    let source = String::from("port = 8080");
+    let first = Token { text: &source[0..4], offset: 0 };
+    println!("{first:?}"); // Token { text: "port", offset: 0 }
+}
+```
+
+`Token<'a>` reads: "a token that borrows text for some lifetime `'a`". The `text` field is a `&'a str`. The compiler picks `'a` at the use site: here, the region where `source` is alive. Any `Token` is then bound to it, and the compiler rejects code that frees `source` while the token is still used.
+
+Leave the parameter off and the compiler asks for it:
+
+```text
+error[E0106]: missing lifetime specifier
+ --> src/main.rs:3:11
+  |
+3 |     text: &str,
+  |           ^ expected named lifetime parameter
+  |
+help: consider introducing a named lifetime parameter
+  |
+2 ~ struct Token<'a> {
+3 ~     text: &'a str,
+  |
+```
+
+There are no elision rules for struct fields. A struct has no inputs and outputs to match, so every reference field needs an explicit lifetime.
+
+## impl blocks and methods
+<StepMeta short="impl and methods" kind="technique" />
+
+<Flow
+  label='A method on Tokenizer copies the source reference out of the struct and returns a Token tied to the source, not to the mutable borrow of self'
+  w={24}
+  h={11}
+  nodes={[
+    { id: 'src', label: 'source', sub: 'String owner', x: 0.5, y: 0.8, w: 4.5, h: 2, kind: 'plain' },
+    { id: 'tk', label: 'Tokenizer', sub: 'source, position', x: 10, y: 4.4, w: 5, h: 2, kind: 'pattern' },
+    { id: 'me', label: '&mut self', sub: 'borrow of tokenizer', x: 19, y: 0.8, w: 4.5, h: 2, kind: 'interface' },
+    { id: 'tok', label: 'Token', sub: 'text: &\'a str', x: 19, y: 8, w: 4.5, h: 2, kind: 'plain' },
+  ]}
+  hops={[
+    { from: 'me', to: 'tk', label: 'next_token()', note: 'The method borrows the tokenizer mutably, but only for the length of the call.', tag: { me: '&mut' } },
+    { from: 'tk', to: 'src', label: 'copy source', note: 'It copies the &\'a str out of the struct. A shared reference is Copy, so the copy does not borrow the tokenizer.' },
+    { at: 'tk', note: 'It skips the space, finds the end of the word and moves position from 0 to 4.', tag: { tk: 'position 4' } },
+    { from: 'tk', to: 'tok', label: 'Token', kind: 'data', note: 'The token is tied to \'a, the source, not to &mut self. That is what the return type Option of Token with \'a says.', set: { tok: 'good' } },
+    { at: 'me', note: 'So the mutable borrow ends at the return. You can call next_token again while the first token is alive.', tag: { me: '' } },
+  ]}
+/>
+
+How does a method return a token? Declare the lifetime on the `impl` too, then use it in the types.
+
+```rust
+struct Tokenizer<'a> {
+    source: &'a str,
+    position: usize,
+}
+
+impl<'a> Tokenizer<'a> {
+    fn new(source: &'a str) -> Self {
+        Tokenizer { source, position: 0 }
+    }
+
+    fn next_token(&mut self) -> Option<Token<'a>> {
+        let source = self.source;
+        let rest = source[self.position..].trim_start();
+        if rest.is_empty() {
+            return None;
+        }
+        let start = source.len() - rest.len();
+        let end = start + rest.find(' ').unwrap_or(rest.len());
+        self.position = end;
+        Some(Token { text: &source[start..end], offset: start })
+    }
+}
+```
+
+`impl<'a> Tokenizer<'a>` has two `'a`. The first **declares** the parameter, as `impl<T>` does, and the second **uses** it. `new` takes a `&'a str`, so the tokenizer borrows the text for `'a`. In `next_token`, `rest` is the text after `position` with leading spaces cut off, `start` is where it begins in `source`, and `end` is the next space, or the end of the text. For `port = 8080` the calls return `port` (offset 0), `=` (offset 5) and `8080` (offset 7), then `None`.
+
+The return type says `Token<'a>`, not "a token tied to `self`". Because of that, this compiles:
+
+```rust
+let source = String::from("port = 8080");
+let first;
+{
+    let mut tokenizer = Tokenizer::new(&source);
+    first = tokenizer.next_token();
+} // tokenizer dropped; first is still valid
+println!("{first:?}"); // Some(Token { text: "port", offset: 0 })
+```
+
+Had you written `-> Option<Token>` with the lifetime elided, rule 3 from the last lesson would tie the token to `&mut self`, and `first` could not outlive `tokenizer`: error `E0597`. Name the lifetime when the result should follow the **data**, not the method call.
+
+## Two meanings of static
+<StepMeta short="Two statics" kind="idea" />
+
+<Flow
+  label='A literal passes a static bound because it lives for the whole program, a String passes because it owns its data, and a borrow of a local fails with E0597'
+  w={24}
+  h={11}
+  nodes={[
+    { id: 'lit', label: 'literal', sub: '&\'static str', x: 0.5, y: 0.5, w: 4.5, h: 2, kind: 'interface' },
+    { id: 'own', label: 'String', sub: 'owned, no borrows', x: 0.5, y: 4.4, w: 4.5, h: 2, kind: 'plain' },
+    { id: 'ref', label: '&owned', sub: 'borrow of a local', x: 0.5, y: 8.3, w: 4.5, h: 2, kind: 'interface' },
+    { id: 'chk', label: 'T: \'static', sub: 'a bound on T', x: 14, y: 4.4, w: 6, h: 2, kind: 'pattern' },
+  ]}
+  hops={[
+    { from: 'lit', to: 'chk', label: 'port literal', note: 'A literal is a &\'static str: the text lives in the program file, so the reference is valid for the whole run. It passes.', set: { lit: 'good' } },
+    { from: 'own', to: 'chk', label: 'move String', kind: 'data', note: 'A String owns its data and holds no borrow at all, so it satisfies the bound too. Static does not mean immortal.', set: { own: 'good' } },
+    { from: 'ref', to: 'chk', label: '&owned', note: 'A reference to a local String is valid only until that String is dropped. That is shorter than static.' },
+    { from: 'chk', to: 'ref', label: 'E0597', kind: 'error', note: 'Rejected: the argument requires that owned is borrowed for the static lifetime.', set: { ref: 'down' } },
+    { at: 'chk', note: 'The bound says: T holds no borrow that ends earlier than static. Owned types pass; short borrows fail.', tag: { chk: 'no short borrows' } },
+  ]}
+/>
+
+What does `'static` mean? It appears in two places, and they mean different things.
+
+**A `&'static` reference** is valid for the whole program. String literals are the usual example: the bytes live in the program file. `let greeting: &'static str = "port";` is such a reference.
+
+**A `T: 'static` bound** says that `T` contains no borrowed data that ends sooner. It does **not** say `T` lives for the whole program. An owned `String`, an `i32` and a `Vec<String>` all satisfy it, because they hold no short-lived references.
+
+```rust
+fn needs_static<T: 'static>(_value: T) {}
+
+fn main() {
+    needs_static(String::from("port")); // ok: owns its data
+    needs_static(5);                    // ok: no borrows
+    needs_static("port");               // ok: a &'static str
+    let owned = String::from("port");
+    needs_static(&owned); // error[E0597]: `owned` does not live long enough
+}
+```
+
+```text
+error[E0597]: `owned` does not live long enough
+ --> src/main.rs:8:18
+  |
+7 |     let owned = String::from("port");
+  |         ----- binding `owned` declared here
+8 |     needs_static(&owned);
+  |     ------------ ^^^^^^ borrowed value does not live long enough
+  |     |
+  |     argument requires that `owned` is borrowed for `'static`
+9 | }
+  | - `owned` dropped here while still borrowed
+```
+
+The first three calls pass. The fourth fails: `&owned` borrows a local, so its lifetime ends at the closing brace. A common slip is to read the bound as "lives forever" and reach for a leak to satisfy it. Usually the answer is to **own** the data instead.
+
+## Bounds and thread::spawn
+<StepMeta short="T: 'a bounds" kind="technique" />
+
+<Flow
+  label='thread::spawn requires a closure with no short borrows, a closure that borrows a local fails with E0373, and a move closure that owns its data passes'
+  w={24}
+  h={11}
+  nodes={[
+    { id: 'main', label: 'main thread', sub: 'owns text', x: 0.5, y: 4.5, w: 4.5, h: 2, kind: 'worker' },
+    { id: 'sp', label: 'thread::spawn', sub: 'F: Send + \'static', x: 9.5, y: 4.5, w: 5.5, h: 2, kind: 'pattern' },
+    { id: 'th', label: 'new thread', sub: 'may outlive main\'s fn', x: 19, y: 4.5, w: 4.8, h: 2, kind: 'worker' },
+  ]}
+  hops={[
+    { from: 'main', to: 'sp', label: 'closure with &text', note: 'You pass a closure that uses a local String by reference.', tag: { main: 'owns text' } },
+    { at: 'sp', note: 'The new thread can keep running after the function that spawned it returns. So the closure must hold no borrow that ends sooner.', tag: { sp: 'needs \'static' } },
+    { from: 'sp', to: 'main', label: 'E0373', kind: 'error', note: 'The closure may outlive the current function, but it borrows text. The compiler stops here.', set: { main: 'down' } },
+    { from: 'main', to: 'sp', label: 'move closure', kind: 'data', note: 'With move, the closure takes ownership of text. Nothing is borrowed any more.', tag: { main: '' }, set: { main: 'good' } },
+    { from: 'sp', to: 'th', label: 'closure', kind: 'data', note: 'An owned String satisfies the bound, so the thread may run as long as it likes.', set: { th: 'active' } },
+  ]}
+/>
+
+Where else does `'static` show up? The best-known case is `std::thread::spawn`. A new thread may keep running after the function that created it has returned, so the compiler cannot let it hold a borrow of that function's locals.
+
+```text
+pub fn spawn<F, T>(f: F) -> JoinHandle<T>
+where
+    F: FnOnce() -> T + Send + 'static,
+    T: Send + 'static,
+```
+
+`F: 'static` is the bound from step 4. A closure that borrows a local fails it, with error `E0373`. Add `move` so the closure owns its data, or use `thread::scope`, which lets threads borrow because it joins them before returning. [Threads & Channels](#/rust/rs-threads-channels) works both fixes through.
+
+The other bound you meet is `T: 'a`: "every reference inside `T` lives at least as long as `'a`".
+
+```rust
+struct Window<'a, T> {
+    items: &'a [T],
+}
+```
+
+This compiles without writing `T: 'a`. A `&'a [T]` is only valid if `T` outlives `'a`, so the compiler infers the bound in struct definitions. You mostly write `T: 'a` by hand in generic functions.
+
+One more word on how lifetimes relate: a longer-lived reference can stand in for a shorter one, which is called *covariance*. That is why passing a `&'static str` literal to `longest` works.
+
+## Owned or borrowed fields
+<StepMeta short="Owned or borrowed" kind="case" />
+
+<Flow
+  label='A borrowed token points into the source with no allocation but is tied to it and cannot be returned, while an owned token copies the text and can go anywhere'
+  w={24}
+  h={11}
+  nodes={[
+    { id: 'src', label: 'source', sub: 'local String', x: 0.5, y: 4.5, w: 4.5, h: 2, kind: 'plain' },
+    { id: 'ref', label: 'Token', sub: 'text: &\'a str', x: 10, y: 0.8, w: 4.5, h: 2, kind: 'plain' },
+    { id: 'own', label: 'OwnedToken', sub: 'text: String', x: 10, y: 8, w: 4.5, h: 2, kind: 'plain' },
+    { id: 'ret', label: 'caller', sub: 'gets the token', x: 19, y: 4.5, w: 4.5, h: 2, kind: 'client' },
+  ]}
+  hops={[
+    { from: 'ref', to: 'src', label: '&source[0..4]', note: 'The borrowed token points into source: no allocation, but it is tied to it.', tag: { ref: '16 bytes' } },
+    { from: 'src', to: 'own', label: 'copy 4 bytes', kind: 'data', note: 'The owned token copies the text into its own heap buffer: one allocation per token, and nothing is tied to source.', tag: { own: 'own buffer' } },
+    { at: 'src', note: 'The function that built source returns, and source is dropped.', set: { src: 'down' } },
+    { from: 'ref', to: 'ret', label: 'E0515', kind: 'error', note: 'Returning the borrowed token would leave it pointing at freed text, so the compiler refuses.', set: { ref: 'down' } },
+    { from: 'own', to: 'ret', label: 'move token', kind: 'data', note: 'The owned token carries its text along. It can be returned, stored or sent to another thread.', set: { own: 'good' } },
+  ]}
+/>
+
+Should a field borrow or own? Compare the two token types side by side.
+
+```rust
+struct Token<'a> {
+    text: &'a str, // borrows: 16 bytes, no allocation, tied to the source
+    offset: usize,
+}
+
+struct OwnedToken {
+    text: String, // owns: one allocation per token, free to move anywhere
+    offset: usize,
+}
+```
+
+The **borrowed** token costs nothing to make, but the source must outlive it, and the lifetime parameter spreads: every struct that holds a `Token<'a>` needs its own `<'a>`. The **owned** token pays one allocation and a copy per token, but it is self-contained: no parameter, and it can be returned, stored in a collection or sent to a thread.
+
+```rust
+fn first_token() -> Token<'static> {
+    let source = String::from("port = 8080");
+    Token { text: &source[0..4], offset: 0 } // error[E0515]
+}
+
+fn first_owned() -> OwnedToken {
+    let source = String::from("port = 8080");
+    OwnedToken { text: source[0..4].to_string(), offset: 0 }
+}
+```
+
+The first function fails with `E0515`: it returns a value that references the local `source`. The second works because the token owns its text. Borrow when the data outlives the value and speed matters, such as a parser that works through one big input. Own when the value travels. When in doubt, start with owned and borrow later if a profile says to.
+
+## Cow: borrow or own
+<StepMeta short="Cow" kind="solution" />
+
+<Flow
+  label='A Cow returns the input unchanged as a borrow when no change is needed and allocates a new String only when it must modify the text'
+  w={24}
+  h={11}
+  nodes={[
+    { id: 'in', label: 'word', sub: 'input &str', x: 0.5, y: 4.5, w: 4.5, h: 2, kind: 'interface' },
+    { id: 'cow', label: 'normalise', sub: 'Cow<\'a, str>', x: 10, y: 4.5, w: 5, h: 2, kind: 'pattern' },
+    { id: 'bor', label: 'Borrowed', sub: 'the input, no copy', x: 19, y: 0.8, w: 4.5, h: 2, kind: 'interface' },
+    { id: 'own', label: 'Owned', sub: 'new String, heap', x: 19, y: 8.2, w: 4.5, h: 2, kind: 'plain' },
+  ]}
+  hops={[
+    { from: 'in', to: 'cow', label: 'port', note: 'This word is already lowercase, so nothing needs to change.' },
+    { from: 'cow', to: 'bor', label: 'Borrowed', kind: 'response', note: 'The Cow wraps the input reference. No allocation, no copy.', tag: { cow: 'Borrowed' }, set: { bor: 'good' } },
+    { from: 'in', to: 'cow', label: 'PORT', note: 'This one has capitals, so the result must be a changed copy.' },
+    { at: 'cow', note: 'to_lowercase builds a new String. The function cannot return a borrow of it, because it would be a local.', tag: { cow: 'Owned' } },
+    { from: 'cow', to: 'own', label: 'Owned', kind: 'data', note: 'The Cow owns the new text. The caller reads both cases the same way, through Deref to str.', set: { own: 'good' } },
+  ]}
+/>
+
+What if a function **sometimes** needs to allocate? Lowercasing `port` changes nothing; lowercasing `PORT` does. Returning `String` always allocates, and returning `&str` is impossible for the second case. **`Cow`**, short for clone on write, is an enum that holds either a borrow or an owned value:
+
+```rust
+use std::borrow::Cow;
+
+fn normalise(word: &str) -> Cow<'_, str> {
+    if word.chars().any(|c| c.is_uppercase()) {
+        Cow::Owned(word.to_lowercase())
+    } else {
+        Cow::Borrowed(word)
+    }
+}
+```
+
+```rust
+let a = normalise("port"); // Cow::Borrowed: no allocation
+let b = normalise("PORT"); // Cow::Owned("port"): one allocation
+println!("{a} {b}");       // port port
+```
+
+`Cow<'a, str>` has two variants, `Borrowed(&'a str)` and `Owned(String)`. It implements `Deref` to `str`, so you call `a.len()` on either variant, and you can print both. `'_` lets elision supply the lifetime, tied to the input. Call `into_owned()` when you need a `String` in the end, and `to_mut()` to get a `&mut String`, which copies a borrowed value only on the first write.
+
+## API guidelines
+<StepMeta short="API guidelines" kind="technique" />
+
+<Flow
+  label='A function takes a borrowed &str and returns an owned String, while a constructor that stores its argument takes impl Into String so callers can pass either type'
+  w={24}
+  h={11}
+  nodes={[
+    { id: 'caller', label: 'caller', sub: 'your code', x: 0.5, y: 4.5, w: 4.5, h: 2, kind: 'client' },
+    { id: 'fn', label: 'shout', sub: 'text: &str -> String', x: 10, y: 0.8, w: 5.5, h: 2, kind: 'plain' },
+    { id: 'ctor', label: 'Config::new', sub: 'impl Into<String>', x: 10, y: 8.2, w: 5.5, h: 2, kind: 'pattern' },
+  ]}
+  hops={[
+    { from: 'caller', to: 'fn', label: '&text', note: 'Take &str to read: it accepts literals, &String and slices, and the function does not need ownership.' },
+    { at: 'fn', note: 'to_uppercase builds new text, so the function owns the result.', tag: { fn: 'allocates' } },
+    { from: 'fn', to: 'caller', label: 'String', kind: 'response', note: 'Return String when you made the data: no lifetime for the caller to manage.' },
+    { from: 'caller', to: 'ctor', label: 'server', note: 'A constructor that stores the text needs to own it. Taking impl Into of String accepts both a literal and a String.' },
+    { at: 'ctor', note: 'A &str is copied into a new String. A String moves in with no copy at all.', tag: { ctor: 'into()' }, set: { ctor: 'good' } },
+  ]}
+/>
+
+Which type goes in a signature? Three habits cover most cases:
+
+- **Take `&str`** (or `&[T]`) when the function only reads. It accepts the most callers and does not force an allocation.
+- **Return `String`** (or `Vec<T>`) when the function builds new data. A returned reference needs an input to borrow from.
+- **Take `impl Into<String>`** in a constructor that stores the value, so callers can pass `&str` or `String`.
+
+```rust
+fn shout(text: &str) -> String {
+    text.to_uppercase()
+}
+```
+
+```rust
+struct Config {
+    name: String,
+}
+
+impl Config {
+    fn new(name: impl Into<String>) -> Self {
+        Config { name: name.into() }
+    }
+}
+
+let a = Config::new("server");               // copies the &str
+let b = Config::new(String::from("server")); // moves the String in
+```
+
+`impl Into<String>` accepts any type that converts into a `String`. `name.into()` copies a `&str` and moves a `String`. If a function only reads, `&str` is better: `impl Into<String>` is for values you **keep**.
+
+## Owned, borrowed, Cow
+<StepMeta short="Recap" kind="recap" />
+
+<Flow
+  label='A struct that borrows carries a lifetime parameter, static has two meanings, and an API picks borrowed, owned, Cow or Into depending on who keeps the data'
+  w={24}
+  h={10}
+  nodes={[
+    { id: 'src', label: 'source data', sub: 'the owner', x: 0.5, y: 3.5, w: 4.5, h: 2, kind: 'plain' },
+    { id: 'api', label: 'your API', sub: 'borrow, own or Cow', x: 9.5, y: 3.5, w: 5, h: 2, kind: 'pattern' },
+    { id: 'use', label: 'caller', sub: 'keeps or reads', x: 19, y: 3.5, w: 4.5, h: 2, kind: 'client' },
+  ]}
+  hops={[
+    { from: 'api', to: 'src', label: 'Token<\'a>', note: 'A struct that borrows carries a lifetime parameter and cannot outlive the source.', tag: { src: '&×1' } },
+    { at: 'api', note: 'static as a bound means no short borrows. Static as a reference means the whole program.', tag: { api: 'two statics' } },
+    { from: 'src', to: 'api', label: 'Cow', kind: 'data', note: 'Cow borrows when it can and owns when it must.' },
+    { from: 'api', to: 'use', label: '&str in, String out', kind: 'response', note: 'Read with a borrow, return what you built, and take Into to store.', set: { use: 'good' } },
+  ]}
+/>
+
+- A struct that holds a reference needs a **lifetime parameter**: `struct Token<'a>`. The struct cannot outlive the data it borrows, and there is no elision for fields.
+- `impl<'a> Tokenizer<'a>` declares the lifetime, then uses it. A method returning `Token<'a>` ties the result to the **source**, not to `&mut self`.
+- `&'static` is a reference valid for the whole program. `T: 'static` is a bound: `T` holds no short borrows, and owned types satisfy it.
+- `thread::spawn` asks for `'static` because the thread may outlive the caller: move owned data in, or use `thread::scope`.
+- Borrowed fields cost no allocation but spread lifetimes. Owned fields are self-contained and cost a copy.
+- `Cow` borrows when no change is needed. Take `&str`, return `String`, and take `impl Into<String>` to store.
