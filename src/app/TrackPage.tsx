@@ -12,8 +12,8 @@ export function TrackPage() {
   const { track: trackId = '' } = useParams();
   const track = findTrack(index, trackId);
   const { progress } = useProgress();
-  // Groups start expanded; this holds the ones folded by a click, keyed `track/module/group`.
-  const [folded, setFolded] = useState<Record<string, boolean>>({});
+  // Groups start collapsed; this holds the ones expanded by a click, keyed `track/module/group`.
+  const [expanded, setExpanded] = useState<Record<string, boolean>>({});
   if (!track) return <NotFound what="track" />;
 
   return (
@@ -31,7 +31,7 @@ export function TrackPage() {
             lessonGroups(m).map((run) => {
               const groupKey = `${track.id}/${m.id}/${run.title}`;
               const groupDone = run.lessons.filter((l) => progress[progressKey(l)]?.done).length;
-              const groupOpen = !run.title || !folded[groupKey];
+              const groupOpen = !run.title || !!expanded[groupKey];
               const panelId = `group-${track.id}-${m.id}-${run.title ?? ''}`.replace(/\s+/g, '-');
               return (
                 <div key={run.title ?? m.id}>
@@ -42,7 +42,7 @@ export function TrackPage() {
                         className={s.groupBtn}
                         aria-expanded={groupOpen}
                         aria-controls={panelId}
-                        onClick={() => setFolded((f) => ({ ...f, [groupKey]: groupOpen }))}
+                        onClick={() => setExpanded((e) => ({ ...e, [groupKey]: !groupOpen }))}
                       >
                         <Icon name={groupOpen ? 'chevron-down' : 'chevron-right'} size={14} />
                         <span>{run.title}</span>

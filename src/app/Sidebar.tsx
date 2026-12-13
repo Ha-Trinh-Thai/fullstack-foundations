@@ -11,29 +11,14 @@ export function Sidebar({ onNavigate }: { onNavigate?: () => void }) {
   const { track: currentTrack, lesson: currentLesson } = useParams();
   const { progress } = useProgress();
   const [open, setOpen] = useState<Record<string, boolean>>({});
-  // Modules start expanded; this holds the ones folded by a click, keyed `track/module`
-  // (or `track/module/group` for a lesson group).
-  const [folded, setFolded] = useState<Record<string, boolean>>({});
+  // Modules and lesson groups start collapsed and open only on a click; this holds the
+  // expanded ones, keyed `track/module` (or `track/module/group` for a lesson group).
+  const [expanded, setExpanded] = useState<Record<string, boolean>>({});
 
   // Navigating to a track always expands it.
   useEffect(() => {
     if (currentTrack) setOpen((o) => ({ ...o, [currentTrack]: true }));
   }, [currentTrack]);
-
-  // Navigating to a lesson unfolds its module, so the current lesson stays visible.
-  useEffect(() => {
-    const lesson = index.tracks
-      .find((t) => t.id === currentTrack)
-      ?.modules.flatMap((m) => m.lessons)
-      .find((l) => l.slug === currentLesson);
-    if (!lesson) return;
-    const moduleKey = `${lesson.track}/${lesson.module}`;
-    setFolded((f) => ({
-      ...f,
-      [moduleKey]: false,
-      ...(lesson.group ? { [`${moduleKey}/${lesson.group}`]: false } : {}),
-    }));
-  }, [currentTrack, currentLesson]);
 
   const isOpen = (id: string) => open[id] ?? id === currentTrack;
 
@@ -57,14 +42,14 @@ export function Sidebar({ onNavigate }: { onNavigate?: () => void }) {
             {isOpen(t.id) &&
               t.modules.map((m, i) => {
                 const key = `${t.id}/${m.id}`;
-                const moduleOpen = !folded[key];
+                const moduleOpen = !!expanded[key];
                 return (
                   <div key={m.id} className={s.navModule}>
                     <button
                       type="button"
                       className={s.navModuleTitle}
                       aria-expanded={moduleOpen}
-                      onClick={() => setFolded((f) => ({ ...f, [key]: moduleOpen }))}
+                      onClick={() => setExpanded((e) => ({ ...e, [key]: !moduleOpen }))}
                     >
                       <span className={s.chev} aria-hidden>
                         <Icon name={moduleOpen ? 'chevron-down' : 'chevron-right'} size={12} />
@@ -88,7 +73,7 @@ export function Sidebar({ onNavigate }: { onNavigate?: () => void }) {
                         const groupDone = run.lessons.filter(
                           (l) => progress[progressKey(l)]?.done,
                         ).length;
-                        const groupOpen = !run.title || !folded[groupKey];
+                        const groupOpen = !run.title || !!expanded[groupKey];
                         const panelId = `nav-group-${t.id}-${m.id}-${run.title ?? ''}`.replace(
                           /\s+/g,
                           '-',
@@ -101,7 +86,7 @@ export function Sidebar({ onNavigate }: { onNavigate?: () => void }) {
                                 className={s.navGroup}
                                 aria-expanded={groupOpen}
                                 aria-controls={panelId}
-                                onClick={() => setFolded((f) => ({ ...f, [groupKey]: groupOpen }))}
+                                onClick={() => setExpanded((e) => ({ ...e, [groupKey]: !groupOpen }))}
                               >
                                 <span className={s.chev} aria-hidden>
                                   <Icon

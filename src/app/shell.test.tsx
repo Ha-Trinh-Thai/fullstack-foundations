@@ -76,17 +76,20 @@ test('track page lists modules and lessons', () => {
   expect(within(main).getByText('Summary of big-o')).toBeInTheDocument();
 });
 
-test('stub lesson appears greyed in the sidebar and still links to its page', () => {
+test('stub lesson appears greyed in the sidebar and still links to its page', async () => {
   renderAt('/generic-cs');
   const nav = screen.getByRole('navigation', { name: 'Course' });
+  await userEvent.click(within(nav).getByRole('button', { name: /Foundations/ }));
   const stub = within(nav).getByRole('link', { name: /Recursion/ });
   expect(stub).toHaveAttribute('data-status', 'stub');
   expect(stub).toHaveAttribute('href', '/generic-cs/recursion');
 });
 
-test('draft lesson shows a draft badge in the sidebar', () => {
+test('draft lesson shows a draft badge in the sidebar', async () => {
   renderAt('/frontend');
   const nav = screen.getByRole('navigation', { name: 'Course' });
+  await userEvent.click(within(nav).getByRole('button', { name: /CSS/ }));
+  await userEvent.click(within(nav).getByRole('button', { name: /Layout/ }));
   expect(within(nav).getByRole('link', { name: /Box model/ })).toHaveTextContent('draft');
 });
 
@@ -117,13 +120,14 @@ test('sidebar track can be collapsed and expanded', async () => {
   expect(within(nav).queryByRole('link', { name: /Box model/ })).not.toBeInTheDocument();
 });
 
-test('done lesson shows a check in the sidebar', () => {
+test('done lesson shows a check in the sidebar', async () => {
   localStorage.setItem(
     'foundations:progress',
     JSON.stringify({ 'generic-cs/big-o': { done: true, lastStep: 3, at: 1 } }),
   );
   renderAt('/generic-cs');
   const nav = screen.getByRole('navigation', { name: 'Course' });
+  await userEvent.click(within(nav).getByRole('button', { name: /Foundations/ }));
   expect(within(nav).getByRole('link', { name: /Big o/ })).toHaveAttribute('data-done', 'true');
 });
 
@@ -253,27 +257,26 @@ describe('sidebar modules', () => {
       name: /Big o/,
     });
 
-  test('sidebar modules start expanded', () => {
+  test('sidebar modules start collapsed', () => {
     renderAt('/generic-cs');
-    expect(moduleBtn()).toHaveAttribute('aria-expanded', 'true');
-    expect(bigO()).toBeInTheDocument();
+    expect(moduleBtn()).toHaveAttribute('aria-expanded', 'false');
+    expect(bigO()).not.toBeInTheDocument();
   });
 
-  test('sidebar module folds and unfolds', async () => {
+  test('sidebar module unfolds and folds', async () => {
     renderAt('/generic-cs');
+    await userEvent.click(moduleBtn());
+    expect(moduleBtn()).toHaveAttribute('aria-expanded', 'true');
+    expect(bigO()).toBeInTheDocument();
     await userEvent.click(moduleBtn());
     expect(moduleBtn()).toHaveAttribute('aria-expanded', 'false');
     expect(bigO()).not.toBeInTheDocument();
-    await userEvent.click(moduleBtn());
-    expect(bigO()).toBeInTheDocument();
   });
 
-  test('navigating to a lesson unfolds its module', async () => {
+  test('navigating to a lesson does not unfold its module', async () => {
     const router = renderAt('/generic-cs');
-    await userEvent.click(moduleBtn());
-    expect(moduleBtn()).toHaveAttribute('aria-expanded', 'false');
     await act(() => router.navigate('/generic-cs/big-o'));
-    expect(moduleBtn()).toHaveAttribute('aria-expanded', 'true');
+    expect(moduleBtn()).toHaveAttribute('aria-expanded', 'false');
   });
 });
 
@@ -281,6 +284,8 @@ describe('lesson groups', () => {
   test("the sidebar shows a module's group headings, hidden when the module folds", async () => {
     renderAt('/frontend');
     const nav = screen.getByRole('navigation', { name: 'Course' });
+    expect(within(nav).queryByText('Layout')).not.toBeInTheDocument();
+    await userEvent.click(within(nav).getByRole('button', { name: /CSS/ }));
     expect(within(nav).getByText('Layout')).toHaveAttribute('data-group');
     await userEvent.click(within(nav).getByRole('button', { name: /CSS/ }));
     expect(within(nav).queryByText('Layout')).not.toBeInTheDocument();
@@ -296,32 +301,36 @@ describe('lesson groups', () => {
     const navEl = () => screen.getByRole('navigation', { name: 'Course' });
     const lessonIn = (el: HTMLElement) => within(el).queryByRole('link', { name: /Box model/ });
 
-    test('sidebar group toggles its lessons and aria-expanded', async () => {
+    const openCss = () =>
+      userEvent.click(within(navEl()).getByRole('button', { name: /CSS/ }));
+
+    test('sidebar group starts collapsed and toggles its lessons', async () => {
       renderAt('/frontend');
+      await openCss();
       const btn = () => within(navEl()).getByRole('button', { name: /Layout/ });
-      expect(btn()).toHaveAttribute('aria-expanded', 'true');
-      expect(btn()).toHaveAttribute('aria-controls');
-      expect(lessonIn(navEl())).toBeInTheDocument();
-      await userEvent.click(btn());
       expect(btn()).toHaveAttribute('aria-expanded', 'false');
+      expect(btn()).toHaveAttribute('aria-controls');
       expect(lessonIn(navEl())).not.toBeInTheDocument();
       await userEvent.click(btn());
       expect(btn()).toHaveAttribute('aria-expanded', 'true');
       expect(lessonIn(navEl())).toBeInTheDocument();
-    });
-
-    test('navigating into a folded group unfolds it', async () => {
-      const router = renderAt('/frontend');
-      const btn = () => within(navEl()).getByRole('button', { name: /Layout/ });
       await userEvent.click(btn());
       expect(btn()).toHaveAttribute('aria-expanded', 'false');
-      await act(() => router.navigate('/frontend/box-model'));
-      expect(btn()).toHaveAttribute('aria-expanded', 'true');
+      expect(lessonIn(navEl())).not.toBeInTheDocument();
     });
 
-    test('a module without groups has no group toggle and plain lessons', () => {
+    test('navigating into a group does not unfold it', async () => {
+      const router = renderAt('/frontend');
+      await openCss();
+      await act(() => router.navigate('/frontend/box-model'));
+      const btn = within(navEl()).getByRole('button', { name: /Layout/ });
+      expect(btn).toHaveAttribute('aria-expanded', 'false');
+    });
+
+    test('a module without groups has no group toggle and plain lessons', async () => {
       renderAt('/generic-cs');
       const nav = navEl();
+      await userEvent.click(within(nav).getByRole('button', { name: /Foundations/ }));
       expect(within(nav).getByRole('link', { name: /Big o/ })).toBeInTheDocument();
       expect(nav.querySelector('[data-group]')).toBeNull();
       const main = screen.getByRole('main');
@@ -331,8 +340,9 @@ describe('lesson groups', () => {
       expect(within(nav).queryByRole('button', { name: /Layout/ })).toBeNull();
     });
 
-    test('group button name reads title then progress, not a run-on count', () => {
+    test('group button name reads title then progress, not a run-on count', async () => {
       renderAt('/frontend');
+      await openCss();
       const main = screen.getByRole('main');
       expect(
         within(main).getByRole('button', { name: /^Layout\s*, 0 of 1 done$/ }),
@@ -346,13 +356,13 @@ describe('lesson groups', () => {
       renderAt('/frontend');
       const main = screen.getByRole('main');
       const btn = () => within(main).getByRole('button', { name: /Layout/ });
-      expect(btn()).toHaveAttribute('aria-expanded', 'true');
-      expect(lessonIn(main)).toBeInTheDocument();
-      await userEvent.click(btn());
       expect(btn()).toHaveAttribute('aria-expanded', 'false');
       expect(lessonIn(main)).not.toBeInTheDocument();
       await userEvent.click(btn());
+      expect(btn()).toHaveAttribute('aria-expanded', 'true');
       expect(lessonIn(main)).toBeInTheDocument();
+      await userEvent.click(btn());
+      expect(lessonIn(main)).not.toBeInTheDocument();
     });
   });
 });
