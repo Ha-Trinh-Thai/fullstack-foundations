@@ -117,8 +117,15 @@ describe('typescript track colour', () => {
   });
 });
 
+describe('python track colour', () => {
+  it('exists in both themes', () => {
+    expect(light['--track-python']).toBe('#5f7a14');
+    expect(dark['--track-python']).toBe('#b5cc5c');
+  });
+});
+
 describe('track title colours', () => {
-  const tracks = ['generic-cs', 'frontend', 'backend', 'system-design', 'frameworks', 'testing', 'typescript'];
+  const tracks = ['generic-cs', 'frontend', 'backend', 'system-design', 'frameworks', 'testing', 'typescript', 'python'];
   it('reach 4.5:1 on the card in both themes', () => {
     for (const t of tracks) {
       for (const [theme, vars] of [['light', light], ['dark', dark]] as const) {

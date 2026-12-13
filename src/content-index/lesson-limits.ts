@@ -11,8 +11,8 @@ const OUTPUT_LANGS = new Set(['http', 'text', 'console']);
 export const MAX_DEMOS = 2;
 export const MAX_DEMO_SOURCE_LINES = 20;
 export const MAX_DEMO_KNOBS = 3;
-/** Lessons whose every step shows an animated <Flow>: the Frameworks, System Design, Testing and TypeScript tracks and both Design Patterns modules. */
-export const needsFlowOnEveryStep = (name: string) => /^(frameworks|system-design|testing|typescript)[\\/]|[\\/]design-patterns[\\/]/.test(name);
+/** Lessons whose every step shows an animated <Flow>: the Frameworks, System Design, Testing, TypeScript and Python tracks and both Design Patterns modules. */
+export const needsFlowOnEveryStep = (name: string) => /^(frameworks|system-design|testing|typescript|python)[\\/]|[\\/]design-patterns[\\/]/.test(name);
 
 const FENCE = /^[ \t]*```[^\n]*\n[\s\S]*?^[ \t]*```[ \t]*$/gm;
 

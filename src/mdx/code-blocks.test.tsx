@@ -49,6 +49,17 @@ test('vue fences (single-file components) are highlighted for the Vue module', a
   expect(pre!.querySelectorAll('span[style]').length).toBeGreaterThan(5);
 });
 
+test('python and toml fences are highlighted for the Python track', async () => {
+  const { default: Python } = await import('./__fixtures__/python-lang.mdx');
+  const { container } = render(<Python components={mdxComponents} />);
+  const py = container.querySelector('pre.shiki[data-lang="python"]');
+  expect(py).not.toBeNull();
+  expect(py!.querySelectorAll('span[style]').length).toBeGreaterThan(5);
+  const toml = container.querySelector('pre.shiki[data-lang="toml"]');
+  expect(toml).not.toBeNull();
+  expect(toml!.querySelectorAll('span[style]').length).toBeGreaterThan(2);
+});
+
 test('angular-ts and angular-html fences are highlighted for the Angular module', async () => {
   const { default: Angular } = await import('./__fixtures__/angular-lang.mdx');
   const { container } = render(<Angular components={mdxComponents} />);

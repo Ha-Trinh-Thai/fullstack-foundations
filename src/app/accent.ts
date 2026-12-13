@@ -19,4 +19,5 @@ export const TRACK_ICONS: Record<string, IconName> = {
   frameworks: 'layers',
   testing: 'flask-conical',
   typescript: 'braces',
+  python: 'square-terminal',
 };

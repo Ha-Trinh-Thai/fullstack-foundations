@@ -1,12 +1,13 @@
 # Foundations
 
-A personal course site for full-stack fundamentals, organized in seven tracks:
+A personal course site for full-stack fundamentals, organized in eight tracks:
 
 - **Generic CS**: data structures and algorithms
 - **Frontend**: browsers, CSS, the JavaScript runtime, tooling, and frontend design patterns
 - **Backend**: HTTP, APIs, databases, auth, and the design patterns that shape one service
 - **System Design**: scaling, data, reliability, and whole systems
 - **TypeScript**: how the checker works, generics and advanced types, up to type-level programming and tooling at scale
+- **Python**: the language end to end, from how the interpreter runs code to classes, type hints, packaging, asyncio and profiling
 - **Frameworks & Libraries**: React, Vue and Angular, building the same shop three times, then NestJS rebuilding the Backend shop API
 - **Testing**: manual testing and test design, then automated tests from unit to end-to-end, load and CI
 
