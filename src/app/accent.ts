@@ -20,4 +20,5 @@ export const TRACK_ICONS: Record<string, IconName> = {
   testing: 'flask-conical',
   typescript: 'braces',
   python: 'square-terminal',
+  rust: 'cog',
 };

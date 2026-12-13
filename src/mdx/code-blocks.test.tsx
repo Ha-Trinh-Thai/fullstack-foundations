@@ -60,6 +60,14 @@ test('python and toml fences are highlighted for the Python track', async () => 
   expect(toml!.querySelectorAll('span[style]').length).toBeGreaterThan(2);
 });
 
+test('rust fences are highlighted for the Rust track', async () => {
+  const { default: Rust } = await import('./__fixtures__/rust-lang.mdx');
+  const { container } = render(<Rust components={mdxComponents} />);
+  const rs = container.querySelector('pre.shiki[data-lang="rust"]');
+  expect(rs).not.toBeNull();
+  expect(rs!.querySelectorAll('span[style]').length).toBeGreaterThan(5);
+});
+
 test('angular-ts and angular-html fences are highlighted for the Angular module', async () => {
   const { default: Angular } = await import('./__fixtures__/angular-lang.mdx');
   const { container } = render(<Angular components={mdxComponents} />);

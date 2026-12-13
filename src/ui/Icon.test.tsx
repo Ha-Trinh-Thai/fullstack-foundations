@@ -28,6 +28,10 @@ describe('Icon', () => {
     const { container } = render(<Icon name="square-terminal" />);
     expect(container.querySelector('svg')).not.toBeNull();
   });
+  it('renders cog', () => {
+    const { container } = render(<Icon name="cog" />);
+    expect(container.querySelector('svg')).not.toBeNull();
+  });
   it('applies className', () => {
     const { container } = render(<Icon name="check" className="x" />);
     expect(container.querySelector('svg')!.classList.contains('x')).toBe(true);

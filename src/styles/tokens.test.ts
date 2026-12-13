@@ -124,8 +124,26 @@ describe('python track colour', () => {
   });
 });
 
+describe('rust track colour', () => {
+  it('exists in both themes', () => {
+    expect(light['--track-rust']).toBe('#d0683a');
+    expect(dark['--track-rust']).toBe('#e08a5f');
+    expect(light['--track-text-rust']).toBe('#a44c24');
+    expect(dark['--track-text-rust']).toBe('#e08a5f');
+  });
+});
+
+describe('frontend track colour', () => {
+  it('is plum, so the orange belongs to Rust', () => {
+    expect(light['--track-frontend']).toBe('#8e3f9a');
+    expect(light['--track-text-frontend']).toBe('#7a3285');
+    expect(dark['--track-frontend']).toBe('#d68fe0');
+    expect(dark['--track-text-frontend']).toBe('#d68fe0');
+  });
+});
+
 describe('track title colours', () => {
-  const tracks = ['generic-cs', 'frontend', 'backend', 'system-design', 'frameworks', 'testing', 'typescript', 'python'];
+  const tracks = ['generic-cs', 'frontend', 'backend', 'system-design', 'frameworks', 'testing', 'typescript', 'python', 'rust'];
   it('reach 4.5:1 on the card in both themes', () => {
     for (const t of tracks) {
       for (const [theme, vars] of [['light', light], ['dark', dark]] as const) {
