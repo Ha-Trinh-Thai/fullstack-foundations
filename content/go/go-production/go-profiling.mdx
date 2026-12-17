@@ -1,0 +1,311 @@
+---
+title: "Profiling with pprof"
+order: 6
+group: "Performance"
+summary: "Find where time and memory really go: CPU and heap profiles from tests and from net/http/pprof, reading them with go tool pprof, flame graphs, the execution tracer, and profile-guided optimisation."
+minutes: 16
+level: advanced
+status: ready
+learn:
+  - text: "Why you profile before changing code"
+    step: 2
+  - text: "How to write CPU and heap profiles from a benchmark"
+    step: 3
+  - text: "How to read go tool pprof with top and list"
+    step: 4
+  - text: "How to expose pprof in a running service without exposing it to the world"
+    step: 6
+  - text: "The difference between inuse_space and alloc_space"
+    step: 7
+  - text: "What the execution tracer and profile-guided optimisation add"
+    step: 8
+---
+
+A program that feels slow is rarely slow where you expect. Go ships a **profiler** that samples a running program and tells you which functions use the time and the memory. It answers the question that guessing gets wrong.
+
+The example is an access-log parser. `ParseLine` reads a line such as `203.0.113.9 - - [17/Dec/2026:10:15:32 +0000] "GET /cart HTTP/1.1" 200 512` into a struct, and `ParseLog` does that for every line of a file. The parser is slow on a log of 100,000 lines. This lesson finds out why; fixing allocations is the topic of [Stack, Heap & Escape Analysis](#/go/go-escape-analysis) and the collector is in [The Garbage Collector & GC Tuning](#/go/go-gc-tuning). To write the benchmark used here, see [Benchmarks & Fuzzing](#/go/go-benchmarks-fuzzing). Use **Replay**, **Pause** or **Step** under each Flow to follow it hop by hop.
+
+## A parser that feels slow
+<StepMeta short="Feels slow" kind="problem" />
+
+<Flow
+  label='A log of 100000 lines takes too long to parse, and three guesses about the cause point at three different functions'
+  w={24}
+  h={11}
+  nodes={[
+    { id: 'log', label: 'access.log', sub: '100000 lines', x: 0.5, y: 4.4, w: 4.5, h: 2, kind: 'db' },
+    { id: 'pl', label: 'ParseLog', sub: 'loops over lines', x: 10, y: 4.4, w: 5, h: 2, kind: 'worker' },
+    { id: 'g1', label: 'guess: splitting', sub: 'strings.Split', x: 19.2, y: 0.4, w: 4.3, h: 2, kind: 'plain' },
+    { id: 'g2', label: 'guess: regexp', sub: 'one per line', x: 19.2, y: 4.4, w: 4.3, h: 2, kind: 'plain' },
+    { id: 'g3', label: 'guess: reading', sub: 'the file', x: 19.2, y: 8.5, w: 4.3, h: 2, kind: 'plain' },
+  ]}
+  hops={[
+    { from: 'log', to: 'pl', label: '100000 lines', kind: 'data', note: 'The parser reads the whole log and handles one line at a time.' },
+    { at: 'pl', note: 'It takes far too long, and nobody knows why.', set: { pl: 'hot' } },
+    { from: 'pl', to: 'g1', label: 'maybe', kind: 'request', note: 'Splitting every line allocates a slice of strings. Is that it?' },
+    { from: 'pl', to: 'g2', label: 'maybe', kind: 'request', note: 'A regular expression is easy to blame. Is that it?' },
+    { from: 'pl', to: 'g3', label: 'maybe', kind: 'request', note: 'Reading from disk is the classic suspect. Is that it?' },
+    { at: 'pl', note: 'Three guesses, three different rewrites. A profile picks the right one.', set: { pl: 'active' } },
+  ]}
+/>
+
+`ParseLine` does a few reasonable-looking things: it compiles a regular expression, matches the line, converts the status and size to numbers, and builds a summary string with `+=`. Which of those costs the most? You could rewrite each in turn and time it, or you could ask the runtime. The profiler samples the program while it works and counts where it was, so the answer comes from the program itself.
+
+## Measure before you change anything
+<StepMeta short="Measure first" kind="idea" />
+
+<Flow
+  label='A baseline measurement comes first, then a profile names the hot function, then one change is made and the same measurement is repeated'
+  w={24}
+  h={11}
+  nodes={[
+    { id: 'bm', label: 'benchmark', sub: 'baseline', x: 0.5, y: 4.4, w: 4.5, h: 2, kind: 'worker' },
+    { id: 'pf', label: 'profile', sub: 'where time goes', x: 10, y: 0.8, w: 5, h: 2, kind: 'db' },
+    { id: 'fx', label: 'one change', sub: 'the hot spot', x: 19.2, y: 4.4, w: 4.3, h: 2, kind: 'client' },
+    { id: 'bm2', label: 'benchmark', sub: 'again', x: 10, y: 8, w: 5, h: 2, kind: 'worker' },
+  ]}
+  hops={[
+    { from: 'bm', to: 'pf', label: 'run with profiling', kind: 'request', note: 'The benchmark gives you a number to beat, and the same run writes the profile.', set: { pf: 'active' } },
+    { from: 'pf', to: 'fx', label: 'the hot function', kind: 'response', note: 'The profile points at the one function that dominates. Not the one that looks ugly.' },
+    { from: 'fx', to: 'bm2', label: 'rerun', kind: 'request', note: 'Make one change, then run the same benchmark with the same input.', set: { bm2: 'active' } },
+    { from: 'bm2', to: 'bm', label: 'faster?', kind: 'response', note: 'If the number did not improve, revert the change. If it did, profile again, because the next hot spot is now different.', set: { bm: 'good', bm2: 'good' } },
+  ]}
+/>
+
+The method is a loop: **benchmark, profile, change one thing, benchmark again**. A change you did not measure is a guess, even when it feels right. Two habits keep the loop honest:
+
+- Use the same input each time. 1,000 lines one run and 100,000 the next tell you nothing.
+- Profile realistic work. A profile of an empty log shows start-up costs, not parsing.
+
+A profile also needs enough run time to collect samples. A benchmark that runs for a second or more gives a useful picture; one that finishes in a millisecond gives almost none.
+
+## Profiles from tests
+<StepMeta short="From go test" kind="technique" />
+
+<Flow
+  label='go test with profiling flags runs the benchmark and writes a CPU profile and a heap profile to files that go tool pprof reads'
+  w={24}
+  h={11}
+  nodes={[
+    { id: 'cmd', label: 'go test', sub: '-cpuprofile -memprofile', x: 0.5, y: 4.4, w: 4.5, h: 2, kind: 'worker' },
+    { id: 'bm', label: 'BenchmarkParseLog', sub: 'runs the parser', x: 10, y: 4.4, w: 5, h: 2, kind: 'worker' },
+    { id: 'cpu', label: 'cpu.out', sub: 'CPU samples', x: 19.2, y: 0.8, w: 4.3, h: 2, kind: 'db' },
+    { id: 'mem', label: 'mem.out', sub: 'heap profile', x: 19.2, y: 8, w: 4.3, h: 2, kind: 'db' },
+  ]}
+  hops={[
+    { from: 'cmd', to: 'bm', label: 'run the benchmark', kind: 'request', note: 'The benchmark code does the real work, so the profile shows the parser and not the test harness.', set: { bm: 'active' } },
+    { at: 'bm', note: 'While it runs, the runtime samples the stack of the running goroutines many times a second.' },
+    { from: 'bm', to: 'cpu', label: 'samples', kind: 'data', note: 'Each sample is one call stack. A function that appears in many samples used a lot of CPU time.', tag: { cpu: 'stacks' } },
+    { from: 'bm', to: 'mem', label: 'allocations', kind: 'data', note: 'The memory profile records where the program allocated, sampled by volume.', tag: { mem: 'by site' } },
+    { at: 'cmd', note: 'Both files stay on disk after the run, ready for go tool pprof.', set: { cmd: 'good', cpu: 'good', mem: 'good' } },
+  ]}
+/>
+
+The easiest way to get a profile is from a benchmark. The two flags below write the profiles, and `-run '^$'` skips the ordinary tests so they do not add noise:
+
+```bash
+go test -run '^$' -bench ParseLog -benchmem \
+  -cpuprofile cpu.out -memprofile mem.out
+```
+
+`-cpuprofile cpu.out` writes the CPU profile and `-memprofile mem.out` writes the memory profile when the run ends. `-benchmem` adds allocation figures to the benchmark's own output, which helps you see whether a change helped. Profiling from a test needs no change to your program, and you can repeat the command with the same input.
+
+## go tool pprof: top and list
+<StepMeta short="top, list" kind="technique" />
+
+<Flow
+  label='go tool pprof opens cpu.out, top ranks functions by their own time, and list shows the lines of one function with their cost beside them'
+  w={24}
+  h={11}
+  nodes={[
+    { id: 'cpu', label: 'cpu.out', sub: 'profile file', x: 0.5, y: 4.4, w: 4.5, h: 2, kind: 'db' },
+    { id: 'pp', label: 'go tool pprof', sub: 'interactive', x: 10, y: 4.4, w: 5, h: 2, kind: 'worker' },
+    { id: 'top', label: 'top', sub: 'ranked functions', x: 19.2, y: 0.8, w: 4.3, h: 2, kind: 'plain' },
+    { id: 'ls', label: 'list ParseLine', sub: 'lines and cost', x: 19.2, y: 8, w: 4.3, h: 2, kind: 'plain' },
+  ]}
+  hops={[
+    { from: 'cpu', to: 'pp', label: 'load', kind: 'data', note: 'pprof reads the samples and builds a call graph from the stacks.', set: { pp: 'active' } },
+    { from: 'pp', to: 'top', label: 'top', kind: 'request', note: 'It lists the functions that used the most time, with two columns: flat and cum.' },
+    { at: 'top', note: 'flat is time spent in the function itself. cum is flat plus everything it called. A function with high cum and low flat mostly waits on its callees.', tag: { top: 'flat, cum' } },
+    { from: 'pp', to: 'ls', label: 'list ParseLine', kind: 'request', note: 'list prints the source of one function, with the cost next to each line.', set: { ls: 'active' } },
+    { at: 'ls', note: 'One line stands out: the one that compiles the regular expression. That is the fix to try first.', set: { ls: 'hot' } },
+  ]}
+/>
+
+Open the profile and ask two questions:
+
+```bash
+go tool pprof cpu.out
+```
+
+At the `(pprof)` prompt, `top` ranks the functions and `list` opens one of them. The output has this shape (the figures depend on your machine, so they are left out):
+
+```text
+(pprof) top
+      flat  flat%   sum%        cum   cum%
+       ...                                  regexp.MustCompile
+       ...                                  main.ParseLine
+       ...                                  strconv.Atoi
+(pprof) list ParseLine
+```
+
+`flat` is the time spent in the function's own code. `cum` (cumulative) also counts the functions it called. Sort by `flat` to find the function that burns the time, and by `cum` to find the part of the program worth restructuring. `list ParseLine` then prints that function's source, with the `flat` and `cum` cost beside each line, so you see the exact line, not just the function. For this parser the expensive line is `regexp.MustCompile` inside `ParseLine`: it compiles the same pattern 100,000 times. Moving it to a package-level variable is the one change worth making first.
+
+## The web UI and flame graphs
+<StepMeta short="Web UI" kind="technique" />
+
+<Flow
+  label='The -http flag serves a local web UI where the same profile appears as a graph, a flame graph and source, with the widest boxes marking the hot paths'
+  w={24}
+  h={11}
+  nodes={[
+    { id: 'cpu', label: 'cpu.out', sub: 'profile file', x: 0.5, y: 4.4, w: 4.5, h: 2, kind: 'db' },
+    { id: 'pp', label: 'pprof -http', sub: ':8081', x: 10, y: 4.4, w: 5, h: 2, kind: 'server' },
+    { id: 'br', label: 'browser', sub: 'localhost:8081', x: 19.2, y: 0.8, w: 4.3, h: 2, kind: 'client' },
+    { id: 'fl', label: 'flame graph', sub: 'width = time', x: 19.2, y: 8, w: 4.3, h: 2, kind: 'plain' },
+  ]}
+  hops={[
+    { from: 'cpu', to: 'pp', label: 'load', kind: 'data', note: 'The same file as before. Only the viewer changes.', set: { pp: 'active' } },
+    { from: 'pp', to: 'br', label: 'serve UI', kind: 'response', note: 'pprof starts a small web server on your machine and shows its address.' },
+    { from: 'br', to: 'fl', label: 'View, Flame Graph', kind: 'request', note: 'The View menu switches between top, graph, flame graph, peek and source.' },
+    { at: 'fl', note: 'Each box is a function. Its width is its share of the samples, and the functions it calls sit beneath it. A wide box is a candidate.', set: { fl: 'good' } },
+  ]}
+/>
+
+A table of numbers is exact; a picture shows the shape at once. Start the web viewer:
+
+```bash
+go tool pprof -http=:8081 cpu.out
+```
+
+It serves the UI on `localhost:8081`. The **flame graph** view draws every call stack as a column of boxes: the width of a box is the share of samples in which that function appeared, and the functions it called sit under it. You look for the widest boxes, then follow them down to the callee that holds the time. For `ParseLine` you would see one wide box for `regexp.MustCompile` right under it. The same menu has the ranked list and the annotated source, so you can move between views without reloading.
+
+## net/http/pprof in a running service
+<StepMeta short="In a service" kind="technique" />
+
+<Flow
+  label='A service imports net/http/pprof for its side effect, serves it on a separate loopback port, and an engineer pulls a 30 second CPU profile from it'
+  w={24}
+  h={12}
+  nodes={[
+    { id: 'svc', label: 'service', sub: 'public :8080', x: 0.5, y: 0.8, w: 4.5, h: 2, kind: 'server' },
+    { id: 'dbg', label: 'debug server', sub: 'localhost:6060', x: 10, y: 4.8, w: 5, h: 2, kind: 'server' },
+    { id: 'eng', label: 'engineer', sub: 'go tool pprof', x: 0.5, y: 8.8, w: 4.5, h: 2, kind: 'client' },
+    { id: 'pr', label: 'profile', sub: '30 seconds', x: 19.2, y: 4.8, w: 4.3, h: 2, kind: 'db' },
+  ]}
+  hops={[
+    { at: 'dbg', note: 'The blank import registers /debug/pprof/ on the default mux. The public service uses its own mux, so none of this is reachable on :8080.', set: { dbg: 'active' } },
+    { from: 'eng', to: 'dbg', label: 'GET .../profile', kind: 'request', note: 'The request asks the running program for a CPU profile. It takes as long as the seconds parameter says.' },
+    { from: 'dbg', to: 'pr', label: 'sample 30s', kind: 'data', note: 'The service keeps serving while the profile is collected.', set: { pr: 'active' } },
+    { from: 'pr', to: 'eng', label: 'profile file', kind: 'response', note: 'go tool pprof fetches the URL and opens the result in one step.', set: { pr: 'good' } },
+    { from: 'svc', to: 'dbg', label: 'never public', kind: 'error', note: 'Profiles reveal code paths and memory contents. Keep the debug port on loopback or behind a firewall, never open to the internet.', set: { svc: 'hot' } },
+  ]}
+/>
+
+A test profile shows the code in isolation. A service in production shows what real traffic does. The `net/http/pprof` package adds profile endpoints to a program with one import:
+
+```go
+package main
+
+import (
+	"log"
+	"net/http"
+	_ "net/http/pprof"
+)
+
+func main() {
+	go func() {
+		log.Println(http.ListenAndServe("localhost:6060", nil))
+	}()
+	runService() // the real work, on its own mux
+}
+```
+
+The blank import `_ "net/http/pprof"` registers handlers under `/debug/pprof/` on the default mux, and passing `nil` to `ListenAndServe` serves that mux. Binding to `localhost` keeps it off the network. The main service uses its own mux, so none of these paths appear on its public port. Then pull a profile from the running process:
+
+```bash
+go tool pprof "http://localhost:6060/debug/pprof/profile?seconds=30"
+```
+
+Besides `profile`, the same prefix serves `heap`, `goroutine` and others. A goroutine profile is the quickest way to see where thousands of goroutines are stuck. **Do not expose `/debug/pprof` publicly.**
+
+## Heap profiles
+<StepMeta short="Heap" kind="idea" />
+
+<Flow
+  label='The same heap profile answers two questions, inuse_space for what is live now and alloc_space for everything allocated since the program started'
+  w={24}
+  h={11}
+  nodes={[
+    { id: 'hp', label: 'heap profile', sub: 'mem.out', x: 0.5, y: 4.4, w: 4.5, h: 2, kind: 'db' },
+    { id: 'in', label: 'inuse_space', sub: 'live now', x: 10, y: 0.8, w: 5, h: 2, kind: 'plain' },
+    { id: 'al', label: 'alloc_space', sub: 'since start', x: 10, y: 8, w: 5, h: 2, kind: 'plain' },
+    { id: 'q', label: 'the question', sub: 'leak or churn?', x: 19.2, y: 4.4, w: 4.3, h: 2, kind: 'pattern' },
+  ]}
+  hops={[
+    { from: 'hp', to: 'in', label: 'inuse_space', kind: 'data', note: 'Bytes still reachable at the moment of the profile. Memory that keeps growing here is held on to: a leak or an unbounded cache.', tag: { in: 'live' } },
+    { from: 'hp', to: 'al', label: 'alloc_space', kind: 'data', note: 'Bytes allocated in total, including memory the collector already freed. A site with a huge number here makes a lot of garbage.', tag: { al: 'total' } },
+    { from: 'in', to: 'q', label: 'grows over time', kind: 'response', note: 'High and rising inuse_space says something is holding memory.', set: { in: 'hot' } },
+    { from: 'al', to: 'q', label: 'allocates a lot', kind: 'response', note: 'High alloc_space with low inuse_space is churn: short-lived values that load the garbage collector.', set: { al: 'hot' } },
+    { at: 'q', note: 'Pick the view that matches your question.', set: { q: 'good' } },
+  ]}
+/>
+
+A heap profile records where memory was allocated and can be read in two ways. **`inuse_space`** counts memory that is still live when the profile was taken; use it to find leaks and large caches. **`alloc_space`** counts every byte allocated since the program started, freed or not; use it to find code that makes a lot of garbage. The parser built a summary string per line, so its `alloc_space` is high while its `inuse_space` stays small.
+
+Pick the view from the command line, for example `go tool pprof -sample_index=alloc_space mem.out`, or in the web UI through the **Sample** menu. Heap profiles are sampled, so tiny allocations are estimated rather than counted one by one. For the cost of the allocations themselves, read [Stack, Heap & Escape Analysis](#/go/go-escape-analysis).
+
+## The tracer and PGO
+<StepMeta short="Trace, PGO" kind="solution" />
+
+<Flow
+  label='The execution tracer shows what goroutines did over time, and a CPU profile saved as default.pgo lets go build optimise the hot paths it finds'
+  w={24}
+  h={12}
+  nodes={[
+    { id: 'run', label: 'program', sub: 'runtime/trace', x: 0.5, y: 0.8, w: 4.5, h: 2, kind: 'worker' },
+    { id: 'tr', label: 'trace.out', sub: 'events over time', x: 10, y: 0.8, w: 5, h: 2, kind: 'db' },
+    { id: 'ui', label: 'go tool trace', sub: 'timeline', x: 19.2, y: 0.8, w: 4.3, h: 2, kind: 'client' },
+    { id: 'cp', label: 'default.pgo', sub: 'a CPU profile', x: 10, y: 8.4, w: 5, h: 2, kind: 'db' },
+    { id: 'bld', label: 'go build', sub: 'uses it', x: 19.2, y: 8.4, w: 4.3, h: 2, kind: 'worker' },
+  ]}
+  hops={[
+    { from: 'run', to: 'tr', label: 'trace.Start', kind: 'data', note: 'The tracer records scheduling events: goroutines starting, blocking, waking, and GC pauses.', tag: { tr: 'events' } },
+    { from: 'tr', to: 'ui', label: 'go tool trace', kind: 'response', note: 'A timeline per processor shows idle gaps and blocked goroutines. A CPU profile cannot show waiting.', set: { ui: 'good' } },
+    { from: 'run', to: 'cp', label: 'save a CPU profile', kind: 'data', note: 'Collect a profile from production-like load and name it default.pgo.', set: { cp: 'active' } },
+    { from: 'cp', to: 'bld', label: 'in main package dir', kind: 'request', note: 'Since Go 1.21, go build uses a default.pgo in the main package directory automatically.' },
+    { at: 'bld', note: 'The compiler uses the hot call sites to inline more and optimise better. Benchmark the new binary.', set: { bld: 'good', cp: 'good' } },
+  ]}
+/>
+
+A CPU profile shows where the program **ran**. It cannot show where it **waited**: a goroutine blocked on a channel uses no CPU and does not appear. The **execution tracer** records scheduling events over time. Collect one from a benchmark with `go test -trace trace.out`, or from code with `runtime/trace`, then open it with `go tool trace trace.out`. You see a timeline per processor with goroutines running, blocked and waking. Use the tracer for latency and concurrency questions, and the CPU profile for cost.
+
+**Profile-guided optimisation (PGO)**, since Go 1.21, feeds a real CPU profile back into the compiler. Save a representative profile as `default.pgo` in the main package's directory, and `go build` finds it and uses it, for example to inline hot calls more aggressively. Profile typical production load, rebuild, and benchmark the result: it is an optimisation, so measure it like one.
+
+## Profiling in short
+<StepMeta short="Recap" kind="recap" />
+
+<Flow
+  label='Benchmark first, profile to find the hot spot, change one thing, and use the tracer for waiting and PGO for the compiler'
+  w={24}
+  h={11}
+  nodes={[
+    { id: 'm', label: 'benchmark', sub: 'baseline', x: 0.5, y: 4.4, w: 4.5, h: 2, kind: 'worker' },
+    { id: 'p', label: 'pprof', sub: 'top, list, flame', x: 10, y: 4.4, w: 5, h: 2, kind: 'pattern' },
+    { id: 'c', label: 'one change', sub: 'then rerun', x: 19.2, y: 4.4, w: 4.3, h: 2, kind: 'client' },
+  ]}
+  hops={[
+    { from: 'm', to: 'p', label: 'cpu.out, mem.out', kind: 'data', note: 'The benchmark gives the number and the profile files in one run.', set: { p: 'active' } },
+    { from: 'p', to: 'c', label: 'the hot spot', kind: 'response', note: 'The profile names it: here, a regexp compiled once per line.', set: { c: 'active' } },
+    { at: 'c', note: 'Rerun the benchmark. Keep the change only if the number improved.', set: { m: 'good', p: 'good', c: 'good' } },
+  ]}
+/>
+
+- Measure first: a benchmark gives a baseline, and a profile shows where the time goes, so you fix the right function.
+- `go test -cpuprofile cpu.out -memprofile mem.out -bench .` writes profiles from a benchmark.
+- In `go tool pprof`, `top` ranks by `flat` and `cum`, and `list FuncName` shows the cost per line.
+- `go tool pprof -http=:8081 cpu.out` opens a web UI with a flame graph.
+- A running service can import `net/http/pprof`; serve it on loopback and never publicly.
+- `inuse_space` is live memory, `alloc_space` is everything allocated; the tracer shows waiting; `default.pgo` feeds PGO (Go 1.21).
+
+Next, [Stack, Heap & Escape Analysis](#/go/go-escape-analysis) looks at why a function allocates at all, and how to make it allocate less.

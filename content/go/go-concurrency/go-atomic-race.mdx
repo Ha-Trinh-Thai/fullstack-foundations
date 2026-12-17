@@ -1,0 +1,371 @@
+---
+title: "Atomics, Data Races & the Race Detector"
+order: 5
+group: "Shared Memory"
+summary: "What a data race is in Go's memory model, finding races with the -race flag, typed atomics like atomic.Int64, concurrent map writes, and the happens-before rules that make code correct."
+minutes: 15
+level: advanced
+status: ready
+learn:
+  - text: What makes two memory accesses a data race
+    step: 2
+  - text: How go test -race reports a race, and what the report holds
+    step: 3
+  - text: Why a clean run does not prove the code is race free
+    step: 4
+  - text: How atomic.Int64 counts without a lock
+    step: 5
+  - text: Which channel and lock events order memory, the happens-before rules
+    step: 6
+  - text: Why concurrent map writes crash and why a benign race does not exist
+    step: 8
+---
+
+Two goroutines touch the same variable, and one of them writes. Nothing says who goes first. The result can be wrong, wrong only under load, or wrong in a way no test ever sees. Go has a precise name for this, a **data race**, and a tool that finds many of them. If you know Rust, [Mutex, Arc, Atomics & Send/Sync](#/rust/rs-shared-state) shows how a compiler can rule them out; Go leaves the checking to a tool and to you.
+
+The example is a download-progress tracker. Several goroutines add the bytes they have fetched to one counter, and a progress bar reads it. You should know [Goroutines & the Scheduler](#/go/go-goroutines) and [sync](#/go/go-sync) first. Use **Replay**, **Pause** or **Step** under each Flow.
+
+## Four downloads, one counter
+<StepMeta short="Lost bytes" kind="problem" />
+
+<Flow
+  label='Two downloaders both read the same byte count, each adds a chunk, and the progress bar shows one chunk too few'
+  w={24}
+  h={11}
+  nodes={[
+    { id: 'd1', label: 'download 1', sub: 'adds 4096', x: 0.5, y: 0.6, w: 4.5, h: 2, kind: 'worker' },
+    { id: 'd2', label: 'download 2', sub: 'adds 4096', x: 0.5, y: 8.2, w: 4.5, h: 2, kind: 'worker' },
+    { id: 'n', label: 'done', sub: 'int64, bytes', x: 10, y: 4.4, w: 5, h: 2, kind: 'plain' },
+    { id: 'ui', label: 'progress bar', sub: 'reads done', x: 19.2, y: 4.4, w: 4.3, h: 2, kind: 'client' },
+  ]}
+  hops={[
+    { from: 'n', to: 'd1', label: '4096', kind: 'response', note: 'Download 1 reads the counter: 4096 bytes so far.', tag: { n: '4096' } },
+    { from: 'n', to: 'd2', label: '4096', kind: 'response', note: 'Download 2 reads it before download 1 has written back. Both hold the old value.' },
+    { from: 'd1', to: 'n', label: 'write 8192', kind: 'data', note: 'Download 1 adds its chunk: 4096 + 4096 = 8192.', tag: { n: '8192' }, set: { n: 'hot' } },
+    { from: 'd2', to: 'n', label: 'write 8192', kind: 'data', note: 'Download 2 also writes 8192. Two chunks arrived, but the counter rose by one.', set: { n: 'down' } },
+    { from: 'n', to: 'ui', label: '8192', kind: 'error', note: 'The bar shows 8192 bytes. The true total is 12288, so 4096 bytes vanished.' },
+  ]}
+/>
+
+`done += n` looks like one step. It is three: read `done`, add `n`, write the result. If two goroutines interleave those steps, both read the same old value and one write erases the other.
+
+With 4 downloads adding 1000 chunks each, the total should be 4000 chunks. You may see 3917 one run and 3988 the next, and 4000 when you test it alone on a quiet laptop. That is the cruel part: the bug depends on timing. The next step gives the problem its exact name.
+
+## A data race, defined
+<StepMeta short="Data race" kind="idea" />
+
+<Flow
+  label='Two goroutines touch one memory location, one of them writes, and nothing orders them, which together make a data race until a lock or channel gives them an order'
+  w={24}
+  h={11}
+  nodes={[
+    { id: 'g1', label: 'goroutine 1', sub: 'reads done', x: 0.5, y: 0.6, w: 4.5, h: 2, kind: 'worker' },
+    { id: 'g2', label: 'goroutine 2', sub: 'writes done', x: 0.5, y: 8.2, w: 4.5, h: 2, kind: 'worker' },
+    { id: 'mem', label: 'done', sub: 'one location', x: 10, y: 4.4, w: 5, h: 2, kind: 'plain' },
+    { id: 'rule', label: 'the rule', sub: 'race or not', x: 19.2, y: 4.4, w: 4.3, h: 2, kind: 'pattern' },
+  ]}
+  hops={[
+    { from: 'g1', to: 'mem', label: 'read', note: 'First condition: both accesses go to the same memory location.' },
+    { from: 'g2', to: 'mem', label: 'write', note: 'Second: they come from different goroutines, and at least one is a write. Two reads never race.' },
+    { at: 'rule', note: 'Third: nothing orders the two accesses. With all three true, the program has a data race.', tag: { rule: 'race' }, set: { rule: 'down' } },
+    { from: 'g2', to: 'g1', label: 'Unlock', kind: 'event', note: 'Now add synchronisation: a mutex Unlock by one goroutine, then a Lock by the other. The accesses have an order.', set: { g1: 'good', g2: 'good' } },
+    { at: 'rule', note: 'The same two accesses are now ordered, so they are not a race. Order is the cure, not luck.', tag: { rule: 'ordered' }, set: { rule: 'good' } },
+  ]}
+/>
+
+The Go memory model defines a **data race** as two accesses to the same memory location, from different goroutines, where at least one is a write and nothing in the program orders them. Take away any one of the three and there is no race:
+
+- Two reads never race, because reading changes nothing.
+- One goroutine alone never races with itself.
+- Two writes ordered by a mutex or a channel do not race.
+
+The ordering has a name, **happens-before**: if access A happens before access B, B is guaranteed to see what A wrote. Step 6 lists the events that create it. Until then, remember the rule of thumb: unordered, shared and written means broken.
+
+## The race detector
+<StepMeta short="go test -race" kind="technique" />
+
+<Flow
+  label='The -race flag makes the compiler instrument every memory access, the runtime watches who touched what, and an unordered pair is reported with both stacks'
+  w={24}
+  h={11}
+  nodes={[
+    { id: 'test', label: 'go test -race', sub: 'you run this', x: 0.5, y: 4.4, w: 4.5, h: 2, kind: 'client' },
+    { id: 'gc', label: 'compiler', sub: 'adds checks', x: 10, y: 0.6, w: 5, h: 2, kind: 'worker' },
+    { id: 'rt', label: 'race runtime', sub: 'tracks accesses', x: 10, y: 8.2, w: 5, h: 2, kind: 'pattern' },
+    { id: 'out', label: 'report', sub: 'two stacks', x: 19.2, y: 4.4, w: 4.3, h: 2, kind: 'plain' },
+  ]}
+  hops={[
+    { from: 'test', to: 'gc', label: '-race', note: 'The flag asks the compiler to build an instrumented copy of the program.' },
+    { from: 'gc', to: 'rt', label: 'instrumented binary', kind: 'data', note: 'Every read and write of shared memory now calls into the race runtime.' },
+    { at: 'rt', note: 'The runtime remembers recent accesses to each address: which goroutine, and what it had synchronised with.', tag: { rt: 'watching' }, set: { rt: 'active' } },
+    { from: 'rt', to: 'out', label: 'DATA RACE', kind: 'error', note: 'Two accesses to one address, one a write, with no ordering between them. The runtime reports both.', set: { out: 'down' } },
+    { from: 'out', to: 'test', label: 'FAIL', kind: 'response', note: 'The test fails, even if every assertion in it passed.', set: { test: 'hot' } },
+  ]}
+/>
+
+You do not have to spot races by reading. Add `-race` to `go test`, `go run` or `go build`. The flag needs cgo on most platforms, and it makes the program slower and hungrier for memory, so use it in tests and CI, not in production builds.
+
+Here is the broken tracker as a test. It uses `for range 4` (range over an integer, since Go 1.22) and `wg.Go` (since Go 1.25):
+
+```go
+func TestProgress(t *testing.T) {
+	var done int
+	var wg sync.WaitGroup
+	for range 4 {
+		wg.Go(func() {
+			for range 1000 {
+				done++
+			}
+		})
+	}
+	wg.Wait()
+	t.Log(done)
+}
+```
+
+Run `go test -race` and the report looks like this, trimmed:
+
+```text
+==================
+WARNING: DATA RACE
+Write at 0x00c0000a6010 by goroutine 8:
+  example.com/progress.TestProgress.func1()
+      /src/progress_test.go:… +0x...
+
+Previous write at 0x00c0000a6010 by goroutine 7:
+  example.com/progress.TestProgress.func1()
+      /src/progress_test.go:… +0x...
+
+Goroutine 8 (running) created at:
+  ...
+==================
+--- FAIL: TestProgress (0.00s)
+    testing.go:...: race detected during execution of test
+```
+
+Read it in three parts. The address is the same in both accesses: that is the shared location. Each stack names the goroutine and the file and line. The last lines say where each goroutine started. The pair of words in the first two headings can vary (`Read at` and `Previous write at` are common too). Go to the line, find the variable, and give the accesses an order.
+
+## It finds only races that happen
+<StepMeta short="Only what runs" kind="idea" />
+
+<Flow
+  label='A test that starts one goroutine gives the detector nothing to compare and stays silent, while a test with eight goroutines makes the same bug appear'
+  w={24}
+  h={11}
+  nodes={[
+    { id: 'run1', label: 'weak test', sub: 'one goroutine', x: 0.5, y: 0.6, w: 4.5, h: 2, kind: 'client' },
+    { id: 'run2', label: 'real test', sub: '8 goroutines', x: 0.5, y: 8.2, w: 4.5, h: 2, kind: 'client' },
+    { id: 'code', label: 'done++', sub: 'the same bug', x: 10, y: 4.4, w: 5, h: 2, kind: 'plain' },
+    { id: 'rd', label: 'detector', sub: 'checks this run', x: 19.2, y: 4.4, w: 4.3, h: 2, kind: 'pattern' },
+  ]}
+  hops={[
+    { from: 'run1', to: 'code', label: '1 call', kind: 'data', note: 'The test calls the tracker from a single goroutine. No two accesses overlap.' },
+    { from: 'code', to: 'rd', label: 'no pair', note: 'The detector has no unordered pair to report.', set: { rd: 'good' }, tag: { rd: 'silent' } },
+    { at: 'code', note: 'The race is still in the code. A green run only says it did not happen this time.', set: { code: 'hot' } },
+    { from: 'run2', to: 'code', label: '8 calls', kind: 'data', note: 'A test that starts eight goroutines, like real traffic, makes the accesses overlap.' },
+    { from: 'code', to: 'rd', label: 'two writes', kind: 'error', note: 'Now the detector sees two unordered writes and reports them.', set: { rd: 'down', code: 'down' }, tag: { rd: 'race' } },
+  ]}
+/>
+
+The detector watches **the run it is part of**. It reports a race only when two unordered accesses really happen during that run. It does not prove the code correct, and a clean result does not mean no race exists.
+
+That has practical effects:
+
+- Write tests that start several goroutines and call your code in parallel, as production would.
+- Run the whole suite with `-race` in CI on every change, so each run adds a chance to catch a rare interleaving.
+- Do not treat a green `-race` run on a tiny test as a certificate.
+
+When the detector does speak, believe it. It has no false positives for the races it reports: if it prints one, a real unordered pair happened.
+
+## atomic.Int64
+<StepMeta short="Atomic counter" kind="technique" />
+
+<Flow
+  label='Downloads call Add on one atomic.Int64, each Add is a single indivisible CPU operation, and Load reads the exact total of 9216 bytes'
+  w={24}
+  h={11}
+  nodes={[
+    { id: 'd1', label: 'download 1', sub: 'Add', x: 0.5, y: 0.6, w: 4.5, h: 2, kind: 'worker' },
+    { id: 'd2', label: 'download 2', sub: 'Add', x: 0.5, y: 8.2, w: 4.5, h: 2, kind: 'worker' },
+    { id: 'at', label: 'atomic.Int64', sub: 'one CPU op', x: 10, y: 4.4, w: 5, h: 2, kind: 'pattern' },
+    { id: 'ui', label: 'progress bar', sub: 'Load', x: 19.2, y: 4.4, w: 4.3, h: 2, kind: 'client' },
+  ]}
+  hops={[
+    { from: 'd1', to: 'at', label: 'Add(4096)', note: 'The read, the add and the write happen as one step that nothing can interleave.', tag: { at: '4096' }, set: { at: 'hot' } },
+    { from: 'd2', to: 'at', label: 'Add(4096)', note: 'The other download adds at the same moment. The hardware puts the two in a line.', tag: { at: '8192' } },
+    { from: 'd1', to: 'at', label: 'Add(1024)', note: 'A last, smaller chunk. No lock, no waiting, no lost update.', tag: { at: '9216' } },
+    { at: 'at', note: 'Atomics cover one machine word. A struct whose fields must stay consistent needs a Mutex.', set: { at: 'good' } },
+    { from: 'ui', to: 'at', label: 'Load()', kind: 'response', note: 'The bar reads 9216, exactly 4096 + 4096 + 1024, even while adds continue.', set: { ui: 'good' } },
+  ]}
+/>
+
+For one number you do not need a lock. The `sync/atomic` package has **typed atomics** since Go 1.19: `atomic.Int64`, `atomic.Bool`, `atomic.Pointer[T]` and more. Every method is one indivisible operation: `Add`, `Load`, `Store`, `CompareAndSwap`.
+
+```go
+type Progress struct {
+	bytes atomic.Int64
+}
+
+func (p *Progress) Add(n int64) {
+	p.bytes.Add(n)
+}
+
+func (p *Progress) Done() int64 {
+	return p.bytes.Load()
+}
+```
+
+Use it from three goroutines:
+
+```go
+var p Progress
+var wg sync.WaitGroup
+for _, n := range []int64{4096, 4096, 1024} {
+	wg.Go(func() { p.Add(n) })
+}
+wg.Wait()
+fmt.Println(p.Done()) // 9216
+```
+
+The result is 9216 on every run, and `go test -race` stays quiet. Each goroutine gets its own `n`, because since Go 1.22 every loop iteration has a fresh variable. The zero value of `atomic.Int64` is ready to use. Never copy one after first use; `go vet` flags that. Pointer receivers, as above, keep a single copy.
+
+## Happens-before
+<StepMeta short="Ordering" kind="idea" />
+
+<Flow
+  label='A write before close happens before the receive that sees the close, and an Unlock happens before the next Lock, so the reader sees every earlier write'
+  w={24}
+  h={12}
+  nodes={[
+    { id: 'wr', label: 'writer', sub: 'size = 50 MiB', x: 0.5, y: 0.6, w: 4.5, h: 2, kind: 'worker' },
+    { id: 'ch', label: 'ready', sub: 'channel', x: 10, y: 0.6, w: 5, h: 2, kind: 'queue' },
+    { id: 'rd', label: 'reader', sub: 'prints size', x: 19.2, y: 0.6, w: 4.3, h: 2, kind: 'worker' },
+    { id: 'mu', label: 'Mutex', sub: 'Unlock, then Lock', x: 10, y: 9, w: 5, h: 2, kind: 'pattern' },
+  ]}
+  hops={[
+    { at: 'wr', note: 'The writer stores the file size. Nothing else is running that touches it yet.', tag: { wr: 'size set' } },
+    { from: 'wr', to: 'ch', label: 'close(ready)', kind: 'event', note: 'A close happens before any receive that returns because of it.', set: { ch: 'down' }, tag: { ch: 'closed' } },
+    { from: 'ch', to: 'rd', label: 'receive returns', kind: 'data', note: 'The receive completes. Every write the writer made before the close is now visible.', set: { rd: 'active' } },
+    { at: 'rd', note: 'Reading size is safe here: the channel gave the two accesses an order.', set: { rd: 'good' } },
+    { from: 'wr', to: 'mu', label: 'Unlock()', kind: 'event', note: 'The lock gives the same guarantee. An Unlock happens before the next Lock returns.', set: { mu: 'good' } },
+    { from: 'mu', to: 'rd', label: 'Lock() returns', kind: 'response', note: 'The goroutine that locks next sees everything the last holder wrote before unlocking.' },
+  ]}
+/>
+
+Which events create an order? The memory model lists them. These cover most code:
+
+- **`go` statement.** What happens before `go f()` is visible inside `f`.
+- **Channels.** A send happens before the matching receive completes. A close happens before a receive that returns because the channel closed.
+- **Mutexes.** An `Unlock` happens before the next `Lock` returns.
+- **`WaitGroup`.** Each `Done` happens before the `Wait` it releases.
+- **Atomics.** An atomic operation orders the memory around it for goroutines that see its result.
+
+Here a goroutine writes a value and a reader waits for it:
+
+```go
+var size int64
+ready := make(chan struct{})
+
+go func() {
+	size = 52428800 // written before the close
+	close(ready)
+}()
+
+<-ready
+fmt.Println(size) // 52428800
+```
+
+Without `<-ready`, reading `size` would race with the write. With it, the reader is guaranteed to print `52428800`. This is the idea behind the Go proverb: share memory by communicating. See [Channels](#/go/go-channels) for the full rules.
+
+## Maps and sync.Map
+<StepMeta short="Map writes" kind="case" />
+
+<Flow
+  label='Two goroutines write one plain map at the same moment, the runtime notices and stops the whole program, and a Mutex or sync.Map is the fix'
+  w={24}
+  h={11}
+  nodes={[
+    { id: 'g1', label: 'download 1', sub: 'files[a] = 10', x: 0.5, y: 0.6, w: 4.5, h: 2, kind: 'worker' },
+    { id: 'g2', label: 'download 2', sub: 'files[b] = 20', x: 0.5, y: 8.2, w: 4.5, h: 2, kind: 'worker' },
+    { id: 'm', label: 'files', sub: 'a plain map', x: 10, y: 4.4, w: 5, h: 2, kind: 'plain' },
+    { id: 'rt', label: 'runtime', sub: 'map check', x: 19.2, y: 4.4, w: 4.3, h: 2, kind: 'worker' },
+  ]}
+  hops={[
+    { from: 'g1', to: 'm', label: 'write a', kind: 'data', note: 'A map write changes internal buckets, and the map marks itself as being written.', set: { m: 'hot' } },
+    { from: 'g2', to: 'm', label: 'write b', kind: 'data', note: 'A second write starts while the first has not finished.', set: { g2: 'active' } },
+    { from: 'm', to: 'rt', label: 'already writing', note: 'The map sees its own writing flag is set and calls the runtime.' },
+    { from: 'rt', to: 'g2', label: 'fatal error', kind: 'error', note: 'The program stops. This is not a panic, so recover cannot catch it.', set: { rt: 'down', g2: 'down', m: 'down' } },
+    { at: 'm', note: 'Fix it with a Mutex around every access, or use sync.Map for its two good fits: keys written once and read often, or goroutines that use disjoint keys.', set: { m: 'good' } },
+  ]}
+/>
+
+A plain `map` is not safe for concurrent use when any goroutine writes. The runtime checks cheaply and, when it catches two goroutines in the act, ends the program:
+
+```text
+fatal error: concurrent map writes
+```
+
+You may also see `fatal error: concurrent map read and map write`. Both are **fatal errors**: no `recover`, no clean shutdown. The check is a best effort, so a racy map can also corrupt silently before it is ever noticed. `go test -race` finds these accesses reliably.
+
+Two fixes. The first and usual one is a `sync.Mutex` that guards every use of the map, covered in [sync](#/go/go-sync). The second is `sync.Map`, which suits two shapes only: keys written once and then read many times, or goroutines that each touch their own keys. For ordinary shared counters keyed by name, a map plus a mutex is clearer and type safe. Maps in general are in [Maps](#/go/go-maps).
+
+## Why benign races do not exist
+<StepMeta short="Torn values" kind="idea" />
+
+<Flow
+  label='A string is a pointer plus a length, so a racing reader can see the new pointer with the old length, and the compiler may also assume no other goroutine changes a flag'
+  w={24}
+  h={11}
+  nodes={[
+    { id: 'w', label: 'writer', sub: 's = longer text', x: 0.5, y: 0.6, w: 4.5, h: 2, kind: 'worker' },
+    { id: 's', label: 'string s', sub: 'pointer + length', x: 10, y: 4.4, w: 5, h: 2, kind: 'interface' },
+    { id: 'data', label: 'bytes', sub: 'the text', x: 19.2, y: 0.6, w: 4.3, h: 2, kind: 'plain' },
+    { id: 'r', label: 'reader', sub: 'reads s', x: 0.5, y: 8.2, w: 4.5, h: 2, kind: 'worker' },
+  ]}
+  hops={[
+    { from: 'w', to: 's', label: 'write pointer', kind: 'data', note: 'A string is two words. The writer stores the new pointer first.', tag: { s: 'new ptr' }, set: { s: 'hot' } },
+    { from: 'r', to: 's', label: 'read both', note: 'The reader looks in the middle of the write and sees the new pointer with the old length.', tag: { s: 'torn' } },
+    { from: 's', to: 'data', label: 'old length 5', kind: 'error', note: 'Five bytes of the wrong text, or bytes past the end. The value never existed as a whole.', set: { s: 'down', data: 'down' } },
+    { at: 'r', note: 'Single words have risks too: the compiler may read a plain flag once and loop forever on its own copy.', set: { r: 'down' } },
+    { at: 's', note: 'The cure is an order: a lock, a channel, or an atomic. Never call a race harmless.', set: { s: 'good', r: 'good' } },
+  ]}
+/>
+
+Some people argue a race on a flag is **benign**: at worst the reader sees an old value for a moment. Go says no, for two reasons.
+
+**Multi-word values tear.** A string is a pointer and a length. A slice has three words and an interface has two. A racing reader can see half of an update: a new pointer with an old length. It then reads the wrong bytes, or bytes past the end, and the program may crash or leak memory far from the cause.
+
+**The compiler assumes no other goroutine changes a variable without synchronisation.** In `for !stop { work() }`, it may load `stop` once and spin on that copy forever. The write from another goroutine never reaches the loop, however long you wait. Make `stop` an `atomic.Bool` and `stop.Load()` re-reads it each time.
+
+A program with a race is not "a little wrong"; it is outside what the memory model promises. Treat every report from `-race` as a bug to fix, not a warning to tune.
+
+## Races in short
+<StepMeta short="Recap" kind="recap" />
+
+<Flow
+  label='Count a number with an atomic, hand over a value with a channel or lock, and check it all with the race detector in CI'
+  w={24}
+  h={11}
+  nodes={[
+    { id: 'n1', label: 'count a number', sub: 'bytes, flags', x: 0.5, y: 0.6, w: 4.5, h: 2, kind: 'plain' },
+    { id: 'n2', label: 'hand over a value', sub: 'order matters', x: 0.5, y: 4.4, w: 4.5, h: 2, kind: 'plain' },
+    { id: 'n3', label: 'check my code', sub: 'in tests', x: 0.5, y: 8.2, w: 4.5, h: 2, kind: 'plain' },
+    { id: 't1', label: 'atomic.Int64', sub: 'Add, Load', x: 10, y: 0.6, w: 5, h: 2, kind: 'pattern' },
+    { id: 't2', label: 'channel, Mutex', sub: 'happens-before', x: 10, y: 4.4, w: 5, h: 2, kind: 'pattern' },
+    { id: 't3', label: 'go test -race', sub: 'real concurrency', x: 10, y: 8.2, w: 5, h: 2, kind: 'pattern' },
+  ]}
+  hops={[
+    { from: 'n1', to: 't1', label: 'Add(n)', kind: 'data', note: 'One indivisible operation, no lock.', set: { t1: 'good' } },
+    { from: 'n2', to: 't2', label: 'send, Unlock', kind: 'data', note: 'These events order the accesses around them.', set: { t2: 'good' } },
+    { from: 'n3', to: 't3', label: '-race in CI', kind: 'data', note: 'It reports only races that happen, so give it real parallel tests.', set: { t3: 'good' } },
+  ]}
+/>
+
+- A data race is two accesses to one location from different goroutines, at least one a write, with nothing ordering them.
+- `go test -race` reports both stacks and fails the test. It needs cgo on most platforms and slows the run.
+- It sees only races that happen in the run, so test with real concurrency and run it in CI.
+- `atomic.Int64` (Go 1.19) counts without a lock; use `Add` and `Load`.
+- Channels, locks, `WaitGroup` and atomics create happens-before. A close or send comes before the receive that sees it, and an `Unlock` comes before the next `Lock`.
+- Concurrent map writes are a fatal error; guard maps with a mutex. Multi-word values tear, so no race is benign.
+
+Next, [Context: Cancellation & Timeouts](#/go/go-context) tells goroutines when to stop.

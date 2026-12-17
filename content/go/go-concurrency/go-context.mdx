@@ -1,0 +1,369 @@
+---
+title: "Context: Cancellation & Timeouts"
+order: 6
+group: "Context & Patterns"
+summary: "Stop work nobody is waiting for: context.Context, WithCancel, WithTimeout and WithDeadline, checking Done and Err, always calling cancel, passing ctx first, and the limits of WithValue."
+minutes: 16
+level: advanced
+status: ready
+learn:
+  - text: Why a goroutine needs a signal to stop, and what a context carries
+    step: 2
+  - text: How WithCancel and a select on ctx.Done stop a goroutine
+    step: 3
+  - text: How WithTimeout works, and Canceled against DeadlineExceeded
+    step: 4
+  - text: How cancelling a parent cancels every child
+    step: 5
+  - text: Why you always call cancel, and what vet checks
+    step: 6
+  - text: The conventions for ctx, and what WithValue is for
+    step: 8
+---
+
+A user types a route into a flight search and presses Search. Three airlines are asked for a price. Two seconds later the user closes the tab. Does your server keep asking the airlines? Without a way to say stop, yes. Each abandoned search costs network calls and memory for an answer nobody will read.
+
+Go's answer is `context.Context`: a value that travels with a request and carries a cancellation signal and a deadline. The example is that flight search, with the airlines simulated by `time.Sleep`. You should know [Select & Timers](#/go/go-select) first. Use **Replay**, **Pause** or **Step** under each Flow.
+
+## Three searches, one user
+<StepMeta short="The search" kind="problem" />
+
+<Flow
+  label='A search handler starts three airline calls, the user leaves after 200 milliseconds, and all three calls keep running for another two seconds'
+  w={24}
+  h={11}
+  nodes={[
+    { id: 'user', label: 'user', sub: 'closes the tab', x: 0.5, y: 4.4, w: 4.5, h: 2, kind: 'client' },
+    { id: 'h', label: 'handler', sub: 'search', x: 10, y: 4.4, w: 5, h: 2, kind: 'client' },
+    { id: 'a', label: 'Aero', sub: '2 s call', x: 19.2, y: 0.6, w: 4.3, h: 2, kind: 'worker' },
+    { id: 'b', label: 'Bluejet', sub: '2 s call', x: 19.2, y: 4.4, w: 4.3, h: 2, kind: 'worker' },
+    { id: 'c', label: 'Cirrus', sub: '2 s call', x: 19.2, y: 8.2, w: 4.3, h: 2, kind: 'worker' },
+  ]}
+  hops={[
+    { from: 'user', to: 'h', label: 'search LHR-JFK', note: 'The user asks for flight prices from London to New York.' },
+    { from: 'h', to: ['a', 'b', 'c'], label: 'ask price', kind: 'data', note: 'The handler starts one goroutine per airline. Each call takes about 2 seconds.', set: { a: 'active', b: 'active', c: 'active' } },
+    { from: 'user', to: 'h', label: 'tab closed', kind: 'event', note: 'After 200 ms the user leaves. Nobody is waiting for the answer any more.', set: { user: 'down' } },
+    { at: 'h', note: 'The handler returns, but it has no way to tell the three goroutines.', set: { h: 'down' } },
+    { at: 'b', note: 'All three keep working for 1.8 more seconds and then throw the result away.', set: { a: 'hot', b: 'hot', c: 'hot' } },
+  ]}
+/>
+
+A goroutine has no handle and no parent. Once it starts, nothing outside can stop it. So work that is no longer wanted keeps running. With 50 searches a second abandoned this way, you carry about 150 live goroutines you have no use for.
+
+You need two things: a way to **send** a stop signal, and a way for the goroutine to **listen**. The standard library packs both into one value.
+
+## Work that outlives its caller
+<StepMeta short="The idea" kind="idea" />
+
+<Flow
+  label='A context is created by the caller, handed to each goroutine, and closes its Done channel on cancel so every listener learns the work is no longer wanted'
+  w={24}
+  h={11}
+  nodes={[
+    { id: 'caller', label: 'caller', sub: 'owns cancel', x: 0.5, y: 4.4, w: 4.5, h: 2, kind: 'client' },
+    { id: 'ctx', label: 'ctx', sub: 'Done, Err', x: 10, y: 4.4, w: 5, h: 2, kind: 'pattern' },
+    { id: 'g1', label: 'Aero call', sub: 'listens', x: 19.2, y: 0.6, w: 4.3, h: 2, kind: 'worker' },
+    { id: 'g2', label: 'Bluejet call', sub: 'listens', x: 19.2, y: 8.2, w: 4.3, h: 2, kind: 'worker' },
+  ]}
+  hops={[
+    { from: 'caller', to: 'ctx', label: 'create', note: 'The caller makes a context and keeps the cancel function that goes with it.' },
+    { from: 'ctx', to: ['g1', 'g2'], label: 'pass ctx', kind: 'data', note: 'The same context goes to every goroutine as an argument. It is a value you hand over, not a global.', set: { g1: 'active', g2: 'active' } },
+    { from: 'caller', to: 'ctx', label: 'cancel()', kind: 'event', note: 'One call from the caller flips the context to done.', set: { ctx: 'down' }, tag: { ctx: 'ctx done' } },
+    { from: 'ctx', to: ['g1', 'g2'], label: 'Done closed', kind: 'event', note: 'The Done channel closes, so every goroutine waiting on it wakes at once.', set: { g1: 'good', g2: 'good' } },
+    { from: 'g1', to: 'caller', label: 'Canceled', kind: 'response', note: 'The goroutine stops and returns ctx.Err(), which explains why it stopped.' },
+  ]}
+/>
+
+A **context** (`context.Context`) is an interface with four methods. Two matter here:
+
+- `Done()` returns a channel. It stays open while the work is wanted and is **closed** on cancellation or timeout.
+- `Err()` returns `nil` while the context is live. After it is done it says why: `context.Canceled` or `context.DeadlineExceeded`.
+
+The others, `Deadline()` and `Value(key)`, come up later. You never implement a context. You start with `context.Background()`, an empty root that is never cancelled, and **derive** children from it with `WithCancel`, `WithTimeout` and friends.
+
+Cancellation is **cooperative**. Closing `Done` kills nothing. Each goroutine must watch the channel and return. That is why a context is a function argument: the code that does the slow work is the code that listens.
+
+## WithCancel and Done
+<StepMeta short="WithCancel" kind="technique" />
+
+<Flow
+  label='An airline call waits in a select on a price timer and on ctx.Done, the user cancels after 50 milliseconds, and the Done case wins'
+  w={24}
+  h={11}
+  nodes={[
+    { id: 'main', label: 'caller', sub: 'holds cancel', x: 0.5, y: 4.4, w: 4.5, h: 2, kind: 'client' },
+    { id: 'q', label: 'quote', sub: 'select', x: 10, y: 4.4, w: 5, h: 2, kind: 'worker' },
+    { id: 't', label: 'timer', sub: '300 ms', x: 19.2, y: 0.6, w: 4.3, h: 2, kind: 'queue' },
+    { id: 'd', label: 'ctx.Done', sub: 'channel', x: 19.2, y: 8.2, w: 4.3, h: 2, kind: 'queue' },
+  ]}
+  hops={[
+    { from: 'main', to: 'q', label: 'quote(ctx)', note: 'The caller starts the call and passes the context.', set: { q: 'active' } },
+    { from: 'q', to: 't', label: 'wait 300 ms', note: 'The simulated network call is a timer. In real code this is a blocking read.' },
+    { from: 'q', to: 'd', label: 'also watch', note: 'The select waits on the timer and on Done together. Whichever is ready first runs.' },
+    { from: 'main', to: 'd', label: 'cancel() at 50 ms', kind: 'event', note: 'The user leaves long before the timer. cancel closes the Done channel.', set: { d: 'down', main: 'good' }, tag: { d: 'closed' } },
+    { from: 'd', to: 'q', label: 'Canceled', kind: 'response', note: 'The Done case is ready, so the call returns ctx.Err() after 50 ms, not 300.', set: { q: 'good', t: 'down' } },
+  ]}
+/>
+
+Here is one simulated airline. The `select` waits for either the price or the context:
+
+```go
+type airline struct {
+	name  string
+	delay time.Duration // simulated network time
+	price int
+}
+
+func (a airline) quote(ctx context.Context) (int, error) {
+	select {
+	case <-time.After(a.delay):
+		return a.price, nil
+	case <-ctx.Done():
+		return 0, ctx.Err()
+	}
+}
+```
+
+Now cancel it 50 ms in, while Aero needs 300 ms:
+
+```go
+aero := airline{name: "Aero", delay: 300 * time.Millisecond, price: 412}
+
+ctx, cancel := context.WithCancel(context.Background())
+go func() {
+	time.Sleep(50 * time.Millisecond) // the user closes the tab
+	cancel()
+}()
+
+_, err := aero.quote(ctx)
+fmt.Println(err) // context canceled
+```
+
+`quote` returns after about 50 ms with `context canceled`, not after 300 ms. `WithCancel` gives back a child context and a `cancel` function. Calling `cancel` again does nothing, so extra calls are safe.
+
+## WithTimeout
+<StepMeta short="WithTimeout" kind="technique" />
+
+<Flow
+  label='WithTimeout cancels the context by itself after 200 milliseconds, so a 300 millisecond airline call returns DeadlineExceeded, while a manual cancel returns Canceled'
+  w={24}
+  h={11}
+  nodes={[
+    { id: 'main', label: 'caller', sub: 'WithTimeout 200 ms', x: 0.5, y: 4.4, w: 4.5, h: 2, kind: 'client' },
+    { id: 'ctx', label: 'ctx', sub: 'has a deadline', x: 10, y: 4.4, w: 5, h: 2, kind: 'pattern' },
+    { id: 'q', label: 'Aero quote', sub: 'needs 300 ms', x: 19.2, y: 0.6, w: 4.3, h: 2, kind: 'worker' },
+    { id: 'err', label: 'ctx.Err()', sub: 'the reason', x: 19.2, y: 8.2, w: 4.3, h: 2, kind: 'plain' },
+  ]}
+  hops={[
+    { from: 'main', to: 'ctx', label: 'WithTimeout', note: 'The caller asks for a context that cancels itself after 200 ms.', tag: { ctx: '200 ms' } },
+    { from: 'ctx', to: 'q', label: 'pass ctx', kind: 'data', note: 'The airline call gets the context and starts its 300 ms wait.', set: { q: 'active' } },
+    { at: 'ctx', note: 'At 200 ms the timer fires. The runtime cancels the context for you. Nobody calls cancel.', set: { ctx: 'down' }, tag: { ctx: 'timed out' } },
+    { from: 'q', to: 'err', label: 'ctx.Err()', kind: 'response', note: 'The call wakes on Done and asks why. A timeout gives DeadlineExceeded.', set: { q: 'good', err: 'down' } },
+    { at: 'err', note: 'A manual cancel() would give Canceled instead. The two words tell a slow upstream from a user who left.' },
+  ]}
+/>
+
+Most callers want a time budget, not a button. `WithTimeout` makes a context that cancels itself after a duration. `WithDeadline` takes a clock time instead of a duration, and the two are otherwise the same.
+
+```go
+timeout := 200 * time.Millisecond
+ctx, cancel := context.WithTimeout(context.Background(), timeout)
+defer cancel()
+
+_, err := aero.quote(ctx) // Aero needs 300 ms
+```
+
+After 200 ms `quote` returns `context deadline exceeded`. Both `errors.Is(err, context.DeadlineExceeded)` and `err == context.DeadlineExceeded` are `true`, and `errors.Is(err, context.Canceled)` is `false`.
+
+The two errors mean different things. **`Canceled`**: someone called `cancel`, often because the caller lost interest. **`DeadlineExceeded`**: time ran out. A handler might answer 504 for the second and say nothing for the first, since the client is gone. Use `errors.Is`, as in [Error Wrapping](#/go/go-error-wrapping), because a wrapped error hides the value from `==`.
+
+## Cancellation flows down
+<StepMeta short="Context tree" kind="idea" />
+
+<Flow
+  label='A request context has one child per airline, cancelling the request cancels all three children at once, and a child timing out leaves its parent and its siblings alone'
+  w={24}
+  h={12}
+  nodes={[
+    { id: 'root', label: 'request ctx', sub: 'parent', x: 0.5, y: 4.6, w: 4.5, h: 2, kind: 'pattern' },
+    { id: 'a', label: 'Aero ctx', sub: '1 s timeout', x: 10, y: 0.2, w: 5, h: 2, kind: 'pattern' },
+    { id: 'b', label: 'Bluejet ctx', sub: '1 s timeout', x: 10, y: 4.6, w: 5, h: 2, kind: 'pattern' },
+    { id: 'c', label: 'Cirrus ctx', sub: '1 s timeout', x: 10, y: 9, w: 5, h: 2, kind: 'pattern' },
+    { id: 'w', label: 'calls', sub: 'airline goroutines', x: 19.2, y: 4.6, w: 4.3, h: 2, kind: 'worker' },
+  ]}
+  hops={[
+    { from: 'root', to: ['a', 'b', 'c'], label: 'derive', kind: 'data', note: 'Each airline gets a child made from the request context, with its own 1 second timeout.', tag: { root: '3 children' } },
+    { from: 'a', to: 'w', label: '1 s passes', kind: 'event', note: 'Aero is slow and its child times out. Only that child is done; the parent and the others keep going.', set: { a: 'down' } },
+    { from: 'b', to: 'w', label: 'price 388', kind: 'data', note: 'Bluejet answers in time. Its context is still live.', set: { b: 'good' } },
+    { at: 'root', note: 'Now the user closes the tab and the request context is cancelled.', set: { root: 'down' }, tag: { root: 'ctx done' } },
+    { from: 'root', to: ['b', 'c'], label: 'cancel flows down', kind: 'event', note: 'Every live child is cancelled at once, however many levels deep. Nothing has to cancel each one.', set: { b: 'down', c: 'down', w: 'good' } },
+  ]}
+/>
+
+Contexts form a **tree**. A child made with `WithCancel(parent)` or `WithTimeout(parent, d)` ends when **either** the parent ends **or** its own cancel or timer fires. The signal travels one way, down.
+
+```go
+parent, cancel := context.WithCancel(context.Background())
+child, stop := context.WithTimeout(parent, time.Second)
+defer stop()
+
+cancel()
+<-child.Done()
+fmt.Println(child.Err()) // context canceled
+```
+
+Cancelling the parent closes `child.Done()` at once, long before the 1 second timeout, and the child reports `context canceled`. A child cannot cancel its parent or its siblings. A child with a shorter deadline wins; a child never gets more time than its parent.
+
+This is why a request-scoped context is the usual root. The handler cancels it when the request ends, and every airline call, database query and log write that derived from it stops with it.
+
+## Always call cancel
+<StepMeta short="defer cancel" kind="technique" />
+
+<Flow
+  label='A WithTimeout context holds a timer and a place in its parent until cancel runs, so a forgotten cancel keeps both alive and go vet reports it'
+  w={24}
+  h={11}
+  nodes={[
+    { id: 'code', label: 'your code', sub: 'WithTimeout', x: 0.5, y: 4.4, w: 4.5, h: 2, kind: 'client' },
+    { id: 'ctx', label: 'child ctx', sub: 'timer + link', x: 10, y: 4.4, w: 5, h: 2, kind: 'pattern' },
+    { id: 'par', label: 'parent', sub: 'tracks children', x: 19.2, y: 0.6, w: 4.3, h: 2, kind: 'pattern' },
+    { id: 'vet', label: 'go vet', sub: 'lostcancel', x: 19.2, y: 8.2, w: 4.3, h: 2, kind: 'worker' },
+  ]}
+  hops={[
+    { from: 'code', to: 'ctx', label: 'WithTimeout', note: 'Creating the child starts a timer and registers the child with its parent.', set: { ctx: 'active' } },
+    { from: 'ctx', to: 'par', label: 'registered', kind: 'data', note: 'The parent now keeps a link to the child so it can cancel it later.', tag: { par: '1 child' } },
+    { at: 'code', note: 'The work finishes in 40 ms, but the code never calls cancel.', set: { code: 'hot' } },
+    { from: 'vet', to: 'code', label: 'cancel unused', kind: 'error', note: 'go vet notices a cancel function that is not used on every path and warns about a possible context leak.', set: { vet: 'good', ctx: 'down' } },
+    { from: 'code', to: 'ctx', label: 'defer cancel()', kind: 'event', note: 'The fix is one line, right after the call. It frees the timer and the link as soon as the function returns.', set: { ctx: 'good', code: 'good' }, tag: { par: '0 children' } },
+  ]}
+/>
+
+Every `WithCancel`, `WithTimeout` and `WithDeadline` returns a `cancel` function. **Always call it**, even when the context would time out anyway. Until `cancel` runs or the timer fires, the child keeps its timer and its link in the parent. Skip it in a busy server and these pile up.
+
+The habit is one line, right after creating the context:
+
+```go
+ctx, cancel := context.WithTimeout(parent, time.Second)
+defer cancel()
+```
+
+The `lostcancel` check in `go vet` catches the common slips. Discarding the function with `ctx, _ := context.WithTimeout(parent, time.Second)` draws `the cancel function returned by context.WithTimeout should be called, not discarded, to avoid a context leak`. A path that returns without calling `cancel` draws a similar warning. See [Closures & Defer](#/go/go-closures-defer) for how `defer` keeps the call safe on every path.
+
+## Conventions
+<StepMeta short="Conventions" kind="technique" />
+
+<Flow
+  label='An HTTP request context flows from the server into the handler, through search, and down to each airline call, with ctx as the first parameter at every hop'
+  w={24}
+  h={11}
+  nodes={[
+    { id: 'srv', label: 'http server', sub: 'creates r.Context', x: 0.5, y: 4.4, w: 4.5, h: 2, kind: 'server' },
+    { id: 'h', label: 'handler', sub: 'handle(w, r)', x: 10, y: 4.4, w: 5, h: 2, kind: 'client' },
+    { id: 's', label: 'search', sub: 'ctx first', x: 19.2, y: 0.6, w: 4.3, h: 2, kind: 'worker' },
+    { id: 'q', label: 'quote', sub: 'ctx first', x: 19.2, y: 8.2, w: 4.3, h: 2, kind: 'worker' },
+  ]}
+  hops={[
+    { from: 'srv', to: 'h', label: 'r.Context()', kind: 'data', note: 'The server makes a context for every request and cancels it when the client disconnects or the handler returns.' },
+    { from: 'h', to: 's', label: 'search(ctx, to)', note: 'The handler passes it on as the first argument, named ctx.', set: { s: 'active' } },
+    { from: 's', to: 'q', label: 'quote(ctx)', note: 'Each layer passes the same context down. Nothing stores it.', set: { q: 'active' } },
+    { from: 'srv', to: 'h', label: 'client gone', kind: 'event', note: 'The browser disconnects. The request context is cancelled.', set: { srv: 'down' } },
+    { from: 'q', to: 's', label: 'Canceled', kind: 'response', note: 'The calls stop and the error travels back up. The server never wastes the 2 seconds.', set: { q: 'good', s: 'good', h: 'good' } },
+  ]}
+/>
+
+A few conventions keep context code readable:
+
+- `ctx` is the **first parameter**, named `ctx`: `func search(ctx context.Context, to string)`.
+- Do not store a context in a struct. A context belongs to one call, and a stored one outlives it.
+- Never pass a nil context. Use `context.Background()` at the top, or `context.TODO()` as a marker when you do not know yet.
+- In an HTTP handler, take the context from the request:
+
+```go
+func handle(w http.ResponseWriter, r *http.Request) {
+	prices, err := search(r.Context(), r.URL.Query().Get("to"))
+	if err != nil {
+		http.Error(w, err.Error(), http.StatusGatewayTimeout)
+		return
+	}
+	fmt.Fprintln(w, prices)
+}
+```
+
+Here `search` is the function from the first convention, returning a `[]int` of prices. `r.Context()` is cancelled when the client goes away, so a closed tab stops the three airline calls from step 1. [HTTP Servers](#/go/go-http-server) covers the rest of the handler.
+
+## WithValue and friends
+<StepMeta short="Values, causes" kind="technique" />
+
+<Flow
+  label='WithValue attaches a request ID that every layer can read back with Value, WithCancelCause records why the work stopped, and AfterFunc runs a cleanup on cancel'
+  w={24}
+  h={11}
+  nodes={[
+    { id: 'in', label: 'handler', sub: 'req-7f3a', x: 0.5, y: 4.4, w: 4.5, h: 2, kind: 'client' },
+    { id: 'ctx', label: 'ctx', sub: 'carries data', x: 10, y: 4.4, w: 5, h: 2, kind: 'pattern' },
+    { id: 'log', label: 'logger', sub: 'reads the ID', x: 19.2, y: 0.6, w: 4.3, h: 2, kind: 'worker' },
+    { id: 'clean', label: 'cleanup', sub: 'AfterFunc', x: 19.2, y: 8.2, w: 4.3, h: 2, kind: 'worker' },
+  ]}
+  hops={[
+    { from: 'in', to: 'ctx', label: 'WithValue', note: 'The handler attaches a request ID. It is data about the request, not an option for a function.', tag: { ctx: 'req-7f3a' } },
+    { from: 'ctx', to: 'log', label: 'Value(key)', kind: 'response', note: 'A logger deep in the call tree reads the ID back with the same key.', set: { log: 'good' } },
+    { from: 'in', to: 'ctx', label: 'cancel(cause)', kind: 'event', note: 'WithCancelCause (Go 1.20) lets cancel carry a reason. Err still says Canceled; Cause gives the detail.', set: { ctx: 'down' }, tag: { ctx: 'ctx done' } },
+    { from: 'ctx', to: 'clean', label: 'AfterFunc', kind: 'event', note: 'A function registered with context.AfterFunc (Go 1.21) starts in its own goroutine once the context is done.', set: { clean: 'active' } },
+    { at: 'clean', note: 'It releases a resource that has no Done channel to watch.', set: { clean: 'good' } },
+  ]}
+/>
+
+`WithValue` attaches one key and value to a context. Use it for **request-scoped data that crosses API boundaries**, like a request ID or a trace ID. Do not use it to pass optional arguments, a database handle or configuration. Those belong in parameters, where the compiler checks them.
+
+Make the key an unexported type of your own, so no other package can collide with it:
+
+```go
+type ctxKey struct{}
+
+ctx := context.WithValue(parent, ctxKey{}, "req-7f3a")
+id, _ := ctx.Value(ctxKey{}).(string)
+```
+
+`Value` returns `any`, so you assert the type. If the key is missing you get `nil`, and the assertion with `_` gives an empty string.
+
+Two newer helpers add detail. `context.WithCancelCause` (Go 1.20) gives `cancel` an error argument, and `context.Cause` reads it back:
+
+```go
+ctx, cancel := context.WithCancelCause(parent)
+cancel(errors.New("user closed the page"))
+fmt.Println(ctx.Err())          // context canceled
+fmt.Println(context.Cause(ctx)) // user closed the page
+```
+
+`ctx.Err()` still returns `context.Canceled`, so existing checks keep working. `context.AfterFunc` (Go 1.21) registers a function that runs in its own goroutine when the context is done. It is for cleanup of things you cannot select on.
+
+## Context in short
+<StepMeta short="Recap" kind="recap" />
+
+<Flow
+  label='A caller creates a context with a cancel or a timeout, passes it first to every function, each goroutine listens on Done, and the caller always cancels'
+  w={24}
+  h={11}
+  nodes={[
+    { id: 'n1', label: 'stop on demand', sub: 'user left', x: 0.5, y: 0.6, w: 4.5, h: 2, kind: 'plain' },
+    { id: 'n2', label: 'stop on time', sub: 'budget spent', x: 0.5, y: 4.4, w: 4.5, h: 2, kind: 'plain' },
+    { id: 'n3', label: 'carry a request ID', sub: 'data only', x: 0.5, y: 8.2, w: 4.5, h: 2, kind: 'plain' },
+    { id: 't1', label: 'WithCancel', sub: 'cancel(), Done', x: 10, y: 0.6, w: 5, h: 2, kind: 'pattern' },
+    { id: 't2', label: 'WithTimeout', sub: 'DeadlineExceeded', x: 10, y: 4.4, w: 5, h: 2, kind: 'pattern' },
+    { id: 't3', label: 'WithValue', sub: 'unexported key', x: 10, y: 8.2, w: 5, h: 2, kind: 'pattern' },
+  ]}
+  hops={[
+    { from: 'n1', to: 't1', label: 'cancel()', kind: 'event', note: 'The caller closes Done, and listeners return Canceled.', set: { t1: 'good' } },
+    { from: 'n2', to: 't2', label: 'defer cancel()', kind: 'event', note: 'The timer cancels for you, and you still call cancel.', set: { t2: 'good' } },
+    { from: 'n3', to: 't3', label: 'Value(key)', kind: 'data', note: 'Only for data that crosses API boundaries.', set: { t3: 'good' } },
+  ]}
+/>
+
+- A goroutine cannot be stopped from outside. A context carries the signal, and the goroutine must listen on `ctx.Done()`.
+- `WithCancel` gives a `cancel` function. `WithTimeout` and `WithDeadline` cancel by themselves.
+- `ctx.Err()` is `context.Canceled` for a cancel and `context.DeadlineExceeded` for a timeout. Test with `errors.Is`.
+- Cancelling a parent cancels all its children, never the other way.
+- Always `defer cancel()` right after creating a context. `go vet` checks it.
+- Pass `ctx` first, never store it in a struct, and use `r.Context()` in handlers. `WithValue` is for request-scoped data with an unexported key type.
+
+Next, [Pipelines, Fan-Out & Worker Pools](#/go/go-worker-pools) puts channels and `ctx` together.

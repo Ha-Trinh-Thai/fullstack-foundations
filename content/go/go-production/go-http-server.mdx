@@ -1,0 +1,357 @@
+---
+title: "An HTTP Server with net/http"
+order: 3
+group: "HTTP & JSON"
+summary: "Build a web server with only the standard library: the Handler interface, ServeMux patterns with methods and path wildcards, a goroutine per request, middleware, timeouts and graceful shutdown."
+minutes: 16
+level: intermediate
+status: ready
+learn:
+  - text: How http.Handler and http.HandlerFunc turn a function into a server endpoint
+    step: 2
+  - text: How ServeMux patterns with a method and a wildcard route requests, and how r.PathValue reads them
+    step: 3
+  - text: Why headers, status and body must be written in that order
+    step: 4
+  - text: Why a goroutine per request means shared state needs a lock
+    step: 5
+  - text: How middleware wraps a handler, and why a server needs timeouts and Shutdown
+    step: 8
+---
+
+A web server in most languages needs a framework. In Go the standard library is enough: the `net/http` package accepts connections, parses requests, calls your code and writes the reply. The code you write is a **handler**, a value with one method. If you know how a framework routes requests, [Request & Response](#/backend/request-response) and [Methods & Status Codes](#/backend/methods-status-codes) cover the HTTP side. Here we stay on how Go models it.
+
+The example is a tiny in-memory bookmarks API on `localhost:8080`. Press **Replay**, **Pause** or **Step** under each Flow to follow it hop by hop.
+
+## From a port to your code
+<StepMeta short="The pieces" kind="problem" />
+
+<Flow
+  label='A request arrives at the server, the router picks a handler by method and path, the handler writes a response, and each request has its own goroutine'
+  w={24}
+  h={11}
+  nodes={[
+    { id: 'cl', label: 'client', sub: 'curl or browser', x: 0.5, y: 4.4, w: 4.5, h: 2, kind: 'client' },
+    { id: 'srv', label: 'http.Server', sub: 'accepts, parses', x: 10, y: 4.4, w: 5, h: 2, kind: 'server' },
+    { id: 'mux', label: 'ServeMux', sub: 'the router', x: 19.2, y: 0.6, w: 4.3, h: 2, kind: 'pattern' },
+    { id: 'h', label: 'your handler', sub: 'ServeHTTP', x: 19.2, y: 8.2, w: 4.3, h: 2, kind: 'worker' },
+  ]}
+  hops={[
+    { from: 'cl', to: 'srv', label: 'GET /bookmarks/2', note: 'A client opens a connection to the port and sends a request line, headers and maybe a body.' },
+    { at: 'srv', note: 'The server parses the request into a *http.Request and starts a new goroutine for it. Each request gets its own.', tag: { srv: 'goroutine' } },
+    { from: 'srv', to: 'mux', label: 'which handler?', note: 'The server hands the request to its handler, here a ServeMux, which matches the method and path against its patterns.' },
+    { from: 'mux', to: 'h', label: 'ServeHTTP(w, r)', kind: 'request', note: 'The router calls the chosen handler with a ResponseWriter and the request.', set: { h: 'active' } },
+    { from: 'h', to: 'cl', label: '200 and body', kind: 'response', note: 'The handler writes through w, and the server sends it back and ends the goroutine.', set: { h: 'good' } },
+  ]}
+/>
+
+The whole design is one interface and a few types:
+
+- An **`http.Handler`** is anything with a `ServeHTTP` method. It answers one request.
+- An **`http.ServeMux`** is a router. It is itself a `Handler` that picks another one.
+- An **`http.Server`** listens on an address, parses requests, and calls its handler.
+
+Because `ServeMux` is a handler too, you can wrap it, as the middleware step shows. Everything is built by composing small values that satisfy [one small interface](#/go/go-interfaces).
+
+## Handler and HandlerFunc
+<StepMeta short="Handler" kind="technique" />
+
+<Flow
+  label='A type with a ServeHTTP method is a Handler, and HandlerFunc is an adapter that lets a plain function act as one'
+  w={24}
+  h={11}
+  nodes={[
+    { id: 'fn', label: 'func(w, r)', sub: 'a plain function', x: 0.5, y: 4.4, w: 4.5, h: 2, kind: 'plain' },
+    { id: 'hf', label: 'HandlerFunc', sub: 'adapter type', x: 10, y: 4.4, w: 5, h: 2, kind: 'pattern' },
+    { id: 'iface', label: 'http.Handler', sub: 'ServeHTTP', x: 19.2, y: 0.6, w: 4.3, h: 2, kind: 'interface' },
+    { id: 'mux', label: 'ServeMux', sub: 'calls ServeHTTP', x: 19.2, y: 8.2, w: 4.3, h: 2, kind: 'server' },
+  ]}
+  hops={[
+    { from: 'fn', to: 'hf', label: 'convert', note: 'HandlerFunc is a function type that has a ServeHTTP method. Converting a function to it adds that method.' },
+    { at: 'hf', note: 'Its ServeHTTP body is one line: it calls the function itself with the same w and r.' },
+    { from: 'hf', to: 'iface', label: 'satisfies', kind: 'response', note: 'Now the function value has the one method the interface asks for, with no struct needed.', set: { iface: 'good' } },
+    { from: 'mux', to: 'iface', label: 'h.ServeHTTP(w, r)', kind: 'request', note: 'The router only knows the interface, so it calls a struct handler or a function handler the same way.', set: { mux: 'active' } },
+  ]}
+/>
+
+A handler is any value with `ServeHTTP(w http.ResponseWriter, r *http.Request)`. `w` is where the reply goes and `r` is the request. A struct can be one:
+
+```go
+type hello struct{}
+
+func (hello) ServeHTTP(w http.ResponseWriter, r *http.Request) {
+	fmt.Fprintln(w, "bookmarks API")
+}
+```
+
+Most handlers are just functions, so `net/http` defines a small adapter. It is shown here slightly trimmed:
+
+```go
+type HandlerFunc func(w ResponseWriter, r *Request)
+
+func (f HandlerFunc) ServeHTTP(w ResponseWriter, r *Request) {
+	f(w, r)
+}
+```
+
+Registering with `mux.Handle("/", hello{})` takes a `Handler`. `mux.HandleFunc("/health", fn)` takes a plain function and converts it with `HandlerFunc` for you. `http.ListenAndServe("localhost:8080", mux)` then serves the mux and blocks until it fails.
+
+## Method and wildcard patterns
+<StepMeta short="Patterns" kind="technique" />
+
+<Flow
+  label='A pattern with a method and a wildcard matches GET requests for any id, r.PathValue reads the id text, and a wrong method gets 405'
+  w={24}
+  h={11}
+  nodes={[
+    { id: 'req', label: 'request', sub: 'GET /bookmarks/2', x: 0.5, y: 4.4, w: 4.5, h: 2, kind: 'client' },
+    { id: 'mux', label: 'ServeMux', sub: 'GET /bookmarks/{id}', x: 10, y: 4.4, w: 5, h: 2, kind: 'pattern' },
+    { id: 'h', label: 'getBookmark', sub: 'PathValue id', x: 19.2, y: 0.6, w: 4.3, h: 2, kind: 'worker' },
+    { id: 'bad', label: '405', sub: 'method not allowed', x: 19.2, y: 8.2, w: 4.3, h: 2, kind: 'plain' },
+  ]}
+  hops={[
+    { from: 'req', to: 'mux', label: 'GET /bookmarks/2', note: 'The mux compares the method and path with its patterns.' },
+    { from: 'mux', to: 'h', label: 'match, id is 2', kind: 'request', note: 'The wildcard id matches one path segment. The mux stores its text, 2, on the request.', set: { h: 'active' } },
+    { at: 'h', note: 'r.PathValue of id returns the text 2. It is always a string, so the handler converts it with strconv.Atoi.', tag: { h: 'id 2' } },
+    { from: 'req', to: 'mux', label: 'POST /bookmarks/2', note: 'A different method on a path the mux knows.' },
+    { from: 'mux', to: 'bad', label: 'no POST pattern', kind: 'error', note: 'The path matches a pattern but the method does not, so the mux answers 405 and lists the allowed methods.', set: { bad: 'down' } },
+  ]}
+/>
+
+Since **Go 1.22**, a `ServeMux` pattern can name a method and wildcards. The method comes first, then a space, then the path. A wildcard is a name in braces; read it with `r.PathValue`:
+
+```go
+func routes() *http.ServeMux {
+	mux := http.NewServeMux()
+	mux.HandleFunc("GET /bookmarks/{id}", getBookmark)
+	mux.HandleFunc("POST /bookmarks", addBookmark)
+	return mux
+}
+
+func getBookmark(w http.ResponseWriter, r *http.Request) {
+	id, err := strconv.Atoi(r.PathValue("id"))
+	if err != nil {
+		http.Error(w, "bad id", http.StatusBadRequest)
+		return
+	}
+	url, ok := urls[id]
+	if !ok {
+		http.NotFound(w, r)
+		return
+	}
+	fmt.Fprintln(w, url)
+}
+```
+
+Assume `urls` is a `map[int]string` and `addBookmark` exists. A request for `GET /bookmarks/2` finds `id` equal to `"2"`, and prints that bookmark's URL. `GET /bookmarks/abc` returns 400 and `GET /bookmarks/99` returns 404. `POST /bookmarks/2` gets 405 because the path matched but no pattern allows POST there. A `GET` pattern also accepts `HEAD`. When several patterns match, the most specific one wins, so `GET /bookmarks/new` beats `GET /bookmarks/{id}`.
+
+## Headers, status, then body
+<StepMeta short="Write order" kind="idea" />
+
+<Flow
+  label='Headers are set first, WriteHeader sends the status line and headers, and only then does the body go out, so a late header change is lost'
+  w={24}
+  h={11}
+  nodes={[
+    { id: 'h', label: 'handler', sub: 'writes a reply', x: 0.5, y: 4.4, w: 4.5, h: 2, kind: 'worker' },
+    { id: 'hd', label: 'w.Header()', sub: 'a map, not sent yet', x: 10, y: 0.6, w: 5, h: 2, kind: 'plain' },
+    { id: 'w', label: 'ResponseWriter', sub: 'the connection', x: 10, y: 8.2, w: 5, h: 2, kind: 'interface' },
+    { id: 'net', label: 'client', sub: 'receives bytes', x: 19.2, y: 4.4, w: 4.3, h: 2, kind: 'client' },
+  ]}
+  hops={[
+    { from: 'h', to: 'hd', label: 'Set Content-Type', note: 'Headers are collected in a map first. Nothing has gone over the wire yet.', set: { hd: 'active' } },
+    { from: 'h', to: 'w', label: 'WriteHeader(201)', note: 'This sends the status line and all the headers. From this moment they are final.', set: { w: 'active' } },
+    { from: 'h', to: 'w', label: 'Fprintln body', kind: 'data', note: 'The body bytes follow the headers.' },
+    { from: 'w', to: 'net', label: '201 + body', kind: 'response', note: 'The client sees the status, the headers set before, and the body.', set: { net: 'good' } },
+    { from: 'h', to: 'hd', label: 'Set after write', kind: 'error', note: 'A header set after the first write goes into the map but is never sent.', set: { hd: 'down' } },
+  ]}
+/>
+
+A response has three parts, and Go sends them in order: the status line, the headers, then the body. That order constrains your code:
+
+1. Set headers with `w.Header().Set("Content-Type", "text/plain")`. This only edits a map.
+2. Call `w.WriteHeader(http.StatusCreated)` if the status is not 200. This sends the status and headers.
+3. Write the body with `w.Write` or `fmt.Fprintln(w, ...)`.
+
+If you never call `WriteHeader`, the first `Write` sends `200 OK` for you. That is why a handler that only prints works. The mistakes come from the other direction: setting a header after the first write, or calling `WriteHeader` after a `Write`, does nothing useful, and a second `WriteHeader` logs a `superfluous response.WriteHeader call` warning. Helpers such as `http.Error(w, msg, code)` do all three steps at once. They set a plain-text content type, write the status and send the message.
+
+## A goroutine per request
+<StepMeta short="Concurrency" kind="idea" />
+
+<Flow
+  label='Two requests run in two goroutines at once and both update the same map, so a mutex makes them take turns'
+  w={24}
+  h={11}
+  nodes={[
+    { id: 'g1', label: 'request 1', sub: 'goroutine', x: 0.5, y: 0.6, w: 4.5, h: 2, kind: 'worker' },
+    { id: 'g2', label: 'request 2', sub: 'goroutine', x: 0.5, y: 8.2, w: 4.5, h: 2, kind: 'worker' },
+    { id: 'mu', label: 'sync.Mutex', sub: 'guards the map', x: 10, y: 4.4, w: 5, h: 2, kind: 'pattern' },
+    { id: 'map', label: 'urls', sub: 'map[int]string', x: 19.2, y: 4.4, w: 4.3, h: 2, kind: 'plain' },
+  ]}
+  hops={[
+    { from: 'g1', to: 'mu', label: 'Lock', note: 'Request 1 takes the lock before it touches the shared map.', set: { mu: 'hot', g1: 'active' } },
+    { from: 'g2', to: 'mu', label: 'Lock (waits)', note: 'Request 2 arrives while the lock is held, so it waits instead of writing at the same time.', set: { g2: 'hot' } },
+    { from: 'g1', to: 'map', label: 'urls[3] = u', kind: 'data', note: 'Only the lock holder writes, so the map is never changed by two goroutines at once.', set: { map: 'active' } },
+    { from: 'g1', to: 'mu', label: 'Unlock', kind: 'event', note: 'Releasing the lock lets the waiting request go next.', set: { mu: 'good', g1: 'good' } },
+    { from: 'g2', to: 'map', label: 'urls[4] = u', kind: 'data', note: 'Now request 2 writes, after request 1 is done.', set: { g2: 'active' } },
+  ]}
+/>
+
+The server starts a new goroutine for **every** request, so two requests can run your handler at the same moment. Anything they share, such as the `urls` map, must be protected. A Go map written by two goroutines can crash the program with `fatal error: concurrent map writes`.
+
+The usual fix is to keep the data and its lock together, and lock around every access, reads included. A `sync.Mutex` field in the struct that holds the map is the common choice, and `defer mu.Unlock()` right after `mu.Lock()` keeps the lock from leaking on an early `return`. Handlers then become methods on that struct, such as `func (s *store) get(w http.ResponseWriter, r *http.Request)`, and you register `s.get` as a method value.
+
+`go run -race` finds a missing lock when two requests really collide, as [Atomics, Data Races & the Race Detector](#/go/go-atomic-race) shows. [Mutex, WaitGroup & Once](#/go/go-sync) covers the lock itself. Never keep per-request data in a package variable. Request data belongs in the handler's locals or in `r.Context()`.
+
+## Middleware
+<StepMeta short="Middleware" kind="technique" />
+
+<Flow
+  label='A logging function takes a handler and returns a new handler that times the call to the next one, so every route gets logging without editing it'
+  w={24}
+  h={11}
+  nodes={[
+    { id: 'srv', label: 'http.Server', sub: 'Handler: logging(mux)', x: 0.5, y: 4.4, w: 4.5, h: 2, kind: 'server' },
+    { id: 'log', label: 'logging', sub: 'wraps the next', x: 10, y: 4.4, w: 5, h: 2, kind: 'pattern' },
+    { id: 'mux', label: 'ServeMux', sub: 'the next handler', x: 19.2, y: 0.6, w: 4.3, h: 2, kind: 'server' },
+    { id: 'out', label: 'log line', sub: 'GET /bookmarks/2 ...', x: 19.2, y: 8.2, w: 4.3, h: 2, kind: 'db' },
+  ]}
+  hops={[
+    { from: 'srv', to: 'log', label: 'ServeHTTP(w, r)', note: 'The server calls the outermost handler, which is the logging wrapper.' },
+    { at: 'log', note: 'It records the start time before doing anything else.', tag: { log: 'start' } },
+    { from: 'log', to: 'mux', label: 'next.ServeHTTP', kind: 'request', note: 'It passes the same w and r on to the handler it wraps, the mux.', set: { mux: 'active' } },
+    { from: 'mux', to: 'log', label: 'returns', kind: 'response', note: 'When the inner handler returns, control comes back to the code after the call.', set: { mux: 'good' } },
+    { from: 'log', to: 'out', label: 'method, path, time', kind: 'event', note: 'Now it can log how long the whole request took.', set: { out: 'good' } },
+  ]}
+/>
+
+**Middleware** is a function from a handler to a handler: `func(http.Handler) http.Handler`. It runs code before and after the handler it wraps. This one logs each request:
+
+```go
+func logging(next http.Handler) http.Handler {
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		start := time.Now()
+		next.ServeHTTP(w, r)
+		log.Printf("%s %s %v", r.Method, r.URL.Path,
+			time.Since(start))
+	})
+}
+```
+
+Wrap the router once and every route is logged: `Handler: logging(mux)` in the server config. Because each wrapper has the same type as what it wraps, they stack: `logging(recoverer(mux))` runs `logging` first on the way in and last on the way out. The same idea is [the chain of responsibility pattern](#/backend/dp-chain-middleware) in the Backend track. Authentication, request IDs and panic recovery are all written this way.
+
+## Timeouts
+<StepMeta short="Timeouts" kind="technique" />
+
+<Flow
+  label='A slow client holds a connection open forever on a server with no timeouts, while ReadHeaderTimeout and IdleTimeout let the server close it'
+  w={24}
+  h={11}
+  nodes={[
+    { id: 'slow', label: 'slow client', sub: 'sends one byte a minute', x: 0.5, y: 4.4, w: 4.5, h: 2, kind: 'client' },
+    { id: 'srv', label: 'http.Server', sub: 'ReadHeaderTimeout', x: 10, y: 4.4, w: 5, h: 2, kind: 'server' },
+    { id: 'conn', label: 'connection', sub: 'goroutine and memory', x: 19.2, y: 0.6, w: 4.3, h: 2, kind: 'plain' },
+    { id: 'drop', label: 'closed', sub: 'resources freed', x: 19.2, y: 8.2, w: 4.3, h: 2, kind: 'plain' },
+  ]}
+  hops={[
+    { from: 'slow', to: 'srv', label: 'half a request', note: 'The client connects and then dribbles its headers out very slowly.' },
+    { from: 'srv', to: 'conn', label: 'hold it open', kind: 'error', note: 'With no timeouts, the server waits as long as it takes. Many such clients use up goroutines and file descriptors.', set: { conn: 'hot' } },
+    { at: 'srv', note: 'With ReadHeaderTimeout set to 5 seconds, the server counts from the first byte and gives up if the headers are not complete.', tag: { srv: '5 s' } },
+    { from: 'srv', to: 'drop', label: 'close', kind: 'event', note: 'The connection is closed and its resources are freed.', set: { drop: 'good', conn: 'down' } },
+  ]}
+/>
+
+`http.ListenAndServe` creates a server with **no timeouts at all**. That is fine for a demo and dangerous in production. Build an `http.Server` and set at least `ReadHeaderTimeout`:
+
+- `ReadHeaderTimeout`: how long to wait for the request headers.
+- `ReadTimeout`: the whole request, body included.
+- `WriteTimeout`: from the end of the headers to the end of the reply.
+- `IdleTimeout`: how long an idle keep-alive connection stays open.
+
+The client side has the same trap. `http.DefaultClient` has no timeout, so a call to a stuck service waits forever. Make your own with `client := &http.Client{Timeout: 5 * time.Second}`, and always close the response body with `defer resp.Body.Close()`. For per-request limits inside handlers, pass `r.Context()` on, as [Context: Cancellation & Timeouts](#/go/go-context) shows.
+
+## Graceful shutdown
+<StepMeta short="Shutdown" kind="technique" />
+
+<Flow
+  label='On Ctrl-C, Shutdown stops accepting new connections, waits for requests in flight to finish up to a deadline, and then main returns'
+  w={24}
+  h={11}
+  nodes={[
+    { id: 'sig', label: 'Ctrl-C', sub: 'os.Interrupt', x: 0.5, y: 4.4, w: 4.5, h: 2, kind: 'external' },
+    { id: 'main', label: 'main', sub: 'waits on ctx.Done', x: 10, y: 4.4, w: 5, h: 2, kind: 'client' },
+    { id: 'srv', label: 'http.Server', sub: 'Shutdown(ctx)', x: 19.2, y: 0.6, w: 4.3, h: 2, kind: 'server' },
+    { id: 'act', label: 'in-flight', sub: 'active requests', x: 19.2, y: 8.2, w: 4.3, h: 2, kind: 'worker' },
+  ]}
+  hops={[
+    { from: 'sig', to: 'main', label: 'interrupt', kind: 'event', note: 'The signal cancels a context, which wakes main from its wait.', set: { main: 'active' } },
+    { from: 'main', to: 'srv', label: 'Shutdown(ctx)', note: 'main asks the server to stop, with a 10 second deadline on the context.' },
+    { at: 'srv', note: 'The server stops accepting new connections at once, and ListenAndServe returns ErrServerClosed.', tag: { srv: 'closing' } },
+    { from: 'srv', to: 'act', label: 'wait for them', note: 'It waits for requests already running to finish instead of cutting them off.', set: { act: 'hot' } },
+    { from: 'act', to: 'main', label: 'all done, nil', kind: 'response', note: 'Once they finish, or the deadline passes, Shutdown returns and main can exit.', set: { act: 'good', srv: 'down' } },
+  ]}
+/>
+
+Killing a server mid-request drops the reply a client was waiting for. `srv.Shutdown(ctx)` is the polite alternative. It stops accepting, waits for active requests, and returns when they finish or `ctx` expires. First the server, with timeouts, started in a goroutine so `main` stays free:
+
+```go
+srv := &http.Server{
+	Addr:              "localhost:8080",
+	Handler:           logging(mux),
+	ReadHeaderTimeout: 5 * time.Second,
+	IdleTimeout:       time.Minute,
+}
+ctx, stop := signal.NotifyContext(context.Background(),
+	os.Interrupt)
+defer stop()
+go func() {
+	err := srv.ListenAndServe()
+	if !errors.Is(err, http.ErrServerClosed) {
+		log.Fatal(err)
+	}
+}()
+```
+
+Then `main` waits for the signal and shuts down with a deadline:
+
+```go
+<-ctx.Done()
+shutCtx, cancel := context.WithTimeout(context.Background(),
+	10*time.Second)
+defer cancel()
+if err := srv.Shutdown(shutCtx); err != nil {
+	log.Print("shutdown: ", err)
+}
+```
+
+`ListenAndServe` always returns an error. After `Shutdown` it is `http.ErrServerClosed`, which is the expected one and should not be fatal. This step uses `signal.NotifyContext` from `os/signal`, and the rest of the program is as in the earlier steps.
+
+## HTTP servers in short
+<StepMeta short="Recap" kind="recap" />
+
+<Flow
+  label='A server accepts requests, a mux routes them by method and path to handlers, middleware wraps them, and Shutdown ends the server gracefully'
+  w={24}
+  h={10}
+  nodes={[
+    { id: 'srv', label: 'http.Server', sub: 'timeouts set', x: 0.5, y: 3.8, w: 4.5, h: 2, kind: 'server' },
+    { id: 'mw', label: 'middleware', sub: 'Handler to Handler', x: 10, y: 0.6, w: 5, h: 2, kind: 'pattern' },
+    { id: 'mux', label: 'ServeMux', sub: 'GET /bookmarks/id', x: 10, y: 7, w: 5, h: 2, kind: 'pattern' },
+    { id: 'h', label: 'handler', sub: 'locks shared state', x: 19.2, y: 3.8, w: 4.3, h: 2, kind: 'worker' },
+  ]}
+  hops={[
+    { from: 'srv', to: 'mw', label: 'request', note: 'Each request gets a goroutine and enters the outermost wrapper.' },
+    { from: 'mw', to: 'mux', label: 'next', note: 'Wrappers call the next handler, down to the router.', set: { mw: 'good' } },
+    { from: 'mux', to: 'h', label: 'PathValue', note: 'The mux matches the pattern and passes the wildcard along.', set: { mux: 'good' } },
+    { from: 'h', to: 'srv', label: 'status, body', kind: 'response', note: 'The handler writes headers, then status, then body, and holds a lock for shared data.', set: { h: 'good' } },
+  ]}
+/>
+
+- A `Handler` has `ServeHTTP(w, r)`, and `HandlerFunc` makes a function into one.
+- Since Go 1.22, patterns such as `GET /bookmarks/{id}` route by method, and `r.PathValue("id")` reads the wildcard.
+- Set headers, then call `WriteHeader`, then write the body. The first `Write` implies 200.
+- Each request runs in its own goroutine, so shared state needs a mutex.
+- Middleware is `func(http.Handler) http.Handler`.
+- Use an `http.Server` with timeouts, and stop it with `Shutdown(ctx)`.
+
+Next, [encoding/json & Struct Tags](#/go/go-json) shows how bookmarks leave the server as JSON instead of plain text.

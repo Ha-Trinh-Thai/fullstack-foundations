@@ -1,0 +1,341 @@
+---
+title: "Stack, Heap & Escape Analysis"
+order: 7
+group: "Performance"
+summary: "How the compiler decides where values live: escape analysis and its -gcflags=-m report, common reasons values escape, and practical ways to cut allocations with preallocation, reuse and sync.Pool."
+minutes: 15
+level: advanced
+status: ready
+learn:
+  - text: "Why the compiler, not new or the address operator, decides where a value lives"
+    step: 2
+  - text: "How to read the report from go build -gcflags=-m"
+    step: 3
+  - text: "The common reasons a value escapes to the heap"
+    step: 4
+  - text: "Why inlining can change an escape result"
+    step: 5
+  - text: "How preallocation and Builder.Grow cut allocations"
+    step: 6
+  - text: "When sync.Pool helps, and why you measure with -benchmem"
+    step: 8
+---
+
+Every value in a running program lives somewhere: on a **stack**, which is cheap and cleaned up the moment a function returns, or on the **heap**, which the garbage collector must find and free later. In Go you never write which one you want. The compiler decides, and its decision decides how much garbage your program makes.
+
+The example is a sales report that turns rows into CSV text. `Row` has a `Region` and `Units`; the sample data is North with 8,432 units, South with 10,210 and West with 6,977. The general idea of stack and heap is in [Memory & Pointers](#/generic-cs/memory-and-pointers); Rust makes the same split visible in [Stack & Heap](#/rust/rs-stack-heap), while Go hides it. Use **Replay**, **Pause** or **Step** under each Flow to follow it hop by hop.
+
+## Where does a value live
+<StepMeta short="Stack or heap" kind="problem" />
+
+<Flow
+  label='A function makes a Row, a stack value disappears when the function returns, and a heap value stays until the garbage collector frees it'
+  w={24}
+  h={11}
+  nodes={[
+    { id: 'fn', label: 'newRow', sub: 'a function', x: 0.5, y: 4.4, w: 4.5, h: 2, kind: 'worker' },
+    { id: 'stk', label: 'stack frame', sub: 'freed on return', x: 10, y: 0.8, w: 5, h: 2, kind: 'plain' },
+    { id: 'hp', label: 'heap', sub: 'freed by the GC', x: 10, y: 8, w: 5, h: 2, kind: 'plain' },
+    { id: 'gc', label: 'garbage collector', sub: 'finds, frees', x: 19.2, y: 8, w: 4.3, h: 2, kind: 'worker' },
+  ]}
+  hops={[
+    { from: 'fn', to: 'stk', label: 'a Row', kind: 'data', note: 'A value that does not outlive the call can sit in the function frame. Allocating it is moving a pointer.', tag: { stk: 'stack' } },
+    { at: 'stk', note: 'When the function returns, the frame is popped. The Row is gone with no collector involved.', set: { stk: 'good' } },
+    { from: 'fn', to: 'hp', label: 'a Row', kind: 'data', note: 'A value that must live past the return cannot be in the frame. It goes to the heap.', tag: { hp: 'heap' } },
+    { from: 'hp', to: 'gc', label: 'later', kind: 'event', note: 'The collector has to find it, decide it is unreachable and free it. That is work, spent in the background.', set: { gc: 'active', hp: 'hot' } },
+    { at: 'gc', note: 'Fewer heap values means less collector work. That is the point of this lesson.' },
+  ]}
+/>
+
+A stack allocation costs almost nothing, and it is freed by returning from the function. A heap allocation costs a call to the allocator, and the memory stays until the collector proves nothing points at it. A program that does millions of small heap allocations spends real time in both. The question for a performance-minded Go programmer is how to keep values on the stack, and the first step is understanding who decides.
+
+## The compiler decides, not new
+<StepMeta short="Who decides" kind="idea" />
+
+<Flow
+  label='The programmer writes new or an address-of expression, the compiler runs escape analysis on every variable, and only values that outlive their function are put on the heap'
+  w={24}
+  h={11}
+  nodes={[
+    { id: 'src', label: 'your code', sub: 'new, &x, make', x: 0.5, y: 4.4, w: 4.5, h: 2, kind: 'plain' },
+    { id: 'ea', label: 'escape analysis', sub: 'in the compiler', x: 10, y: 4.4, w: 5, h: 2, kind: 'pattern' },
+    { id: 'stk', label: 'stack', sub: 'does not outlive', x: 19.2, y: 0.8, w: 4.3, h: 2, kind: 'plain' },
+    { id: 'hp', label: 'heap', sub: 'may outlive', x: 19.2, y: 8, w: 4.3, h: 2, kind: 'plain' },
+  ]}
+  hops={[
+    { from: 'src', to: 'ea', label: 'every variable', kind: 'request', note: 'The compiler traces where each value is used, passed and stored. It is not asking what syntax you used.', set: { ea: 'active' } },
+    { from: 'ea', to: 'stk', label: 'provably local', kind: 'response', note: 'If the value cannot be reached after the function returns, it stays on the stack, even if you wrote new or took its address.', set: { stk: 'good' } },
+    { from: 'ea', to: 'hp', label: 'might outlive', kind: 'response', note: 'If the analysis cannot prove it is local, the value goes to the heap. It errs on the safe side.', set: { hp: 'hot' } },
+    { at: 'ea', note: 'The safety rule is simple: no pointer may point at a dead stack frame.' },
+  ]}
+/>
+
+In C you pick: a local variable is on the stack, `malloc` is on the heap. In Go, **neither `new` nor `&x` means heap**, and a plain `var x` does not promise the stack. The compiler's **escape analysis** looks at each value and asks whether a pointer to it can still be reachable after the function returns. If not, the value stays on the stack. If it might, the value **escapes** to the heap.
+
+This is why returning `&local` is safe in Go, as seen in [Pointers](#/go/go-pointers): the analysis notices the pointer leaves the function and moves the variable to the heap for you. The cost is not an error but an allocation. Escape analysis is conservative: when it cannot be sure, it chooses the heap.
+
+## go build -gcflags=-m
+<StepMeta short="The -m report" kind="technique" />
+
+<Flow
+  label='Building with -gcflags=-m prints the escape and inlining decision for each line, so you can see the heap allocations without running the program'
+  w={24}
+  h={11}
+  nodes={[
+    { id: 'src', label: 'report.go', sub: 'newRow, total', x: 0.5, y: 4.4, w: 4.5, h: 2, kind: 'plain' },
+    { id: 'go', label: 'go build', sub: '-gcflags=-m', x: 10, y: 4.4, w: 5, h: 2, kind: 'worker' },
+    { id: 'mv', label: 'moved to heap', sub: 'r', x: 19.2, y: 0.8, w: 4.3, h: 2, kind: 'plain' },
+    { id: 'ok', label: 'does not escape', sub: 'rows', x: 19.2, y: 8, w: 4.3, h: 2, kind: 'plain' },
+  ]}
+  hops={[
+    { from: 'src', to: 'go', label: 'compile', kind: 'request', note: 'The flag asks the compiler to print its optimisation decisions. Nothing about the program changes.', set: { go: 'active' } },
+    { from: 'go', to: 'mv', label: 'moved to heap: r', kind: 'response', note: 'A line like this names a variable that was moved from the stack to the heap. This is an allocation.', set: { mv: 'hot' } },
+    { from: 'go', to: 'ok', label: 'does not escape', kind: 'response', note: 'This one stays on the stack or is only read. No allocation.', set: { ok: 'good' } },
+    { at: 'go', note: 'The report also lists which functions can be inlined, which matters in step 5.' },
+  ]}
+/>
+
+Here is a small file. `newRow` builds a `Row` and returns a pointer to it, and `total` reads a slice of rows:
+
+```go
+package report
+
+type Row struct {
+	Region string
+	Units  int
+}
+
+func newRow(region string, units int) *Row {
+	r := Row{Region: region, Units: units}
+	return &r
+}
+
+func total(rows []Row) int {
+	sum := 0
+	for _, row := range rows {
+		sum += row.Units
+	}
+	return sum
+}
+```
+
+Ask the compiler for its decisions with `go build -gcflags=-m`:
+
+```text
+./report.go:8:6: can inline newRow
+./report.go:9:2: moved to heap: r
+./report.go:13:12: rows does not escape
+```
+
+I trimmed the output to the lines that matter. `moved to heap: r` says `r`, the local `Row`, was moved to the heap, because `newRow` returns its address. `rows does not escape` says nothing keeps `rows` beyond `total`, so it costs no allocation. Each line starts with the file, line and column. The wording can shift a little between Go releases, so read the idea and not the exact text. Use `-m=2` for more detail on why a value escaped.
+
+## Why values escape
+<StepMeta short="Reasons" kind="technique" />
+
+<Flow
+  label='Four common causes move a value to the heap: returning its address, storing it somewhere long lived, converting it to an interface, and a closure that outlives the function'
+  w={24}
+  h={12}
+  nodes={[
+    { id: 'val', label: 'a local value', sub: 'on the stack', x: 0.5, y: 4.8, w: 4.5, h: 2, kind: 'plain' },
+    { id: 'r1', label: 'return &x', sub: 'pointer leaves', x: 10, y: 0.4, w: 5, h: 2, kind: 'plain' },
+    { id: 'r2', label: 'any parameter', sub: 'interface value', x: 10, y: 4.8, w: 5, h: 2, kind: 'plain' },
+    { id: 'r3', label: 'closure', sub: 'captures x', x: 10, y: 9.2, w: 5, h: 2, kind: 'plain' },
+    { id: 'hp', label: 'heap', sub: 'escaped', x: 19.2, y: 4.8, w: 4.3, h: 2, kind: 'plain' },
+  ]}
+  hops={[
+    { from: 'val', to: 'r1', label: 'address returned', kind: 'request', note: 'The caller can use the pointer after the frame is gone, so the value cannot stay in the frame.', set: { r1: 'hot' } },
+    { from: 'val', to: 'r2', label: 'to an interface', kind: 'request', note: 'Passing a value as an any, as fmt does, usually stores a copy on the heap, because the interface may be kept.', set: { r2: 'hot' } },
+    { from: 'val', to: 'r3', label: 'captured', kind: 'request', note: 'A closure that is returned or stored keeps the variable alive after the call.', set: { r3: 'hot' } },
+    { from: 'r1', to: 'hp', label: 'escapes', kind: 'data', note: 'Each cause ends the same way: the value is allocated on the heap.', set: { hp: 'hot' }, tag: { hp: 'heap' } },
+    { at: 'hp', note: 'Another cause is a size the compiler cannot know, such as make of n bytes with a variable n.' },
+  ]}
+/>
+
+These are the patterns to recognise. Sending a row's text through `fmt` is one:
+
+```go
+func csvLine(region string, units int) string {
+	return fmt.Sprintf("%s,%d", region, units)
+}
+```
+
+`fmt.Sprintf` takes `...any`, so `region` and `units` are converted to interface values, and `-m` reports that they `escape to heap`. A conversion to an interface may allocate for exactly that reason. Two more causes:
+
+```go
+func counter() func() int {
+	n := 0
+	return func() int {
+		n++
+		return n
+	}
+}
+
+func readBuf(n int) []byte {
+	return make([]byte, n) // size not known at compile time
+}
+```
+
+The closure outlives `counter`, so `n` is `moved to heap: n`. The `make` call has a size the compiler cannot see, so it is reported as `make([]byte, n) escapes to heap`; a constant size, such as `make([]byte, 64)`, can stay on the stack if nothing else leaks it. The other cause from the figure is storing a pointer in something that is already on the heap, such as a field of a global or of a value that has escaped.
+
+## Inlining changes the answer
+<StepMeta short="Inlining" kind="idea" />
+
+<Flow
+  label='When a small function is inlined into its caller, its body is analysed in the caller context, so a value that escaped from the function can stay on the stack there'
+  w={24}
+  h={11}
+  nodes={[
+    { id: 'cl', label: 'caller', sub: 'uses newRow', x: 0.5, y: 4.4, w: 4.5, h: 2, kind: 'client' },
+    { id: 'nr', label: 'newRow', sub: 'small function', x: 10, y: 0.8, w: 5, h: 2, kind: 'worker' },
+    { id: 'in', label: 'inlined body', sub: 'in the caller', x: 10, y: 8, w: 5, h: 2, kind: 'plain' },
+    { id: 'st', label: 'result', sub: 'stack or heap', x: 19.2, y: 4.4, w: 4.3, h: 2, kind: 'pattern' },
+  ]}
+  hops={[
+    { from: 'cl', to: 'nr', label: 'newRow(North, 8432)', kind: 'request', note: 'Not inlined, this is a real call. The Row must outlive newRow, so it goes to the heap.', set: { nr: 'hot' } },
+    { from: 'nr', to: 'st', label: 'heap', kind: 'response', note: 'The cost is paid on every call.', tag: { st: 'heap' } },
+    { from: 'cl', to: 'in', label: 'can inline newRow', kind: 'request', note: 'A small function can be copied into its caller by the compiler. The call disappears.', set: { in: 'active', nr: 'idle' } },
+    { from: 'in', to: 'st', label: 'caller decides', kind: 'response', note: 'Now escape analysis sees the whole story. If the caller only reads the Row, nothing leaves and no heap value is needed.', set: { st: 'good' }, tag: { st: 'stack' } },
+  ]}
+/>
+
+`newRow` is small, and the report said `can inline newRow`. When the compiler inlines it into a caller, the caller's code contains the body, and escape analysis runs on the combined code. If the caller only reads the row and lets it go, the `moved to heap` line for that copy can disappear. The same function, called from a place where the result is stored in a long-lived slice, still allocates.
+
+Two practical points follow. A function that is too large to inline always passes its results through a real call. And a small change, such as adding a few lines to a helper, can push it over the inlining budget and change the allocation count of its callers. The `-m` report lists `inlining call to` for the calls it inlined, so you can see which ones happened.
+
+## Preallocate
+<StepMeta short="Preallocate" kind="technique" />
+
+<Flow
+  label='Appending to a slice with no room regrows it again and again, while make with a capacity allocates once, and Builder.Grow does the same for text'
+  w={24}
+  h={11}
+  nodes={[
+    { id: 'row', label: 'rows', sub: '3 rows', x: 0.5, y: 4.4, w: 4.5, h: 2, kind: 'plain' },
+    { id: 'grow', label: 'lines := nil', sub: 'append regrows', x: 10, y: 0.8, w: 5, h: 2, kind: 'plain' },
+    { id: 'pre', label: 'make cap 3', sub: 'one allocation', x: 10, y: 8, w: 5, h: 2, kind: 'plain' },
+    { id: 'out', label: 'lines', sub: '[]string', x: 19.2, y: 4.4, w: 4.3, h: 2, kind: 'plain' },
+  ]}
+  hops={[
+    { from: 'row', to: 'grow', label: 'append x3', kind: 'data', note: 'With no capacity, append allocates a bigger array whenever it runs out, and copies the old one across.', set: { grow: 'hot' }, tag: { grow: 'several allocs' } },
+    { from: 'grow', to: 'out', label: 'result', kind: 'response', note: 'The right answer, with garbage left behind by each smaller array.' },
+    { from: 'row', to: 'pre', label: 'len(rows) = 3', kind: 'data', note: 'You know how many rows there are, so say so up front.', set: { pre: 'active' } },
+    { from: 'pre', to: 'out', label: 'append, no regrow', kind: 'response', note: 'One array of capacity 3 holds every line. No regrowing, no copying.', set: { pre: 'good', out: 'good' }, tag: { pre: 'one alloc' } },
+  ]}
+/>
+
+When you know how many items you will produce, tell Go. This function builds one CSV line per row:
+
+```go
+func csvRows(rows []Row) []string {
+	lines := make([]string, 0, len(rows))
+	for _, row := range rows {
+		lines = append(lines, row.Region+","+strconv.Itoa(row.Units))
+	}
+	return lines
+}
+```
+
+`make([]string, 0, len(rows))` creates an empty slice with room for 3 lines, so the three `append` calls never reallocate ([append, Capacity & Aliasing](#/go/go-append-aliasing) shows the growth rule). For one long string, `strings.Builder` has the same tool:
+
+```go
+func csvText(rows []Row) string {
+	var sb strings.Builder
+	sb.Grow(len(rows) * 16)
+	for _, row := range rows {
+		sb.WriteString(row.Region)
+		sb.WriteByte(',')
+		sb.WriteString(strconv.Itoa(row.Units))
+		sb.WriteByte('\n')
+	}
+	return sb.String()
+}
+```
+
+`sb.Grow(len(rows) * 16)` reserves about 16 bytes per row, a bit more than a line such as `North,8432` and its newline needs. The builder then writes into one buffer, and `sb.String()` hands it back without copying. Building the same text with `+=` would allocate a new string for every row.
+
+## sync.Pool
+<StepMeta short="sync.Pool" kind="technique" />
+
+<Flow
+  label='A sync.Pool hands out a spare buffer if it has one, the caller uses and returns it, and the next caller reuses it instead of allocating'
+  w={24}
+  h={12}
+  nodes={[
+    { id: 'c1', label: 'request A', sub: 'needs a buffer', x: 0.5, y: 0.8, w: 4.5, h: 2, kind: 'client' },
+    { id: 'pool', label: 'sync.Pool', sub: 'spare buffers', x: 10, y: 4.8, w: 5, h: 2, kind: 'pattern' },
+    { id: 'buf', label: 'bytes.Buffer', sub: 'reused', x: 19.2, y: 4.8, w: 4.3, h: 2, kind: 'plain' },
+    { id: 'c2', label: 'request B', sub: 'later', x: 0.5, y: 8.8, w: 4.5, h: 2, kind: 'client' },
+  ]}
+  hops={[
+    { from: 'c1', to: 'pool', label: 'Get()', kind: 'request', note: 'An empty pool calls its New function. A pool with a spare returns it. Either way the caller gets a buffer.', set: { pool: 'active' } },
+    { from: 'pool', to: 'buf', label: 'a buffer', kind: 'data', note: 'The first call allocates one. After that the same buffer comes back around.', set: { buf: 'active' } },
+    { at: 'c1', note: 'Reset the buffer before use, since it still holds what the last user wrote.' },
+    { from: 'c1', to: 'pool', label: 'Put(buf)', kind: 'event', note: 'Return it when you are done. Do not touch it afterwards.', set: { buf: 'idle' } },
+    { from: 'c2', to: 'pool', label: 'Get()', kind: 'request', note: 'Request B receives the same buffer. No allocation this time.', set: { buf: 'good' } },
+  ]}
+/>
+
+`sync.Pool` is a set of temporary objects that can be reused to take pressure off the allocator. A pool is created with a `New` function. `Get` returns a spare object, or calls `New` when there is none, and `Put` gives one back. A typical use is a `bytes.Buffer` per request: call `Get`, `Reset` it, write the CSV into it, copy out what you need, then `Put` it back.
+
+Two rules keep it safe. First, **the pool is a cache and not storage**: the collector may drop pooled objects at any time, so never rely on one being there, and never keep data in it. Second, an object you `Put` must not be used again by you, because another goroutine can pick it up. A pool is also an optimisation with a cost in readability, so reach for it only when the profile shows a hot allocation site ([Profiling with pprof](#/go/go-profiling)).
+
+## Measure, do not contort
+<StepMeta short="Measure" kind="solution" />
+
+<Flow
+  label='A benchmark with -benchmem reports bytes and allocations per operation before and after a change, and the change stays only if the numbers improve'
+  w={24}
+  h={11}
+  nodes={[
+    { id: 'bm', label: 'benchmark', sub: 'csvRows', x: 0.5, y: 4.4, w: 4.5, h: 2, kind: 'worker' },
+    { id: 'b1', label: 'before', sub: 'B/op, allocs/op', x: 10, y: 0.8, w: 5, h: 2, kind: 'plain' },
+    { id: 'b2', label: 'after', sub: 'B/op, allocs/op', x: 10, y: 8, w: 5, h: 2, kind: 'plain' },
+    { id: 'dec', label: 'decision', sub: 'keep or revert', x: 19.2, y: 4.4, w: 4.3, h: 2, kind: 'pattern' },
+  ]}
+  hops={[
+    { from: 'bm', to: 'b1', label: 'bench, -benchmem', kind: 'request', note: 'The -benchmem flag adds two columns: bytes allocated and allocations per operation.', set: { b1: 'active' } },
+    { from: 'bm', to: 'b2', label: 'after the change', kind: 'request', note: 'Run the same benchmark again with the same input.', set: { b2: 'active' } },
+    { from: 'b1', to: 'dec', label: 'compare', kind: 'data', note: 'Fewer allocs/op and fewer B/op are the goal. Time per operation should drop with them.' },
+    { from: 'b2', to: 'dec', label: 'compare', kind: 'data', note: 'If nothing improved, the change was noise. Revert it.', set: { dec: 'good' } },
+    { at: 'dec', note: 'Readable code that allocates a little beats clever code that saved nothing you can measure.' },
+  ]}
+/>
+
+Allocation tuning has a cost in clarity, so earn each change. Run the benchmark with allocation figures:
+
+```bash
+go test -bench CSV -benchmem
+```
+
+Each result line ends with `B/op` (bytes allocated per call) and `allocs/op` (allocations per call). Compare them before and after a change, and compare the time too. If `allocs/op` fell from many to one, the change worked. If neither number moved, undo it.
+
+The order that pays off: first find the hot allocation site with a heap profile ([Profiling with pprof](#/go/go-profiling)); then preallocate, reuse or restructure; then measure. Do not bend ordinary code around the escape analyser when the program is not allocation-bound. The collector handles most garbage well, and [The Garbage Collector & GC Tuning](#/go/go-gc-tuning) covers what it does with the rest.
+
+## Escape analysis in short
+<StepMeta short="Recap" kind="recap" />
+
+<Flow
+  label='The compiler decides stack or heap, the -m report shows the choice, and the fixes are to keep values local, preallocate and reuse, each checked by a benchmark'
+  w={24}
+  h={11}
+  nodes={[
+    { id: 'ea', label: 'escape analysis', sub: 'decides', x: 0.5, y: 4.4, w: 4.5, h: 2, kind: 'pattern' },
+    { id: 'm', label: '-gcflags=-m', sub: 'shows it', x: 10, y: 4.4, w: 5, h: 2, kind: 'worker' },
+    { id: 'fx', label: 'preallocate, reuse', sub: 'then measure', x: 19.2, y: 4.4, w: 4.3, h: 2, kind: 'client' },
+  ]}
+  hops={[
+    { from: 'ea', to: 'm', label: 'moved to heap', kind: 'data', note: 'The report names every variable that was moved to the heap.', set: { m: 'active' } },
+    { from: 'm', to: 'fx', label: 'the hot sites', kind: 'response', note: 'Combine it with a profile to pick the ones that matter.', set: { fx: 'active' } },
+    { at: 'fx', note: 'Run the benchmark with -benchmem and keep only what helped.', set: { ea: 'good', m: 'good', fx: 'good' } },
+  ]}
+/>
+
+- The compiler, not `new` or `&x`, decides stack or heap: a value stays on the stack if it provably does not outlive its function.
+- `go build -gcflags=-m` prints `moved to heap: x`, `escapes to heap`, `does not escape` and `can inline f`.
+- Common causes of escape: returning a pointer to a local, storing a pointer in a heap value, converting to an interface, a closure that outlives the call, and a size the compiler cannot know.
+- Inlining lets the compiler analyse a small function in its caller, which can remove an allocation.
+- Use `make` with a capacity and `strings.Builder.Grow` when you know the size; `sync.Pool` reuses temporary objects.
+- Check every change with `-benchmem`, and leave the code alone when the numbers do not move.
+
+Next, [The Garbage Collector & GC Tuning](#/go/go-gc-tuning) follows the heap values you could not avoid.

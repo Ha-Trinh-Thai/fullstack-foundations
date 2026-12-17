@@ -1,0 +1,414 @@
+---
+title: "Pipelines, Fan-Out & Worker Pools"
+order: 7
+group: "Context & Patterns"
+summary: "Compose goroutines and channels into pipelines, fan work out to a fixed pool of workers, fan results back in, and shut everything down without leaking goroutines."
+minutes: 16
+level: advanced
+status: ready
+learn:
+  - text: How a pipeline chains stages, each a goroutine reading one channel and writing the next
+    step: 2
+  - text: Why each stage closes its own output and never its input
+    step: 3
+  - text: How fan-out shares one channel between N workers
+    step: 4
+  - text: How fan-in merges results and closes the output with a WaitGroup
+    step: 5
+  - text: How a semaphore channel bounds work, and how it differs from a pool
+    step: 6
+  - text: How ctx stops a pipeline early, and how an index keeps the order
+    step: 7
+---
+
+You have 8 photos to shrink. One goroutine does them one after another, 100 ms each, so the batch takes 800 ms. Your machine has 4 cores, and 3 are idle. The fix is not "start a goroutine per photo and hope". It is a small set of shapes that Go programmers reuse: the **pipeline**, **fan-out**, **fan-in** and the **worker pool**.
+
+The example is a batch photo resizer. The resizing is simulated with `time.Sleep`. You should know [Channels](#/go/go-channels) and [Context](#/go/go-context) first. Use **Replay**, **Pause** or **Step** under each Flow.
+
+## Eight photos, one goroutine
+<StepMeta short="The batch" kind="problem" />
+
+<Flow
+  label='One goroutine resizes eight photos one after another at 100 milliseconds each, so the batch takes 800 milliseconds while three of four cores sit idle'
+  w={24}
+  h={11}
+  nodes={[
+    { id: 'in', label: 'photos', sub: '8 files', x: 0.5, y: 4.4, w: 4.5, h: 2, kind: 'plain' },
+    { id: 'g', label: 'one goroutine', sub: 'resizes in turn', x: 10, y: 4.4, w: 5, h: 2, kind: 'worker' },
+    { id: 'cpu', label: 'CPU cores', sub: '1 of 4 busy', x: 19.2, y: 0.6, w: 4.3, h: 2, kind: 'plain' },
+    { id: 'out', label: 'small photos', sub: 'after 800 ms', x: 19.2, y: 8.2, w: 4.3, h: 2, kind: 'plain' },
+  ]}
+  hops={[
+    { from: 'in', to: 'g', label: 'a.jpg', kind: 'data', note: 'The goroutine takes the first photo.' },
+    { from: 'g', to: 'cpu', label: '100 ms', note: 'It resizes the photo, one core busy, three idle.', set: { cpu: 'hot' } },
+    { from: 'in', to: 'g', label: 'b.jpg', kind: 'data', note: 'Only now does it take the second one. 8 photos at 100 ms each add up.' },
+    { from: 'g', to: 'out', label: 'small_a.jpg', kind: 'response', note: 'Results come out in order, one every 100 ms.' },
+    { at: 'out', note: 'The whole batch lands after 800 ms. With 4 workers on 4 cores it could take about 200.', set: { g: 'down', out: 'down' } },
+  ]}
+/>
+
+Work like this splits into **stages** (list, resize, print) and the resize stage can have **several workers**. Both ideas use channels: one stage hands each item to the next on a channel, and several goroutines can read one channel at once, each taking a different item.
+
+The next steps build the shapes in order: a pipeline, then fan-out to a pool of workers, then fan-in to collect the results, then limits and clean shutdown.
+
+## A three-stage pipeline
+<StepMeta short="Pipeline" kind="technique" />
+
+<Flow
+  label='A listing stage sends names on one channel, the resize stage reads them and sends small photos on the next, and main prints the results as they arrive'
+  w={24}
+  h={11}
+  nodes={[
+    { id: 'list', label: 'listPhotos', sub: 'stage 1', x: 0.5, y: 0.6, w: 4.5, h: 2, kind: 'worker' },
+    { id: 'c1', label: 'names', sub: 'channel', x: 10, y: 0.6, w: 5, h: 2, kind: 'queue' },
+    { id: 'rs', label: 'resizeStage', sub: 'stage 2', x: 19.2, y: 0.6, w: 4.3, h: 2, kind: 'worker' },
+    { id: 'c2', label: 'small', sub: 'channel', x: 10, y: 8.2, w: 5, h: 2, kind: 'queue' },
+    { id: 'main', label: 'main', sub: 'stage 3', x: 19.2, y: 8.2, w: 4.3, h: 2, kind: 'client' },
+  ]}
+  hops={[
+    { from: 'list', to: 'c1', label: 'a.jpg', kind: 'data', note: 'Stage 1 sends each file name on its output channel.' },
+    { from: 'c1', to: 'rs', label: 'a.jpg', kind: 'data', note: 'Stage 2 receives it. While it works, stage 1 already sends b.jpg, so the stages overlap.', set: { rs: 'active' } },
+    { from: 'rs', to: 'c2', label: 'small_a.jpg', kind: 'data', note: 'After the simulated 100 ms, stage 2 sends the result on its own output channel.' },
+    { from: 'c2', to: 'main', label: 'small_a.jpg', kind: 'data', note: 'main is the last stage. It ranges over the channel and prints.', set: { main: 'active' } },
+    { at: 'main', note: 'Each stage has the same shape: take a channel in, return a channel out.', set: { main: 'good' } },
+  ]}
+/>
+
+A **pipeline** is a chain of stages joined by channels. Each stage is a function that takes an input channel, starts a goroutine, and returns an output channel. The first stage lists the files:
+
+```go
+func listPhotos(names []string) <-chan string {
+	out := make(chan string)
+	go func() {
+		defer close(out)
+		for _, name := range names {
+			out <- name
+		}
+	}()
+	return out
+}
+```
+
+The return type `<-chan string` is receive-only, so callers cannot send on it or close it. The middle stage reads names and sends the resized paths. Below it, `main` connects the stages and is the third one:
+
+```go
+func resizeStage(in <-chan string) <-chan string {
+	out := make(chan string)
+	go func() {
+		defer close(out)
+		for name := range in {
+			time.Sleep(100 * time.Millisecond) // simulated work
+			out <- "small_" + name
+		}
+	}()
+	return out
+}
+
+names := []string{"a.jpg", "b.jpg", "c.jpg"}
+for small := range resizeStage(listPhotos(names)) {
+	fmt.Println(small)
+}
+```
+
+It prints `small_a.jpg`, `small_b.jpg`, `small_c.jpg`, one every 100 ms. The stages run at the same time, so while photo `a` is resized, photo `b` is already being listed.
+
+## Each stage closes its output
+<StepMeta short="Who closes" kind="idea" />
+
+<Flow
+  label='The first stage closes its channel after the last name, that close makes the range loop of the next stage end, which closes its own channel in turn, and main stops'
+  w={24}
+  h={11}
+  nodes={[
+    { id: 'list', label: 'listPhotos', sub: 'sender', x: 0.5, y: 0.6, w: 4.5, h: 2, kind: 'worker' },
+    { id: 'c1', label: 'names', sub: 'channel', x: 10, y: 0.6, w: 5, h: 2, kind: 'queue' },
+    { id: 'rs', label: 'resizeStage', sub: 'range loop', x: 19.2, y: 0.6, w: 4.3, h: 2, kind: 'worker' },
+    { id: 'c2', label: 'small', sub: 'channel', x: 10, y: 8.2, w: 5, h: 2, kind: 'queue' },
+    { id: 'main', label: 'main', sub: 'range loop', x: 19.2, y: 8.2, w: 4.3, h: 2, kind: 'client' },
+  ]}
+  hops={[
+    { from: 'list', to: 'c1', label: 'c.jpg', kind: 'data', note: 'The last name goes out. The loop in stage 1 is over.' },
+    { from: 'list', to: 'c1', label: 'close', kind: 'event', note: 'The deferred close runs. Stage 1 owns this channel, so only stage 1 closes it.', set: { c1: 'down', list: 'good' }, tag: { c1: 'closed' } },
+    { from: 'c1', to: 'rs', label: 'range ends', kind: 'event', note: 'Once the channel is closed and empty, the range loop in stage 2 ends by itself.', set: { rs: 'good' } },
+    { from: 'rs', to: 'c2', label: 'close', kind: 'event', note: 'Stage 2 ends, and its deferred close shuts its own output.', set: { c2: 'down' }, tag: { c2: 'closed' } },
+    { from: 'c2', to: 'main', label: 'range ends', kind: 'event', note: 'main sees the close and its loop finishes. Nothing is left running.', set: { main: 'good' } },
+  ]}
+/>
+
+Every stage follows one rule: **the goroutine that sends on a channel closes it, when it has no more to send.** That is why both stage functions have `defer close(out)` as the first line of the goroutine. The receivers never close.
+
+Closing is how a stage says "I am done". A `for range` over the channel keeps going until the channel is closed and empty, so the close travels down the pipeline like a domino. The end of the input becomes the end of the output.
+
+Two mistakes to avoid:
+
+- **Closing from the receiving side.** A sender that later sends on a closed channel panics with `send on closed channel`.
+- **Never closing at all.** The next stage's `range` waits forever, the goroutine is stuck, and the program leaks it.
+
+## Fan-out
+<StepMeta short="Fan-out" kind="technique" />
+
+<Flow
+  label='Three workers all read from one jobs channel, the channel hands each photo to exactly one of them, and the three resize in parallel'
+  w={24}
+  h={12}
+  nodes={[
+    { id: 'jobs', label: 'jobs', sub: '8 names', x: 0.5, y: 4.6, w: 4.5, h: 2, kind: 'queue' },
+    { id: 'w1', label: 'worker 1', sub: 'a, d, g', x: 10, y: 0.2, w: 5, h: 2, kind: 'worker' },
+    { id: 'w2', label: 'worker 2', sub: 'b, e, h', x: 10, y: 4.6, w: 5, h: 2, kind: 'worker' },
+    { id: 'w3', label: 'worker 3', sub: 'c, f', x: 10, y: 9, w: 5, h: 2, kind: 'worker' },
+    { id: 'res', label: 'results', sub: 'channel', x: 19.2, y: 4.6, w: 4.3, h: 2, kind: 'queue' },
+  ]}
+  hops={[
+    { from: 'jobs', to: ['w1', 'w2', 'w3'], label: 'one photo each', kind: 'data', note: 'Each receive takes a different item. A name goes to exactly one worker, never two.', set: { w1: 'active', w2: 'active', w3: 'active' } },
+    { from: 'w1', to: 'res', label: 'small_a.jpg', kind: 'data', note: 'The workers resize at the same time, 100 ms each. Which one finishes first is up to the scheduler.' },
+    { from: 'w2', to: 'res', label: 'small_b.jpg', kind: 'data', note: 'All three send on one results channel. A channel is safe for many senders.' },
+    { from: 'w3', to: 'res', label: 'small_c.jpg', kind: 'data', note: 'After three rounds, 8 photos are done: ceil(8 / 3) = 3 rounds of 100 ms, about 300 ms instead of 800.', set: { w1: 'good', w2: 'good', w3: 'good' } },
+  ]}
+/>
+
+**Fan-out** means starting several goroutines that all read the **same** input channel. A channel hands each value to one receiver, so the workers share the jobs without any lock. This is a **worker pool**: a fixed number of workers, here 3, however many jobs there are.
+
+The worker is the resize loop, taking the channels as parameters:
+
+```go
+func worker(jobs <-chan string, results chan<- string) {
+	for name := range jobs {
+		time.Sleep(100 * time.Millisecond) // simulated resize
+		results <- "small_" + name
+	}
+}
+```
+
+And `main` starts three of them on the same channels, using the range over an integer from Go 1.22:
+
+```go
+jobs := listPhotos(names)
+results := make(chan string)
+for range 3 {
+	go worker(jobs, results)
+}
+```
+
+Each worker loops until `jobs` closes. The results arrive in any order, and nothing closes `results` yet. The next step fixes that.
+
+## Fan-in
+<StepMeta short="Fan-in" kind="technique" />
+
+<Flow
+  label='Three workers send on one results channel, a WaitGroup counts them, and a helper goroutine closes results only after all three finish so the reader loop can end'
+  w={24}
+  h={12}
+  nodes={[
+    { id: 'w1', label: 'worker 1', sub: 'wg.Go', x: 0.5, y: 0.2, w: 4.5, h: 2, kind: 'worker' },
+    { id: 'w2', label: 'worker 2', sub: 'wg.Go', x: 0.5, y: 4.6, w: 4.5, h: 2, kind: 'worker' },
+    { id: 'w3', label: 'worker 3', sub: 'wg.Go', x: 0.5, y: 9, w: 4.5, h: 2, kind: 'worker' },
+    { id: 'res', label: 'results', sub: 'channel', x: 10, y: 4.6, w: 5, h: 2, kind: 'queue' },
+    { id: 'wg', label: 'closer', sub: 'wg.Wait, close', x: 10, y: 9, w: 5, h: 2, kind: 'pattern' },
+    { id: 'main', label: 'main', sub: 'range results', x: 19.2, y: 4.6, w: 4.3, h: 2, kind: 'client' },
+  ]}
+  hops={[
+    { from: 'w1', to: 'res', label: 'small_a.jpg', kind: 'data', note: 'Workers send results as they finish.' },
+    { from: 'w2', to: 'res', label: 'small_b.jpg', kind: 'data', note: 'Many senders, one channel. Only one value is delivered at a time.' },
+    { from: 'res', to: 'main', label: 'small_a.jpg', kind: 'data', note: 'main prints each result as it arrives.', set: { main: 'active' } },
+    { from: 'w3', to: 'wg', label: 'Done', kind: 'event', note: 'Each worker, when its loop ends, counts down the WaitGroup.', set: { w1: 'good', w2: 'good', w3: 'good' } },
+    { from: 'wg', to: 'res', label: 'close', kind: 'event', note: 'Wait returns only after all three are done, so closing now cannot cut off a sender.', set: { res: 'down', wg: 'good' }, tag: { res: 'closed' } },
+    { from: 'res', to: 'main', label: 'range ends', kind: 'event', note: 'The reader sees the close after it has drained every result.', set: { main: 'good' } },
+  ]}
+/>
+
+**Fan-in** merges many senders into one stream. The tricky part is closing: no single worker may close `results`, because the others still send. The one that knows is a `WaitGroup`. Wrap the fan-out in a function that returns the merged channel:
+
+```go
+func merge(n int, jobs <-chan string) <-chan string {
+	results := make(chan string)
+	var wg sync.WaitGroup
+	for range n {
+		wg.Go(func() { worker(jobs, results) })
+	}
+	go func() {
+		wg.Wait()
+		close(results)
+	}()
+	return results
+}
+```
+
+`wg.Go` is new in Go 1.25: it adds one to the group, runs the function in a goroutine and calls `Done` when it returns. The small goroutine at the end waits for all workers and then closes `results`. Now the caller can range over the result:
+
+```go
+for small := range merge(3, listPhotos(names)) {
+	fmt.Println(small)
+}
+```
+
+The loop ends when the last worker finishes. It takes about 300 ms for 8 photos and prints in any order. `merge` hides the plumbing, and `main` sees one channel.
+
+## Bounding the work
+<StepMeta short="Bounded work" kind="technique" />
+
+<Flow
+  label='A semaphore channel with three slots lets three resize goroutines run at once, the fourth waits for a slot, and each finished goroutine frees one'
+  w={24}
+  h={11}
+  nodes={[
+    { id: 'loop', label: 'for loop', sub: 'one job per name', x: 0.5, y: 4.4, w: 4.5, h: 2, kind: 'client' },
+    { id: 'sem', label: 'sem', sub: 'cap 3', x: 10, y: 4.4, w: 5, h: 2, kind: 'queue' },
+    { id: 'g', label: 'goroutines', sub: 'at most 3 live', x: 19.2, y: 0.6, w: 4.3, h: 2, kind: 'worker' },
+    { id: 'wg', label: 'WaitGroup', sub: 'Wait', x: 19.2, y: 8.2, w: 4.3, h: 2, kind: 'pattern' },
+  ]}
+  hops={[
+    { from: 'loop', to: 'sem', label: 'take slot x3', kind: 'data', note: 'Three sends fill the three slots at once. The loop starts three goroutines.', tag: { sem: '3 of 3' }, set: { sem: 'hot' } },
+    { from: 'loop', to: 'sem', label: 'take slot', note: 'The fourth send blocks: the buffer is full. The loop waits before starting job 4.', set: { loop: 'down' } },
+    { from: 'g', to: 'sem', label: 'release slot', kind: 'event', note: 'A goroutine finishes and receives one value from sem. That frees a slot.', set: { g: 'good', sem: 'normal' }, tag: { sem: '2 of 3' } },
+    { from: 'sem', to: 'loop', label: 'slot free', kind: 'response', note: 'The blocked send goes through, and job 4 starts.', set: { loop: 'active' } },
+    { from: 'g', to: 'wg', label: 'Done', kind: 'event', note: 'After the loop, wg.Wait returns when the last goroutine is done.', set: { wg: 'good' } },
+  ]}
+/>
+
+A pool is one way to cap concurrency. A **semaphore channel** is another: a buffered channel whose capacity is the limit. Sending takes a slot, receiving gives it back. Here `shrink(name)` stands for the simulated resize:
+
+```go
+sem := make(chan struct{}, 3)
+var wg sync.WaitGroup
+for _, name := range names {
+	sem <- struct{}{} // blocks while 3 are running
+	wg.Go(func() {
+		defer func() { <-sem }()
+		shrink(name)
+	})
+}
+wg.Wait()
+```
+
+At most 3 goroutines run, because the loop cannot start a fourth until one has released its slot. `struct{}` carries no data, which suits a token.
+
+Which to use? A **worker pool** keeps N goroutines alive and feeds them from a channel: good for long-lived streams. A **semaphore** starts a goroutine per job and only limits how many run together: simpler for a fixed list. For an unbounded input stream, prefer the pool. A goroutine per item with no limit is how 100,000 queued photos become 100,000 goroutines.
+
+## Stopping early
+<StepMeta short="Stop early" kind="technique" />
+
+<Flow
+  label='A failure cancels the context, the producer and the workers each stop in a select on ctx.Done, they close their channels, and no goroutine is left blocked'
+  w={24}
+  h={12}
+  nodes={[
+    { id: 'main', label: 'main', sub: 'owns cancel', x: 0.5, y: 4.6, w: 4.5, h: 2, kind: 'client' },
+    { id: 'ctx', label: 'ctx', sub: 'Done', x: 10, y: 4.6, w: 5, h: 2, kind: 'pattern' },
+    { id: 'p', label: 'producer', sub: 'listPhotos', x: 19.2, y: 0.2, w: 4.3, h: 2, kind: 'worker' },
+    { id: 'w', label: 'workers', sub: 'send results', x: 19.2, y: 9, w: 4.3, h: 2, kind: 'worker' },
+  ]}
+  hops={[
+    { at: 'main', note: 'main stops reading after the first failure. Without more, the workers would block forever on a send nobody receives.', set: { main: 'hot' } },
+    { from: 'main', to: 'ctx', label: 'cancel()', kind: 'event', note: 'The deferred cancel closes Done.', set: { ctx: 'down' }, tag: { ctx: 'ctx done' } },
+    { from: 'ctx', to: 'p', label: 'Done', kind: 'event', note: 'The producer sits in a select on its send and on Done. The Done case runs, so it returns and closes its channel.', set: { p: 'good' } },
+    { from: 'ctx', to: 'w', label: 'Done', kind: 'event', note: 'Each worker is in the same kind of select around its send. They return too.', set: { w: 'good' } },
+    { at: 'w', note: 'Every goroutine has ended. Nothing is left blocked, so nothing leaks.', tag: { w: '0 live' } },
+  ]}
+/>
+
+What if `main` stops reading early, say after an error? Workers block on `results <- ...` with nobody to receive, and the producer blocks on its send. Those goroutines are **leaked**: they never end, and the garbage collector cannot free them. The fix is to let every send also listen to a context. The producer:
+
+```go
+func listPhotos(ctx context.Context, names []string) <-chan string {
+	out := make(chan string)
+	go func() {
+		defer close(out)
+		for _, name := range names {
+			select {
+			case out <- name:
+			case <-ctx.Done():
+				return
+			}
+		}
+	}()
+	return out
+}
+```
+
+And the worker, with the same `select` around its send:
+
+```go
+func worker(ctx context.Context, jobs <-chan string, results chan<- string) {
+	for name := range jobs {
+		select {
+		case results <- "small_" + name:
+		case <-ctx.Done():
+			return
+		}
+	}
+}
+```
+
+The caller creates `ctx, cancel := context.WithCancel(...)` with `defer cancel()` and passes `ctx` to every stage. When it cancels, the producer closes `jobs`, the workers return, and `merge` closes `results`. **Rule:** every goroutine that sends or receives on a channel needs a way out, or a guarantee the other side will finish.
+
+## Results arrive out of order
+<StepMeta short="Keep the order" kind="solution" />
+
+<Flow
+  label='Each job carries its index, workers finish in any order, and the collector writes each result into its own slot of a slice so the final order matches the input'
+  w={24}
+  h={11}
+  nodes={[
+    { id: 'jobs', label: 'jobs', sub: '0 a, 1 b, 2 c', x: 0.5, y: 4.4, w: 4.5, h: 2, kind: 'queue' },
+    { id: 'w', label: 'workers', sub: 'any speed', x: 10, y: 4.4, w: 5, h: 2, kind: 'worker' },
+    { id: 'res', label: 'results', sub: 'index + path', x: 19.2, y: 0.6, w: 4.3, h: 2, kind: 'queue' },
+    { id: 'out', label: 'small', sub: 'slice, 3 slots', x: 19.2, y: 8.2, w: 4.3, h: 2, kind: 'plain' },
+  ]}
+  hops={[
+    { from: 'jobs', to: 'w', label: 'index 0, 1, 2', kind: 'data', note: 'Every job carries the position it came from.' },
+    { from: 'w', to: 'res', label: '2, small_c.jpg', kind: 'data', note: 'Photo c happens to finish first. Its result still says it is index 2.', tag: { res: 'c first' } },
+    { from: 'w', to: 'res', label: '0, small_a.jpg', kind: 'data', note: 'Then a and b arrive.' },
+    { from: 'res', to: 'out', label: 'small[2] = c', note: 'The collector uses the index as the slot. No matter who finishes first, each result goes home.', set: { out: 'active' } },
+    { at: 'out', note: 'The slice reads a, b, c: the input order. One collector writes, so there is no race.', set: { out: 'good' }, tag: { out: 'in order' } },
+  ]}
+/>
+
+Workers finish in any order, so `results` does not match `names`. If the order matters, send the position along with the value. Both the jobs and the results carry it; the result type is:
+
+```go
+type result struct {
+	index int
+	path  string
+}
+
+small := make([]string, len(names))
+for r := range results {
+	small[r.index] = r.path
+}
+fmt.Println(small) // [small_a.jpg small_b.jpg small_c.jpg]
+```
+
+Here `results` is a `<-chan result`, and each job held an `index` field beside its `name`. The slice is made with the right length first, and each result lands in its own slot. Only this one loop writes `small`, so no lock is needed; each index is written once.
+
+If the order does not matter, such as counting or summing, skip all this and take the results as they come.
+
+## Patterns in short
+<StepMeta short="Recap" kind="recap" />
+
+<Flow
+  label='A pipeline chains stages, fan-out spreads one stage over workers, fan-in merges and closes, and a context ends it all without leaks'
+  w={24}
+  h={11}
+  nodes={[
+    { id: 'n1', label: 'chain stages', sub: 'in and out', x: 0.5, y: 0.6, w: 4.5, h: 2, kind: 'plain' },
+    { id: 'n2', label: 'use all cores', sub: 'N workers', x: 0.5, y: 4.4, w: 4.5, h: 2, kind: 'plain' },
+    { id: 'n3', label: 'stop cleanly', sub: 'no leaks', x: 0.5, y: 8.2, w: 4.5, h: 2, kind: 'plain' },
+    { id: 't1', label: 'pipeline', sub: 'sender closes', x: 10, y: 0.6, w: 5, h: 2, kind: 'pattern' },
+    { id: 't2', label: 'fan-out, fan-in', sub: 'WaitGroup closes', x: 10, y: 4.4, w: 5, h: 2, kind: 'pattern' },
+    { id: 't3', label: 'ctx in select', sub: 'every send', x: 10, y: 8.2, w: 5, h: 2, kind: 'pattern' },
+  ]}
+  hops={[
+    { from: 'n1', to: 't1', label: 'chan out', kind: 'data', note: 'Each stage returns the channel it owns and closes.', set: { t1: 'good' } },
+    { from: 'n2', to: 't2', label: 'go worker', kind: 'data', note: 'Same jobs channel, one merged results channel.', set: { t2: 'good' } },
+    { from: 'n3', to: 't3', label: 'cancel()', kind: 'event', note: 'Every blocking send has a way out.', set: { t3: 'good' } },
+  ]}
+/>
+
+- A pipeline is stages joined by channels. Each stage takes a channel in and returns a channel out.
+- The sender closes its own channel, and `range` ends on the close. Receivers never close.
+- Fan-out starts N workers on one jobs channel; the channel gives each job to one worker.
+- Fan-in merges results, and a `WaitGroup` plus a closer goroutine closes the output after the last worker.
+- A buffered channel of `struct{}` limits concurrency; a pool suits streams, a semaphore suits a fixed list.
+- Add `ctx` to every send and receive so a failure leaves no goroutine blocked. Carry an index to restore order.
+
+Next, [errgroup & Goroutine Lifetimes](#/go/go-errgroup) adds error handling and cancellation to this shape.

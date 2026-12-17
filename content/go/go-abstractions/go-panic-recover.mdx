@@ -1,0 +1,341 @@
+---
+title: "Panic & Recover"
+order: 6
+group: "Errors"
+summary: "When Go panics: run-time errors and explicit panic, deferred calls running while the stack unwinds, recover in a deferred function, and why errors, not panics, are the normal path."
+minutes: 14
+level: intermediate
+status: ready
+learn:
+  - text: Which mistakes make Go panic at run time, and what the program prints
+    step: 2
+  - text: How a panic unwinds the stack and runs deferred calls on the way
+    step: 3
+  - text: How recover stops a panic, and why it works only in a deferred function
+    step: 4
+  - text: How to turn a panic into an error at a boundary such as a request handler
+    step: 5
+  - text: Why a panic in any goroutine ends the whole program
+    step: 6
+  - text: When a panic is the right choice and when an error is
+    step: 7
+---
+
+Most failures in Go are errors: values you return and check. A few are different. Dividing by zero, using a nil map, indexing past the end of a slice: the program has a bug, or reached a state that should be impossible, and there is no sensible value to return. For those Go has the **panic**.
+
+The example is a small calculator that evaluates expressions such as `8 / 0`. A panic is rare in good code, but you must know what it does, because one will happen to you. Use **Replay**, **Pause** or **Step** under each Flow to follow it. [Errors Are Values](#/go/go-errors) covers the usual path, and [Closures & defer](#/go/go-closures-defer) covers the `defer` statement used throughout.
+
+## A calculator that crashes
+<StepMeta short="Divide by zero" kind="problem" />
+
+<Flow
+  label='The calculator receives eight divided by zero, the division cannot produce a result, and the program stops'
+  w={24}
+  h={11}
+  nodes={[
+    { id: 'main', label: 'main', sub: 'reads 8 / 0', x: 0.5, y: 4.4, w: 4.5, h: 2, kind: 'client' },
+    { id: 'apply', label: 'apply', sub: 'a / b', x: 10, y: 4.4, w: 5, h: 2, kind: 'pattern' },
+    { id: 'rt', label: 'runtime', sub: 'Go runtime', x: 10, y: 9, w: 5, h: 2, kind: 'worker' },
+  ]}
+  hops={[
+    { from: 'main', to: 'apply', label: 'apply(8, /, 0)', note: 'main passes the numbers 8 and 0 and the operator.' },
+    { at: 'apply', note: 'Integer division by zero has no answer. There is no value that a / b could be.', tag: { apply: '8 / 0' } },
+    { from: 'apply', to: 'rt', label: 'cannot divide', kind: 'error', note: 'The runtime sees the zero divisor and takes over.', set: { apply: 'hot' } },
+    { from: 'rt', to: 'main', label: 'panic', kind: 'error', note: 'The runtime starts a panic. Unless something stops it, the program ends.', set: { main: 'down', rt: 'down' } },
+  ]}
+/>
+
+Dividing by a variable that holds zero is not an ordinary failure. A function signature `func apply(a int, op string, b int) int` promises an `int`, and there is no `int` to give back. Returning `0` would be a lie: the caller cannot tell a real zero from a failure.
+
+Go's answer here is a **panic**. It is not the way to report bad user input, which is an error, but the way to report a broken assumption. This lesson shows how a panic runs, how you can stop one, and the narrow cases where you should start one.
+
+## Run-time panics
+<StepMeta short="Panics" kind="idea" />
+
+<Flow
+  label='Several different mistakes in the calculator all lead to the same thing, a run-time panic with a message and a stack trace'
+  w={24}
+  h={11}
+  nodes={[
+    { id: 'bug1', label: 'divide by zero', sub: 'a / b with b 0', x: 0.5, y: 0.6, w: 4.5, h: 2, kind: 'plain' },
+    { id: 'bug2', label: 'index too big', sub: 'stack[5] of 3', x: 0.5, y: 4.4, w: 4.5, h: 2, kind: 'plain' },
+    { id: 'bug3', label: 'nil map write', sub: 'vars[name] = 1', x: 0.5, y: 8.2, w: 4.5, h: 2, kind: 'plain' },
+    { id: 'rt', label: 'runtime', sub: 'detects the fault', x: 10, y: 4.4, w: 5, h: 2, kind: 'worker' },
+    { id: 'out', label: 'panic message', sub: 'goes to stderr', x: 19.2, y: 4.4, w: 4.3, h: 2, kind: 'plain' },
+  ]}
+  hops={[
+    { from: 'bug1', to: 'rt', label: 'b is zero', kind: 'error', note: 'The runtime checks the divisor before dividing.' },
+    { from: 'bug2', to: 'rt', label: 'index 5, length 3', kind: 'error', note: 'Every slice access is checked against the length. This is what keeps Go memory safe.' },
+    { from: 'bug3', to: 'rt', label: 'map is nil', kind: 'error', note: 'Reading a nil map works, but a write has nowhere to go.' },
+    { from: 'rt', to: 'out', label: 'panic: ...', kind: 'error', note: 'The runtime prints what went wrong, then the goroutine stack, and exits with status 2.', set: { out: 'down' } },
+  ]}
+/>
+
+Go checks for these mistakes while the program runs, and a failed check is a panic. The usual ones:
+
+```text
+panic: runtime error: integer divide by zero
+panic: runtime error: index out of range [5] with length 3
+panic: assignment to entry in nil map
+panic: runtime error: invalid memory address or nil pointer dereference
+panic: send on closed channel
+```
+
+A failed type assertion without the comma-ok form, from [any, Type Assertions & Type Switches](#/go/go-type-assertions), panics too. The message names the mistake, then the runtime prints a **stack trace**: the chain of function calls with file and line numbers. The first line of the trace is `goroutine 1 [running]:`, and the line below it names the function that panicked. A panic ends with exit status 2.
+
+Index errors are panics, not silent reads past the end. That is a safety feature: Go prefers to stop than to read memory it should not.
+
+## A panic unwinds the stack
+<StepMeta short="Unwinding" kind="technique" />
+
+<Flow
+  label='A panic in apply returns through eval and main, running each deferred call on the way, and then the program prints the message and exits'
+  w={24}
+  h={11}
+  nodes={[
+    { id: 'main', label: 'main', sub: 'top of the stack', x: 0.5, y: 4.4, w: 4.5, h: 2, kind: 'client' },
+    { id: 'eval', label: 'eval', sub: 'defer Println', x: 10, y: 4.4, w: 5, h: 2, kind: 'pattern' },
+    { id: 'apply', label: 'apply', sub: 'a / b panics', x: 19.2, y: 4.4, w: 4.3, h: 2, kind: 'pattern' },
+  ]}
+  hops={[
+    { from: 'main', to: 'eval', label: 'eval(8, /, 0)', note: 'main calls eval, which calls apply.' },
+    { from: 'eval', to: 'apply', label: 'apply(8, /, 0)', note: 'eval has already registered a deferred call. It will run no matter how eval ends.' },
+    { at: 'apply', note: 'The division panics. apply stops at once and returns nothing.', set: { apply: 'down' }, tag: { apply: 'panicking' } },
+    { from: 'apply', to: 'eval', label: 'panic', kind: 'error', note: 'The panic moves up to the caller. This is called unwinding the stack.', set: { eval: 'hot' } },
+    { at: 'eval', note: 'Before eval is left, its deferred Println runs. Deferred calls run during a panic too.', set: { eval: 'active' }, tag: { eval: 'defer runs' } },
+    { from: 'eval', to: 'main', label: 'panic', kind: 'error', note: 'No one stopped it, so it keeps going. At the top, the runtime prints the message and exits.', set: { main: 'down' } },
+  ]}
+/>
+
+When a function panics, it stops at once. Control does not continue to the next line. Instead the panic travels **up** the call stack, function by function, and each function's deferred calls run on the way. Here are two functions, `apply` and `eval`, with a `defer` in `eval`:
+
+```go
+func apply(a int, op string, b int) int {
+	switch op {
+	case "+":
+		return a + b
+	case "/":
+		return a / b
+	}
+	panic("unknown operator " + op)
+}
+
+func eval(a int, op string, b int) int {
+	defer fmt.Println("eval: leaving")
+	return apply(a, op, b)
+}
+```
+
+Calling `eval(8, "/", 0)` prints the deferred line first, then the crash:
+
+```text
+eval: leaving
+panic: runtime error: integer divide by zero
+
+goroutine 1 [running]:
+```
+
+`panic` is also a built-in you call yourself. `panic("unknown operator " + op)` in `apply` starts the same unwinding for an operator the calculator does not know. A call to `panic` ends the function, so the compiler does not ask for a return after it. Deferred calls are the right place for cleanup such as closing a file, because they run on a panic as well as on a normal return.
+
+## recover stops a panic
+<StepMeta short="recover" kind="technique" />
+
+<Flow
+  label='A deferred function calls recover while the panic is unwinding, which stops the panic and returns its value to the function that deferred'
+  w={24}
+  h={11}
+  nodes={[
+    { id: 'main', label: 'main', sub: 'carries on', x: 0.5, y: 4.4, w: 4.5, h: 2, kind: 'client' },
+    { id: 'safe', label: 'safeEval', sub: 'defers a recover', x: 10, y: 4.4, w: 5, h: 2, kind: 'pattern' },
+    { id: 'apply', label: 'apply', sub: 'a / b panics', x: 19.2, y: 4.4, w: 4.3, h: 2, kind: 'pattern' },
+  ]}
+  hops={[
+    { from: 'main', to: 'safe', label: 'safeEval(8, /, 0)', note: 'The function defers an anonymous function before it does any work.' },
+    { from: 'safe', to: 'apply', label: 'apply(8, /, 0)', note: 'The call to apply is the risky part.' },
+    { from: 'apply', to: 'safe', label: 'panic', kind: 'error', note: 'The panic unwinds to safeEval, where the deferred function runs.', set: { apply: 'down', safe: 'hot' } },
+    { at: 'safe', note: 'recover() returns the panic value and stops the unwinding. It works because it is called directly by the deferred function.', set: { safe: 'good' }, tag: { safe: 'recovered' } },
+    { from: 'safe', to: 'main', label: '0', kind: 'response', note: 'safeEval returns normally with the value the deferred function set. main never sees a crash.', set: { main: 'good' } },
+  ]}
+/>
+
+`recover` is a built-in function that stops a panic. It does something only inside a **deferred function**, and only while the panic is running:
+
+```go
+func safeEval(a int, op string, b int) (result int) {
+	defer func() {
+		if r := recover(); r != nil {
+			fmt.Println("recovered:", r)
+			result = 0
+		}
+	}()
+	return apply(a, op, b)
+}
+```
+
+`safeEval(8, "/", 0)` prints `recovered: runtime error: integer divide by zero` and returns `0`. The deferred function changes the named result `result`, as in [Closures & defer](#/go/go-closures-defer). When there is no panic, `recover()` returns `nil` and the `if` does nothing.
+
+`recover` works only when the deferred function calls it **directly**. A helper called from the deferred function does not count:
+
+```go
+func stop() { fmt.Println("stop:", recover()) } // prints stop: <nil>
+
+defer func() { stop() }() // the panic keeps going
+```
+
+## Turn a panic into an error
+<StepMeta short="Boundary" kind="technique" />
+
+<Flow
+  label='A server handler recovers from a panic in its own request, logs it, and answers with an error, so one bad request does not stop the server'
+  w={24}
+  h={11}
+  nodes={[
+    { id: 'client', label: 'client', sub: 'sends 8 / 0', x: 0.5, y: 4.4, w: 4.5, h: 2, kind: 'client' },
+    { id: 'srv', label: 'net/http', sub: 'recovers per request', x: 10, y: 0.6, w: 5, h: 2, kind: 'server' },
+    { id: 'h', label: 'handler', sub: 'calls apply', x: 10, y: 8.2, w: 5, h: 2, kind: 'pattern' },
+    { id: 'log', label: 'log', sub: 'panic and stack', x: 19.2, y: 4.4, w: 4.3, h: 2, kind: 'db' },
+  ]}
+  hops={[
+    { from: 'client', to: 'srv', label: 'request', note: 'The server runs each request in its own goroutine.' },
+    { from: 'srv', to: 'h', label: 'serve', note: 'It calls the handler inside a function that has a deferred recover.' },
+    { from: 'h', to: 'srv', label: 'panic', kind: 'error', note: 'The handler hits the divide by zero. The panic unwinds to the server code.', set: { h: 'down' } },
+    { from: 'srv', to: 'log', label: 'log the stack', kind: 'event', note: 'The server recovers, logs the panic with its stack trace, and the process stays alive.', set: { log: 'good' } },
+    { from: 'srv', to: 'client', label: 'error answer', kind: 'error', note: 'That one request fails and the others carry on.', set: { client: 'hot' } },
+  ]}
+/>
+
+A library should not let its panics escape. At a **boundary**, such as the entry point of a library or a request handler, you can recover and return an error instead:
+
+```go
+func Eval(a int, op string, b int) (result int, err error) {
+	defer func() {
+		if r := recover(); r != nil {
+			err = fmt.Errorf("eval: %v", r)
+		}
+	}()
+	return apply(a, op, b), nil
+}
+```
+
+Now `Eval(8, "/", 0)` returns `0` and the error `eval: runtime error: integer divide by zero`. Callers handle it like any error. The standard `net/http` server does this for every request: a panic in your handler is recovered and logged, and the server keeps going.
+
+Recover only at such boundaries, and only when the code under it is not in a state that a panic may have corrupted. Do not scatter `recover` through ordinary code to hide bugs.
+
+## A panic in any goroutine ends the program
+<StepMeta short="Goroutines" kind="case" />
+
+<Flow
+  label='A panic in a goroutine cannot be recovered by main, so the whole program ends even though main was waiting'
+  w={24}
+  h={11}
+  nodes={[
+    { id: 'main', label: 'main', sub: 'has a recover', x: 0.5, y: 4.4, w: 4.5, h: 2, kind: 'client' },
+    { id: 'g', label: 'goroutine', sub: 'runs apply', x: 10, y: 4.4, w: 5, h: 2, kind: 'worker' },
+    { id: 'prog', label: 'program', sub: 'one process', x: 19.2, y: 4.4, w: 4.3, h: 2, kind: 'plain' },
+  ]}
+  hops={[
+    { from: 'main', to: 'g', label: 'go apply(8, /, 0)', note: 'main starts a goroutine and goes on. Its own recover covers only main.' },
+    { at: 'g', note: 'The division panics inside the goroutine. Only that goroutine is unwound.', set: { g: 'down' }, tag: { g: 'panicking' } },
+    { from: 'g', to: 'main', label: 'no one catches', kind: 'error', note: 'A panic does not cross to another goroutine, so main is never asked.', set: { main: 'hot' } },
+    { from: 'g', to: 'prog', label: 'exit 2', kind: 'error', note: 'Nothing recovered it, so the runtime stops the whole program, including main.', set: { prog: 'down', main: 'down' } },
+  ]}
+/>
+
+A panic belongs to the goroutine it happens in. It unwinds that goroutine's stack only. A `recover` in `main` or in another goroutine cannot see it. If nothing in that goroutine recovers, the runtime ends the **entire program**, not just that goroutine.
+
+So if you start a goroutine with `go` that may panic, the recover has to be inside it, in a deferred function at its top. This is why servers that run work in goroutines wrap each one. [Goroutines & the Scheduler](#/go/go-goroutines) covers the `go` statement.
+
+## When to panic
+<StepMeta short="When to panic" kind="idea" />
+
+<Flow
+  label='Bad user input is an error the caller can handle, while a broken program setup or an impossible state is a panic'
+  w={24}
+  h={11}
+  nodes={[
+    { id: 'input', label: 'bad input', sub: 'user typed 8 / x', x: 0.5, y: 0.6, w: 4.5, h: 2, kind: 'plain' },
+    { id: 'bug', label: 'impossible state', sub: 'switch fell through', x: 0.5, y: 8.2, w: 4.5, h: 2, kind: 'plain' },
+    { id: 'err', label: 'return error', sub: 'caller decides', x: 10, y: 0.6, w: 5, h: 2, kind: 'pattern' },
+    { id: 'pan', label: 'panic', sub: 'stop loudly', x: 10, y: 8.2, w: 5, h: 2, kind: 'pattern' },
+    { id: 'main', label: 'startup', sub: 'MustParse at init', x: 19.2, y: 4.4, w: 4.3, h: 2, kind: 'client' },
+  ]}
+  hops={[
+    { from: 'input', to: 'err', label: 'parse error', kind: 'error', note: 'Users make mistakes all the time. That is expected, so the function returns an error.', set: { err: 'good' } },
+    { from: 'bug', to: 'pan', label: 'cannot happen', kind: 'error', note: 'If the code reaches a branch that should be impossible, the program has a bug. Stopping is honest.', set: { pan: 'hot' } },
+    { from: 'pan', to: 'main', label: 'MustParse', note: 'A Must helper panics when a constant that is part of the source is wrong.', set: { main: 'active' } },
+    { at: 'main', note: 'The mistake shows up the first time the program starts, never in front of a user.', tag: { main: 'fails fast' } },
+  ]}
+/>
+
+Use an **error** when the failure comes from outside the program: bad input, a missing file, a network failure. Use a **panic** when the program itself is wrong. The default branch of `apply` is an example: the parser never lets an unknown operator through, so reaching it means a bug.
+
+The second good case is a `Must` helper. A function whose name starts with `Must` panics instead of returning an error, and is meant for values fixed in the source. The standard library has `regexp.MustCompile` and `template.Must`. You can write your own over a `Parse` function, assumed here to return an `Expr` and an error:
+
+```go
+func MustParse(expr string) Expr {
+	e, err := Parse(expr)
+	if err != nil {
+		panic(err)
+	}
+	return e
+}
+
+var half = MustParse("8 / 2")
+```
+
+If the constant `"8 / 2"` is ever mistyped, the program fails at start-up, on the first run, which is when you want to find out. Never call a `Must` function with input from a user.
+
+## Not exceptions
+<StepMeta short="No exceptions" kind="case" />
+
+<Flow
+  label='Control flow through panic and recover is hard to read, so Go code returns errors for expected failures and keeps panic for bugs'
+  w={24}
+  h={11}
+  nodes={[
+    { id: 'code', label: 'your code', sub: 'ordinary flow', x: 0.5, y: 4.4, w: 4.5, h: 2, kind: 'client' },
+    { id: 'err', label: 'errors', sub: 'visible returns', x: 10, y: 0.6, w: 5, h: 2, kind: 'pattern' },
+    { id: 'pan', label: 'panic', sub: 'a hidden jump', x: 10, y: 8.2, w: 5, h: 2, kind: 'pattern' },
+    { id: 'rule', label: 'the rule', sub: 'errors for expected', x: 19.2, y: 4.4, w: 4.3, h: 2, kind: 'plain' },
+  ]}
+  hops={[
+    { from: 'code', to: 'err', label: 'expected failure', note: 'Not found, invalid, timed out: these are normal outcomes.', set: { err: 'good' } },
+    { from: 'code', to: 'pan', label: 'jump up the stack', note: 'A panic skips every line between the fault and the recover. A reader cannot see it.', set: { pan: 'down' } },
+    { from: 'err', to: 'rule', label: 'use for flow', kind: 'response', note: 'Errors show on the page, at each call. That is why Go uses them.' },
+    { from: 'pan', to: 'rule', label: 'keep for bugs', kind: 'error', note: 'Panics are for bugs and impossible states, and recover marks a boundary.', set: { rule: 'good' } },
+  ]}
+/>
+
+`panic` and `recover` look like `throw` and `catch`, and people sometimes use them that way. Resist it. A panic jumps over every line between the fault and the recover, so the reader cannot see where a function exits. That is the very thing Go's errors are designed to avoid, as [Errors Are Values](#/go/go-errors) says. Code that uses panic for normal flow is also slower and surprises its callers.
+
+The rule: expected failures are errors, returned and checked. A panic means a bug or a broken start-up, and `recover` stands at a boundary such as a server's request loop to keep one failure from ending everything.
+
+## Panics in short
+<StepMeta short="Recap" kind="recap" />
+
+<Flow
+  label='A fault becomes a panic, the stack unwinds running deferred calls, and a recover at a boundary can turn it into an error'
+  w={24}
+  h={10}
+  nodes={[
+    { id: 'fault', label: 'fault', sub: 'bug or panic call', x: 0.5, y: 3.7, w: 4.5, h: 2, kind: 'plain' },
+    { id: 'unwind', label: 'unwinding', sub: 'defers run', x: 10, y: 0.6, w: 5, h: 2, kind: 'pattern' },
+    { id: 'rec', label: 'recover', sub: 'in a deferred func', x: 10, y: 6.8, w: 5, h: 2, kind: 'pattern' },
+    { id: 'end', label: 'end', sub: 'error or exit 2', x: 19.2, y: 3.7, w: 4.3, h: 2, kind: 'client' },
+  ]}
+  hops={[
+    { from: 'fault', to: 'unwind', label: 'panic', kind: 'error', note: 'The panic unwinds the stack of one goroutine.' },
+    { from: 'unwind', to: 'end', label: 'no recover', kind: 'error', note: 'If nothing recovers, the whole program exits with status 2.', set: { end: 'down' } },
+    { from: 'unwind', to: 'rec', label: 'a deferred call', note: 'A deferred function may call recover while unwinding.' },
+    { from: 'rec', to: 'end', label: 'return error', kind: 'response', note: 'The boundary turns the panic into an ordinary error.', set: { rec: 'good', end: 'good' } },
+  ]}
+/>
+
+- Run-time faults such as divide by zero, an index out of range or a nil map write panic; `panic(v)` does it on purpose.
+- A panic unwinds the goroutine's stack and runs its deferred calls on the way.
+- `recover()` stops a panic only when called directly in a deferred function, and returns the panic value.
+- At a boundary, recover and return an error; `net/http` does this for every request.
+- A panic in any goroutine ends the whole program unless that goroutine recovers it.
+- Return errors for expected failures; panic for bugs, impossible states and `Must` helpers at start-up.
+
+Next, [Generics](#/go/go-generics) shows how to write code once for many types.

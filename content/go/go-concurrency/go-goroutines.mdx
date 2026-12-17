@@ -1,0 +1,315 @@
+---
+title: "Goroutines & the Scheduler"
+order: 1
+group: "Goroutines & Channels"
+summary: "Start concurrent work with the go keyword, see why main must wait, and learn how the runtime scheduler runs many goroutines on a few threads with GOMAXPROCS and growable stacks."
+minutes: 15
+level: intermediate
+status: ready
+learn:
+  - text: How the go statement starts a goroutine and why it returns at once
+    step: 2
+  - text: Why the program ends when main returns, even if goroutines are still working
+    step: 3
+  - text: How a WaitGroup makes main wait for its goroutines
+    step: 4
+  - text: How G, M, P and GOMAXPROCS let many goroutines share a few threads
+    step: 6
+  - text: Why goroutines are cheap and how a blocked one leaks
+    step: 8
+---
+
+A program that downloads three thumbnails one after another spends most of its time waiting for the network. Go makes it cheap to start the three downloads together. The tool is the **goroutine**: a function call that runs independently of the code that started it.
+
+The example is a thumbnail downloader. The download is simulated with `time.Sleep`, so nothing touches the network. For what a thread is, see [Processes & Threads](#/backend/processes-threads). Python threads share one lock for CPU work ([Threads & the GIL](#/python/py-threads-gil)), and Rust threads map one-to-one onto OS threads ([Threads & Channels](#/rust/rs-threads-channels)). Press **Replay**, **Pause** or **Step** under each Flow.
+
+## Three thumbnails, one at a time
+<StepMeta short="Thumbnails" kind="problem" />
+
+<Flow
+  label='Three downloads that each wait 100 ms take 300 ms one after another, but started together they overlap and the batch takes about 100 ms'
+  w={24}
+  h={12}
+  nodes={[
+    { id: 'main', label: 'fetchAll', sub: 'three file names', x: 0.5, y: 4.6, w: 4.5, h: 2, kind: 'client' },
+    { id: 'd1', label: 'download', sub: 'a.jpg', x: 10, y: 0.2, w: 5, h: 2, kind: 'worker' },
+    { id: 'd2', label: 'download', sub: 'b.jpg', x: 10, y: 3.9, w: 5, h: 2, kind: 'worker' },
+    { id: 'd3', label: 'download', sub: 'c.jpg', x: 10, y: 7.6, w: 5, h: 2, kind: 'worker' },
+    { id: 'out', label: 'thumbnails', sub: '3 files', x: 19.2, y: 4.6, w: 4.3, h: 2, kind: 'plain' },
+  ]}
+  hops={[
+    { from: 'main', to: ['d1', 'd2', 'd3'], label: 'go download', note: 'Each file gets its own goroutine. They all start before any of them finishes.', set: { d1: 'active', d2: 'active', d3: 'active' } },
+    { at: 'd2', note: 'Each download sleeps 100 ms to stand for the network. The waits overlap, so the batch takes about 100 ms, not 300 ms.', tag: { d2: '100 ms' } },
+    { from: 'd2', to: 'out', label: 'thumbnail', kind: 'data', note: 'Every goroutine produces its file as soon as its wait is over.', set: { out: 'good', d1: 'good', d2: 'good', d3: 'good' } },
+    { at: 'main', note: 'But how does fetchAll know that all three are done? Plain function calls return a result. Goroutines do not.', tag: { main: 'who waits?' } },
+  ]}
+/>
+
+Each download waits about 100 ms. In a loop, three downloads take 300 ms and the CPU idles almost the whole time. With three goroutines the sleeps overlap and the batch takes about 100 ms.
+
+Two questions follow. How do you **start** work without waiting for it? And how do you **wait** for it when you do need the result? The next steps answer both, then look at how the runtime runs thousands of these on a handful of threads.
+
+## The go statement
+<StepMeta short="go f()" kind="technique" />
+
+<Flow
+  label='A go statement hands a new goroutine to the scheduler and the calling code continues on the next line without waiting for it'
+  w={24}
+  h={11}
+  nodes={[
+    { id: 'main', label: 'main', sub: 'caller', x: 0.5, y: 4.4, w: 4.5, h: 2, kind: 'client' },
+    { id: 'sched', label: 'scheduler', sub: 'runtime', x: 10, y: 4.4, w: 5, h: 2, kind: 'worker' },
+    { id: 'g', label: 'goroutine', sub: 'download b.jpg', x: 19.2, y: 4.4, w: 4.3, h: 2, kind: 'worker' },
+  ]}
+  hops={[
+    { from: 'main', to: 'sched', label: 'go download(b)', note: 'The go statement evaluates the arguments now, then asks the scheduler to run the call as a new goroutine.' },
+    { from: 'sched', to: 'main', label: 'next line', kind: 'response', note: 'It returns at once. The caller never gets a result or a handle back.', set: { main: 'active' } },
+    { from: 'sched', to: 'g', label: 'start', kind: 'event', note: 'Some time later the scheduler gives the new goroutine a thread to run on.', set: { g: 'active' } },
+    { at: 'g', note: 'The goroutine sleeps 100 ms, which stands for the download.', tag: { g: 'sleeping' } },
+    { at: 'g', note: 'It prints its line and returns. Any value it returned is thrown away.', tag: { g: 'done' }, set: { g: 'good' } },
+  ]}
+/>
+
+Put `go` in front of a function call and the call runs as a new goroutine. Here is the simulated download:
+
+```go
+func download(name string) {
+	time.Sleep(100 * time.Millisecond) // simulated download
+	fmt.Println("done", name)
+}
+```
+
+An ordinary call blocks until the function returns. A `go` call does not:
+
+```go
+download("a.jpg")    // main waits 100 ms here
+go download("b.jpg") // main moves on at once
+```
+
+The arguments are evaluated at the `go` line, so `"b.jpg"` is fixed before the new goroutine starts. The result of the call is discarded, which means a goroutine reports back by other means: a channel ([Channels](#/go/go-channels)) or shared memory under a lock ([Mutex, WaitGroup & Once](#/go/go-sync)).
+
+## When main returns
+<StepMeta short="main exits" kind="idea" />
+
+<Flow
+  label='main starts two goroutines and returns at once, so the process exits and the downloads are stopped before they print anything'
+  w={24}
+  h={11}
+  nodes={[
+    { id: 'main', label: 'main', sub: 'starts, then returns', x: 0.5, y: 4.4, w: 4.5, h: 2, kind: 'client' },
+    { id: 'g1', label: 'goroutine', sub: 'a.jpg', x: 10, y: 0.6, w: 5, h: 2, kind: 'worker' },
+    { id: 'g2', label: 'goroutine', sub: 'b.jpg', x: 10, y: 8.2, w: 5, h: 2, kind: 'worker' },
+    { id: 'exit', label: 'process', sub: 'exits', x: 19.2, y: 4.4, w: 4.3, h: 2, kind: 'plain' },
+  ]}
+  hops={[
+    { from: 'main', to: ['g1', 'g2'], label: 'go download', note: 'Two goroutines are created. Neither has run a single line yet.', set: { g1: 'active', g2: 'active' } },
+    { at: 'main', note: 'main has nothing left to do, so it reaches the closing brace and returns.', tag: { main: 'returns' } },
+    { from: 'main', to: 'exit', label: 'return', kind: 'event', note: 'When main returns the program ends. The runtime does not wait for other goroutines.' },
+    { from: 'exit', to: ['g1', 'g2'], label: 'stopped', kind: 'error', note: 'Both are cut off in the middle of their 100 ms sleep. Neither prints done.', set: { g1: 'down', g2: 'down' } },
+  ]}
+/>
+
+Say `main` runs three `go download(...)` lines and then ends. The program prints nothing. The three goroutines were started, but `main` returned about a microsecond later and the process exited, long before the 100 ms sleeps ended.
+
+This is the most common first bug with goroutines. The rule is short: **a goroutine lives only while the program does, and the program ends when `main` returns.** Output that appears sometimes and not other times is the usual sign. A `time.Sleep` at the end of `main` hides the problem until a download takes longer than the guess. Use a real wait, which is the next step.
+
+## Waiting with a WaitGroup
+<StepMeta short="WaitGroup" kind="technique" />
+
+<Flow
+  label='A WaitGroup counts three goroutines up before they start, each calls Done when it finishes, and Wait blocks main until the count is zero'
+  w={24}
+  h={12}
+  nodes={[
+    { id: 'main', label: 'main', sub: 'Add, then Wait', x: 0.5, y: 4.6, w: 4.5, h: 2, kind: 'client' },
+    { id: 'g1', label: 'goroutine', sub: 'a.jpg', x: 10, y: 0.2, w: 5, h: 2, kind: 'worker' },
+    { id: 'g2', label: 'goroutine', sub: 'b.jpg', x: 10, y: 3.9, w: 5, h: 2, kind: 'worker' },
+    { id: 'g3', label: 'goroutine', sub: 'c.jpg', x: 10, y: 7.6, w: 5, h: 2, kind: 'worker' },
+    { id: 'wg', label: 'WaitGroup', sub: 'a counter', x: 19.2, y: 4.6, w: 4.3, h: 2, kind: 'pattern' },
+  ]}
+  hops={[
+    { from: 'main', to: ['g1', 'g2', 'g3'], label: 'wg.Add, go', note: 'For each file main calls Add(1) first and then starts the goroutine. After three turns the count is 3.', set: { g1: 'active', g2: 'active', g3: 'active' }, tag: { wg: 'count 3' } },
+    { at: 'main', note: 'main calls Wait. It blocks until the count reaches zero.', set: { main: 'hot' } },
+    { from: 'g1', to: 'wg', label: 'Done', kind: 'event', note: 'The first download finishes and subtracts one.', set: { g1: 'good' }, tag: { wg: 'count 2' } },
+    { from: 'g2', to: 'wg', label: 'Done', kind: 'event', note: 'The second finishes. Order does not matter: only the count does.', set: { g2: 'good' }, tag: { wg: 'count 1' } },
+    { from: 'g3', to: 'wg', label: 'Done', kind: 'event', note: 'The third brings the count to zero.', set: { g3: 'good', wg: 'good' }, tag: { wg: 'count 0' } },
+    { at: 'main', note: 'Wait returns, and main can go on, knowing every download is complete.', set: { main: 'good' } },
+  ]}
+/>
+
+A `sync.WaitGroup` is a counter with a blocking `Wait`. This is a preview; [Mutex, WaitGroup & Once](#/go/go-sync) covers the rules in full.
+
+```go
+package main
+
+import (
+	"fmt"
+	"sync"
+	"time"
+)
+
+func download(name string) {
+	time.Sleep(100 * time.Millisecond) // simulated download
+	fmt.Println("done", name)
+}
+
+func main() {
+	names := []string{"a.jpg", "b.jpg", "c.jpg"}
+	var wg sync.WaitGroup
+	for _, name := range names {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			download(name)
+		}()
+	}
+	wg.Wait()
+}
+```
+
+`Add(1)` runs in `main`, before the `go` line, so the count is right by the time `Wait` runs. `defer wg.Done()` subtracts one when the goroutine ends, even by panic. All three lines print after about 100 ms, in any order, because the goroutines finish in no fixed order. The closure uses `name` directly. That is safe since Go 1.22, which gave every loop iteration its own variable (for a module whose `go` line is 1.22 or later). Before 1.22 all three closures shared one `name`.
+
+## Concurrency is not parallelism
+<StepMeta short="Concurrent" kind="idea" />
+
+<Flow
+  label='Three goroutines are concurrent by design, on one core they take turns, and on several cores they also run at the same moment'
+  w={24}
+  h={11}
+  nodes={[
+    { id: 'g', label: 'goroutines', sub: '3 ready', x: 0.5, y: 4.4, w: 4.5, h: 2, kind: 'worker' },
+    { id: 'c1', label: 'core 1', sub: 'takes turns', x: 10, y: 0.6, w: 5, h: 2, kind: 'plain' },
+    { id: 'c2', label: 'core 2', sub: 'runs beside it', x: 10, y: 8.2, w: 5, h: 2, kind: 'plain' },
+    { id: 'out', label: 'program', sub: 'all finished', x: 19.2, y: 4.4, w: 4.3, h: 2, kind: 'plain' },
+  ]}
+  hops={[
+    { at: 'g', note: 'Three independent tasks exist. That is concurrency: the program is structured as pieces that can make progress on their own.', tag: { g: '3 ready' } },
+    { from: 'g', to: 'c1', label: 'a, then c', note: 'On one core the scheduler runs one goroutine until it waits, then switches to another. They overlap in time but never run at the same instant.', set: { c1: 'active' } },
+    { from: 'g', to: 'c2', label: 'b, at once', note: 'A second core runs b at the very same moment. That is parallelism: execution at the same time.', set: { c2: 'active' } },
+    { from: 'c1', to: 'out', label: 'a, c done', kind: 'response', note: 'The same program is correct either way. The runtime decides how much runs in parallel.', set: { c1: 'good' } },
+    { from: 'c2', to: 'out', label: 'b done', kind: 'response', note: 'Rob Pike\'s talk title puts it in one line: concurrency is not parallelism.', set: { c2: 'good', out: 'good' } },
+  ]}
+/>
+
+The two words are often mixed up. **Concurrency** is a way of structuring a program as independent tasks. **Parallelism** is running tasks at the same instant on several cores. A concurrent program may run in parallel, but does not have to.
+
+Take the three downloads. On a machine with one core they are still concurrent, and the sleeps still overlap, because a sleeping goroutine uses no core. For work that burns CPU, such as resizing the three images, one core gives no speed-up: the goroutines take turns. Four cores can resize three images side by side. You write the same code in both cases.
+
+## G, M, P and GOMAXPROCS
+<StepMeta short="G, M, P" kind="idea" />
+
+<Flow
+  label='Each processor P holds a queue of goroutines G, hands the next one to an OS thread M, and the number of Ps is GOMAXPROCS'
+  w={24}
+  h={11}
+  nodes={[
+    { id: 'g', label: 'goroutines', sub: 'G, thousands', x: 0.5, y: 4.4, w: 4.5, h: 2, kind: 'worker' },
+    { id: 'p', label: 'processor', sub: 'P, run queue', x: 10, y: 0.6, w: 5, h: 2, kind: 'pattern' },
+    { id: 'm', label: 'OS thread', sub: 'M', x: 10, y: 8.2, w: 5, h: 2, kind: 'worker' },
+    { id: 'cpu', label: 'CPU core', sub: 'real hardware', x: 19.2, y: 4.4, w: 4.3, h: 2, kind: 'plain' },
+  ]}
+  hops={[
+    { from: 'g', to: 'p', label: 'run queue', note: 'A goroutine (G) that is ready to run waits in the queue of a processor (P).', tag: { p: 'GOMAXPROCS 4' } },
+    { at: 'p', note: 'The number of Ps is GOMAXPROCS. It is how many goroutines can run Go code at one moment. The default is the number of CPUs.' },
+    { from: 'p', to: 'm', label: 'next G', note: 'The P hands its next G to an OS thread (M). A thread needs a P to run Go code.', set: { m: 'active' } },
+    { from: 'm', to: 'cpu', label: 'run', note: 'The operating system puts the thread on a core. Many Gs, a few Ms, one P per running M.', set: { cpu: 'active' } },
+    { at: 'p', note: 'Since Go 1.25 on Linux the default also respects a container CPU limit. Older releases looked at the host CPUs, which could be far more than the container was allowed.', tag: { p: 'container limit' } },
+  ]}
+/>
+
+The runtime has its own **scheduler** and uses three letters for its parts:
+
+- **G** is a goroutine: its stack and the point where it stopped.
+- **M** is an OS thread, "machine".
+- **P** is a processor: a right to run Go code, with a queue of ready Gs.
+
+`GOMAXPROCS` is the number of Ps, so the number of goroutines that run Go code at one instant. It defaults to the number of CPUs. Since Go 1.25 on Linux it also respects the CPU limit of a container. Read it with `runtime.GOMAXPROCS(0)`, and override it with the environment variable of the same name. A machine with 8 CPUs runs at most 8 goroutines in parallel, however many exist. The scheduler multiplexes thousands of Gs onto those Ms.
+
+## Small stacks, blocking and preemption
+<StepMeta short="Cheap" kind="idea" />
+
+<Flow
+  label='A goroutine starts with a small stack, parks when it blocks so its thread stays free, and a busy loop is interrupted by preemption'
+  w={24}
+  h={11}
+  nodes={[
+    { id: 'g', label: 'goroutine', sub: 'small stack', x: 0.5, y: 4.4, w: 4.5, h: 2, kind: 'worker' },
+    { id: 'sched', label: 'scheduler', sub: 'runtime', x: 10, y: 0.6, w: 5, h: 2, kind: 'worker' },
+    { id: 'other', label: 'other goroutine', sub: 'a busy loop', x: 19.2, y: 4.4, w: 4.3, h: 2, kind: 'worker' },
+  ]}
+  hops={[
+    { at: 'g', note: 'A new goroutine starts with a stack of a few kilobytes. When it needs more, the runtime copies it to a bigger one.', tag: { g: 'few KB' } },
+    { from: 'g', to: 'sched', label: 'Sleep, blocks', note: 'The goroutine blocks, on a sleep here, but it could be a channel or a lock. It is parked and its thread is free at once.', set: { g: 'hot' } },
+    { from: 'sched', to: 'other', label: 'run next', note: 'The same thread runs another goroutine while the first one waits.', set: { other: 'active' } },
+    { at: 'other', note: 'This one loops for a long time and never blocks, so it would never give the thread back.', tag: { other: 'busy loop' } },
+    { from: 'sched', to: 'other', label: 'preempt', kind: 'event', note: 'Since Go 1.14 the runtime can interrupt a goroutine asynchronously, even in a tight loop, so others get a turn.', set: { other: 'hot' } },
+    { from: 'sched', to: 'g', label: 'wake up', kind: 'event', note: 'When the 100 ms are over the scheduler makes the first goroutine ready again.', set: { g: 'good' } },
+  ]}
+/>
+
+Three facts explain why goroutines are cheap enough to start by the thousand.
+
+- **Stacks start small and grow.** An OS thread reserves a fixed stack, typically measured in megabytes. A goroutine begins with a few kilobytes, and the runtime copies it to a larger block when it runs out. A program with 10,000 goroutines costs tens of megabytes. As many OS threads would reserve gigabytes.
+- **Blocking is cheap.** When a goroutine waits on a channel, a lock or a sleep, the scheduler parks it and runs another on the same thread. No thread sits idle for each waiting goroutine.
+- **Preemption is automatic.** Since Go 1.14 a goroutine that never blocks can still be interrupted, so one busy loop does not freeze the rest.
+
+Cheap does not mean free. Each goroutine still holds its stack and everything its variables point to.
+
+## Goroutine leaks
+<StepMeta short="Leaks" kind="idea" />
+
+<Flow
+  label='A goroutine sends its result to a channel that nobody reads any more, blocks for good, and the runtime keeps it and its memory alive'
+  w={24}
+  h={11}
+  nodes={[
+    { id: 'main', label: 'caller', sub: 'gives up early', x: 0.5, y: 4.4, w: 4.5, h: 2, kind: 'client' },
+    { id: 'rt', label: 'runtime', sub: 'tracks every G', x: 10, y: 0.6, w: 5, h: 2, kind: 'worker' },
+    { id: 'g', label: 'fetch goroutine', sub: 'sends one result', x: 10, y: 8.2, w: 5, h: 2, kind: 'worker' },
+    { id: 'ch', label: 'results', sub: 'channel, no reader', x: 19.2, y: 4.4, w: 4.3, h: 2, kind: 'queue' },
+  ]}
+  hops={[
+    { from: 'main', to: 'g', label: 'go fetch', note: 'The caller starts a goroutine that will send one result on a channel.', set: { g: 'active' } },
+    { at: 'main', note: 'The caller times out and returns. Nobody will ever receive from the channel.', tag: { main: 'returned' }, set: { main: 'good' } },
+    { from: 'g', to: 'ch', label: 'send result', kind: 'data', note: 'The send waits for a receiver. None exists, so the goroutine blocks.', set: { g: 'hot', ch: 'hot' } },
+    { at: 'g', note: 'Blocked forever. It never returns, so its stack and every value it points to stay allocated.', tag: { g: 'blocked' } },
+    { from: 'rt', to: 'g', label: 'cannot free', kind: 'error', note: 'The garbage collector frees memory, not goroutines that have not returned. This one is leaked.', set: { g: 'down' } },
+  ]}
+/>
+
+A goroutine that blocks forever is a **goroutine leak**. The runtime never collects a goroutine that has not returned, because it cannot know that nothing will wake it. The usual cause is a send or receive on a channel that nobody else uses any more.
+
+The cost is quiet. Each leaked goroutine keeps its stack and the memory it references. A server that leaks one goroutine per request slowly runs out of memory. `runtime.NumGoroutine()` returns the number of goroutines now, so a count that climbs and never falls is the signal.
+
+The fix is to give every goroutine a way to end: a buffered channel that holds its one result, a `done` channel it also waits on, or a context. Those are in [select, Timeouts & Tickers](#/go/go-select) and [Context: Cancellation & Timeouts](#/go/go-context).
+
+## Goroutines in short
+<StepMeta short="Recap" kind="recap" />
+
+<Flow
+  label='The go statement starts a goroutine, main must wait for it, the scheduler maps Gs onto Ms through Ps, and a blocked goroutine can leak'
+  w={24}
+  h={10}
+  nodes={[
+    { id: 'go', label: 'go f()', sub: 'starts a goroutine', x: 0.5, y: 3.7, w: 4.5, h: 2, kind: 'client' },
+    { id: 'wait', label: 'WaitGroup', sub: 'main waits', x: 10, y: 0.6, w: 5, h: 2, kind: 'pattern' },
+    { id: 'sched', label: 'scheduler', sub: 'G on M through P', x: 10, y: 6.8, w: 5, h: 2, kind: 'worker' },
+    { id: 'leak', label: 'leak', sub: 'blocked forever', x: 19.2, y: 3.7, w: 4.3, h: 2, kind: 'plain' },
+  ]}
+  hops={[
+    { from: 'go', to: 'wait', label: 'wait for it', note: 'Nothing waits by itself. If main returns first, the goroutine is stopped.' },
+    { from: 'go', to: 'sched', label: 'runs on a thread', note: 'The scheduler runs it on a thread when a P is free.', set: { sched: 'good' } },
+    { from: 'sched', to: 'leak', label: 'never ends?', note: 'A goroutine that blocks for good is never collected.', set: { leak: 'down' } },
+    { from: 'wait', to: 'go', label: 'count 0', kind: 'response', note: 'A WaitGroup lets main know that every goroutine has returned.', set: { wait: 'good' } },
+  ]}
+/>
+
+- `go f(x)` starts `f` as a goroutine and returns at once; the arguments are evaluated at the `go` line.
+- When `main` returns, the program ends and other goroutines are stopped.
+- A `WaitGroup` makes `main` wait: `Add` before `go`, `Done` when finished, `Wait` to block.
+- Concurrency is structure; parallelism is running at the same instant. `GOMAXPROCS` bounds the second.
+- The scheduler runs many goroutines (G) on a few threads (M) through processors (P).
+- Stacks start small and grow, blocking parks a goroutine, and preemption (Go 1.14) stops busy loops.
+- A goroutine that can never finish is a leak. Give each one a way to end.
+
+Next, [Channels](#/go/go-channels) is how goroutines pass values to each other.

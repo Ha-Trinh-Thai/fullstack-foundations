@@ -1,0 +1,262 @@
+---
+title: "The Garbage Collector & GC Tuning"
+order: 8
+group: "Performance"
+summary: "How Go's concurrent mark-and-sweep collector works, what GOGC and GOMEMLIMIT control, reading gctrace and memory stats, and when tuning helps, plus a map of the whole track."
+minutes: 16
+level: advanced
+status: ready
+learn:
+  - text: "How the concurrent tri-colour mark-and-sweep collector finds garbage"
+    step: 2
+  - text: "Why a write barrier keeps pauses short"
+    step: 3
+  - text: "What GOGC controls, and how it trades memory for CPU"
+    step: 4
+  - text: "What GOMEMLIMIT adds, and why containers need it"
+    step: 5
+  - text: "How to read gctrace and runtime.ReadMemStats"
+    step: 6
+  - text: "Why you cut garbage before you tune the collector"
+    step: 7
+---
+
+Go frees memory for you. A **garbage collector** (GC) runs inside every Go program, finds the values that nothing points at any more and reclaims their space. You almost never think about it, until a service uses more memory than expected or stalls under load. This lesson explains how the collector works and the two knobs you can turn.
+
+The example is an in-memory cache service under load. It keeps recently used entries in a map and builds a lot of short-lived values for each request. The load is simulated: the numbers below are chosen to make the arithmetic easy, not measured. Python's collector works differently; see [Memory & Garbage Collection](#/python/py-memory-gc) for the contrast. Use **Replay**, **Pause** or **Step** under each Flow to follow it hop by hop.
+
+## A cache that keeps growing
+<StepMeta short="Memory grows" kind="problem" />
+
+<Flow
+  label='A cache service allocates entries and short-lived request garbage, so its heap grows until something frees the garbage that nothing points at'
+  w={24}
+  h={11}
+  nodes={[
+    { id: 'rq', label: 'requests', sub: 'simulated load', x: 0.5, y: 4.4, w: 4.5, h: 2, kind: 'client' },
+    { id: 'svc', label: 'cache service', sub: 'map of entries', x: 10, y: 4.4, w: 5, h: 2, kind: 'server' },
+    { id: 'live', label: 'live entries', sub: 'still referenced', x: 19.2, y: 0.8, w: 4.3, h: 2, kind: 'plain' },
+    { id: 'gar', label: 'garbage', sub: 'unreferenced', x: 19.2, y: 8, w: 4.3, h: 2, kind: 'plain' },
+  ]}
+  hops={[
+    { from: 'rq', to: 'svc', label: 'Get, Set', kind: 'request', note: 'Each request builds keys, buffers and temporary slices, and sometimes stores an entry.' },
+    { from: 'svc', to: 'live', label: 'entries kept', kind: 'data', note: 'Entries in the map are reachable, so they must stay.', tag: { live: 'reachable' } },
+    { from: 'svc', to: 'gar', label: 'temporaries', kind: 'data', note: 'Buffers and slices from finished requests are not referenced by anything now.', set: { gar: 'hot' }, tag: { gar: 'unreachable' } },
+    { at: 'gar', note: 'Nobody calls free in Go. Something must find this garbage, or the heap grows without bound.' },
+  ]}
+/>
+
+In C you call `free`. In Go you do not: you stop referencing a value and the runtime reclaims it. That removes a whole class of bugs (use after free, double free), and costs the collector's work. The collector has to decide, while your program keeps running, which values are still reachable. The next steps show how, and how to control how often it runs.
+
+## Concurrent tri-colour mark and sweep
+<StepMeta short="Mark and sweep" kind="idea" />
+
+<Flow
+  label='The collector marks reachable values starting from the roots using three colours, then sweeps the unmarked ones back into free memory, mostly while the program runs'
+  w={24}
+  h={12}
+  nodes={[
+    { id: 'rt', label: 'roots', sub: 'stacks, globals', x: 0.5, y: 4.8, w: 4.5, h: 2, kind: 'plain' },
+    { id: 'wh', label: 'white', sub: 'not seen yet', x: 10, y: 0.4, w: 5, h: 2, kind: 'plain' },
+    { id: 'gy', label: 'grey', sub: 'seen, to scan', x: 10, y: 4.8, w: 5, h: 2, kind: 'plain' },
+    { id: 'bk', label: 'black', sub: 'seen, scanned', x: 10, y: 9.2, w: 5, h: 2, kind: 'plain' },
+    { id: 'sw', label: 'sweep', sub: 'frees white', x: 19.2, y: 4.8, w: 4.3, h: 2, kind: 'worker' },
+  ]}
+  hops={[
+    { from: 'rt', to: 'gy', label: 'start here', kind: 'data', note: 'Marking begins at the roots: goroutine stacks and global variables. What they point at turns grey.', set: { gy: 'active' } },
+    { from: 'gy', to: 'bk', label: 'scan', kind: 'data', note: 'The collector scans a grey value, greys everything it points at, and turns the scanned one black.', set: { bk: 'active' } },
+    { at: 'wh', note: 'Everything still white when the greys run out was never reached. It is garbage.', set: { wh: 'hot' } },
+    { from: 'wh', to: 'sw', label: 'unreachable', kind: 'data', note: 'Sweeping returns the memory of white values to the allocator for reuse.', set: { sw: 'active' } },
+    { at: 'sw', note: 'Marking runs concurrently on background workers while your goroutines keep going. Go does not move values, so pointers stay valid.', set: { sw: 'good' } },
+  ]}
+/>
+
+Go's collector is **concurrent**, **tri-colour** and **mark-and-sweep**. Three ideas:
+
+- **Mark.** Starting from the **roots** (stacks and global variables), the collector follows pointers. A value is **white** until seen, **grey** when seen but not yet scanned, and **black** when scanned. When no grey values remain, anything still white is unreachable.
+- **Sweep.** Unreachable memory goes back to the allocator, lazily, as the program allocates.
+- **Concurrent.** Most of the marking runs in background workers while the program continues. The collector is **non-moving** (it does not shuffle values around) and **non-generational** (it does not treat young values specially).
+
+That differs from a reference-counting design such as CPython's, where each value counts its owners. A tracing collector finds whole unreachable groups, cycles included, at the price of a periodic walk of the live data.
+
+## Write barrier and short pauses
+<StepMeta short="Barrier, pauses" kind="idea" />
+
+<Flow
+  label='While marking runs, the program may change pointers, so a write barrier records those writes, and only two short stop-the-world phases remain'
+  w={24}
+  h={11}
+  nodes={[
+    { id: 'gc', label: 'collector', sub: 'marking', x: 0.5, y: 4.4, w: 4.5, h: 2, kind: 'worker' },
+    { id: 'gr', label: 'your goroutines', sub: 'still running', x: 10, y: 0.8, w: 5, h: 2, kind: 'worker' },
+    { id: 'wb', label: 'write barrier', sub: 'on during mark', x: 10, y: 8, w: 5, h: 2, kind: 'pattern' },
+    { id: 'stw', label: 'stop the world', sub: 'short phases', x: 19.2, y: 4.4, w: 4.3, h: 2, kind: 'plain' },
+  ]}
+  hops={[
+    { from: 'gc', to: 'stw', label: 'start mark', kind: 'event', note: 'A brief stop-the-world phase turns the write barrier on and begins marking. Goroutines then resume.', set: { stw: 'hot' } },
+    { at: 'gr', note: 'While marking, your goroutines keep changing pointers. The collector must not lose a live value because of it.', set: { gr: 'active' } },
+    { from: 'gr', to: 'wb', label: 'pointer write', kind: 'request', note: 'Each pointer write runs a little extra code, the barrier, that tells the collector about the new pointer.', set: { wb: 'active' } },
+    { from: 'wb', to: 'gc', label: 'grey it', kind: 'response', note: 'The collector learns about the new edge, so the target is not freed while still in use.' },
+    { from: 'gc', to: 'stw', label: 'finish mark', kind: 'event', note: 'A second short pause ends the cycle and turns the barrier off. The long work happened with the program running.', set: { stw: 'good', gc: 'good' } },
+  ]}
+/>
+
+The cost of being concurrent is the **write barrier**. While a mark phase is on, every pointer write in your program runs a few extra instructions, so the collector sees changes made behind its back. It also uses CPU: part of the processors go to marking, and a goroutine that allocates fast may be asked to help.
+
+The payoff is **short pauses**. The collector stops the world only briefly, at the start and end of a cycle, and does the long walk while the program runs. For most services the pauses are too short to notice, so the cost you feel is CPU time and memory, not frozen requests. That cost is what you tune next.
+
+## GOGC paces the collector
+<StepMeta short="GOGC" kind="technique" />
+
+<Flow
+  label='GOGC sets how far the heap may grow over the live data before the next cycle starts, so a higher value means fewer cycles and more memory'
+  w={24}
+  h={11}
+  nodes={[
+    { id: 'live', label: 'live heap', sub: '100 MiB after a GC', x: 0.5, y: 4.4, w: 4.5, h: 2, kind: 'plain' },
+    { id: 'g100', label: 'GOGC=100', sub: 'next at 200 MiB', x: 10, y: 0.8, w: 5, h: 2, kind: 'plain' },
+    { id: 'g200', label: 'GOGC=200', sub: 'next at 300 MiB', x: 10, y: 8, w: 5, h: 2, kind: 'plain' },
+    { id: 'tr', label: 'the trade', sub: 'CPU vs memory', x: 19.2, y: 4.4, w: 4.3, h: 2, kind: 'pattern' },
+  ]}
+  hops={[
+    { at: 'live', note: 'After a cycle the cache holds 100 MiB of live data. The collector sets the next target from that number.', tag: { live: '100 MiB' } },
+    { from: 'live', to: 'g100', label: '100 means +100%', kind: 'data', note: 'The default lets the heap grow by 100 percent of the live data, to about 200 MiB, before collecting again.', tag: { g100: '200 MiB' } },
+    { from: 'live', to: 'g200', label: '200 means +200%', kind: 'data', note: 'A higher value waits for 300 MiB. The cycles are further apart.', tag: { g200: '300 MiB' } },
+    { from: 'g100', to: 'tr', label: 'more cycles', kind: 'response', note: 'Lower GOGC: less memory, more GC CPU.', set: { g100: 'active' } },
+    { from: 'g200', to: 'tr', label: 'fewer cycles', kind: 'response', note: 'Higher GOGC: more memory, less GC CPU.', set: { g200: 'active', tr: 'good' } },
+  ]}
+/>
+
+**`GOGC`** is an environment variable with a default of `100`. After each cycle the collector looks at the live heap and lets it grow by `GOGC` percent before the next one: with 100 MiB live and `GOGC=100`, the next cycle starts at roughly 200 MiB. The figures here are round numbers for the arithmetic, not measurements. Set it when you start the program:
+
+```bash
+GOGC=50 ./cacheserver
+GOGC=200 ./cacheserver
+GOGC=off ./cacheserver
+```
+
+`GOGC=50` collects sooner: less memory, more collector CPU. `GOGC=200` collects later: more memory, less CPU. `GOGC=off` disables the collector, which is only safe for a short-lived program or together with a memory limit (next step). From code, `debug.SetGCPercent(200)` in `runtime/debug` does the same and returns the previous setting. It is a trade: you spend memory to save CPU, or the reverse, and the right value depends on how much memory you can spare.
+
+## GOMEMLIMIT and containers
+<StepMeta short="GOMEMLIMIT" kind="technique" />
+
+<Flow
+  label='GOMEMLIMIT gives the runtime a soft memory ceiling, so the collector runs harder as the heap nears it, which protects a container with a hard memory limit'
+  w={24}
+  h={11}
+  nodes={[
+    { id: 'ct', label: 'container', sub: 'limit 2 GiB', x: 0.5, y: 4.4, w: 4.5, h: 2, kind: 'external' },
+    { id: 'env', label: 'GOMEMLIMIT', sub: '1800MiB', x: 10, y: 0.8, w: 5, h: 2, kind: 'plain' },
+    { id: 'gc', label: 'collector', sub: 'runs harder', x: 10, y: 8, w: 5, h: 2, kind: 'worker' },
+    { id: 'oom', label: 'killed?', sub: 'out of memory', x: 19.2, y: 4.4, w: 4.3, h: 2, kind: 'plain' },
+  ]}
+  hops={[
+    { from: 'ct', to: 'oom', label: 'hard limit', kind: 'error', note: 'A container over its memory limit is killed by the system. A plain GOGC knows nothing about this ceiling.', set: { oom: 'hot' } },
+    { from: 'ct', to: 'env', label: 'set a margin', kind: 'request', note: 'Set the runtime limit a little under the container limit, to leave room for memory the Go heap does not count.', set: { env: 'active' } },
+    { from: 'env', to: 'gc', label: 'near the limit', kind: 'data', note: 'As total memory use approaches the value, the collector cycles more often, even before GOGC says so.', set: { gc: 'active' } },
+    { from: 'gc', to: 'oom', label: 'heap stays under', kind: 'response', note: 'The program trades CPU for staying alive, instead of growing until it is killed.', set: { oom: 'good', gc: 'good' } },
+    { at: 'gc', note: 'The limit is soft. If live data alone is bigger than the limit, the collector cannot free enough and will thrash, burning CPU.' },
+  ]}
+/>
+
+`GOGC` tracks the live heap and knows nothing about the machine. **`GOMEMLIMIT`** (since Go 1.19) is a **soft memory limit** for the whole Go runtime. When memory use nears it, the collector runs more often to stay under. The value takes units such as `MiB` and `GiB`:
+
+```bash
+GOMEMLIMIT=1800MiB ./cacheserver
+GOGC=off GOMEMLIMIT=1800MiB ./cacheserver
+```
+
+In code, `debug.SetMemoryLimit(1800 << 20)` sets the same limit in bytes. The first line keeps normal pacing and adds a ceiling, a good setting for a container with a 2 GiB limit. The second turns off the percentage rule, so the collector runs **only** when memory approaches the limit. That saves CPU for a service with a fairly steady heap, but if the live data grows close to the limit, the collector runs nearly all the time, so use it with care and watch the CPU.
+
+## gctrace and ReadMemStats
+<StepMeta short="gctrace, MemStats" kind="technique" />
+
+<Flow
+  label='GODEBUG gctrace prints one line per collection to standard error, and runtime.ReadMemStats lets the program read its own heap and collection counts'
+  w={24}
+  h={11}
+  nodes={[
+    { id: 'svc', label: 'cacheserver', sub: 'running', x: 0.5, y: 4.4, w: 4.5, h: 2, kind: 'server' },
+    { id: 'tr', label: 'gctrace=1', sub: 'one line per cycle', x: 10, y: 0.8, w: 5, h: 2, kind: 'plain' },
+    { id: 'ms', label: 'ReadMemStats', sub: 'HeapAlloc, NumGC', x: 10, y: 8, w: 5, h: 2, kind: 'plain' },
+    { id: 'you', label: 'you', sub: 'reads numbers', x: 19.2, y: 4.4, w: 4.3, h: 2, kind: 'client' },
+  ]}
+  hops={[
+    { from: 'svc', to: 'tr', label: 'each GC cycle', kind: 'event', note: 'With GODEBUG=gctrace=1 the runtime prints a line every time a cycle finishes.', set: { tr: 'active' } },
+    { from: 'tr', to: 'you', label: 'stderr lines', kind: 'data', note: 'Each line gives timings and the heap size before, after and live. Watch the live figure for growth.', set: { you: 'active' } },
+    { from: 'svc', to: 'ms', label: 'ReadMemStats', kind: 'request', note: 'Your own code can ask for the counters, for example to export them as metrics.', set: { ms: 'active' } },
+    { from: 'ms', to: 'you', label: 'HeapAlloc, NumGC', kind: 'response', note: 'HeapAlloc is bytes of live and not yet swept heap. NumGC counts the completed cycles.', set: { you: 'good' } },
+    { at: 'you', note: 'A NumGC that climbs quickly means the collector is busy. Is it garbage, or a setting?' },
+  ]}
+/>
+
+To watch the collector, start the program with `GODEBUG=gctrace=1 ./cacheserver`. It writes one line per cycle to standard error. The line has this shape, with `#` standing for numbers:
+
+```text
+gc # @#s #%: #+#+# ms clock, #+#/#/#+# ms cpu, #->#-># MB, # MB goal, # MB stacks, # MB globals, # P
+```
+
+The fields you read first: `gc #` is the cycle number, `#%` is the share of time spent in the collector since start, and `#->#-># MB` is the heap size when the cycle started, when it ended, and what stayed live. The three `ms clock` figures are the stop-the-world start, the concurrent mark and the stop-the-world end. A live figure that climbs cycle after cycle means something is holding memory.
+
+Inside the program, `runtime.ReadMemStats` fills a struct:
+
+```go
+var ms runtime.MemStats
+runtime.ReadMemStats(&ms)
+fmt.Println(ms.HeapAlloc, ms.NumGC)
+```
+
+`HeapAlloc` is the bytes of heap in use, and `NumGC` is the number of completed cycles. The call briefly stops the program to take a consistent snapshot, so call it every few seconds, not on every request. For a full picture over time, a heap profile from [Profiling with pprof](#/go/go-profiling) says where the memory was allocated.
+
+## Less garbage first
+<StepMeta short="Less garbage" kind="solution" />
+
+<Flow
+  label='Tuning the collector changes how often it runs, but cutting allocations means it has less to do, so reduce garbage first and tune second'
+  w={24}
+  h={11}
+  nodes={[
+    { id: 'pf', label: 'profile', sub: 'alloc_space', x: 0.5, y: 4.4, w: 4.5, h: 2, kind: 'db' },
+    { id: 'cut', label: 'cut allocations', sub: 'prealloc, reuse', x: 10, y: 0.8, w: 5, h: 2, kind: 'worker' },
+    { id: 'knob', label: 'GOGC, GOMEMLIMIT', sub: 'knobs', x: 10, y: 8, w: 5, h: 2, kind: 'pattern' },
+    { id: 'res', label: 'less GC work', sub: 'measured', x: 19.2, y: 4.4, w: 4.3, h: 2, kind: 'plain' },
+  ]}
+  hops={[
+    { from: 'pf', to: 'cut', label: 'hot alloc site', kind: 'request', note: 'A heap profile in alloc_space mode shows which lines make the most garbage.', set: { cut: 'active' } },
+    { from: 'cut', to: 'res', label: 'fewer allocs', kind: 'response', note: 'Less garbage means fewer and shorter cycles, with no settings changed.', set: { res: 'good' } },
+    { from: 'pf', to: 'knob', label: 'still too costly', kind: 'request', note: 'If the program still spends too much on the collector, now adjust the settings.', set: { knob: 'active' } },
+    { from: 'knob', to: 'res', label: 'trade memory for CPU', kind: 'response', note: 'Raise GOGC for fewer cycles, or set GOMEMLIMIT to protect a container. Measure the result.', set: { res: 'good', knob: 'good' } },
+    { at: 'res', note: 'Knobs move the cost around. Fewer allocations remove it.' },
+  ]}
+/>
+
+It is tempting to reach for `GOGC` first, because it is a one-line change. It is the weaker tool. Raising `GOGC` spends memory to run the collector less; it does nothing about why the program makes so much garbage. In the cache service, the garbage comes from per-request buffers and temporary slices. Preallocating, reusing buffers and avoiding needless conversions to interfaces removes it, as shown in [Stack, Heap & Escape Analysis](#/go/go-escape-analysis).
+
+The order is: measure ([Profiling with pprof](#/go/go-profiling)), cut garbage at its source, and only then adjust `GOGC` or `GOMEMLIMIT` to fit the machine. After any change, look at gctrace or `NumGC` and at the memory graph: a setting that helped one workload can hurt another.
+
+## Where to go next
+<StepMeta short="Where next" kind="recap" />
+
+<Flow
+  label='The collector frees what nothing points at, GOGC and GOMEMLIMIT trade memory for CPU, and the whole track runs from the go command to this runtime'
+  w={24}
+  h={11}
+  nodes={[
+    { id: 'mk', label: 'mark, sweep', sub: 'concurrent', x: 0.5, y: 4.4, w: 4.5, h: 2, kind: 'worker' },
+    { id: 'kn', label: 'GOGC, GOMEMLIMIT', sub: 'two knobs', x: 10, y: 4.4, w: 5, h: 2, kind: 'pattern' },
+    { id: 'lt', label: 'less garbage', sub: 'first', x: 19.2, y: 4.4, w: 4.3, h: 2, kind: 'client' },
+  ]}
+  hops={[
+    { from: 'mk', to: 'kn', label: 'pacing', kind: 'data', note: 'The knobs decide how often the collector runs.', set: { kn: 'active' } },
+    { from: 'kn', to: 'lt', label: 'but first', kind: 'response', note: 'Fewer allocations beat any setting.', set: { lt: 'active' } },
+    { at: 'lt', note: 'Measure, change one thing, measure again.', set: { mk: 'good', kn: 'good', lt: 'good' } },
+  ]}
+/>
+
+- Go's collector is **concurrent, tri-colour, mark-and-sweep**: non-moving and non-generational, with a write barrier on while it marks and short stop-the-world pauses.
+- `GOGC` (default `100`) is how much the heap may grow over the live heap before the next cycle; `GOGC=off` disables it, and `debug.SetGCPercent` sets it in code.
+- `GOMEMLIMIT` (Go 1.19) is a soft memory limit: the collector runs harder near it. Set it a little under a container limit.
+- `GODEBUG=gctrace=1` prints a line per cycle; `runtime.ReadMemStats` gives `HeapAlloc` and `NumGC`.
+- Cut garbage first, with profiles and escape analysis, and tune second.
+
+That closes the Go track, and here is the map. [Foundations](#/go/go-toolchain) gave you the `go` command, the compiler and the basic types. [Data, Methods & Packages](#/go/go-arrays-slices) covered slices, maps, pointers, structs and packages. [Interfaces, Errors & Generics](#/go/go-interfaces) covered abstractions, errors as values and type parameters. [Concurrency](#/go/go-goroutines) taught goroutines, channels, locks, `context` and worker pools. This module added testing, `net/http`, JSON, profiling and the runtime. To go on, write a small service, profile it, and read the standard library source, which is clear Go.

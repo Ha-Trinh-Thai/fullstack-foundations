@@ -1,0 +1,352 @@
+---
+title: "Mutex, WaitGroup & Once"
+order: 4
+group: "Shared Memory"
+summary: "Share memory safely with the sync package: Mutex and RWMutex around critical sections, WaitGroup to wait for goroutines, Once and OnceValue for one-time setup, and why locks must not be copied."
+minutes: 15
+level: intermediate
+status: ready
+learn:
+  - text: Why two goroutines changing one variable can lose an update
+    step: 2
+  - text: How a Mutex with defer Unlock protects a critical section
+    step: 3
+  - text: When an RWMutex beats a plain Mutex
+    step: 4
+  - text: How WaitGroup waits for goroutines, and why Add comes before go
+    step: 5
+  - text: How Once and OnceValue run setup code exactly once
+    step: 6
+  - text: Why a lock must never be copied, and when to pick a channel instead
+    step: 8
+---
+
+Channels pass a value from one goroutine to another. Sometimes the data simply lives in one place and many goroutines need to touch it: a counter, a cache, a map. The `sync` package gives you locks for that. The Go proverb says to share memory by communicating, but a lock around a small piece of shared state is often the simpler tool, and it is fine.
+
+The example is a page-visit counter for a small website. Every request handler runs in its own goroutine and adds one to the same number. For the wider picture of threads, locks and queues, see [Concurrency Models](#/backend/concurrency-models). Use **Replay**, **Pause** or **Step** under each Flow.
+
+## Many handlers, one counter
+<StepMeta short="Counter" kind="problem" />
+
+<Flow
+  label='Each request handler runs in its own goroutine and adds one to the same visits counter, so all of them touch one shared variable'
+  w={24}
+  h={11}
+  nodes={[
+    { id: 'srv', label: 'web server', sub: 'accepts requests', x: 0.5, y: 4.4, w: 4.5, h: 2, kind: 'server' },
+    { id: 'h1', label: 'handler 1', sub: 'goroutine', x: 10, y: 0.6, w: 5, h: 2, kind: 'worker' },
+    { id: 'h2', label: 'handler 2', sub: 'goroutine', x: 10, y: 8.2, w: 5, h: 2, kind: 'worker' },
+    { id: 'visits', label: 'visits', sub: 'int, shared', x: 19.2, y: 4.4, w: 4.3, h: 2, kind: 'plain' },
+  ]}
+  hops={[
+    { from: 'srv', to: ['h1', 'h2'], label: 'two requests', note: 'The server starts one goroutine per request. Two arrive at about the same time.', set: { h1: 'active', h2: 'active' } },
+    { from: 'h1', to: 'visits', label: 'visits++', kind: 'data', note: 'Handler 1 adds one to the shared counter.', tag: { visits: '41' } },
+    { from: 'h2', to: 'visits', label: 'visits++', kind: 'data', note: 'Handler 2 does the same, possibly at the very same moment.' },
+    { at: 'visits', note: 'Two goroutines write one variable with nothing to order them. The result depends on timing. The next step shows how.', tag: { visits: 'shared' } },
+  ]}
+/>
+
+A site that counts visits runs `visits++` in every handler. With one request at a time that is trivially right. With two requests at once, two goroutines read and write the same `int`.
+
+The `sync` package has the tools this lesson covers: `Mutex` and `RWMutex` to guard shared data, `WaitGroup` to wait for goroutines, and `Once` to run setup a single time. First, why the lock is needed.
+
+## Lost updates
+<StepMeta short="Lost update" kind="problem" />
+
+<Flow
+  label='Two goroutines both read 41, both add one, and both write 42, so one visit is lost and the counter ends one short'
+  w={24}
+  h={11}
+  nodes={[
+    { id: 'g1', label: 'goroutine 1', sub: 'visits++', x: 0.5, y: 0.6, w: 4.5, h: 2, kind: 'worker' },
+    { id: 'g2', label: 'goroutine 2', sub: 'visits++', x: 0.5, y: 8.2, w: 4.5, h: 2, kind: 'worker' },
+    { id: 'visits', label: 'visits', sub: 'int', x: 10, y: 4.4, w: 5, h: 2, kind: 'plain' },
+    { id: 'report', label: 'report', sub: 'expected 43', x: 19.2, y: 4.4, w: 4.3, h: 2, kind: 'client' },
+  ]}
+  hops={[
+    { from: 'g1', to: 'visits', label: 'read 41', note: 'Goroutine 1 reads the counter. It sees 41.', tag: { visits: '41' } },
+    { from: 'g2', to: 'visits', label: 'read 41', note: 'Before goroutine 1 writes back, goroutine 2 reads too. It also sees 41.' },
+    { from: 'g1', to: 'visits', label: 'write 42', kind: 'data', note: 'Goroutine 1 adds one to its copy and writes 42.', tag: { visits: '42' } },
+    { from: 'g2', to: 'visits', label: 'write 42', kind: 'data', note: 'Goroutine 2 adds one to its own 41 and writes 42 as well. It overwrites the first update.', set: { visits: 'down' } },
+    { from: 'visits', to: 'report', label: '42, not 43', kind: 'error', note: 'Two visits were counted as one. No error is raised and no crash happens.', set: { report: 'down' } },
+  ]}
+/>
+
+`visits++` looks like one step, but it is three: **read** the value, **add** one, **write** it back. Two goroutines can interleave those steps. If both read 41 before either writes, both write 42. One visit is lost, and nothing reports it.
+
+This is a **lost update**, one result of a data race. It depends on timing, so it appears under load and vanishes in a quiet test. The fix is to make the three steps indivisible: while one goroutine is inside them, the other waits. That is a lock.
+
+## sync.Mutex
+<StepMeta short="Mutex" kind="technique" />
+
+<Flow
+  label='Goroutine 1 locks the mutex and increments, goroutine 2 waits at Lock, and after Unlock goroutine 2 gets the lock and increments'
+  w={24}
+  h={11}
+  nodes={[
+    { id: 'mu', label: 'Mutex', sub: 'one holder', x: 0.5, y: 4.4, w: 4.5, h: 2, kind: 'pattern' },
+    { id: 'g1', label: 'goroutine 1', sub: 'Hit', x: 10, y: 0.6, w: 5, h: 2, kind: 'worker' },
+    { id: 'g2', label: 'goroutine 2', sub: 'Hit', x: 10, y: 8.2, w: 5, h: 2, kind: 'worker' },
+    { id: 'visits', label: 'visits', sub: 'int', x: 19.2, y: 4.4, w: 4.3, h: 2, kind: 'plain' },
+  ]}
+  hops={[
+    { from: 'g1', to: 'mu', label: 'Lock', note: 'Goroutine 1 takes the lock. Only one goroutine can hold it.', tag: { mu: 'locked' }, set: { mu: 'hot', g1: 'active' } },
+    { from: 'g2', to: 'mu', label: 'Lock', note: 'Goroutine 2 asks for the same lock and has to wait.', set: { g2: 'hot' } },
+    { from: 'g1', to: 'visits', label: 'visits++', kind: 'data', note: 'Inside the critical section goroutine 1 reads, adds and writes, with nobody else in between.', tag: { visits: '42' } },
+    { from: 'g1', to: 'mu', label: 'Unlock', kind: 'event', note: 'It releases the lock. defer in the code makes sure this runs on every return path.', tag: { mu: 'free' }, set: { g1: 'good' } },
+    { from: 'mu', to: 'g2', label: 'Lock returns', kind: 'response', note: 'The waiting goroutine now holds the lock.', set: { g2: 'active' } },
+    { from: 'g2', to: 'visits', label: 'visits++', kind: 'data', note: 'It reads 42 and writes 43. No update is lost.', tag: { visits: '43' }, set: { g2: 'good', visits: 'good' } },
+  ]}
+/>
+
+A `sync.Mutex` is a lock with two methods. `Lock` waits until the lock is free and takes it. `Unlock` gives it back. The code between them is the **critical section**. Keep the lock next to the data it guards, in the same struct:
+
+```go
+type Counter struct {
+	mu     sync.Mutex
+	visits int
+}
+
+func (c *Counter) Hit() {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	c.visits++
+}
+
+func (c *Counter) Total() int {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	return c.visits
+}
+```
+
+The zero value of a `Mutex` is an unlocked lock, so no setup is needed. `defer c.mu.Unlock()` runs on every way out of the function, including a panic, so the lock cannot be left held by accident. `Total` locks too: a read that races with a write is also a data race. Now 1000 goroutines can call `Hit`:
+
+```go
+var c Counter
+var wg sync.WaitGroup
+for range 1000 {
+	wg.Add(1)
+	go func() {
+		defer wg.Done()
+		c.Hit()
+	}()
+}
+wg.Wait()
+fmt.Println(c.Total()) // 1000
+```
+
+The total is always 1000. Without the mutex it would usually be less.
+
+## RWMutex for read-heavy data
+<StepMeta short="RWMutex" kind="technique" />
+
+<Flow
+  label='Two readers hold the read lock together, a writer asking for the write lock waits until both have released, and then writes alone'
+  w={24}
+  h={12}
+  nodes={[
+    { id: 'rw', label: 'RWMutex', sub: 'shared or alone', x: 0.5, y: 4.6, w: 4.5, h: 2, kind: 'pattern' },
+    { id: 'r1', label: 'reader 1', sub: 'RLock', x: 10, y: 0.2, w: 5, h: 2, kind: 'worker' },
+    { id: 'r2', label: 'reader 2', sub: 'RLock', x: 10, y: 3.9, w: 5, h: 2, kind: 'worker' },
+    { id: 'w', label: 'writer', sub: 'Lock', x: 10, y: 7.6, w: 5, h: 2, kind: 'worker' },
+    { id: 'stats', label: 'stats', sub: 'page counts', x: 19.2, y: 4.6, w: 4.3, h: 2, kind: 'plain' },
+  ]}
+  hops={[
+    { from: 'r1', to: 'rw', label: 'RLock', note: 'The first reader takes a read lock.', tag: { rw: '1 reader' }, set: { r1: 'active' } },
+    { from: 'r2', to: 'rw', label: 'RLock', note: 'A second reader gets the read lock at the same time. Readers do not block each other.', tag: { rw: '2 readers' }, set: { r2: 'active' } },
+    { from: 'w', to: 'rw', label: 'Lock', note: 'The writer needs the lock to itself, so it waits for both readers to finish.', set: { w: 'hot', rw: 'hot' } },
+    { from: 'r1', to: 'rw', label: 'RUnlock', kind: 'event', note: 'Reader 1 is done.', tag: { rw: '1 reader' }, set: { r1: 'good' } },
+    { from: 'r2', to: 'rw', label: 'RUnlock', kind: 'event', note: 'Reader 2 is done. No readers are left, so the writer can go.', tag: { rw: 'free' }, set: { r2: 'good' } },
+    { from: 'w', to: 'stats', label: 'update', kind: 'data', note: 'The writer changes the data with no reader or writer inside.', set: { w: 'good', stats: 'good', rw: 'good' } },
+  ]}
+/>
+
+A plain `Mutex` lets one goroutine in at a time, even when all of them only read. A `sync.RWMutex` distinguishes the two:
+
+- `RLock` and `RUnlock` for readers. Any number of readers can hold the read lock together.
+- `Lock` and `Unlock` for writers. A writer holds it alone: no readers, no other writers.
+
+Use it when reads far outnumber writes and each read takes a while. A page-statistics table read on every request and rebuilt once a minute fits. For a counter whose critical section is a single addition, a plain `Mutex` is simpler and often just as fast, because an `RWMutex` costs more to take. Measure before switching.
+
+## WaitGroup
+<StepMeta short="WaitGroup" kind="technique" />
+
+<Flow
+  label='main calls Wait before the goroutine has called Add, the count is still zero so Wait returns at once, and the late Add comes too late'
+  w={24}
+  h={11}
+  nodes={[
+    { id: 'main', label: 'main', sub: 'Wait', x: 0.5, y: 4.4, w: 4.5, h: 2, kind: 'client' },
+    { id: 'g', label: 'goroutine', sub: 'Add inside it', x: 10, y: 0.6, w: 5, h: 2, kind: 'worker' },
+    { id: 'wg', label: 'WaitGroup', sub: 'a counter', x: 19.2, y: 4.4, w: 4.3, h: 2, kind: 'pattern' },
+  ]}
+  hops={[
+    { from: 'main', to: 'g', label: 'go func', note: 'main starts a goroutine that is meant to call Add itself. It has not run yet.', set: { g: 'active' } },
+    { from: 'main', to: 'wg', label: 'Wait', note: 'main calls Wait straight away. The count is still 0.', tag: { wg: 'count 0' } },
+    { from: 'wg', to: 'main', label: 'returns at once', kind: 'error', note: 'A count of 0 means nothing to wait for. main goes on while the work has barely begun.', set: { main: 'down' } },
+    { from: 'g', to: 'wg', label: 'Add(1)', note: 'The goroutine calls Add now. Too late: Wait has already returned.', tag: { wg: 'count 1' }, set: { wg: 'down' } },
+    { at: 'main', note: 'The fix: call Add in the starting goroutine before go, or use wg.Go in Go 1.25 and let it do both.', set: { main: 'good' } },
+  ]}
+/>
+
+A `sync.WaitGroup` is a counter. `Add(n)` raises it, `Done` lowers it by one, and `Wait` blocks until it is zero. The standard shape:
+
+```go
+var wg sync.WaitGroup
+for _, page := range pages {
+	wg.Add(1) // before go, not inside the goroutine
+	go func() {
+		defer wg.Done()
+		warm(page) // load the page into the cache
+	}()
+}
+wg.Wait() // blocks until the count is 0
+```
+
+Here `pages` is a `[]string` and `warm` takes one page name. The `Add` must run **before** the `go` statement, in the code that starts the goroutines. If it ran inside the goroutine, `Wait` could run first, see a count of 0 and return early, as the Flow shows.
+
+Go 1.25 added `wg.Go`, which does `Add` and `Done` for you:
+
+```go
+var wg sync.WaitGroup
+for _, page := range pages {
+	wg.Go(func() { // Go 1.25: Add and Done are done for you
+		warm(page)
+	})
+}
+wg.Wait()
+```
+
+Each iteration has its own `page`, since Go 1.22. A `WaitGroup` carries no results and no errors. For errors, see [errgroup & Goroutine Lifetimes](#/go/go-errgroup).
+
+## Once and OnceValue
+<StepMeta short="Once" kind="technique" />
+
+<Flow
+  label='Two goroutines call Once.Do at the same time, one runs the setup function while the other waits, and both then see the finished result'
+  w={24}
+  h={11}
+  nodes={[
+    { id: 'g1', label: 'goroutine 1', sub: 'first caller', x: 0.5, y: 0.6, w: 4.5, h: 2, kind: 'worker' },
+    { id: 'g2', label: 'goroutine 2', sub: 'second caller', x: 0.5, y: 8.2, w: 4.5, h: 2, kind: 'worker' },
+    { id: 'once', label: 'Once', sub: 'runs one time', x: 10, y: 4.4, w: 5, h: 2, kind: 'pattern' },
+    { id: 'init', label: 'readStats', sub: 'setup function', x: 19.2, y: 4.4, w: 4.3, h: 2, kind: 'plain' },
+  ]}
+  hops={[
+    { from: 'g1', to: 'once', label: 'Do(setup)', note: 'The first goroutine to arrive wins the right to run the setup.', set: { g1: 'active' } },
+    { from: 'once', to: 'init', label: 'run', note: 'Once calls the function. This is the only time it will.', set: { init: 'active', once: 'hot' } },
+    { from: 'g2', to: 'once', label: 'Do(setup)', note: 'The second goroutine calls Do while the setup is still running.', set: { g2: 'hot' } },
+    { from: 'init', to: 'once', label: 'done', kind: 'response', note: 'The setup finishes and its result is stored.', set: { init: 'good' }, tag: { once: 'done' } },
+    { from: 'once', to: 'g2', label: 'Do returns', kind: 'response', note: 'The waiting goroutine is released, and everything the setup wrote is visible to it. A later call returns at once.', set: { g2: 'good', g1: 'good', once: 'good' } },
+  ]}
+/>
+
+Some setup must run exactly once, however many goroutines ask: opening a file, loading a configuration, building a table. `sync.Once` guarantees it:
+
+```go
+var (
+	once  sync.Once
+	stats *Stats
+)
+
+func loadStats() *Stats {
+	once.Do(func() {
+		stats = readStats() // runs once, however many callers
+	})
+	return stats
+}
+```
+
+`Stats` and `readStats` are assumed. The first call to `Do` runs the function. Later calls return when it has finished, never earlier, so every caller sees a complete `stats`. Since Go 1.21 `sync.OnceValue` wraps the pattern and returns the value for you:
+
+```go
+var totalPages = sync.OnceValue(func() int {
+	return countPages() // runs on the first call only
+})
+```
+
+`totalPages()` computes the number on its first call, and every later call gives the same `int`. `sync.OnceFunc` and `sync.OnceValues` (for two results) came in the same release.
+
+## Never copy a lock
+<StepMeta short="No copies" kind="idea" />
+
+<Flow
+  label='A value receiver copies the Counter with its mutex, the copy locks its own lock so the original is not protected, and go vet reports it'
+  w={24}
+  h={11}
+  nodes={[
+    { id: 'c', label: 'Counter', sub: 'mu and visits', x: 0.5, y: 4.4, w: 4.5, h: 2, kind: 'plain' },
+    { id: 'cp', label: 'copy', sub: 'own mutex', x: 10, y: 0.6, w: 5, h: 2, kind: 'plain' },
+    { id: 'vet', label: 'go vet', sub: 'copylocks check', x: 19.2, y: 4.4, w: 4.3, h: 2, kind: 'worker' },
+  ]}
+  hops={[
+    { from: 'c', to: 'cp', label: 'value receiver', kind: 'data', note: 'A method written with a value receiver gets a copy of the whole struct, mutex included.' },
+    { at: 'cp', note: 'The method locks the copy. Other goroutines lock their own copies, or the original, and never meet.', tag: { cp: 'own lock' }, set: { cp: 'down' } },
+    { from: 'vet', to: 'cp', label: 'copylocks', kind: 'error', note: 'go vet flags a lock passed by value, before any test could expose the lost updates.', set: { vet: 'active' } },
+    { at: 'c', note: 'The fix is a pointer receiver on every method, so there is one Counter and one lock.', tag: { c: 'one lock' }, set: { c: 'good' } },
+  ]}
+/>
+
+A mutex is state: locked or not. Copy a struct that holds one and you copy that state into a second, unrelated lock. The most common way to do it by accident is a value receiver. `func (c Counter) Hit()` gets a copy of `c`, locks the copy, and increments the copy. The original is never protected, and the count is wrong.
+
+The rules are short. Methods on a type that holds a `Mutex` use a **pointer receiver**, as `Hit` and `Total` do above. Do not pass such a struct by value, and do not assign it to another variable. Return and store a pointer. `go vet` has a check, `copylocks`, that finds these copies, so run it. The same holds for `WaitGroup`, `Once` and the other `sync` types: pass a pointer.
+
+## Channels or a mutex?
+<StepMeta short="Which one?" kind="idea" />
+
+<Flow
+  label='Pick a channel when ownership of a value moves between goroutines and a mutex when many goroutines briefly read and update one shared value'
+  w={24}
+  h={11}
+  nodes={[
+    { id: 'q', label: 'who owns it?', sub: 'the question', x: 0.5, y: 4.4, w: 4.5, h: 2, kind: 'client' },
+    { id: 'ch', label: 'channel', sub: 'ownership moves', x: 10, y: 0.6, w: 5, h: 2, kind: 'queue' },
+    { id: 'mu', label: 'Mutex', sub: 'state stays put', x: 10, y: 8.2, w: 5, h: 2, kind: 'pattern' },
+    { id: 'rule', label: 'rule of thumb', sub: 'pick by owner', x: 19.2, y: 4.4, w: 4.3, h: 2, kind: 'plain' },
+  ]}
+  hops={[
+    { from: 'q', to: 'ch', label: 'handed over', note: 'A job or a result passes from one goroutine to the next, and only one holds it at a time. That is a channel.', set: { ch: 'good' } },
+    { from: 'ch', to: 'rule', label: 'no lock needed', note: 'The receiver owns the value after the receive, so nothing is shared.' },
+    { from: 'q', to: 'mu', label: 'shared in place', note: 'A counter, a cache or a map that many goroutines read and update in short steps. That is a mutex.', set: { mu: 'good' } },
+    { from: 'mu', to: 'rule', label: 'keep it short', note: 'Hold the lock for as little work as possible, and never while waiting on a channel or the network.' },
+  ]}
+/>
+
+Both tools are correct. The question that separates them is who **owns** the data.
+
+- **Ownership moves**: a request is handed to a worker, a result to a collector, a stream down a pipeline. Use a channel. After the send, the sender is done with the value.
+- **The state stays put**: a visit counter, a cache, a table of sessions. Many goroutines touch one value in short steps. Use a mutex around it.
+
+A few more hints. A mutex is not a queue and a channel is not a lock, so using one as the other gets awkward. Do not hold a lock while you do slow work. Keep the lock and the fields it guards together in one struct, and say so in a comment. Races that a lock does not prevent, and lock-free counters, are in [Atomics, Data Races & the Race Detector](#/go/go-atomic-race).
+
+## sync in short
+<StepMeta short="Recap" kind="recap" />
+
+<Flow
+  label='A Mutex guards shared state, an RWMutex favours readers, a WaitGroup waits, Once runs setup one time, and none of them may be copied'
+  w={24}
+  h={10}
+  nodes={[
+    { id: 'mu', label: 'Mutex, RWMutex', sub: 'guard shared state', x: 0.5, y: 3.7, w: 4.5, h: 2, kind: 'pattern' },
+    { id: 'wg', label: 'WaitGroup', sub: 'wait for goroutines', x: 10, y: 0.6, w: 5, h: 2, kind: 'pattern' },
+    { id: 'once', label: 'Once, OnceValue', sub: 'setup one time', x: 10, y: 6.8, w: 5, h: 2, kind: 'pattern' },
+    { id: 'vet', label: 'go vet', sub: 'no copied locks', x: 19.2, y: 3.7, w: 4.3, h: 2, kind: 'worker' },
+  ]}
+  hops={[
+    { from: 'mu', to: 'wg', label: 'lock, then wait', note: 'Goroutines update shared state under a lock, and a WaitGroup tells main they have finished.', set: { mu: 'good' } },
+    { from: 'mu', to: 'once', label: 'setup', note: 'Once runs one-time setup that every goroutine then reads.', set: { once: 'good' } },
+    { from: 'wg', to: 'vet', label: 'pass a pointer', note: 'All of these types hold state, so they are passed and stored by pointer.' },
+    { from: 'vet', to: 'mu', label: 'copylocks', kind: 'error', note: 'vet reports a lock copied by value.', set: { vet: 'good' } },
+  ]}
+/>
+
+- `visits++` is read, add, write, so two goroutines can lose an update.
+- `Mutex`: `Lock`, then `defer Unlock`; the code between is the critical section.
+- `RWMutex` lets many readers in together and one writer alone; use it for read-heavy data.
+- `WaitGroup`: `Add` before `go`, `Done` when finished, `Wait` to block; `wg.Go` since Go 1.25.
+- `Once` and `OnceValue` (Go 1.21) run setup one time; later callers see the finished result.
+- Never copy a lock: pointer receivers, and run `go vet`.
+- Use channels when ownership moves and a mutex when state stays put.
+
+Next, [Atomics, Data Races & the Race Detector](#/go/go-atomic-race) shows how to find the races you did not mean to write.

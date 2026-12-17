@@ -1,0 +1,395 @@
+---
+title: "errgroup & Goroutine Lifetimes"
+order: 8
+group: "Context & Patterns"
+summary: "Run a group of goroutines that can fail: errgroup.Group and WithContext, cancelling the rest on the first error, SetLimit for bounded concurrency, and rules for goroutines that always end."
+minutes: 15
+level: advanced
+status: ready
+learn:
+  - text: Why a WaitGroup cannot report an error
+    step: 2
+  - text: How errgroup.Group runs goroutines and Wait returns the first error
+    step: 3
+  - text: How WithContext cancels the other goroutines after a failure
+    step: 4
+  - text: How SetLimit and TryGo bound how many run at once
+    step: 5
+  - text: How to add golang.org/x/sync, and what an x repository is
+    step: 6
+  - text: The questions that give every go statement a known end
+    step: 7
+---
+
+You have five download mirrors and want to know which are up. You check all five at once, because waiting on each in turn is slow. One returns an error. What should happen? You need the error back, and the other checks, now pointless, should stop. A `sync.WaitGroup` does neither.
+
+The example is that mirror health check, simulated with `time.Sleep`. You should know [sync](#/go/go-sync) and [Context](#/go/go-context) first. This lesson uses one package outside the standard library, so it also shows how to add one. Use **Replay**, **Pause** or **Step** under each Flow.
+
+## Five mirrors, one failure
+<StepMeta short="First error" kind="problem" />
+
+<Flow
+  label='Five mirror checks run at once, mirror c fails after 50 milliseconds, and the caller wants that error back and the slow checks stopped'
+  w={24}
+  h={11}
+  nodes={[
+    { id: 'main', label: 'checker', sub: 'wants all five', x: 0.5, y: 4.4, w: 4.5, h: 2, kind: 'client' },
+    { id: 'ok', label: 'mirrors a, b', sub: 'slow, 400 ms', x: 10, y: 0.6, w: 5, h: 2, kind: 'worker' },
+    { id: 'bad', label: 'mirror c', sub: 'fails at 50 ms', x: 10, y: 8.2, w: 5, h: 2, kind: 'worker' },
+    { id: 'res', label: 'result', sub: 'one error', x: 19.2, y: 4.4, w: 4.3, h: 2, kind: 'plain' },
+  ]}
+  hops={[
+    { from: 'main', to: ['ok', 'bad'], label: 'check', kind: 'data', note: 'The checker starts one goroutine per mirror, all at once.', set: { ok: 'active', bad: 'active' } },
+    { from: 'bad', to: 'main', label: '503', kind: 'error', note: 'Mirror c answers 503 after 50 ms. That is an error the checker must see.', set: { bad: 'down' } },
+    { at: 'ok', note: 'The slow checks have 350 ms left. Their answer no longer matters, but they run on.', set: { ok: 'hot' } },
+    { from: 'main', to: 'ok', label: 'stop', kind: 'event', note: 'What we want: tell the others to stop as soon as one fails.', set: { ok: 'good' } },
+    { from: 'main', to: 'res', label: 'mirror-c: 503', kind: 'response', note: 'And hand the first error back to the caller after about 50 ms, not 400.', set: { res: 'good' } },
+  ]}
+/>
+
+Waiting for all goroutines is easy with a `WaitGroup`. Collecting their errors and cancelling the rest is not. Without help you write the same box each time: an error channel or a mutex-guarded variable, a context with a cancel, and code to pick the first error. `errgroup` is that box, written once.
+
+## WaitGroup has no errors
+<StepMeta short="No errors" kind="idea" />
+
+<Flow
+  label='A WaitGroup only counts goroutines finishing, so an error inside a goroutine has nowhere to go and is lost unless you build a channel or a mutex around it'
+  w={24}
+  h={11}
+  nodes={[
+    { id: 'g', label: 'goroutine', sub: 'check mirror c', x: 0.5, y: 4.4, w: 4.5, h: 2, kind: 'worker' },
+    { id: 'wg', label: 'WaitGroup', sub: 'Done, Wait', x: 10, y: 4.4, w: 5, h: 2, kind: 'pattern' },
+    { id: 'main', label: 'caller', sub: 'after Wait', x: 19.2, y: 0.6, w: 4.3, h: 2, kind: 'client' },
+    { id: 'mine', label: 'your plumbing', sub: 'chan or mutex', x: 19.2, y: 8.2, w: 4.3, h: 2, kind: 'plain' },
+  ]}
+  hops={[
+    { at: 'g', note: 'The check returns an error, but a goroutine started with go has nowhere to return it. The value is dropped.', set: { g: 'down' } },
+    { from: 'g', to: 'wg', label: 'Done()', kind: 'event', note: 'All the group sees is a count going down. It carries no value.' },
+    { from: 'wg', to: 'main', label: 'Wait returns', kind: 'response', note: 'The caller learns that everything finished. It does not learn that something failed.', set: { main: 'hot' } },
+    { from: 'g', to: 'mine', label: 'send err', kind: 'data', note: 'To keep the error you add a channel or a mutex and a variable, and you write it carefully each time.', set: { mine: 'active' } },
+    { from: 'mine', to: 'main', label: 'first error', kind: 'response', note: 'And you still do not cancel the other goroutines. That is a second piece of plumbing.', set: { main: 'good' } },
+  ]}
+/>
+
+A `WaitGroup` answers one question: have they all finished? Its `Wait` returns nothing, and a function started with `go` cannot return a value. So an error inside the goroutine is lost.
+
+The usual patch is an `errCh := make(chan error, n)` or a `sync.Mutex` plus a variable, then a loop to pick one. It works, but you rewrite it for every fan-out, and a buffer that is one too small blocks a goroutine for good. Add cancelling the others and the plumbing grows again. The Go team keeps a small package for this.
+
+## errgroup.Group
+<StepMeta short="Group, Go, Wait" kind="technique" />
+
+<Flow
+  label='Three checks run through g.Go, each returns an error value, and Wait blocks until all three end and then returns the first non-nil error'
+  w={24}
+  h={11}
+  nodes={[
+    { id: 'main', label: 'checker', sub: 'g.Go x3', x: 0.5, y: 4.4, w: 4.5, h: 2, kind: 'client' },
+    { id: 'g', label: 'errgroup.Group', sub: 'tracks and keeps err', x: 10, y: 4.4, w: 5, h: 2, kind: 'pattern' },
+    { id: 'm1', label: 'mirror-a', sub: 'returns nil', x: 19.2, y: 0.6, w: 4.3, h: 2, kind: 'worker' },
+    { id: 'm3', label: 'mirror-c', sub: 'returns error', x: 19.2, y: 8.2, w: 4.3, h: 2, kind: 'worker' },
+  ]}
+  hops={[
+    { from: 'main', to: 'g', label: 'g.Go(check)', note: 'Each call starts the function in a new goroutine. The function has the type func() error.', tag: { g: '3 running' } },
+    { from: 'g', to: ['m1', 'm3'], label: 'run', kind: 'data', note: 'The group starts the checks and remembers them.', set: { m1: 'active', m3: 'active' } },
+    { from: 'm3', to: 'g', label: 'error', kind: 'error', note: 'Mirror c returns an error. The group stores it, only if it is the first.', set: { m3: 'down', g: 'hot' } },
+    { from: 'm1', to: 'g', label: 'nil', kind: 'response', note: 'Mirror a finishes cleanly. A nil return changes nothing.', set: { m1: 'good' } },
+    { from: 'g', to: 'main', label: 'Wait: first error', kind: 'response', note: 'Wait returns after every goroutine has ended, and hands back the first non-nil error.', set: { g: 'good', main: 'good' } },
+  ]}
+/>
+
+`errgroup.Group` is a `WaitGroup` whose goroutines return an `error`. First, a simulated check:
+
+```go
+func check(name string) error {
+	time.Sleep(50 * time.Millisecond) // simulated request
+	if name == "mirror-c" {
+		return fmt.Errorf("%s: 503 service unavailable", name)
+	}
+	return nil
+}
+```
+
+Then the group. Its zero value is ready to use:
+
+```go
+mirrors := []string{"mirror-a", "mirror-b", "mirror-c"}
+
+var g errgroup.Group
+for _, name := range mirrors {
+	g.Go(func() error {
+		return check(name)
+	})
+}
+if err := g.Wait(); err != nil {
+	fmt.Println(err) // mirror-c: 503 service unavailable
+}
+```
+
+`g.Go` takes a `func() error` and runs it in its own goroutine. `g.Wait` blocks until **every** goroutine has returned and gives back the **first** non-nil error, or `nil`. Since Go 1.22 each iteration has its own `name`, so the closure is safe. If two checks fail, you get the one that failed first in time; the others are dropped.
+
+## WithContext
+<StepMeta short="WithContext" kind="technique" />
+
+<Flow
+  label='WithContext gives the group a context that is cancelled by the first error, the slow checks watch it and stop at once, and Wait returns after about 50 milliseconds'
+  w={24}
+  h={12}
+  nodes={[
+    { id: 'main', label: 'checker', sub: 'WithContext', x: 0.5, y: 4.6, w: 4.5, h: 2, kind: 'client' },
+    { id: 'ctx', label: 'group ctx', sub: 'Done', x: 10, y: 4.6, w: 5, h: 2, kind: 'pattern' },
+    { id: 'a', label: 'mirror-a', sub: '400 ms, up', x: 19.2, y: 0.2, w: 4.3, h: 2, kind: 'worker' },
+    { id: 'b', label: 'mirror-b', sub: '50 ms, down', x: 19.2, y: 4.6, w: 4.3, h: 2, kind: 'worker' },
+    { id: 'c', label: 'mirror-c', sub: '400 ms, up', x: 19.2, y: 9, w: 4.3, h: 2, kind: 'worker' },
+  ]}
+  hops={[
+    { from: 'main', to: 'ctx', label: 'WithContext', note: 'It returns the group and a context made from the one you pass. Every check gets this context.', tag: { ctx: 'live' } },
+    { from: 'ctx', to: ['a', 'b', 'c'], label: 'ctx', kind: 'data', note: 'Each goroutine runs with the group context, and the slow ones wait in a select on its Done.', set: { a: 'active', b: 'active', c: 'active' } },
+    { from: 'b', to: 'ctx', label: 'mirror-b: 503', kind: 'error', note: 'Mirror b fails at 50 ms. The group records the error and cancels its context.', set: { b: 'down', ctx: 'down' }, tag: { ctx: 'ctx done' } },
+    { from: 'ctx', to: ['a', 'c'], label: 'Done closed', kind: 'event', note: 'Mirrors a and c wake on Done and return Canceled. Their errors come second, so they are dropped.', set: { a: 'good', c: 'good' } },
+    { from: 'ctx', to: 'main', label: 'Wait: mirror-b: 503', kind: 'response', note: 'Wait returns after about 50 ms with the first error, not the Canceled ones.', set: { main: 'good' } },
+  ]}
+/>
+
+`errgroup.WithContext` makes a group whose context is **cancelled when any function returns an error**, or when `Wait` returns. The checks need to watch that context. Here a mirror has a delay and a status:
+
+```go
+type mirror struct {
+	name  string
+	delay time.Duration
+	up    bool
+}
+
+func (m mirror) check(ctx context.Context) error {
+	select {
+	case <-time.After(m.delay):
+		if !m.up {
+			return fmt.Errorf("%s: 503", m.name)
+		}
+		return nil
+	case <-ctx.Done():
+		return ctx.Err()
+	}
+}
+```
+
+Say `mirrors` holds `mirror-a` (400 ms, up), `mirror-b` (50 ms, down) and `mirror-c` (400 ms, up). The group starts them:
+
+```go
+g, ctx := errgroup.WithContext(context.Background())
+for _, m := range mirrors {
+	g.Go(func() error { return m.check(ctx) })
+}
+err := g.Wait()
+fmt.Println(err) // mirror-b: 503
+```
+
+The program ends after about 50 ms, not 400. Mirror b fails and the group cancels `ctx`. The other two return `context.Canceled`, but `Wait` keeps only the first error. Do not use `ctx` after `Wait`: it is cancelled by then.
+
+## SetLimit
+<StepMeta short="SetLimit" kind="technique" />
+
+<Flow
+  label='With a limit of two, the third g.Go call blocks until one of the running checks finishes, while TryGo returns false instead of waiting'
+  w={24}
+  h={11}
+  nodes={[
+    { id: 'loop', label: 'for loop', sub: '5 mirrors', x: 0.5, y: 4.4, w: 4.5, h: 2, kind: 'client' },
+    { id: 'g', label: 'errgroup.Group', sub: 'SetLimit(2)', x: 10, y: 4.4, w: 5, h: 2, kind: 'pattern' },
+    { id: 'run', label: 'running checks', sub: 'at most 2', x: 19.2, y: 0.6, w: 4.3, h: 2, kind: 'worker' },
+    { id: 'skip', label: 'TryGo', sub: 'returns false', x: 19.2, y: 8.2, w: 4.3, h: 2, kind: 'plain' },
+  ]}
+  hops={[
+    { from: 'loop', to: 'g', label: 'g.Go x2', kind: 'data', note: 'The first two calls start at once.', tag: { g: '2 of 2' }, set: { g: 'hot' } },
+    { from: 'g', to: 'run', label: 'start 2', note: 'Two checks run. The group is at its limit.', set: { run: 'active' } },
+    { from: 'loop', to: 'g', label: 'g.Go', note: 'The third call does not return. Go itself blocks until a slot is free.', set: { loop: 'down' } },
+    { from: 'run', to: 'g', label: 'one returns', kind: 'event', note: 'A check ends and frees a slot. The blocked Go call now proceeds.', set: { loop: 'active', run: 'good' }, tag: { g: '1 of 2' } },
+    { from: 'loop', to: 'skip', label: 'TryGo', note: 'TryGo never blocks. At the limit it returns false and starts nothing, so you can skip or retry.', set: { skip: 'good' } },
+  ]}
+/>
+
+Five mirrors are fine. Five thousand URLs are not: a goroutine for each opens thousands of connections at once. `SetLimit(n)` bounds the number of goroutines the group runs at the same time:
+
+```go
+var g errgroup.Group
+g.SetLimit(2)
+for _, m := range mirrors {
+	g.Go(func() error {
+		return m.check(context.Background())
+	})
+}
+err := g.Wait()
+```
+
+With the limit set, `g.Go` **blocks** when `n` goroutines are already running, and carries on as soon as one returns. So the loop itself waits, and never queues more than the limit. Call `SetLimit` before the first `Go`, and use a negative number to mean no limit.
+
+`g.TryGo(f)` is the non-blocking twin. It returns `true` if it started `f`, and `false` if the group is full. That suits a server that would rather reject extra work than wait. This is the worker-pool idea of [Pipelines, Fan-Out & Worker Pools](#/go/go-worker-pools) in three lines.
+
+## Adding golang.org/x/sync
+<StepMeta short="go get x/sync" kind="technique" />
+
+<Flow
+  label='The go get command asks the module proxy for golang.org/x/sync, records the version in go.mod and a checksum in go.sum, and the import then compiles'
+  w={24}
+  h={11}
+  nodes={[
+    { id: 'cmd', label: 'go get', sub: 'you run this', x: 0.5, y: 4.4, w: 4.5, h: 2, kind: 'client' },
+    { id: 'px', label: 'module proxy', sub: 'x/sync', x: 10, y: 4.4, w: 5, h: 2, kind: 'external' },
+    { id: 'mod', label: 'go.mod', sub: 'require line', x: 19.2, y: 0.6, w: 4.3, h: 2, kind: 'plain' },
+    { id: 'sum', label: 'go.sum', sub: 'checksums', x: 19.2, y: 8.2, w: 4.3, h: 2, kind: 'plain' },
+  ]}
+  hops={[
+    { from: 'cmd', to: 'px', label: 'golang.org/x/sync', note: 'The go command asks for the latest version of the module.' },
+    { from: 'px', to: 'cmd', label: 'source, version', kind: 'response', note: 'The proxy returns the source and the version number.', set: { px: 'good' } },
+    { from: 'cmd', to: 'mod', label: 'require', kind: 'data', note: 'go get adds a require line with that version to your go.mod.', set: { mod: 'good' } },
+    { from: 'cmd', to: 'sum', label: 'checksums', kind: 'data', note: 'It records content hashes in go.sum, so a later build can detect changed code.', set: { sum: 'good' } },
+    { at: 'cmd', note: 'Now import golang.org/x/sync/errgroup compiles. Code from x is an ordinary dependency, not part of the standard library.', set: { cmd: 'good' } },
+  ]}
+/>
+
+`errgroup` is not in the standard library. It lives in `golang.org/x/sync`, one of the **`x` repositories**: packages maintained by the Go team, outside the standard library, versioned separately, and not covered by the Go 1 compatibility promise. In a module, add it like any dependency:
+
+```bash
+go mod init example.com/mirrors
+go get golang.org/x/sync
+```
+
+`go.mod` then gains a `require` line. The version number will differ from the one shown here:
+
+```text
+module example.com/mirrors
+
+go 1.25
+
+require golang.org/x/sync v0.17.0
+```
+
+`go get` also writes checksums into `go.sum`. Commit both files. Then import the package by its full path, `golang.org/x/sync/errgroup`, and use it as `errgroup.Group`.
+
+If you build in a Go project without a `go.mod`, `go get` tells you there is no module to add the dependency to. See [Packages & Modules](#/go/go-packages-modules) for how modules and versions work.
+
+## Every goroutine needs an end
+<StepMeta short="Known end" kind="idea" />
+
+<Flow
+  label='A polling goroutine with no way out outlives its caller and leaks, while one that selects on ctx.Done returns when the caller cancels'
+  w={24}
+  h={11}
+  nodes={[
+    { id: 'main', label: 'caller', sub: 'returns early', x: 0.5, y: 4.4, w: 4.5, h: 2, kind: 'client' },
+    { id: 'leak', label: 'poll loop', sub: 'no way out', x: 10, y: 0.6, w: 5, h: 2, kind: 'worker' },
+    { id: 'safe', label: 'poll loop', sub: 'selects on ctx', x: 10, y: 8.2, w: 5, h: 2, kind: 'worker' },
+    { id: 'ctx', label: 'ctx', sub: 'Done', x: 19.2, y: 4.4, w: 4.3, h: 2, kind: 'pattern' },
+  ]}
+  hops={[
+    { from: 'main', to: ['leak', 'safe'], label: 'go poll', kind: 'data', note: 'The caller starts two background pollers, one of each kind.', set: { leak: 'active', safe: 'active' } },
+    { at: 'main', note: 'The caller returns. Nothing in the first poller says it must stop.', set: { main: 'good' } },
+    { from: 'main', to: 'ctx', label: 'cancel()', kind: 'event', note: 'The deferred cancel closes Done.', set: { ctx: 'down' }, tag: { ctx: 'ctx done' } },
+    { from: 'ctx', to: 'safe', label: 'Done', kind: 'event', note: 'The second poller sees Done in its select and returns.', set: { safe: 'good' } },
+    { at: 'leak', note: 'The first one polls forever. It holds memory and a timer for the life of the process: a leak.', set: { leak: 'down' }, tag: { leak: 'leaked' } },
+  ]}
+/>
+
+Go makes it too easy to start a goroutine, and nothing ends it for you. A goroutine that never returns is a **leak**: it keeps its stack and everything it points to until the program exits. Here is a poller with no way out:
+
+```go
+go func() { // leaks: nothing ever stops it
+	for {
+		poll(m)
+		time.Sleep(time.Minute)
+	}
+}()
+```
+
+(`poll` is any function that checks one mirror.) The fix gives it a way out through a context and a ticker:
+
+```go
+go func() {
+	ticker := time.NewTicker(time.Minute)
+	defer ticker.Stop()
+	for {
+		select {
+		case <-ticker.C:
+			poll(m)
+		case <-ctx.Done():
+			return
+		}
+	}
+}()
+```
+
+Before every `go` statement ask three questions:
+
+- **What makes it return?** A finished loop, a closed channel, or `ctx.Done()`.
+- **Who waits for it?** A `WaitGroup` or errgroup `Wait`, so the caller knows it ended.
+- **What if the caller leaves early?** The goroutine must notice, so it needs a context or a channel in its select.
+
+If you cannot answer all three, the goroutine will outlive something it should not. `errgroup` answers the second for you, and `WithContext` the third.
+
+## Choosing a tool
+<StepMeta short="Choosing" kind="solution" />
+
+<Flow
+  label='A decision map: pure waiting needs a WaitGroup, work that can fail needs errgroup, streams of items need a pipeline, and shared state needs a mutex or a channel'
+  w={24}
+  h={12}
+  nodes={[
+    { id: 'q1', label: 'just wait for all', sub: 'no errors', x: 0.5, y: 0.2, w: 4.5, h: 2, kind: 'plain' },
+    { id: 'q2', label: 'goroutines can fail', sub: 'first error wins', x: 0.5, y: 3.5, w: 4.5, h: 2, kind: 'plain' },
+    { id: 'q3', label: 'items flow through', sub: 'stages, streams', x: 0.5, y: 6.8, w: 4.5, h: 2, kind: 'plain' },
+    { id: 'q4', label: 'shared state', sub: 'count, cache', x: 0.5, y: 10, w: 4.5, h: 1.8, kind: 'plain' },
+    { id: 'a1', label: 'WaitGroup', sub: 'wg.Go (1.25)', x: 10, y: 0.2, w: 5, h: 2, kind: 'pattern' },
+    { id: 'a2', label: 'errgroup', sub: 'WithContext, SetLimit', x: 10, y: 3.5, w: 5, h: 2, kind: 'pattern' },
+    { id: 'a3', label: 'pipeline', sub: 'channels, ctx', x: 10, y: 6.8, w: 5, h: 2, kind: 'pattern' },
+    { id: 'a4', label: 'Mutex or atomic', sub: 'or a channel owner', x: 10, y: 10, w: 5, h: 1.8, kind: 'pattern' },
+  ]}
+  hops={[
+    { from: 'q1', to: 'a1', label: 'sync', kind: 'data', note: 'Only completion matters, so a WaitGroup is enough.', set: { a1: 'good' } },
+    { from: 'q2', to: 'a2', label: 'x/sync', kind: 'data', note: 'First error out, the rest cancelled, optional limit.', set: { a2: 'good' } },
+    { from: 'q3', to: 'a3', label: 'channels', kind: 'data', note: 'Each stage owns and closes its output.', set: { a3: 'good' } },
+    { from: 'q4', to: 'a4', label: 'sync, atomic', kind: 'data', note: 'Guard the data, or let one goroutine own it.', set: { a4: 'good' } },
+  ]}
+/>
+
+You now have four tools for concurrent work. Pick by the question you are answering:
+
+| You need | Reach for | Why |
+|---|---|---|
+| Wait for goroutines, no errors | `sync.WaitGroup` | Counts completion, nothing more |
+| Goroutines that can fail, stop on first error | `errgroup` | Returns the first error, cancels the rest |
+| Many items through steps, or N workers | Pipeline, worker pool | Channels carry the items, a close ends them |
+| A counter or a cache several goroutines touch | `Mutex` or `atomic` | Order the accesses, see [Atomics and Races](#/go/go-atomic-race) |
+
+They combine. An errgroup with `SetLimit(4)` is a bounded worker pool that reports errors. A pipeline stage can run its workers in an errgroup. Whichever you pick, every goroutine ends, and the first failure is seen.
+
+When in doubt, start with the simplest: a `WaitGroup`. Move to errgroup the first time you write an error channel by hand.
+
+## Goroutine groups in short
+<StepMeta short="Recap" kind="recap" />
+
+<Flow
+  label='errgroup runs goroutines that return errors, WithContext cancels the rest on the first failure, SetLimit bounds the count, and every goroutine has a known end'
+  w={24}
+  h={11}
+  nodes={[
+    { id: 'n1', label: 'collect an error', sub: 'first wins', x: 0.5, y: 0.6, w: 4.5, h: 2, kind: 'plain' },
+    { id: 'n2', label: 'stop the others', sub: 'on a failure', x: 0.5, y: 4.4, w: 4.5, h: 2, kind: 'plain' },
+    { id: 'n3', label: 'cap the work', sub: 'n at a time', x: 0.5, y: 8.2, w: 4.5, h: 2, kind: 'plain' },
+    { id: 't1', label: 'g.Go, g.Wait', sub: 'func() error', x: 10, y: 0.6, w: 5, h: 2, kind: 'pattern' },
+    { id: 't2', label: 'WithContext', sub: 'ctx cancelled', x: 10, y: 4.4, w: 5, h: 2, kind: 'pattern' },
+    { id: 't3', label: 'SetLimit, TryGo', sub: 'Go blocks', x: 10, y: 8.2, w: 5, h: 2, kind: 'pattern' },
+  ]}
+  hops={[
+    { from: 'n1', to: 't1', label: 'Wait', kind: 'response', note: 'Returns the first non-nil error after all goroutines end.', set: { t1: 'good' } },
+    { from: 'n2', to: 't2', label: 'Done', kind: 'event', note: 'The checks watch the group context and return.', set: { t2: 'good' } },
+    { from: 'n3', to: 't3', label: 'limit 2', kind: 'data', note: 'Go waits for a free slot; TryGo reports false.', set: { t3: 'good' } },
+  ]}
+/>
+
+- A `WaitGroup` counts finished goroutines but cannot carry an error. Writing the error plumbing by hand repeats itself.
+- `errgroup.Group` runs `func() error` with `g.Go`; `g.Wait` blocks for all and returns the first non-nil error.
+- `errgroup.WithContext` returns a context that is cancelled by the first error, so checks that watch it stop early.
+- `g.SetLimit(n)` makes `Go` block at `n` running goroutines; `TryGo` returns false instead.
+- `errgroup` lives in `golang.org/x/sync`: `go get` adds it to `go.mod` and `go.sum`. It is outside the standard library.
+- Give every `go` statement an end: what makes it return, who waits, and what happens if the caller leaves.
+
+Next, [Testing](#/go/go-testing) starts the production module with `go test`.

@@ -1,0 +1,459 @@
+---
+title: "Testing HTTP with httptest"
+order: 5
+group: "Testing"
+summary: "Test web code without a network: httptest.NewRecorder for handlers, httptest.NewServer for clients, checking status, headers and JSON bodies, and table tests across routes."
+minutes: 14
+level: intermediate
+status: ready
+learn:
+  - text: "Why a handler test does not need a real server"
+    step: 2
+  - text: "How NewRequest and NewRecorder call a handler directly"
+    step: 3
+  - text: "How to check the status, a header and a JSON body"
+    step: 4
+  - text: "Why a routing test goes through the mux"
+    step: 5
+  - text: "When NewServer is the right tool, and how to test a client with it"
+    step: 6
+  - text: "How table tests and small interfaces keep HTTP tests short"
+    step: 7
+---
+
+A web handler is a function from a request to a response. That makes it easy to test, as long as you do not drag a network into it. The `net/http/httptest` package gives you a fake request, a recorder that catches the response, and, when you really need one, a throwaway server on your own machine.
+
+The example is a URL shortener. `POST /links` stores a link and returns a short code; `GET /{code}` redirects to the stored link. The handlers are in [An HTTP Server with net/http](#/go/go-http-server) and the JSON is in [encoding/json & Struct Tags](#/go/go-json); this lesson is about testing them. Test doubles in general are in [Test Doubles](#/testing/test-doubles). Use **Replay**, **Pause** or **Step** under each Flow to follow it hop by hop.
+
+## The shortener to test
+<StepMeta short="The handlers" kind="problem" />
+
+<Flow
+  label='A shortener has two routes, one that stores a link and one that redirects, and a test has to check both without running a program by hand'
+  w={24}
+  h={11}
+  nodes={[
+    { id: 'dev', label: 'you', sub: 'curl by hand', x: 0.5, y: 4.4, w: 4.5, h: 2, kind: 'client' },
+    { id: 'mux', label: 'ServeMux', sub: 'routes', x: 10, y: 4.4, w: 5, h: 2, kind: 'server' },
+    { id: 'cr', label: 'create', sub: 'POST /links', x: 19.2, y: 0.8, w: 4.3, h: 2, kind: 'worker' },
+    { id: 'rd', label: 'redirect', sub: 'GET /{code}', x: 19.2, y: 8, w: 4.3, h: 2, kind: 'worker' },
+  ]}
+  hops={[
+    { from: 'dev', to: 'mux', label: 'POST /links', kind: 'request', note: 'Checking by hand means starting the program and typing requests. Nobody repeats that before every commit.' },
+    { from: 'mux', to: 'cr', label: 'create', note: 'The mux picks the handler by method and path.', set: { cr: 'active' } },
+    { from: 'cr', to: 'dev', label: '201 and c3', kind: 'response', note: 'The new link gets the code c3, because c1 and c2 already exist.', set: { cr: 'good' } },
+    { from: 'dev', to: 'mux', label: 'GET /c3', kind: 'request', note: 'The second route looks the code up.' },
+    { from: 'mux', to: 'rd', label: 'redirect', note: 'The mux also fills in the code from the path.', set: { rd: 'active' } },
+    { from: 'rd', to: 'dev', label: '302', kind: 'response', note: 'A redirect to the stored URL, or a 404 if the code is unknown. A test should pin both.', set: { rd: 'good' } },
+  ]}
+/>
+
+Here is the shortener. A `Shortener` keeps its links in a map, and `Routes` registers the two handlers on a mux (the pattern syntax is Go 1.22):
+
+```go
+type Shortener struct {
+	links map[string]string // code -> URL
+}
+
+func (s *Shortener) Routes() http.Handler {
+	mux := http.NewServeMux()
+	mux.HandleFunc("POST /links", s.create)
+	mux.HandleFunc("GET /{code}", s.redirect)
+	return mux
+}
+
+func (s *Shortener) create(w http.ResponseWriter, r *http.Request) {
+	var in struct {
+		URL string `json:"url"`
+	}
+	if err := json.NewDecoder(r.Body).Decode(&in); err != nil || in.URL == "" {
+		http.Error(w, "bad request", http.StatusBadRequest)
+		return
+	}
+	code := fmt.Sprintf("c%d", len(s.links)+1)
+	s.links[code] = in.URL
+	w.Header().Set("Content-Type", "application/json")
+	w.WriteHeader(http.StatusCreated)
+	json.NewEncoder(w).Encode(map[string]string{"code": code})
+}
+```
+
+The redirect handler reads the code from the path and answers with a redirect or a 404:
+
+```go
+func (s *Shortener) redirect(w http.ResponseWriter, r *http.Request) {
+	target, ok := s.links[r.PathValue("code")]
+	if !ok {
+		http.NotFound(w, r)
+		return
+	}
+	http.Redirect(w, r, target, http.StatusFound)
+}
+```
+
+A real service would guard the map with a lock ([Mutex, WaitGroup & Once](#/go/go-sync)). The tests below keep to one writer at a time, so the sketch stays small.
+
+## Why not start a real server
+<StepMeta short="No network" kind="idea" />
+
+<Flow
+  label='A handler test through a real port needs a free port and a client and can fail for reasons that are not the handler, while a direct call is a plain function call'
+  w={24}
+  h={11}
+  nodes={[
+    { id: 'tst', label: 'test', sub: 'your code', x: 0.5, y: 4.4, w: 4.5, h: 2, kind: 'client' },
+    { id: 'net', label: 'real port', sub: 'ListenAndServe', x: 10, y: 0.8, w: 5, h: 2, kind: 'external' },
+    { id: 'rec', label: 'recorder', sub: 'in memory', x: 10, y: 8, w: 5, h: 2, kind: 'plain' },
+    { id: 'h', label: 'handler', sub: 'create', x: 19.2, y: 4.4, w: 4.3, h: 2, kind: 'worker' },
+  ]}
+  hops={[
+    { from: 'tst', to: 'net', label: 'dial a port', kind: 'request', note: 'A real server needs a free port, a client, a wait until it is listening and a shutdown. Each one is a way for the test to flake.', set: { net: 'hot' } },
+    { from: 'net', to: 'h', label: 'serve', note: 'The handler is the same code either way. The network only adds steps around it.' },
+    { from: 'tst', to: 'rec', label: 'make a recorder', note: 'httptest gives you a stand-in for the response writer that keeps everything in memory.', set: { rec: 'good' } },
+    { from: 'rec', to: 'h', label: 'ServeHTTP(rec, req)', kind: 'request', note: 'You call the handler like any function. There is no port, no goroutine and no timing.', set: { h: 'active' } },
+    { from: 'h', to: 'rec', label: 'status, header, body', kind: 'response', note: 'The handler writes into the recorder. The test reads it back after the call returns.', set: { h: 'good' } },
+  ]}
+/>
+
+An `http.Handler` is an interface with one method, `ServeHTTP(w http.ResponseWriter, r *http.Request)`. Both arguments are interfaces or plain structs, so a test can build them itself. Nothing in a handler needs a socket.
+
+Starting a real server is slower and less reliable. It needs a free port, a client, a way to know the server is ready and a way to stop it, and a failing test may be a port clash rather than a bug. Use the in-memory route for handlers. Keep the real server for code that makes requests, which is step 6.
+
+## NewRequest and NewRecorder
+<StepMeta short="Recorder" kind="technique" />
+
+<Flow
+  label='httptest.NewRequest builds a request with a body, httptest.NewRecorder makes the response writer, and calling the handler fills the recorder'
+  w={24}
+  h={11}
+  nodes={[
+    { id: 'tst', label: 'TestCreate', sub: 'your code', x: 0.5, y: 4.4, w: 4.5, h: 2, kind: 'client' },
+    { id: 'req', label: '*http.Request', sub: 'POST /links', x: 10, y: 0.8, w: 5, h: 2, kind: 'plain' },
+    { id: 'rec', label: 'ResponseRecorder', sub: 'Code, Header, Body', x: 10, y: 8, w: 5, h: 2, kind: 'plain' },
+    { id: 'h', label: 's.create', sub: 'the handler', x: 19.2, y: 4.4, w: 4.3, h: 2, kind: 'worker' },
+  ]}
+  hops={[
+    { from: 'tst', to: 'req', label: 'NewRequest', kind: 'request', note: 'You give a method, a target and a body. The body is any io.Reader, here a strings.Reader.', tag: { req: 'body json' } },
+    { from: 'tst', to: 'rec', label: 'NewRecorder', kind: 'request', note: 'The recorder starts empty. Its Code is 200 until the handler writes another status.', tag: { rec: 'Code 200' } },
+    { from: 'tst', to: 'h', label: 's.create(rec, req)', note: 'The call runs on the test goroutine. When it returns, the response is complete.', set: { h: 'active' } },
+    { from: 'req', to: 'h', label: 'the JSON', kind: 'data', note: 'The handler decodes the body exactly as it would from a network request.' },
+    { from: 'h', to: 'rec', label: '201 and body', kind: 'data', note: 'WriteHeader(201) and the JSON land in the recorder.', tag: { rec: 'Code 201' }, set: { h: 'good' } },
+    { at: 'rec', note: 'The test now asserts on rec. Nothing was sent anywhere.', set: { rec: 'good' } },
+  ]}
+/>
+
+A first test of `create`. The shortener starts with two links, so the next code is `c3`:
+
+```go
+func TestCreate(t *testing.T) {
+	s := &Shortener{links: map[string]string{
+		"c1": "https://go.dev/doc/",
+		"c2": "https://pkg.go.dev/",
+	}}
+	body := strings.NewReader(`{"url":"https://go.dev/blog/"}`)
+	req := httptest.NewRequest("POST", "/links", body)
+	rec := httptest.NewRecorder()
+
+	s.create(rec, req)
+
+	if rec.Code != http.StatusCreated {
+		t.Errorf("status = %d, want 201", rec.Code)
+	}
+}
+```
+
+`httptest.NewRequest(method, target, body)` panics on a malformed target instead of returning an error, which suits a test. It sets up the fields a server would, so the handler sees a normal request. `s.create(rec, req)` is an ordinary call. If the handler never calls `WriteHeader`, `rec.Code` stays `200`, so checking it catches a missing status.
+
+## Status, header and JSON body
+<StepMeta short="Assertions" kind="technique" />
+
+<Flow
+  label='After the call the test reads the recorder three ways: the status code, a header value and a JSON body decoded into a struct'
+  w={24}
+  h={11}
+  nodes={[
+    { id: 'rec', label: 'recorder', sub: 'after create', x: 0.5, y: 4.4, w: 4.5, h: 2, kind: 'plain' },
+    { id: 'st', label: 'rec.Code', sub: 'int', x: 10, y: 0.4, w: 5, h: 2, kind: 'plain' },
+    { id: 'hd', label: 'rec.Header()', sub: 'http.Header', x: 10, y: 4.4, w: 5, h: 2, kind: 'plain' },
+    { id: 'bd', label: 'rec.Body', sub: '*bytes.Buffer', x: 10, y: 8.5, w: 5, h: 2, kind: 'plain' },
+    { id: 'tst', label: 'TestCreate', sub: 'asserts', x: 19.2, y: 4.4, w: 4.3, h: 2, kind: 'client' },
+  ]}
+  hops={[
+    { from: 'rec', to: 'st', label: '201', kind: 'data', note: 'The status is a field. Compare it with a named constant, not a bare number.', tag: { st: '201' } },
+    { from: 'rec', to: 'hd', label: 'Content-Type', kind: 'data', note: 'Header() returns the map the handler filled. Get reads one key.', tag: { hd: 'json' } },
+    { from: 'rec', to: 'bd', label: 'raw bytes', kind: 'data', note: 'The body is a buffer of everything the handler wrote, including the newline the encoder adds.', tag: { bd: 'c3' } },
+    { from: 'bd', to: 'tst', label: 'Decode', kind: 'response', note: 'Decode the body into a struct instead of comparing strings. Spacing and key order then stop mattering.', set: { bd: 'good' } },
+    { at: 'tst', note: 'Three checks, three clear failure messages.', set: { tst: 'good', st: 'good', hd: 'good' } },
+  ]}
+/>
+
+Continuing `TestCreate` after `s.create(rec, req)`:
+
+```go
+got := rec.Header().Get("Content-Type")
+if got != "application/json" {
+	t.Errorf("Content-Type = %q", got)
+}
+var out struct {
+	Code string `json:"code"`
+}
+if err := json.NewDecoder(rec.Body).Decode(&out); err != nil {
+	t.Fatalf("decode: %v", err)
+}
+if out.Code != "c3" {
+	t.Errorf("code = %q, want c3", out.Code)
+}
+if s.links["c3"] != "https://go.dev/blog/" {
+	t.Errorf("link not stored: %v", s.links)
+}
+```
+
+`rec.Body` is a `*bytes.Buffer`, which is an `io.Reader`, so a `json.Decoder` reads it directly. Decoding beats comparing the body to `{"code":"c3"}`, because the encoder adds a trailing newline and a later change to field order would break a string comparison for no real reason. `t.Fatalf` stops the test when the decode fails, since the next check would only report noise. The last check looks at the effect, not only the reply: the link must now be in the map.
+
+## Test through the mux
+<StepMeta short="Routing" kind="technique" />
+
+<Flow
+  label='Calling redirect directly skips the mux, so the code is empty and the handler answers 404, while calling the mux fills the path value and finds the link'
+  w={24}
+  h={11}
+  nodes={[
+    { id: 'tst', label: 'TestRedirect', sub: 'GET /c1', x: 0.5, y: 4.4, w: 4.5, h: 2, kind: 'client' },
+    { id: 'mux', label: 'Routes()', sub: 'the mux', x: 10, y: 0.8, w: 5, h: 2, kind: 'server' },
+    { id: 'rd', label: 's.redirect', sub: 'PathValue code', x: 19.2, y: 4.4, w: 4.3, h: 2, kind: 'worker' },
+    { id: 'mp', label: 'links', sub: 'map', x: 19.2, y: 8.6, w: 4.3, h: 2, kind: 'db' },
+  ]}
+  hops={[
+    { from: 'tst', to: 'rd', label: 'direct call', kind: 'request', note: 'No mux ran, so nothing set the code. PathValue returns an empty string.', set: { rd: 'hot' } },
+    { from: 'rd', to: 'mp', label: 'links[empty]', kind: 'request', note: 'An empty key is not in the map.' },
+    { from: 'rd', to: 'tst', label: '404', kind: 'error', note: 'A wrong test result, caused by the test and not by the handler.', set: { tst: 'down' } },
+    { from: 'tst', to: 'mux', label: 'ServeHTTP', kind: 'request', note: 'Send the same request through Routes() instead.', set: { tst: 'active', rd: 'idle' } },
+    { from: 'mux', to: 'rd', label: 'code = c1', kind: 'data', note: 'The mux matches GET /{code}, stores c1 as the path value and then calls the handler.', set: { rd: 'active' } },
+    { from: 'rd', to: 'tst', label: '302', kind: 'response', note: 'Now the handler can find the link. The test also covers the route pattern itself.', set: { rd: 'good', tst: 'good' } },
+  ]}
+/>
+
+`PathValue` is filled in by the mux, not by `NewRequest`. Calling `s.redirect(rec, req)` for `/c1` would answer `404`, because the code is empty. Send the request through the router:
+
+```go
+func TestRedirect(t *testing.T) {
+	s := &Shortener{links: map[string]string{
+		"c1": "https://go.dev/doc/",
+	}}
+	req := httptest.NewRequest("GET", "/c1", nil)
+	rec := httptest.NewRecorder()
+
+	s.Routes().ServeHTTP(rec, req)
+
+	if rec.Code != http.StatusFound {
+		t.Fatalf("status = %d, want 302", rec.Code)
+	}
+	got := rec.Header().Get("Location")
+	if got != "https://go.dev/doc/" {
+		t.Errorf("Location = %q", got)
+	}
+}
+```
+
+`s.Routes().ServeHTTP(rec, req)` runs the real routing: method, path pattern and `PathValue`. A test through the mux also notices a wrong route string or a missing method prefix, which a direct call to the handler hides. The `nil` body is fine for a `GET`.
+
+## NewServer for client code
+<StepMeta short="NewServer" kind="technique" />
+
+<Flow
+  label='NewServer runs the handler on a loopback port with a URL, so a client function under test makes a real HTTP call to it and the test closes the server afterwards'
+  w={24}
+  h={11}
+  nodes={[
+    { id: 'tst', label: 'TestShorten', sub: 'your code', x: 0.5, y: 4.4, w: 4.5, h: 2, kind: 'client' },
+    { id: 'srv', label: 'httptest.Server', sub: 'loopback port', x: 10, y: 0.8, w: 5, h: 2, kind: 'server' },
+    { id: 'cl', label: 'Shorten', sub: 'client func', x: 10, y: 8, w: 5, h: 2, kind: 'worker' },
+    { id: 'h', label: 's.Routes', sub: 'the handler', x: 19.2, y: 0.8, w: 4.3, h: 2, kind: 'worker' },
+  ]}
+  hops={[
+    { from: 'tst', to: 'srv', label: 'NewServer', kind: 'request', note: 'It listens on 127.0.0.1 with a free port the system picks, so parallel tests do not clash.', set: { srv: 'active' } },
+    { from: 'srv', to: 'tst', label: 'srv.URL', kind: 'response', note: 'The URL looks like http://127.0.0.1 and a port number. Hand it to the code under test.' },
+    { from: 'tst', to: 'cl', label: 'Shorten(srv.URL, url)', kind: 'request', note: 'The client builds a real request and sends it over the loopback.', set: { cl: 'active' } },
+    { from: 'cl', to: 'h', label: 'POST /links', kind: 'request', note: 'The server hands the request to your handler on its own goroutine.', set: { h: 'active' } },
+    { from: 'h', to: 'cl', label: '201 and c1', kind: 'response', note: 'The client decodes the reply and returns the code.', set: { cl: 'good' } },
+    { at: 'srv', note: 'defer srv.Close() shuts the server down when the test ends.', set: { srv: 'good', h: 'good' } },
+  ]}
+/>
+
+The two tools answer different questions. The recorder tests a **handler**. `httptest.NewServer(handler)` is for testing code that **makes requests**, such as an API client, because the client needs a real URL to dial. Here is a client function for the shortener:
+
+```go
+func Shorten(base, target string) (string, error) {
+	payload, err := json.Marshal(map[string]string{"url": target})
+	if err != nil {
+		return "", err
+	}
+	resp, err := http.Post(base+"/links", "application/json",
+		bytes.NewReader(payload))
+	if err != nil {
+		return "", err
+	}
+	defer resp.Body.Close()
+	if resp.StatusCode != http.StatusCreated {
+		return "", fmt.Errorf("shorten: status %d", resp.StatusCode)
+	}
+	var out struct {
+		Code string `json:"code"`
+	}
+	err = json.NewDecoder(resp.Body).Decode(&out)
+	return out.Code, err
+}
+```
+
+Its test starts the shortener on a loopback port and points the client at it:
+
+```go
+func TestShorten(t *testing.T) {
+	s := &Shortener{links: map[string]string{}}
+	srv := httptest.NewServer(s.Routes())
+	defer srv.Close()
+
+	code, err := Shorten(srv.URL, "https://go.dev/blog/")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if code != "c1" {
+		t.Errorf("code = %q, want c1", code)
+	}
+}
+```
+
+The empty store gives the first link the code `c1`. `defer srv.Close()` stops the server, and the test uses only the loopback interface, so it makes no outside request.
+
+## Table tests over routes
+<StepMeta short="Tables" kind="technique" />
+
+<Flow
+  label='One table lists method, path and expected status, and a loop runs every row as a parallel subtest against the same handler'
+  w={24}
+  h={11}
+  nodes={[
+    { id: 'tb', label: 'tests', sub: 'method, path, want', x: 0.5, y: 4.4, w: 4.5, h: 2, kind: 'plain' },
+    { id: 'lp', label: 't.Run', sub: 'one per row', x: 10, y: 4.4, w: 5, h: 2, kind: 'worker' },
+    { id: 'h', label: 'h.ServeHTTP', sub: 'shared handler', x: 19.2, y: 0.8, w: 4.3, h: 2, kind: 'worker' },
+    { id: 'chk', label: 'rec.Code', sub: 'vs want', x: 19.2, y: 8, w: 4.3, h: 2, kind: 'plain' },
+  ]}
+  hops={[
+    { from: 'tb', to: 'lp', label: '3 rows', kind: 'data', note: 'A known code, an unknown code and a wrong method. Adding a case later is one more line.', tag: { tb: '3 cases' } },
+    { at: 'lp', note: 't.Parallel() lets the subtests run together. Since Go 1.22 each iteration has its own tt, so the closures do not share one.', set: { lp: 'active' } },
+    { from: 'lp', to: 'h', label: 'NewRequest, Recorder', kind: 'request', note: 'Each row builds its own request and recorder. Only the handler is shared, and the handler only reads.', set: { h: 'active' } },
+    { from: 'h', to: 'chk', label: '302, 404, 405', kind: 'response', note: 'Three different codes come back from the one router.' },
+    { at: 'chk', note: 'A failure names the row, such as TestRoutes/unknown_code, so you know which case broke.', set: { chk: 'good', h: 'good' } },
+  ]}
+/>
+
+Routes tend to come in families, and a table keeps them short. First the table:
+
+```go
+tests := []struct {
+	name, method, path string
+	want               int
+}{
+	{"known code", "GET", "/c1", http.StatusFound},
+	{"unknown code", "GET", "/zzz", http.StatusNotFound},
+	{"wrong method", "DELETE", "/c1", http.StatusMethodNotAllowed},
+}
+```
+
+Then the loop. `h` is `s.Routes()` for a shortener holding `c1`:
+
+```go
+for _, tt := range tests {
+	t.Run(tt.name, func(t *testing.T) {
+		t.Parallel()
+		req := httptest.NewRequest(tt.method, tt.path, nil)
+		rec := httptest.NewRecorder()
+		h.ServeHTTP(rec, req)
+		if rec.Code != tt.want {
+			t.Errorf("status = %d, want %d", rec.Code, tt.want)
+		}
+	})
+}
+```
+
+The mux answers `405 Method Not Allowed` for `DELETE /c1`, because the path matches a route that only allows `GET`. This needs `go 1.25` (any `go` line of 1.22 or later works) so that each subtest sees its own `tt`. Parallel subtests are safe here because they only read the map. A test that writes shared state needs its own copy per row. More on tables is in [Testing & Table-Driven Tests](#/go/go-testing).
+
+## Fakes behind small interfaces
+<StepMeta short="Fakes" kind="solution" />
+
+<Flow
+  label='The handler depends on a small Store interface, so production uses a real store and the test passes a fake that can be told to fail'
+  w={24}
+  h={11}
+  nodes={[
+    { id: 'h', label: 'Shortener', sub: 'needs a Store', x: 10, y: 4.4, w: 5, h: 2, kind: 'worker' },
+    { id: 'st', label: 'Store', sub: 'interface', x: 10, y: 0.2, w: 5, h: 2, kind: 'interface' },
+    { id: 'db', label: 'real store', sub: 'database', x: 19.2, y: 0.8, w: 4.3, h: 2, kind: 'db' },
+    { id: 'fk', label: 'fakeStore', sub: 'a map, saveErr', x: 19.2, y: 8, w: 4.3, h: 2, kind: 'plain' },
+    { id: 'tst', label: 'test', sub: 'your code', x: 0.5, y: 4.4, w: 4.5, h: 2, kind: 'client' },
+  ]}
+  hops={[
+    { from: 'tst', to: 'fk', label: 'saveErr = disk full', kind: 'request', note: 'The test builds a fake and tells it to fail on Save. A real database is hard to make fail on demand.', tag: { fk: 'will fail' } },
+    { from: 'tst', to: 'h', label: 'inject fake', kind: 'request', note: 'The Shortener takes anything that has the two methods. It does not know what is behind it.', set: { h: 'active' } },
+    { from: 'h', to: 'fk', label: 'Save', kind: 'request', note: 'The handler calls Save as it always does.', set: { fk: 'hot' } },
+    { from: 'fk', to: 'h', label: 'error', kind: 'error', note: 'The fake returns the error the test planted.' },
+    { from: 'h', to: 'tst', label: '500', kind: 'response', note: 'The test checks that the handler turns a store failure into a 500, a path normal runs never reach.', set: { h: 'good', fk: 'good' } },
+  ]}
+/>
+
+A handler that talks to a database directly cannot be tested without one. Give it a small interface instead, defined where it is used, as in [Interfaces](#/go/go-interfaces) and [Small Interfaces: io.Reader & io.Writer](#/go/go-io-interfaces). Suppose `Shortener` holds a `Store`. A fake is a few lines:
+
+```go
+type Store interface {
+	Save(code, url string) error
+	Lookup(code string) (string, bool)
+}
+
+type fakeStore struct {
+	links   map[string]string
+	saveErr error
+}
+
+func (f *fakeStore) Save(code, url string) error {
+	if f.saveErr != nil {
+		return f.saveErr
+	}
+	f.links[code] = url
+	return nil
+}
+
+func (f *fakeStore) Lookup(code string) (string, bool) {
+	url, ok := f.links[code]
+	return url, ok
+}
+```
+
+`fakeStore` satisfies `Store` without saying so. In a test, set `saveErr` to `errors.New("disk full")`, post a link and expect `500`. That checks an error path you could never trigger with a real store on demand. A fake is one kind of test double; [Test Doubles](#/testing/test-doubles) names the others.
+
+## httptest in short
+<StepMeta short="Recap" kind="recap" />
+
+<Flow
+  label='Test a handler with a recorder, test routing through the mux, test a client with NewServer, and swap dependencies for fakes'
+  w={24}
+  h={11}
+  nodes={[
+    { id: 'rec', label: 'NewRecorder', sub: 'handlers', x: 0.5, y: 4.4, w: 4.5, h: 2, kind: 'plain' },
+    { id: 'mux', label: 'Routes()', sub: 'routing', x: 10, y: 4.4, w: 5, h: 2, kind: 'server' },
+    { id: 'srv', label: 'NewServer', sub: 'clients', x: 19.2, y: 4.4, w: 4.3, h: 2, kind: 'pattern' },
+  ]}
+  hops={[
+    { from: 'rec', to: 'mux', label: 'add the router', kind: 'data', note: 'The same recorder works through the mux, which adds method matching and PathValue.', set: { mux: 'active' } },
+    { from: 'mux', to: 'srv', label: 'add the network', kind: 'data', note: 'Only code that dials a URL needs a real loopback server.', set: { srv: 'active' } },
+    { at: 'srv', note: 'Choose the cheapest tool that exercises what you are testing.', set: { rec: 'good', mux: 'good', srv: 'good' } },
+  ]}
+/>
+
+- `httptest.NewRequest` and `httptest.NewRecorder` let you call a handler as a function: no port, no flakiness.
+- Check `rec.Code`, `rec.Header()` and the body, decoding JSON into a struct instead of comparing strings.
+- Call `s.Routes().ServeHTTP(rec, req)` to include routing; a direct call leaves `PathValue` empty.
+- `httptest.NewServer(handler)` gives a loopback `srv.URL` for testing clients; `defer srv.Close()`.
+- A table of method, path and status, run with `t.Run` and `t.Parallel`, covers a router in a few lines.
+- A small interface lets a test pass a fake, including one that fails on purpose.
+
+Next, [Profiling with pprof](#/go/go-profiling) turns from correctness to speed: finding where a program spends its time.
