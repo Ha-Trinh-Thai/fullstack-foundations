@@ -21,4 +21,5 @@ export const TRACK_ICONS: Record<string, IconName> = {
   typescript: 'braces',
   python: 'square-terminal',
   rust: 'cog',
+  go: 'squirrel',
 };

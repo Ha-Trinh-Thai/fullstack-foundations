@@ -98,7 +98,7 @@ const demo = (htmlLines = 1) =>
   `<Demo\n  height={120}\n  html={\`${Array.from({ length: htmlLines }, (_, i) => `<p>${i}</p>`).join('\n')}\`}\n  css={\`p { color: red; }\`}\n/>`;
 
 describe('lessonLimitProblems', () => {
-  it.each(['generic-cs/x/y.mdx', 'system-design/data/x.mdx', 'frontend/css/x.mdx', 'typescript/advanced-types/x.mdx', 'python/py-objects/x.mdx', 'rust/rs-ownership/x.mdx'])(
+  it.each(['generic-cs/x/y.mdx', 'system-design/data/x.mdx', 'frontend/css/x.mdx', 'typescript/advanced-types/x.mdx', 'python/py-objects/x.mdx', 'rust/rs-ownership/x.mdx', 'go/go-data/x.mdx'])(
     'allows 2 fences of 25 lines in one step: %s',
     (name) => {
       expect(lessonLimitProblems(name, lesson([fence(25, 'ts'), fence(25, 'ts')].join('\n\n')))).toEqual([]);
@@ -197,7 +197,7 @@ describe('lessonLimitProblems', () => {
     expect(lessonLimitProblems('frontend/css/grid.mdx', lesson(k(4))).join('\n')).toMatch(/4 knobs/);
   });
 
-  it('needs a <Flow> on every step of a Frameworks, System Design, Testing, TypeScript, Python, Rust or Design Patterns lesson', () => {
+  it('needs a <Flow> on every step of a Frameworks, System Design, Testing, TypeScript, Python, Rust, Go or Design Patterns lesson', () => {
     const flow = '<Flow label="f" nodes={[]} hops={[]} />';
     const two = (a: string, b: string) => `---\ntitle: T\norder: 1\n---\n\n## One\n\n${a}\n\n## Use state\n\n${b}\n`;
     expect(lessonLimitProblems('frameworks/react/x.mdx', two(flow, flow))).toEqual([]);
@@ -210,6 +210,7 @@ describe('lessonLimitProblems', () => {
     expect(lessonLimitProblems('typescript/ts-foundations/x.mdx', two(flow, '<Scene />')).join('\n')).toMatch(/step 2 "Use state" has no <Flow>/);
     expect(lessonLimitProblems('python/py-foundations/x.mdx', two(flow, '<Scene />')).join('\n')).toMatch(/step 2 "Use state" has no <Flow>/);
     expect(lessonLimitProblems('rust/rs-foundations/x.mdx', two(flow, '<Scene />')).join('\n')).toMatch(/step 2 "Use state" has no <Flow>/);
+    expect(lessonLimitProblems('go/go-foundations/x.mdx', two(flow, '<Scene />')).join('\n')).toMatch(/step 2 "Use state" has no <Flow>/);
     expect(lessonLimitProblems('frontend/css/x.mdx', two('<Scene />', '<Scene />'))).toEqual([]);
   });
 

@@ -1,7 +1,7 @@
 # Foundations
 
 A course site for full-stack fundamentals: Vite + React 18 + TypeScript, lessons in MDX, tests with vitest.
-Nine tracks (Generic CS, Frontend, Backend, System Design, TypeScript, Python, Rust, Frameworks & Libraries, Testing). See `README.md` for the architecture and
+Ten tracks (Generic CS, Frontend, Backend, System Design, TypeScript, Python, Rust, Go, Frameworks & Libraries, Testing). See `README.md` for the architecture and
 `docs/authoring.md` for every lesson rule.
 
 ## Commands
@@ -31,10 +31,10 @@ Node 22.12+ (`.nvmrc`). Parallel agents must not run `npm run build` (it writes 
 
 - Lessons: 7-10 `##` steps, one `<StepMeta>` and one stage element (`Flow`, `Scene` or `Demo stage`) per step,
   learn list of 4-6 items; every track at most 2 code blocks per step (25 lines each, lines ≤ 80 characters) and 2 in-text demos per lesson. Design
-  Patterns modules (both tracks), System Design, Frameworks & Libraries, Testing, TypeScript, Python and Rust use a `<Flow>` on every step.
+  Patterns modules (both tracks), System Design, Frameworks & Libraries, Testing, TypeScript, Python, Rust and Go use a `<Flow>` on every step.
 - Components: CSS modules + design tokens, accessible names on every control, respect reduced motion, a test
   next to the code (`*.test.tsx`).
-- Content is original writing; the running examples are a shop (Frontend, Frameworks) and the Express + `pg` shop API (Backend; the Frameworks NestJS module rebuilds it); Testing tests both; TypeScript types both; Python and Rust use a small, self-contained example per lesson.
+- Content is original writing; the running examples are a shop (Frontend, Frameworks) and the Express + `pg` shop API (Backend; the Frameworks NestJS module rebuilds it); Testing tests both; TypeScript types both; Python, Rust and Go use a small, self-contained example per lesson.
 - Git: work on a branch, conventional messages (`feat(…)`, `content(…)`, `fix(…)`, `style(…)`), commit or push only
   when asked.
 

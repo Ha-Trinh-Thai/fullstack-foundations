@@ -3,7 +3,7 @@ import {
   ChevronRight, Circle, CircleCheck,
   Clock, Code, Cog, Cpu, Database, DoorOpen, Folder, FolderOpen, Gauge, Globe, HardDrive, Info,
   Laptop, Layers, Lightbulb, List, ListOrdered, Lock, FlaskConical, Network, PanelLeftClose, PanelLeftOpen, Pause, Play, RotateCcw, Server,
-  SkipForward, Smartphone, Sparkles, SquareTerminal, Terminal, Timer, User, Zap,
+  SkipForward, Smartphone, Sparkles, SquareTerminal, Squirrel, Terminal, Timer, User, Zap,
   type LucideIcon,
 } from 'lucide-react';
 
@@ -48,6 +48,7 @@ const icons = {
   'flask-conical': FlaskConical,
   braces: Braces,
   'square-terminal': SquareTerminal,
+  squirrel: Squirrel,
   'book-open': BookOpen,
   code: Code,
   terminal: Terminal,

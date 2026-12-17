@@ -133,6 +133,24 @@ describe('rust track colour', () => {
   });
 });
 
+describe('go track colour', () => {
+  it('is Go cyan', () => {
+    expect(light['--track-go']).toBe('#00add8');
+    expect(light['--track-text-go']).toBe('#00758f');
+    expect(dark['--track-go']).toBe('#5fd3ec');
+    expect(dark['--track-text-go']).toBe('#5fd3ec');
+  });
+});
+
+describe('frameworks track colour', () => {
+  it('is indigo, so the cyan belongs to Go', () => {
+    expect(light['--track-frameworks']).toBe('#4a55b8');
+    expect(light['--track-text-frameworks']).toBe('#3c469e');
+    expect(dark['--track-frameworks']).toBe('#a3abef');
+    expect(dark['--track-text-frameworks']).toBe('#a3abef');
+  });
+});
+
 describe('frontend track colour', () => {
   it('is plum, so the orange belongs to Rust', () => {
     expect(light['--track-frontend']).toBe('#8e3f9a');
@@ -143,7 +161,7 @@ describe('frontend track colour', () => {
 });
 
 describe('track title colours', () => {
-  const tracks = ['generic-cs', 'frontend', 'backend', 'system-design', 'frameworks', 'testing', 'typescript', 'python', 'rust'];
+  const tracks = ['generic-cs', 'frontend', 'backend', 'system-design', 'frameworks', 'testing', 'typescript', 'python', 'rust', 'go'];
   it('reach 4.5:1 on the card in both themes', () => {
     for (const t of tracks) {
       for (const [theme, vars] of [['light', light], ['dark', dark]] as const) {

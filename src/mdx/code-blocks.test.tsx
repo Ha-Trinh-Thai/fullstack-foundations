@@ -68,6 +68,14 @@ test('rust fences are highlighted for the Rust track', async () => {
   expect(rs!.querySelectorAll('span[style]').length).toBeGreaterThan(5);
 });
 
+test('go fences are highlighted for the Go track', async () => {
+  const { default: Go } = await import('./__fixtures__/go-lang.mdx');
+  const { container } = render(<Go components={mdxComponents} />);
+  const go = container.querySelector('pre.shiki[data-lang="go"]');
+  expect(go).not.toBeNull();
+  expect(go!.querySelectorAll('span[style]').length).toBeGreaterThan(5);
+});
+
 test('angular-ts and angular-html fences are highlighted for the Angular module', async () => {
   const { default: Angular } = await import('./__fixtures__/angular-lang.mdx');
   const { container } = render(<Angular components={mdxComponents} />);
