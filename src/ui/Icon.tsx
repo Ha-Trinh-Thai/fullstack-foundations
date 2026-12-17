@@ -3,9 +3,10 @@ import {
   ChevronRight, Circle, CircleCheck,
   Clock, Code, Cog, Cpu, Database, DoorOpen, Folder, FolderOpen, Gauge, Globe, HardDrive, Info,
   Laptop, Layers, Lightbulb, List, ListOrdered, Lock, FlaskConical, Network, PanelLeftClose, PanelLeftOpen, Pause, Play, RotateCcw, Server,
-  SkipForward, Smartphone, Sparkles, SquareTerminal, Squirrel, Terminal, Timer, User, Zap,
+  SkipForward, Smartphone, Sparkles, Terminal, Timer, User, Zap,
   type LucideIcon,
 } from 'lucide-react';
+import { siAngular, siGo, siNestjs, siPython, siReact, siRust, siVuedotjs } from 'simple-icons';
 
 /**
  * Curated icon set (imported individually to keep the bundle small).
@@ -47,8 +48,6 @@ const icons = {
   layers: Layers,
   'flask-conical': FlaskConical,
   braces: Braces,
-  'square-terminal': SquareTerminal,
-  squirrel: Squirrel,
   'book-open': BookOpen,
   code: Code,
   terminal: Terminal,
@@ -63,7 +62,22 @@ const icons = {
   'panel-left-open': PanelLeftOpen,
 } satisfies Record<string, LucideIcon>;
 
-export type IconName = keyof typeof icons;
+/** Brand logos from simple-icons (CC0), drawn monochrome with currentColor. */
+const brands = {
+  rust: siRust,
+  go: siGo,
+  python: siPython,
+  react: siReact,
+  vue: siVuedotjs,
+  angular: siAngular,
+  nestjs: siNestjs,
+} satisfies Record<string, { path: string }>;
+
+export type IconName = keyof typeof icons | keyof typeof brands;
+
+function isBrand(name: IconName): name is keyof typeof brands {
+  return name in brands;
+}
 
 export function Icon({
   name,
@@ -76,6 +90,23 @@ export function Icon({
   className?: string;
   title?: string;
 }) {
+  // Brand icons always draw in their --brand-* colour; a caller's colour does not apply.
+  if (isBrand(name)) {
+    return (
+      <svg
+        viewBox="0 0 24 24"
+        fill="currentColor"
+        width={size}
+        height={size}
+        className={className}
+        style={{ color: `var(--brand-${name})` }}
+        {...(title ? { role: 'img', 'aria-label': title } : { 'aria-hidden': true })}
+      >
+        {title ? <title>{title}</title> : null}
+        <path d={brands[name].path} />
+      </svg>
+    );
+  }
   const Cmp = icons[name];
   return title ? (
     <Cmp size={size} className={className} role="img" aria-label={title}>

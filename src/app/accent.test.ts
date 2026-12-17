@@ -2,7 +2,7 @@ import { existsSync, readFileSync, readdirSync } from 'node:fs';
 import { join } from 'node:path';
 import { describe, expect, it } from 'vitest';
 import { parse } from 'yaml';
-import { TRACK_ICONS } from './accent';
+import { MODULE_ICONS, TRACK_ICONS } from './accent';
 
 const root = join(__dirname, '..', '..');
 const css = readFileSync(join(root, 'src/styles/tokens.css'), 'utf8');
@@ -17,4 +17,15 @@ describe('track accents', () => {
       expect(css).toContain(`--track-text-${color}:`);
     });
   }
+});
+
+describe('brand icons', () => {
+  it('tracks use their language logo', () => {
+    expect(TRACK_ICONS.python).toBe('python');
+    expect(TRACK_ICONS.rust).toBe('rust');
+    expect(TRACK_ICONS.go).toBe('go');
+  });
+  it('framework modules use their logo', () => {
+    expect(MODULE_ICONS).toEqual({ react: 'react', vue: 'vue', angular: 'angular', nestjs: 'nestjs' });
+  });
 });

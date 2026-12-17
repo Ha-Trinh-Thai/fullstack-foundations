@@ -24,20 +24,31 @@ describe('Icon', () => {
     const { container } = render(<Icon name="braces" />);
     expect(container.querySelector('svg')).not.toBeNull();
   });
-  it('renders square-terminal', () => {
-    const { container } = render(<Icon name="square-terminal" />);
-    expect(container.querySelector('svg')).not.toBeNull();
-  });
-  it('renders cog', () => {
-    const { container } = render(<Icon name="cog" />);
-    expect(container.querySelector('svg')).not.toBeNull();
-  });
-  it('renders squirrel', () => {
-    const { container } = render(<Icon name="squirrel" />);
-    expect(container.querySelector('svg')).not.toBeNull();
-  });
   it('applies className', () => {
     const { container } = render(<Icon name="check" className="x" />);
     expect(container.querySelector('svg')!.classList.contains('x')).toBe(true);
+  });
+  it.each(['rust', 'go', 'python', 'react', 'vue', 'angular', 'nestjs'] as const)(
+    'brand icon %s is an inline svg with a path, filled with currentColor',
+    (name) => {
+      const { container } = render(<Icon name={name} size={20} className="x" />);
+      const svg = container.querySelector('svg')!;
+      expect(svg.querySelector('path')!.getAttribute('d')!.length).toBeGreaterThan(20);
+      expect(svg.getAttribute('viewBox')).toBe('0 0 24 24');
+      expect(svg.getAttribute('fill')).toBe('currentColor');
+      expect(svg.getAttribute('width')).toBe('20');
+      expect(svg.classList.contains('x')).toBe(true);
+      expect(svg.getAttribute('aria-hidden')).toBe('true');
+    },
+  );
+  it('brand icon with a title is an img', () => {
+    const { getByRole } = render(<Icon name="rust" title="Rust" />);
+    const svg = getByRole('img', { name: 'Rust' });
+    expect(svg.querySelector('title')?.textContent).toBe('Rust');
+    expect(svg.getAttribute('aria-hidden')).toBeNull();
+  });
+  it('brand icons take their colour from the brand token', () => {
+    const { container } = render(<Icon name="react" />);
+    expect(container.querySelector('svg')!.style.color).toBe('var(--brand-react)');
   });
 });

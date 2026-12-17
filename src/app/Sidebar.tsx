@@ -4,7 +4,7 @@ import index from 'virtual:content-index';
 import { lessonGroups, progressKey } from '../content-index/lookup';
 import { useProgress } from '../lesson/progress';
 import { Icon } from '../ui/Icon';
-import { accent, folderColor, moduleNum, TRACK_ICONS } from './accent';
+import { accent, folderColor, MODULE_ICONS, moduleNum, TRACK_ICONS } from './accent';
 import s from './Layout.module.css';
 
 export function Sidebar({ onNavigate }: { onNavigate?: () => void }) {
@@ -55,7 +55,7 @@ export function Sidebar({ onNavigate }: { onNavigate?: () => void }) {
                         <Icon name={moduleOpen ? 'chevron-down' : 'chevron-right'} size={12} />
                       </span>
                       <span className={s.folder} data-folder-color={folderColor(i)}>
-                        <Icon name="folder" size={15} />
+                        <Icon name={MODULE_ICONS[m.id] ?? 'folder'} size={15} />
                       </span>
                       <span className={s.moduleName}>
                         <span className={s.num}>{moduleNum(i)}.</span> {m.title}

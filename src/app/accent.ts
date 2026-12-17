@@ -19,7 +19,15 @@ export const TRACK_ICONS: Record<string, IconName> = {
   frameworks: 'layers',
   testing: 'flask-conical',
   typescript: 'braces',
-  python: 'square-terminal',
-  rust: 'cog',
-  go: 'squirrel',
+  python: 'python',
+  rust: 'rust',
+  go: 'go',
+};
+
+/** Modules that show their language/framework logo instead of a folder in the sidebar. */
+export const MODULE_ICONS: Record<string, IconName> = {
+  react: 'react',
+  vue: 'vue',
+  angular: 'angular',
+  nestjs: 'nestjs',
 };
