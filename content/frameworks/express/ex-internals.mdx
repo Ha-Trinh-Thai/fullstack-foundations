@@ -1,0 +1,417 @@
+---
+title: "How Express Works Inside"
+order: 8
+group: "Routing & Middleware"
+summary: "Open the box: the app as a request listener, the router's stack of layers, how next walks it, how error mode skips layers, and why order and prefixes behave as they do."
+minutes: 15
+level: advanced
+status: ready
+learn:
+  - text: Why the Express app is a plain function that http.createServer calls for each request
+    step: 2
+  - text: How every app.use and app.get call pushes a layer with a path matcher onto a stack
+    step: 3
+  - text: How next advances an index through the stack, in a 20-line toy router
+    step: 4
+  - text: How a route layer holds its own handlers and why next('route') leaves it
+    step: 5
+  - text: Why a function needs four parameters to be error middleware
+    step: 6
+  - text: How to read the router's debug trace to find a layer that never runs
+    step: 8
+---
+
+You have used `app.use`, `app.get`, routers and `next()` for four lessons. They worked because of rules you
+took on trust: functions run in the order you wrote them, a prefix matches below it, and an error skips to a
+special handler. This lesson shows the machine that makes those rules true. It is short: the core of the
+router is a **list** and a **loop**.
+
+Why open the box at all? When a function does not run, or runs twice, or runs in the wrong place, the
+explanation is always in this machine. Once you can picture it, those bugs take minutes, not an afternoon. The
+Nest module that follows runs on this same router: it is Express 5 underneath.
+
+Every step has a **flow** on the stage: a request moving through the Express stack. It plays by itself. **Pause**,
+**Step** and **Replay** sit next to the note, and the dots under the note jump to any hop.
+
+## Magic you can't debug
+<StepMeta short="Magic" kind="problem" />
+
+<Flow
+  label="requireAuth is registered after the orders router, so order 42 is delivered without a token and requireAuth never runs"
+  w={24}
+  h={10}
+  nodes={[
+    { id: 'shop', label: 'web shop', x: 0.5, y: 7, w: 4, h: 2, kind: 'client' },
+    { id: 'router', label: 'ordersRouter', sub: 'registered first', x: 9.5, y: 3.5, w: 5, h: 2, kind: 'server' },
+    { id: 'auth', label: 'requireAuth', sub: 'registered after', x: 19, y: 3.5, w: 4.5, h: 2, kind: 'pattern' },
+  ]}
+  hops={[
+    { from: 'shop', to: 'router', label: 'GET /orders/42', note: 'The request carries no token. You expect a 401 from requireAuth.' },
+    { at: 'router', note: 'The orders router has a route for /orders/42 and answers at once. It never calls next(), so nothing after it is asked.', tag: { router: 'answers' } },
+    { from: 'router', to: 'shop', label: '200 order 42', kind: 'response', note: 'Order 42 goes to anyone who asks. No error, no warning, no log line.', set: { router: 'good' } },
+    { at: 'auth', note: 'requireAuth sits below in app.ts. It is correct and it is never reached, so a test of the function alone passes.', tag: { auth: 'never runs' }, set: { auth: 'down' } },
+  ]}
+/>
+
+What is going on when a middleware never runs? Say you wrote `app.use('/orders', ordersRouter(deps))` and then, a
+few lines below, `app.use(requireAuth(deps))`. You expect every order to need a token. A request without one gets order
+42. The function is right, but it sits in the wrong place, and Express gave you no sign.
+
+Express is not magic here. It follows a short, strict procedure, and a bug like this one is that procedure doing
+exactly what the code said. The next steps lay the procedure out piece by piece, from the outside in.
+
+## app is a function
+<StepMeta short="app is a function" kind="idea" />
+
+<Flow
+  label="Node's http server calls the Express app as a plain function for every incoming request"
+  w={24}
+  h={10}
+  nodes={[
+    { id: 'shop', label: 'web shop', x: 0.5, y: 3.5, w: 4, h: 2, kind: 'client' },
+    { id: 'srv', label: 'http.Server', sub: 'node:http', x: 9.5, y: 3.5, w: 5, h: 2, kind: 'plain' },
+    { id: 'app', label: 'app(req, res)', sub: 'express()', x: 19, y: 3.5, w: 4.5, h: 2, kind: 'pattern' },
+  ]}
+  hops={[
+    { from: 'shop', to: 'srv', label: 'GET /orders/42', note: 'Node accepts the connection and parses the request line and headers into req and res objects.' },
+    { from: 'srv', to: 'app', label: 'app(req, res)', note: 'Node calls the listener it was given, once per request. That listener is your Express app.', set: { app: 'active' } },
+    { at: 'app', note: 'express() returned a function. Its properties (get, use, listen, set) were added to it, so app is a function and also an object.', tag: { app: 'function' } },
+    { from: 'app', to: 'srv', label: 'res.json(...)', kind: 'data', note: 'A handler writes to res, the same ServerResponse that Node created in the first hop.' },
+    { from: 'srv', to: 'shop', label: '200 order 42', kind: 'response', note: 'Node sends the bytes. Express never opened a socket: it only decides what to write on one.', set: { app: 'good' } },
+  ]}
+/>
+
+What is `app`? Not a server. `const app = express()` returns a **function** that takes `(req, res)`, which is
+exactly the shape Node's `http` module wants as a request listener. Express then adds methods to that function,
+so it also acts as an object:
+
+```ts
+const app = express();
+typeof app;                            // 'function'
+
+http.createServer(app).listen(3000);   // what app.listen(3000) does
+```
+
+The last line is the whole of `app.listen(3000)`: create a Node server, pass `app` as the listener, listen. This is
+why Socket.IO can share the port in [WebSockets & Server-Sent Events](#/frameworks/ex-realtime): you create the
+`http.Server` yourself and give it to both. In Express 5 the callback of `app.listen` also receives an error if
+listening fails, for example when port 3000 is taken.
+
+The function itself is short. Roughly:
+
+```ts
+function app(req: IncomingMessage, res: ServerResponse) {
+  app.handle(req, res, finalHandler);   // run the router stack, else 404
+}
+```
+
+`app.handle` hands the request to the app's router. `finalHandler` is the last stop, and step 7 shows what it
+answers. Everything else in this lesson happens inside that one call.
+
+## The layer stack
+<StepMeta short="Layer stack" kind="idea" />
+
+<Flow
+  label="Each app.use and route declaration pushes one layer onto the router's stack, in the order you wrote them"
+  w={24}
+  h={10}
+  nodes={[
+    { id: 'shop', label: 'web shop', x: 0.3, y: 7, w: 3.4, h: 2, kind: 'client' },
+    { id: 'l0', label: 'jsonParser', sub: 'stack[0], all paths', x: 6.2, y: 2.5, w: 4, h: 2, kind: 'pattern' },
+    { id: 'l1', label: 'ordersRouter', sub: 'stack[1], /orders', x: 12.7, y: 2.5, w: 4, h: 2, kind: 'server' },
+    { id: 'l2', label: 'requireAuth', sub: 'stack[2], all paths', x: 19.2, y: 2.5, w: 4, h: 2, kind: 'pattern' },
+  ]}
+  hops={[
+    { at: 'l0', note: 'app.use(express.json()) pushed the first layer. A layer is a pair: a path matcher and a handler function.', tag: { l0: 'layer 0' } },
+    { at: 'l1', note: 'app.use(\'/orders\', router) pushed the second, with the matcher for the prefix /orders.', tag: { l1: 'layer 1' } },
+    { at: 'l2', note: 'app.use(requireAuth(deps)) pushed the third and last, with a matcher for every path. Its place in the list is its place in time.', tag: { l2: 'layer 2' } },
+    { from: 'shop', to: 'l0', label: 'GET /orders/42', note: 'A request starts at stack[0]. There is no priority and no tree to search: just a list read from the top.' },
+    { from: 'l0', to: 'l1', label: 'next()', note: 'The parser matches every path and calls next(). The router asks stack[1]: does /orders match /orders/42? Yes.' },
+    { from: 'l1', to: 'shop', label: '200 order 42', kind: 'response', note: 'The orders router answers. The loop stops. stack[2] exists, but nobody asked it.', set: { l2: 'down' } },
+  ]}
+/>
+
+What does Express remember about the code you wrote? A **list of layers**. Every `app.use(...)`, `app.get(...)`
+and `app.post(...)` appends one entry. Each layer has two parts:
+
+- a **matcher**: which paths this layer wants (a prefix for `use`, the whole path for a route);
+- a **handler**: the function to call, or a router or a route, which has a stack of its own.
+
+That is all the state there is. In the stage, three `app.use` calls make `stack[0]`, `stack[1]` and `stack[2]`.
+The order of the list is the order you declared, so `app.use(requireAuth(deps))` on the last line is the last element,
+and a request that is answered by the second never sees it. Step 1 is no longer mysterious: the fix is to
+declare the layer earlier, or to use `router.use` so the check is inside the router.
+
+A router has the same shape. `express.Router()` makes a new list, and mounting it with `app.use` puts **one
+layer** into the parent, whose handler walks the inner list. A tree of routers is a list of lists.
+
+## Walking the stack
+<StepMeta short="Walking" kind="technique" />
+
+<Flow
+  label="The router reads the stack with an index, and each next call moves the index one step"
+  w={24}
+  h={10}
+  nodes={[
+    { id: 'shop', label: 'web shop', x: 0.5, y: 7.5, w: 4, h: 2, kind: 'client' },
+    { id: 'router', label: 'toy router', sub: 'next() and i', x: 9.5, y: 3.5, w: 5, h: 2, kind: 'pattern' },
+    { id: 'layer', label: 'stack[i]', sub: 'matcher + handler', x: 19, y: 3.5, w: 4.5, h: 2, kind: 'server' },
+  ]}
+  hops={[
+    { from: 'shop', to: 'router', label: 'GET /orders/42', note: 'The router starts with i at 0 and calls next(), which is just a closure over i.', tag: { router: 'i = 0' } },
+    { from: 'router', to: 'layer', label: 'stack[0] logger', note: 'next takes stack[0] and moves i to 1. The matcher accepts every path, so the logger runs.', tag: { router: 'i = 1' } },
+    { from: 'layer', to: 'router', label: 'next()', note: 'The logger calls the same next. Calling next is nothing more than reading the next list entry.' },
+    { from: 'router', to: 'layer', label: 'stack[1] auth', note: 'stack[1] is the auth layer with the prefix /orders. It matches and runs. It calls next() as well.', tag: { router: 'i = 2' } },
+    { from: 'router', to: 'layer', label: 'stack[2] getOrder', note: 'stack[2] matches the exact path /orders/42, runs, and answers. It does not call next, so the walk stops.', tag: { router: 'i = 3' } },
+    { from: 'layer', to: 'shop', label: '200 order 42', kind: 'response', note: 'No loop exits and no function returns early: the chain ends because nobody called next.', set: { layer: 'good' } },
+  ]}
+/>
+
+How does `next` move through the list? Here is a router you could write in a few lines. It is not Express, but it
+has the same core:
+
+```ts
+type Req = IncomingMessage;  type Res = ServerResponse;
+type Next = (err?: unknown) => void;
+type Layer = {
+  match: (path: string) => boolean;
+  handle: (req: Req, res: Res, next: Next) => void;
+};
+
+function createRouter(stack: Layer[]) {
+  return (req: Req, res: Res, done: Next) => {
+    let i = 0;
+    const next: Next = () => {
+      const layer = stack[i++];
+      if (!layer) return done();
+      if (layer.match(req.url!)) layer.handle(req, res, next);
+      else next();
+    };
+    next();
+  };
+}
+```
+
+`i` lives in the closure of **one request**, so two requests at the same time keep separate positions. `next`
+reads `stack[i]`, adds 1, and either skips a layer whose matcher refuses the URL or calls its handler with `next`
+itself. When the list runs out, `done()` runs: the exit to whatever is above, such as the 404 handler. Three
+layers for the order request:
+
+```ts
+const stack: Layer[] = [
+  { match: () => true, handle: logger },                    // [0]
+  { match: (p) => p.startsWith('/orders'), handle: auth },  // [1]
+  { match: (p) => p === '/orders/42', handle: getOrder },   // [2]
+];
+```
+
+Follow `GET /orders/42`: `i` goes 0, 1, 2, 3, and `getOrder` answers without calling `next`. This is the chain
+of [Chain of Responsibility & Middleware](#/backend/dp-chain-middleware) with its data structure showing.
+
+## Route layers
+<StepMeta short="Route layers" kind="technique" />
+
+<Flow
+  label="A route layer matches path and method, then walks its own small list of handlers, and next route returns to the outer stack"
+  w={24}
+  h={10}
+  nodes={[
+    { id: 'stack', label: 'router.stack', sub: 'outer list', x: 0.5, y: 3.8, w: 5, h: 2, kind: 'pattern' },
+    { id: 'r1', label: 'Route 1', sub: 'GET /orders/:id', x: 9.5, y: 0.5, w: 5, h: 2, kind: 'server' },
+    { id: 'a', label: 'ownOrderOnly', sub: 'route stack[0]', x: 19, y: 0.5, w: 4.5, h: 2, kind: 'plain' },
+    { id: 'r2', label: 'Route 2', sub: 'GET /orders/:id', x: 9.5, y: 6.8, w: 5, h: 2, kind: 'server' },
+    { id: 'b', label: 'getOrderAsAdmin', sub: 'route stack[0]', x: 19, y: 6.8, w: 4.5, h: 2, kind: 'plain' },
+  ]}
+  hops={[
+    { from: 'stack', to: 'r1', label: 'match GET /:id', note: 'A route layer matches the whole path and the method. app.use layers match only a prefix.' },
+    { from: 'r1', to: 'a', label: 'route.stack[0]', note: 'The route has its own list, one entry per argument you passed. It walks it with the same next loop.' },
+    { from: 'a', to: 'r1', label: 'next route', note: 'The admin skips the ownership check. next with the word route as its argument ends the route\'s own walk.', tag: { a: 'admin' } },
+    { from: 'r1', to: 'stack', label: 'done()', note: 'The route reports back to the outer loop, which asks the next layer as if this route had ended without an answer.' },
+    { from: 'stack', to: 'r2', label: 'match GET /:id', note: 'The outer loop reaches Route 2, which matches the same path and method.' },
+    { from: 'r2', to: 'b', label: 'route.stack[0]', note: 'Its handler answers the admin.', set: { b: 'good' } },
+  ]}
+/>
+
+What is a route? `router.get('/:id', a, b)` does **not** push `a` and `b` as two layers. It creates one **route
+layer** whose handler is a `Route` object. That object holds its own list: one entry per function you passed,
+each tagged with the method (`GET`). When the route layer matches, the route walks its list with `next`.
+
+Three consequences:
+
+- A route layer matches the **whole path and the method**. A `use` layer matches a **prefix** with any method.
+  That is why `app.get('/admin')` does not match `/admin/stats` and `app.use('/admin')` does.
+- `next('route')` ends the route's own walk and returns control to the outer list. The next **layer** is then
+  tried, so a second route for the same path gets its turn. You used this in [Middleware in
+  Depth](#/frameworks/ex-middleware).
+- `app.route('/orders/:id').get(a).patch(b)` makes one layer that holds a list per method. It is the same
+  structure with a method filter.
+
+`next('router')` does the same one level up: it leaves the router's list and continues after the router's own layer
+in the parent.
+
+## Error mode
+<StepMeta short="Error mode" kind="technique" />
+
+<Flow
+  label="After next(err) the router skips every function with three parameters and calls the first one with four"
+  w={24}
+  h={10}
+  nodes={[
+    { id: 'h', label: 'getOrder', sub: 'throws', x: 0.5, y: 3.5, w: 4.5, h: 2, kind: 'server' },
+    { id: 'l1', label: 'timing', sub: '3 parameters', x: 9.5, y: 0.5, w: 5, h: 2, kind: 'plain' },
+    { id: 'l2', label: 'notFound', sub: '3 parameters', x: 9.5, y: 6.5, w: 5, h: 2, kind: 'plain' },
+    { id: 'eh', label: 'errorHandler', sub: '4 parameters', x: 19, y: 3.5, w: 4.5, h: 2, kind: 'worker' },
+  ]}
+  hops={[
+    { at: 'h', note: 'getOrder throws OutOfStockError for the Tote. Express 5 catches it and calls next with the error.', tag: { h: 'next(err)' }, set: { h: 'hot' } },
+    { from: 'h', to: 'l1', label: 'next(err)', kind: 'error', note: 'The router moves on with err set. It looks at timing, and reads timing.length: 3.' },
+    { at: 'l1', note: 'A function that takes three parameters is a normal layer. In error mode the router skips it without calling it.', tag: { l1: 'skipped' } },
+    { from: 'l1', to: 'l2', label: 'next(err)', kind: 'error', note: 'The same check for notFound: three parameters, skipped. The loop keeps walking with the error.' },
+    { from: 'l2', to: 'eh', label: 'next(err)', kind: 'error', note: 'errorHandler declares (err, req, res, next), so its length is 4. The router calls it with the error first.', set: { eh: 'hot' } },
+    { at: 'eh', note: 'It sends the 409 problem and does not call next. Error mode ends because the response is out.', tag: { eh: '409' }, set: { eh: 'good' } },
+  ]}
+/>
+
+How does Express know which function is error middleware? By counting its **parameters**: JavaScript exposes the
+number as `fn.length`. A function with four, `(err, req, res, next)`, is an error handler. Anything else is a normal
+layer. The router keeps a state, either "no error" or "error", and only calls layers of the matching kind:
+
+```ts
+const next = (err?: unknown) => {
+  const layer = stack[i++];
+  if (!layer) return done(err);
+  const isErrorLayer = layer.handle.length === 4;
+  if (Boolean(err) !== isErrorLayer) return next(err);  // wrong mode: skip
+  if (!layer.match(req.url!)) return next(err);
+  if (isErrorLayer) layer.handle(err, req, res, next);
+  else layer.handle(req, res, next);
+};
+```
+
+These are the changed lines of the toy router. The first `if` is the whole rule: with an error, skip the normal layers;
+without one, skip the error layers. Real Express also wraps each call in `try`/`catch`, and in Express 5 it
+awaits a returned promise, which is how a thrown error or a rejected promise becomes `next(err)`.
+
+Two traps follow from counting parameters. An error handler that leaves out `next` has three parameters and is a
+normal layer: it never receives errors, and nothing warns you. A handler written with default values or `...args`
+reports a different `length`. Always write the four names, even if `next` is unused.
+
+## HEAD, OPTIONS and 404
+<StepMeta short="HEAD, OPTIONS, 404" kind="technique" />
+
+<Flow
+  label="When no layer answers, Express itself replies: HEAD falls back to GET, OPTIONS lists the allowed methods, and the rest is a 404"
+  w={24}
+  h={10}
+  nodes={[
+    { id: 'c', label: 'client', x: 0.5, y: 7.5, w: 4, h: 2, kind: 'client' },
+    { id: 'router', label: 'router', sub: 'the stack', x: 9.5, y: 3.5, w: 5, h: 2, kind: 'pattern' },
+    { id: 'route', label: 'GET /orders/:id', sub: 'the only route', x: 19, y: 0.8, w: 4.5, h: 2, kind: 'server' },
+    { id: 'fin', label: 'finalhandler', sub: 'default 404', x: 19, y: 6.4, w: 4.5, h: 2, kind: 'worker' },
+  ]}
+  hops={[
+    { from: 'c', to: 'router', label: 'HEAD /orders/42', note: 'A HEAD request asks for the headers of a GET without the body. You wrote no HEAD route.' },
+    { from: 'router', to: 'route', label: 'as GET', note: 'The router lets the GET route handle it. Node then drops the body, so the Content-Length is right and nothing is sent.' },
+    { from: 'route', to: 'router', label: 'headers only', kind: 'response', note: 'The route ran its normal code. Only the body is missing from the reply.' },
+    { from: 'c', to: 'router', label: 'OPTIONS /orders/42', note: 'The client asks which methods this path supports. You wrote no OPTIONS route.' },
+    { from: 'router', to: 'c', label: '200 Allow GET,HEAD', kind: 'response', note: 'Express answers by itself, with an Allow header built from the routes that match the path.' },
+    { from: 'c', to: 'router', label: 'GET /nothing', note: 'A path that no layer wants.' },
+    { from: 'router', to: 'fin', label: 'stack ended', note: 'The list ran out and done() was called. In the app, done is the final handler.' },
+    { from: 'fin', to: 'c', label: '404 Cannot GET', kind: 'error', note: 'It sends the plain 404 page. Add your own notFound layer before the error handler to send a problem instead.', set: { fin: 'hot' } },
+  ]}
+/>
+
+What does Express answer when you wrote nothing? Three cases come from the same machinery:
+
+- **HEAD**: if a path has a `GET` route and no `HEAD` route, the `GET` handler runs and Node omits the body.
+- **OPTIONS**: if no route handles `OPTIONS` on the path, Express replies `200` with an `Allow` header listing the
+  methods of the routes that match, such as `Allow: GET,HEAD` for `/orders/42`. A CORS preflight is an `OPTIONS`
+  request, which the `cors` middleware (in front of the routes) answers first
+  ([Security Hardening](#/frameworks/ex-security)).
+- **Nothing matched**: when the list runs out, `done()` calls the **final handler**. It sends the `Cannot GET
+  /nothing` page, 404, as HTML. The shop API puts its own `notFound` layer after the routers to send a Problem
+  Details body instead.
+
+If a function throws and no error layer exists, `done(err)` reaches the same final handler. That is the default
+error handler of [Error Middleware & Problem Details](#/frameworks/ex-error-handling): it uses `err.status` or
+500, shows the stack only outside production, and closes the connection when the headers were already sent.
+
+## Debugging the stack
+<StepMeta short="Debugging" kind="case" />
+
+<Flow
+  label="With debug logging on, the router prints every layer it enters, and the missing requireAuth line shows where it was skipped"
+  w={24}
+  h={10}
+  nodes={[
+    { id: 'dev', label: 'you', sub: 'curl', x: 0.5, y: 7, w: 4, h: 2, kind: 'client' },
+    { id: 'app', label: 'Express app', sub: 'DEBUG on', x: 9.5, y: 3.5, w: 5, h: 2, kind: 'server' },
+    { id: 'log', label: 'stdout', sub: 'trace lines', x: 19, y: 3.5, w: 4.5, h: 2, kind: 'plain' },
+  ]}
+  hops={[
+    { from: 'dev', to: 'app', label: 'GET /orders/42', note: 'You start the server with the DEBUG variable and send the request that wrongly returns 200.' },
+    { from: 'app', to: 'log', label: 'dispatching', kind: 'event', note: 'The router prints a line when the request enters it, then one line per layer it runs.' },
+    { from: 'app', to: 'log', label: 'jsonParser, router', kind: 'event', note: 'jsonParser and ordersRouter appear. Both match, in the order of the stack.' },
+    { at: 'log', note: 'There is no requireAuth line. A missing line means that layer was never entered, and the line above says who answered.', tag: { log: 'line missing' } },
+    { at: 'app', note: 'Move app.use(requireAuth(deps)) above the router, or put router.use(requireAuth(deps)) inside it. The next trace shows the line.', set: { app: 'good' } },
+    { from: 'app', to: 'dev', label: '401 now', kind: 'response', note: 'The same request without a token now stops in requireAuth, as you expected.' },
+  ]}
+/>
+
+How do you see the stack for a real request? Express and its router are instrumented with the `debug` package.
+Switch it on with an environment variable, start the server, and send the failing request:
+
+```bash
+DEBUG='express:*,router*' npx tsx src/server.ts
+curl -i localhost:3000/orders/42
+```
+
+The `router*` part matters in Express 5: the router is its own package, so its lines do not start with `express:`.
+A trimmed trace of the broken app from step 1 (the exact wording differs between versions):
+
+```text
+router dispatching GET /orders/42
+router jsonParser  : /orders/42
+router router /orders : /orders/42
+```
+
+Read it as the walk of step 4. The request entered the parser, then the orders router, and the trace ends. The
+function you expected, `requireAuth`, has no line, so it was never entered, and the last line names the layer that
+answered. The fix is the placement from step 3.
+
+For a quick look without debug output, the stack is also inspectable in the code: `app.router.stack` holds the
+layers. Do not build on that property, as its shape changes between versions. Use it to look, not to depend on it.
+
+## Recap
+<StepMeta short="Recap" kind="recap" />
+
+<Flow
+  label="An app is a function, the router is a list of layers walked by next, and error mode skips the layers without four parameters"
+  w={24}
+  h={10}
+  nodes={[
+    { id: 'srv', label: 'http.Server', x: 0.3, y: 3.5, w: 3.7, h: 2, kind: 'plain' },
+    { id: 'app', label: 'app(req, res)', x: 6.5, y: 3.5, w: 4, h: 2, kind: 'pattern' },
+    { id: 'stack', label: 'layer stack', sub: 'walked by next', x: 13, y: 3.5, w: 4.2, h: 2, kind: 'pattern' },
+    { id: 'eh', label: 'errorHandler', sub: '4 parameters', x: 19.7, y: 3.5, w: 3.8, h: 2, kind: 'worker' },
+  ]}
+  hops={[
+    { from: 'srv', to: 'app', label: 'req, res', note: 'Node calls the app as a plain function, once per request.' },
+    { from: 'app', to: 'stack', label: 'handle', note: 'The router walks its list from index 0. Matchers decide which layers run.' },
+    { at: 'stack', note: 'use layers match a prefix. Route layers match path and method and walk their own handlers.', tag: { stack: 'i += 1' } },
+    { from: 'stack', to: 'eh', label: 'next(err)', kind: 'error', note: 'After an error only four-parameter layers run. The rest of the list is skipped.', set: { eh: 'hot' } },
+  ]}
+/>
+
+Express is a request listener plus a list walked by an index.
+
+- `express()` returns a function that Node's `http.createServer` can call. `app.listen` is that call.
+- Every `app.use`, `app.get` and `app.post` pushes a layer: a matcher and a handler. Declaration order is run
+  order.
+- `next` reads the next entry of the list. When a function does not call it, the walk stops.
+- A route layer holds its own handlers. `next('route')` leaves it, and `next('router')` leaves the router.
+- `fn.length === 4` marks error middleware. In error mode, other layers are skipped.
+- HEAD, OPTIONS and the 404 come from the router and the final handler. `DEBUG='express:*,router*'` shows the walk.
+
+Next, [Async Handlers & Errors](#/frameworks/ex-async-errors) follows what happens when that walk meets a rejected
+promise.

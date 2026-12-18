@@ -1,0 +1,396 @@
+---
+title: "Uploads, Downloads & Streaming"
+order: 20
+group: "Web Features"
+summary: "Handle files and big responses: multer uploads with size and type limits, sendFile and download, and a CSV export streamed with backpressure instead of buffered."
+minutes: 15
+level: intermediate
+status: ready
+learn:
+  - text: Why a multipart upload is not JSON and which middleware reads it
+    step: 2
+  - text: How multer exposes an uploaded file as req.file
+    step: 3
+  - text: How to cap the size and allow only some types, and which status each failure gets
+    step: 4
+  - text: How sendFile and download serve a file safely
+    step: 5
+  - text: How to stream a CSV with res.write and wait for drain
+    step: 6
+  - text: How to stop work when the client leaves, and where files should live
+    step: 7
+---
+
+The shop API now needs two kinds of file traffic. An admin uploads a product photo with `POST
+/products/:id/image`, and an admin downloads every order as a CSV with `GET /orders/export`. Both break the
+habit of "a request is one small JSON body, a response is one small JSON body". This lesson shows the Express
+tools for large bodies in both directions.
+
+Every step has a **flow** on the stage. It plays by itself; **Pause**, **Step** and **Replay** sit beside the
+note, and the dots under it jump to any hop.
+
+## A 40 MB photo
+<StepMeta short="40 MB photo" kind="problem" />
+
+<Flow
+  label="An admin sends a 40 MB photo, the server holds all of it in memory and the process runs out of room"
+  w={24}
+  h={10}
+  nodes={[
+    { id: 'a', label: 'admin', sub: 'web shop', x: 0.5, y: 3.5, w: 4, h: 2, kind: 'client' },
+    { id: 'app', label: 'Express app', sub: '512 MB of RAM', x: 9.5, y: 3.5, w: 5, h: 2, kind: 'server' },
+    { id: 'fs', label: 'uploads/', sub: 'disk', x: 19, y: 3.5, w: 4.5, h: 2, kind: 'plain' },
+  ]}
+  hops={[
+    { from: 'a', to: 'app', label: 'POST image 40 MB', note: 'A camera photo for the Mug, straight from a phone, uncompressed.' },
+    { at: 'app', note: 'Nothing limits the size, so the whole body is read into memory first. 10 admins at once is 400 MB.', tag: { app: '40 MB held' }, set: { app: 'hot' } },
+    { at: 'app', note: 'The next request meets an exhausted process: slow responses, then a crash. One careless upload hurts every shopper.', tag: { app: 'out of RAM' }, set: { app: 'down' } },
+    { from: 'app', to: 'fs', label: 'write file', kind: 'data', note: 'Even if it survives, nobody checked that the bytes are an image.' },
+  ]}
+/>
+
+What can go wrong with a file? The size is the first risk. The Mug photo from a phone is 40 MB, and the
+shop needs a 200 KB thumbnail. A server that accepts anything fills its memory and its disk, and a request
+body is the easiest way for a stranger to try that. The type is the second risk: a file called `mug.png` may
+hold a script. The third is the name: `../../app.ts` as a file name overwrites code.
+
+So an upload needs three rules before it touches the app: a **size limit**, a **type allow-list**, and a
+**name you choose**. Step 3 sets them in one middleware.
+
+## multipart is not JSON
+<StepMeta short="multipart" kind="idea" />
+
+<Flow
+  label="A multipart body has parts separated by a boundary, and express.json ignores it so req.body stays undefined"
+  w={24}
+  h={10}
+  nodes={[
+    { id: 'c', label: 'browser', sub: 'FormData', x: 0.5, y: 3.5, w: 4, h: 2, kind: 'client' },
+    { id: 'js', label: 'express.json', sub: 'global parser', x: 8.5, y: 3.5, w: 5, h: 2, kind: 'plain' },
+    { id: 'mu', label: 'multer', sub: 'upload.single', x: 17, y: 3.5, w: 4.5, h: 2, kind: 'pattern' },
+  ]}
+  hops={[
+    { from: 'c', to: 'js', label: 'multipart/form-data', note: 'The browser sends parts: a text field and a file, divided by a random boundary string.' },
+    { at: 'js', note: 'express.json only reads application/json. The Content-Type does not match, so it does nothing.', tag: { js: 'skipped' } },
+    { from: 'js', to: 'mu', label: 'next()', note: 'The body is untouched on the stream, which is what multer needs.' },
+    { at: 'mu', note: 'multer reads the stream part by part. It fills req.body with the text fields and req.file with the file.', tag: { mu: 'req.file' }, set: { mu: 'good' } },
+  ]}
+/>
+
+Why not read it with `express.json`? A JSON body is one value. A **multipart** body (`multipart/form-data`) is
+a list of parts, each with its own headers, so it can mix text fields with binary files. The browser makes
+one from a `FormData` object. On the wire it looks like this:
+
+```http
+POST /products/1/image HTTP/1.1
+Content-Type: multipart/form-data; boundary=----shop42
+
+------shop42
+Content-Disposition: form-data; name="image"; filename="mug.png"
+Content-Type: image/png
+
+(binary bytes)
+------shop42--
+```
+
+Parsers match on `Content-Type`, as in [Body Parsing](#/frameworks/ex-body-parsing), so `express.json` and
+`express.urlencoded` skip this request. You need a parser built for multipart. The common one is
+**multer**, which wraps a streaming parser called busboy.
+
+## multer
+<StepMeta short="multer" kind="technique" />
+
+<Flow
+  label="multer sits in front of the handler, reads the file part into memory and puts it on req.file"
+  w={24}
+  h={10}
+  nodes={[
+    { id: 'a', label: 'admin', x: 0.3, y: 3.5, w: 3.6, h: 2, kind: 'client' },
+    { id: 'rr', label: 'requireRole', sub: 'admin only', x: 6.4, y: 0.5, w: 4.2, h: 2, kind: 'plain' },
+    { id: 'mu', label: 'multer', sub: 'upload.single', x: 13.4, y: 3.5, w: 4.2, h: 2, kind: 'pattern' },
+    { id: 'h', label: 'image handler', sub: 'req.file', x: 20.3, y: 3.5, w: 3.5, h: 2, kind: 'server' },
+  ]}
+  hops={[
+    { from: 'a', to: 'rr', label: 'POST /1/image', note: 'Check who may upload before reading a single byte of the body.' },
+    { from: 'rr', to: 'mu', label: 'next()', note: 'The admin passes, so multer starts parsing.' },
+    { at: 'mu', note: 'It reads the part named image, 180 KB. It stores the bytes in a Buffer, memoryStorage.', tag: { mu: '180 KB' } },
+    { from: 'mu', to: 'h', label: 'req.file', kind: 'data', note: 'The handler gets buffer, mimetype, size and originalname, already parsed.', set: { h: 'active' } },
+    { at: 'h', note: 'The handler writes the file under a name it picks, then answers 201.', tag: { h: '201' }, set: { h: 'good' } },
+  ]}
+/>
+
+How do you wire it? Create one `multer` instance, and put `upload.single('image')` in front of the handler.
+The string is the **field name** the browser used in `FormData`.
+
+```ts
+const upload = multer({
+  storage: multer.memoryStorage(),
+  limits: { fileSize: 2 * 1024 * 1024 }, // 2 MB
+});
+
+router.post('/:id/image', requireRole('admin'), upload.single('image'),
+  async (req, res) => {
+    if (!req.file) throw new HttpError(422, 'validation', 'image is required');
+    const ext = req.file.mimetype === 'image/png' ? 'png' : 'jpg';
+    const name = `${Number(req.params.id)}.${ext}`;
+    await writeFile(path.join(uploadDir, name), req.file.buffer);
+    res.status(201).json({ url: `/images/${name}` });
+  });
+```
+
+Follow the stack. `requireRole` runs first, so a customer is refused before multer reads anything.
+`memoryStorage` keeps the file as `req.file.buffer`, which is fine at 2 MB and wrong at 200 MB (use disk
+storage or a stream for those). The handler ignores `req.file.originalname`, a string the client chose, and
+builds the name from the product id, so `../../app.ts` never reaches the file system. `req.file` is
+`undefined` when the part is missing, so the handler checks it and answers 422. For several files use
+`upload.array('photos', 5)`, which fills `req.files`.
+
+## Limits and types
+<StepMeta short="Limits" kind="technique" />
+
+<Flow
+  label="A file over 2 MB raises a MulterError that the error handler maps to 413, and a text file is refused by its type"
+  w={24}
+  h={10}
+  nodes={[
+    { id: 'a', label: 'admin', x: 0.5, y: 7.2, w: 4, h: 2, kind: 'client' },
+    { id: 'mu', label: 'multer', sub: 'limit 2 MB', x: 8.5, y: 3.5, w: 4.5, h: 2, kind: 'pattern' },
+    { id: 'eh', label: 'errorHandler', sub: 'four parameters', x: 17, y: 3.5, w: 5, h: 2, kind: 'plain' },
+  ]}
+  hops={[
+    { from: 'a', to: 'mu', label: 'POST 40 MB image', note: 'The 40 MB photo from the start of the lesson.' },
+    { at: 'mu', note: 'multer counts bytes as they stream in. At 2 MB plus one byte it stops reading. It never holds 40 MB.', tag: { mu: 'over limit' }, set: { mu: 'hot' } },
+    { from: 'mu', to: 'eh', label: 'LIMIT_FILE_SIZE', kind: 'error', note: 'It passes a MulterError with that code to next(err).' },
+    { from: 'eh', to: 'a', label: '413 too-large', kind: 'error', note: 'The handler maps it to the too-large problem type. The client is told the limit, not a 500.', set: { eh: 'hot' } },
+    { from: 'a', to: 'mu', label: 'POST notes.txt', note: 'A small file this time, but with the type text/plain.', set: { mu: 'normal', eh: 'normal' } },
+    { from: 'eh', to: 'a', label: '422 validation', kind: 'error', note: 'The handler checks the type against an allow-list, throws HttpError, and the error handler answers 422.', set: { eh: 'hot' } },
+  ]}
+/>
+
+What does multer do when the limit is passed? It stops reading and raises a `MulterError` with
+`code: 'LIMIT_FILE_SIZE'`. A route that does not catch it would answer 500, so map it in the error handler from
+[Error Middleware & Problem Details](#/frameworks/ex-error-handling):
+
+```ts
+if (err instanceof multer.MulterError && err.code === 'LIMIT_FILE_SIZE') {
+  err = new HttpError(413, 'too-large', 'File over 2 MB');
+}
+```
+
+The status is 413 (content too large), the problem type `too-large`. Rewrite `err` as an `HttpError`, then let the
+usual `HttpError` branch of the handler build the response. Other
+`MulterError` codes, such as `LIMIT_UNEXPECTED_FILE` for a field name you did not declare, deserve 422.
+
+The size limit stops a flood. The **type** check decides what the bytes are. Add an allow-list in the
+handler, before writing:
+
+```ts
+const allowed = ['image/png', 'image/jpeg'];
+if (!allowed.includes(req.file.mimetype)) {
+  throw new HttpError(422, 'validation', 'Only PNG or JPEG');
+}
+```
+
+`mimetype` is the `Content-Type` the **client** declared, so a script renamed `mug.png` can still claim
+`image/png`. It filters honest mistakes. For a public upload, also read the first bytes (the magic number: `89 50 4E 47` for PNG) or
+re-encode the image with a library, and never serve uploads from the same origin as the API with
+`text/html` content types. Body limits for JSON are in [Security Hardening](#/frameworks/ex-security).
+
+## Downloads
+<StepMeta short="Downloads" kind="technique" />
+
+<Flow
+  label="sendFile joins a name to a root folder and streams the file, and a path that climbs out of the root is refused"
+  w={24}
+  h={10}
+  nodes={[
+    { id: 'c', label: 'browser', x: 0.5, y: 0.6, w: 4, h: 2, kind: 'client' },
+    { id: 'rt', label: 'GET /images/:name', sub: 'route', x: 8, y: 3.5, w: 5.5, h: 2, kind: 'server' },
+    { id: 'fs', label: 'uploads/', sub: 'the root', x: 18.5, y: 0.6, w: 5, h: 2, kind: 'plain' },
+    { id: 'sec', label: 'etc/passwd', sub: 'outside the root', x: 18.5, y: 6.4, w: 5, h: 2, kind: 'plain' },
+  ]}
+  hops={[
+    { from: 'c', to: 'rt', label: 'GET /images/1.png', note: 'The web shop shows the Mug photo.' },
+    { from: 'rt', to: 'fs', label: 'sendFile 1.png', kind: 'data', note: 'The name is joined to the root, then the file is streamed from disk. It is never loaded whole.' },
+    { from: 'fs', to: 'c', label: '200 image/png', kind: 'response', note: 'Content-Type comes from the extension. ETag and Last-Modified give a 304 next time.', set: { fs: 'good' } },
+    { from: 'c', to: 'rt', label: 'GET ..%2F..%2Fetc', note: 'An attacker sends an encoded path that climbs out of the folder.', set: { fs: 'normal' } },
+    { from: 'rt', to: 'sec', label: 'blocked', kind: 'error', note: 'Because root is set, the path is checked to stay inside it. The answer is an error, and the file is not read.', set: { sec: 'down' } },
+  ]}
+/>
+
+How do you send a stored file back? `res.sendFile(name, { root })` streams it with the right headers:
+
+```ts
+router.get('/images/:name', (req, res) => {
+  res.sendFile(req.params.name, { root: uploadDir });
+});
+```
+
+Always pass `root`. Without it `sendFile` needs an absolute path, and building one from `req.params` is how
+path traversal bugs start. With `root`, the path is resolved inside it and a `..` that escapes is refused. A
+missing file calls `next(err)` with status 404, so the error handler answers.
+
+`res.download(path, 'mug.png')` is `sendFile` plus a `Content-Disposition: attachment` header, which makes the
+browser save the file under the name you give. Use `download` for invoices and exports the user must keep,
+`sendFile` for images shown in the page. For files that change rarely, serving them with `express.static`
+([Static Files & Views](#/frameworks/ex-static-views)) is simpler: no route, same headers.
+
+## Streaming a CSV
+<StepMeta short="Streaming CSV" kind="technique" />
+
+<Flow
+  label="The route writes one line per order, and when the socket buffer is full it waits for drain before writing more"
+  w={24}
+  h={10}
+  nodes={[
+    { id: 'a', label: 'admin', sub: 'slow connection', x: 0.5, y: 3.5, w: 4.5, h: 2, kind: 'client' },
+    { id: 'rt', label: 'GET /orders/export', sub: 'handler', x: 8.5, y: 3.5, w: 5.5, h: 2, kind: 'server' },
+    { id: 'db', label: 'Postgres', sub: '200000 orders', x: 18.5, y: 3.5, w: 5, h: 2, kind: 'db' },
+  ]}
+  hops={[
+    { from: 'a', to: 'rt', label: 'GET /orders/export', note: 'An admin wants every order as a spreadsheet, 200,000 rows.' },
+    { from: 'rt', to: 'db', label: 'cursor query', kind: 'data', note: 'The rows are read in batches, not all at once. pg-query-stream is one way.' },
+    { from: 'db', to: 'rt', label: '500 rows', kind: 'data', note: 'A batch arrives. Only these rows are in memory.' },
+    { from: 'rt', to: 'a', label: 'write 500 lines', kind: 'response', note: 'Each line goes out with res.write. The first bytes reach the admin before the last row is read.', tag: { rt: 'write ok' } },
+    { at: 'rt', note: 'The admin\'s connection is slow, so res.write returns false: the buffer is full. The handler pauses.', tag: { rt: 'false: wait' }, set: { rt: 'hot' } },
+    { from: 'a', to: 'rt', label: 'drain', kind: 'event', note: 'When the buffer empties, the response emits drain, and the loop continues with the next batch.', set: { rt: 'good' }, tag: { rt: 'resume' } },
+  ]}
+/>
+
+What if the export has 200,000 orders? Building one string needs the whole table in memory, and the first
+byte leaves only after the last row is read. **Streaming** sends each line as soon as it exists, so memory
+stays flat. The route is declared before `/:id`, because `/orders/export` would match `/orders/:id` with the id
+`export`.
+
+```ts
+router.get('/export', requireRole('admin'), async (req, res) => {
+  res.attachment('orders.csv');
+  res.write('id,user_id,status,total_cents\n');
+  for await (const o of deps.orders.exportRows()) {
+    const line = `${o.id},${o.userId},${o.status},${o.totalCents}\n`;
+    if (!res.write(line)) await once(res, 'drain');
+  }
+  res.end();
+});
+```
+
+`res.attachment('orders.csv')` sets `Content-Disposition` and `Content-Type: text/csv`. `exportRows()` is an async
+generator over a database cursor. `res.write(line)` returns `false` when Node's buffer is full: the
+**backpressure** signal that the receiver is slower than you. `await once(res, 'drain')` (from `node:events`)
+waits until it empties. Skip it and the buffer grows, which is the original problem in a new place. `res.end()`
+closes the response.
+
+There is a cost. The status and headers are already sent when row 150,000 fails, so you can no longer answer
+500. The status can no longer change. The error handler sees `res.headersSent`, calls `next(err)`, and Express closes
+the connection, so the client gets a truncated file. Do every check that can fail before the first `res.write`.
+
+## The client leaves
+<StepMeta short="Client leaves" kind="case" />
+
+<Flow
+  label="The admin closes the tab mid-export, the response emits close, and the loop stops reading rows"
+  w={24}
+  h={10}
+  nodes={[
+    { id: 'a', label: 'admin', x: 0.5, y: 3.5, w: 4, h: 2, kind: 'client' },
+    { id: 'rt', label: 'export handler', sub: 'AbortController', x: 9, y: 3.5, w: 5, h: 2, kind: 'server' },
+    { id: 'db', label: 'Postgres', sub: 'cursor', x: 19, y: 3.5, w: 4.5, h: 2, kind: 'db' },
+  ]}
+  hops={[
+    { from: 'rt', to: 'a', label: 'write lines', kind: 'response', note: 'The export is running. 80,000 of 200,000 lines have gone out.', tag: { rt: '80k lines' } },
+    { at: 'a', note: 'The admin closes the tab. The socket closes with no more reads.', tag: { a: 'gone' }, set: { a: 'down' } },
+    { at: 'rt', note: 'The response emits close without having ended. The handler aborts its controller.', tag: { rt: 'close' }, set: { rt: 'hot' } },
+    { from: 'rt', to: 'db', label: 'stop cursor', kind: 'data', note: 'The loop ends, so the cursor is closed and the pool client is released.' },
+    { at: 'db', note: 'No rows are read for a reader who left. The 120,000 rows left are never fetched.', tag: { db: 'idle' }, set: { rt: 'normal', db: 'good' } },
+  ]}
+/>
+
+What happens to the loop when nobody is listening? It keeps reading rows and writing to a dead socket, and a
+waiting `drain` never comes, so the handler hangs and the pool client stays checked out. The fix is to learn
+when the client has gone: the response emits `close`, and `res.writableEnded` tells a normal finish from an
+early one.
+
+```ts
+const ac = new AbortController();
+res.on('close', () => {
+  if (!res.writableEnded) ac.abort();
+});
+
+try {
+  // ...the loop, with: await once(res, 'drain', { signal: ac.signal })
+} catch (err) {
+  if (ac.signal.aborted) return; // client left: nothing to send
+  throw err;
+}
+```
+
+`once` accepts a `signal`, so the waiting call rejects as soon as `close` fires. The handler catches that
+case and returns without writing. The same pattern applies to long database queries and to server-sent events
+([WebSockets & Server-Sent Events](#/frameworks/ex-realtime)). `req.on('close')` also exists, but it can fire
+once the request body has been read, so the response is the dependable place.
+
+## Where files live
+<StepMeta short="Where files live" kind="idea" />
+
+<Flow
+  label="The shop writes uploads to local disk on one instance, which the other instances cannot see, so shared storage fixes it"
+  w={24}
+  h={10}
+  nodes={[
+    { id: 'lb', label: 'load balancer', x: 0.5, y: 3.5, w: 4.5, h: 2, kind: 'external' },
+    { id: 'a1', label: 'instance A', sub: 'has 1.png', x: 8.5, y: 0.6, w: 4.5, h: 2, kind: 'server' },
+    { id: 'a2', label: 'instance B', sub: 'no file', x: 8.5, y: 6.4, w: 4.5, h: 2, kind: 'server' },
+    { id: 'bk', label: 'object storage', sub: 'shared bucket', x: 18, y: 3.5, w: 5.5, h: 2, kind: 'plain' },
+  ]}
+  hops={[
+    { from: 'lb', to: 'a1', label: 'POST image', note: 'The upload lands on instance A, which writes it to its own disk.', tag: { a1: '1.png' } },
+    { from: 'lb', to: 'a2', label: 'GET /images/1.png', note: 'The next request goes to instance B. Its disk has no such file.', set: { a2: 'hot' } },
+    { from: 'a2', to: 'lb', label: '404 not-found', kind: 'error', note: 'Half of the page views lose the image. That is the cost of local disk with more than one instance.' },
+    { from: 'a1', to: 'bk', label: 'PUT 1.png', kind: 'data', note: 'The fix is one shared place. Every instance writes there.', set: { a2: 'normal', bk: 'good' } },
+    { from: 'a2', to: 'bk', label: 'GET 1.png', kind: 'data', note: 'And every instance reads from it. Storage holds the bytes; Postgres holds only the URL.' },
+  ]}
+/>
+
+Is local disk good enough? For one instance on a laptop, yes. In production there are several instances,
+containers are replaced at each deploy, and a local `uploads/` folder disappears with the container.
+**Object storage** (a bucket, such as S3) keeps files outside the app, keeps them across deploys, and serves
+them through a CDN. [Files & Media](#/system-design/files) covers it, including **presigned URLs**: the app
+signs a short-lived link, and the browser uploads straight to the bucket. The 2 MB limit and the type check then
+run in the bucket's rules, and your Node process never sees the bytes.
+
+A middle path: keep multer for small images, write the buffer to the bucket instead of disk, and store only the
+URL on the product row. The Express code changes in one line, the `writeFile`.
+
+## Recap
+<StepMeta short="Recap" kind="recap" />
+
+<Flow
+  label="Uploads are limited and checked before they are stored, and downloads stream with backpressure"
+  w={24}
+  h={10}
+  nodes={[
+    { id: 'c', label: 'admin', x: 0.3, y: 7.4, w: 3.4, h: 2, kind: 'client' },
+    { id: 'mu', label: 'multer', sub: '2 MB, png or jpeg', x: 6.4, y: 3.5, w: 4.6, h: 2, kind: 'pattern' },
+    { id: 'h', label: 'handlers', sub: 'write + stream', x: 13.6, y: 3.5, w: 4.2, h: 2, kind: 'server' },
+    { id: 'st', label: 'storage', sub: 'bucket or disk', x: 20.3, y: 3.5, w: 3.4, h: 2, kind: 'plain' },
+  ]}
+  hops={[
+    { from: 'c', to: 'mu', label: 'POST image', note: 'multer reads the multipart body and enforces the size limit.' },
+    { from: 'mu', to: 'h', label: 'req.file', kind: 'data', note: 'The handler checks the type, picks the name and stores the bytes.' },
+    { from: 'h', to: 'st', label: 'write', kind: 'data', note: 'Files live outside the process, so every instance sees them.', set: { st: 'good' } },
+    { from: 'h', to: 'c', label: 'CSV lines', kind: 'response', note: 'On the way out, res.write plus drain keeps memory flat.' },
+    { at: 'h', note: 'Close on the response stops the work when the client leaves.', tag: { h: 'close' } },
+  ]}
+/>
+
+Large bodies need limits in, and backpressure out.
+
+- Multipart bodies are not JSON. `multer` parses them and puts the file on `req.file`.
+- Set `limits.fileSize`, map `LIMIT_FILE_SIZE` to 413, and check `mimetype` against an allow-list. Choose the file
+  name yourself.
+- `res.sendFile(name, { root })` and `res.download` serve files; always pass `root`.
+- Stream big responses: `res.attachment`, `res.write`, and `await once(res, 'drain')` when `write` returns `false`.
+- Stop when the response emits `close` before it ends.
+- Local disk fails with several instances. Use object storage and keep only the URL in Postgres.
+
+Next, [HTTP Caching & Redis](#/frameworks/ex-http-caching) makes `GET /products` cheap.

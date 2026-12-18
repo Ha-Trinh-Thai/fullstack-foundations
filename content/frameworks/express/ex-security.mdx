@@ -1,0 +1,468 @@
+---
+title: "Security Hardening"
+order: 28
+group: "Production"
+summary: "Harden the shop API: helmet headers, CORS for the web shop, rate limits on login and refresh, where tokens are safe from XSS and CSRF, body limits, and errors that leak nothing."
+minutes: 17
+level: intermediate
+status: ready
+learn:
+  - text: Why an open login route invites password guessing, and what to close first
+    step: 1
+  - text: What helmet sets on every response, and why a Content-Security-Policy limits XSS
+    step: 2
+  - text: How cors answers the browser's preflight for the web shop, and why credentials matter only for refresh
+    step: 3
+  - text: How express-rate-limit gives login and refresh a 429 problem, and why it needs trust proxy
+    step: 5
+  - text: Why Bearer routes cannot be forged by another site, and what protects the one cookie route
+    step: 6
+  - text: How body limits, strict schemas and numbered parameters keep input small and inert
+    step: 7
+---
+
+The shop API now signs people in. [Login with JWT](#/frameworks/ex-jwt-auth) issues tokens, and
+[Authorization](#/frameworks/ex-authorization) decides what each token may do. Neither stops someone from
+hammering the login route, from tricking a browser into sending a request, or from reading an error page that
+says too much. This lesson closes those doors, one middleware or one rule at a time.
+
+The theory of each attack is in [Headers & Cookies](#/backend/headers-cookies) and
+[Rate Limiting](#/system-design/rate-limiting). Here you wire the defences into Express. The same list in Nest
+is [Security Essentials](#/frameworks/nest-security-essentials).
+
+Every step has a **flow** on the stage. It plays by itself; **Pause**, **Step** and **Replay** sit beside the
+note, and the dots under it jump to any hop.
+
+## Login under attack
+<StepMeta short="Under attack" kind="problem" />
+
+<Flow
+  label="A script guesses passwords for ana at shop.test, and nothing in the API slows it down"
+  w={24}
+  h={10}
+  nodes={[
+    { id: 'bot', label: 'guessing script', sub: 'a list of passwords', x: 0.5, y: 3.9, w: 5.5, h: 2, kind: 'external' },
+    { id: 'login', label: 'POST /auth/login', sub: 'no limit', x: 9.5, y: 3.9, w: 5.5, h: 2, kind: 'server' },
+    { id: 'hash', label: 'password check', sub: 'about 100 ms of CPU', x: 19, y: 0.6, w: 4.8, h: 2, kind: 'worker' },
+    { id: 'pg', label: 'Postgres', sub: 'users', x: 19, y: 7.2, w: 4.8, h: 2, kind: 'db' },
+  ]}
+  hops={[
+    { from: 'bot', to: 'login', label: '1,000 tries/min', note: 'The script knows one email, ana@shop.test, and tries a list of common passwords.' },
+    { from: 'login', to: 'pg', label: 'SELECT user', kind: 'data', note: 'Every try loads the user row first.' },
+    { from: 'login', to: 'hash', label: 'compare hash', kind: 'data', note: 'Then it hashes the guess on purpose slowly, so each try costs the server about 100 ms of CPU.', tag: { hash: '100 s CPU' }, set: { hash: 'hot' } },
+    { from: 'login', to: 'bot', label: '401 unauthorized', kind: 'error', note: 'Wrong guesses get a polite 401, as many times as the script likes.', set: { login: 'hot' } },
+    { at: 'login', note: 'Two harms at once: one guess in a thousand may hit, and the hashing eats the CPU that real shoppers need.', tag: { login: 'open door' } },
+  ]}
+/>
+
+What happens if anyone may call the login route as often as they like? Say a script tries 1,000 passwords a
+minute against `ana@shop.test`. Each try costs the server about 100 ms of password hashing, so one script
+burns 1,000 × 0.1 s = 100 s of CPU every minute. That is more than one full core, spent on a single attacker.
+And if Ana picked a common password, the script wins.
+
+You close this in layers, and each layer is a middleware you mount once:
+
+- **Response headers** tell the browser how careful to be (`helmet`, step 2).
+- **CORS** says which websites may call the API from a browser (step 3).
+- **A rate limit** caps tries per client (step 5).
+- **Input limits** keep bodies small and queries inert (step 7).
+
+None of these replace the token checks. They narrow what an attacker can attempt before the checks even run.
+
+In plain words: authentication decides who gets in, and hardening limits how often and how loudly anyone may knock.
+
+## helmet
+<StepMeta short="helmet" kind="technique" />
+
+<Flow
+  label="helmet adds security headers to every response, so the browser refuses some risky behaviour on its own"
+  w={24}
+  h={10}
+  nodes={[
+    { id: 'c', label: 'web shop', sub: 'browser', x: 0.5, y: 3.9, w: 4.5, h: 2, kind: 'client' },
+    { id: 'hm', label: 'helmet()', sub: 'app.use', x: 8.5, y: 0.6, w: 4.5, h: 2, kind: 'pattern' },
+    { id: 'r', label: 'productsRouter', sub: 'GET /products', x: 17, y: 3.9, w: 5.5, h: 2, kind: 'server' },
+  ]}
+  hops={[
+    { from: 'c', to: 'hm', label: 'GET /products', note: 'helmet is registered before the routers, so every request passes it, including ones that end in an error.' },
+    { from: 'hm', to: 'r', label: 'next()', note: 'It does nothing to the request. It prepares the response.', tag: { hm: 'headers set' } },
+    { at: 'r', note: 'The handler writes its JSON as usual and knows nothing about the headers.', set: { r: 'good' } },
+    { from: 'r', to: 'c', label: '200 + headers', kind: 'response', note: 'The reply carries the headers helmet set, and X-Powered-By is gone. The browser enforces them, not the server.', tag: { c: 'CSP active' } },
+  ]}
+/>
+
+Which headers does an API need, and who remembers them all? **Response headers** are instructions to the browser.
+You would forget half of them, so `helmet` sets a sensible set in one call:
+
+```ts
+import helmet from 'helmet';
+
+app.use(helmet());
+```
+
+It is the third line of the `createApp` order from [Middleware in Depth](#/frameworks/ex-middleware), after the
+request id and the logger. A `GET /products` reply now carries these:
+
+```http
+Content-Security-Policy: default-src 'self'; script-src 'self'; ...
+Strict-Transport-Security: max-age=31536000; includeSubDomains
+X-Content-Type-Options: nosniff
+X-Frame-Options: SAMEORIGIN
+Referrer-Policy: no-referrer
+```
+
+`X-Content-Type-Options: nosniff` stops a browser from guessing that a JSON reply is a script. `X-Frame-Options`
+stops other sites from putting the page in a frame. `Strict-Transport-Security` says "use HTTPS only for this
+host" for a year. `X-Powered-By: Express` is removed, the same as `app.disable('x-powered-by')` in
+[App Settings, Locals & Proxies](#/frameworks/ex-settings-proxies).
+
+The line to understand is `Content-Security-Policy` (CSP). It lists where scripts may load from. If an attacker
+finds a way to inject `<script src="https://evil.example/steal.js">` into a page, a browser that obeys
+`script-src 'self'` refuses to load it. That makes CSP the backstop for cross-site scripting (XSS), which is the
+real threat to tokens (step 6). For a pure JSON API the header matters less than for HTML pages, and it costs
+nothing to send.
+
+<Callout kind="remember">helmet is hygiene, not a lock. It makes the browser stricter and leaves the server's own checks as they were.</Callout>
+
+## CORS
+<StepMeta short="CORS" kind="technique" />
+
+<Flow
+  label="A page on shop.example may call the API, a page on evil.example may not read the answer, and cookies need credentials"
+  w={24}
+  h={10}
+  nodes={[
+    { id: 'shop', label: 'web shop', sub: 'https://shop.example', x: 0.5, y: 0.8, w: 5.5, h: 2, kind: 'client' },
+    { id: 'evil', label: 'other site', sub: 'https://evil.example', x: 0.5, y: 7, w: 5.5, h: 2, kind: 'external' },
+    { id: 'cors', label: 'cors()', sub: 'one allowed origin', x: 10, y: 3.9, w: 4.5, h: 2, kind: 'pattern' },
+    { id: 'api', label: 'routers', sub: 'GET /products', x: 19, y: 0.8, w: 4.5, h: 2, kind: 'server' },
+  ]}
+  hops={[
+    { from: 'shop', to: 'cors', label: 'Origin: shop.example', note: 'A browser adds the Origin header to every cross-origin request it makes.' },
+    { from: 'cors', to: 'api', label: 'next()', note: 'The origin matches the one allowed value, so cors adds the allow headers and passes the request on.', tag: { cors: 'allowed' } },
+    { from: 'api', to: 'shop', label: '200 + allow-origin', kind: 'response', note: 'The answer carries Access-Control-Allow-Origin: https://shop.example. The browser hands it to the page.', set: { shop: 'good' } },
+    { from: 'evil', to: 'cors', label: 'Origin: evil.example', note: 'A page on another site makes the same call. The request still reaches the server.' },
+    { from: 'cors', to: 'evil', label: 'no allow-origin', kind: 'error', note: 'cors sends no allow header, so the browser refuses to show the answer to evil.example. CORS guards the reader, not the server.', set: { evil: 'hot' }, tag: { cors: 'blocked' } },
+  ]}
+/>
+
+Why does the web shop get an error when it calls the API from another address? A browser lets a page read an
+answer from another **origin** (scheme, host and port together) only if that server says so. This rule is
+**CORS**, cross-origin resource sharing. The web shop at `https://shop.example` and the API at
+`https://api.shop.example` are different origins, so the API must opt in:
+
+```ts
+import cors from 'cors';
+
+app.use(cors({ origin: 'https://shop.example', credentials: true }));
+```
+
+`origin` is the one allowed website. Do not write `'*'` for an API that accepts tokens: a list of exactly the
+sites you own is the safe default. `credentials: true` adds `Access-Control-Allow-Credentials: true`, which lets
+a page send **cookies** on a cross-origin call.
+
+Only one route needs that. The access token travels in the `Authorization` header, which the page adds itself.
+The `rt` cookie is the refresh token, and the browser sends it only to `/auth/refresh`. So `credentials` matters
+for that one call, and the web shop makes it with `fetch(url, { credentials: 'include' })`.
+
+Two things CORS is not. It is **not** a login: `curl` ignores it, and only browsers enforce it. And it does not
+stop the request from arriving, as the stage shows. A route that changes data still needs its own check.
+
+## The preflight
+<StepMeta short="Preflight" kind="case" />
+
+<Flow
+  label="Before sending Authorization on a POST, the browser asks OPTIONS, and cors answers 204 with no token needed"
+  w={24}
+  h={10}
+  nodes={[
+    { id: 'c', label: 'web shop', sub: 'fetch POST /orders', x: 0.5, y: 3.9, w: 5, h: 2, kind: 'client' },
+    { id: 'cors', label: 'cors()', sub: 'answers OPTIONS', x: 9.5, y: 3.9, w: 4.5, h: 2, kind: 'pattern' },
+    { id: 'auth', label: 'requireAuth', sub: 'never sees OPTIONS', x: 18.5, y: 0.8, w: 5, h: 2, kind: 'plain' },
+    { id: 'h', label: 'POST /orders', sub: 'handler', x: 18.5, y: 7, w: 5, h: 2, kind: 'server' },
+  ]}
+  hops={[
+    { from: 'c', to: 'cors', label: 'OPTIONS /orders', note: 'The page wants to send an Authorization header, so the browser first asks permission. This is the preflight.' },
+    { from: 'cors', to: 'c', label: '204 no content', kind: 'response', note: 'cors ends the request itself: 204, with the allowed origin, methods and headers. The router is never reached.', tag: { cors: 'preflight ok' } },
+    { from: 'c', to: 'cors', label: 'POST + Bearer', note: 'The browser may now send the real request, with the token.' },
+    { from: 'cors', to: 'auth', label: 'next()', note: 'A real POST passes through cors, which adds the allow headers, and reaches the orders router.' },
+    { from: 'auth', to: 'h', label: 'req.user', kind: 'data', note: 'requireAuth verifies the token and the handler runs.', set: { h: 'good' } },
+  ]}
+/>
+
+What is that extra `OPTIONS` request in the network tab? A request is **simple** when it uses plain methods and
+headers. A `POST` with `Content-Type: application/json` and an `Authorization` header is not. Before sending it,
+the browser asks the server in a **preflight**, an `OPTIONS` request that names what it plans to send:
+
+```http
+OPTIONS /orders HTTP/1.1
+Origin: https://shop.example
+Access-Control-Request-Method: POST
+Access-Control-Request-Headers: authorization,content-type
+```
+
+`cors` answers on its own, with no route involved:
+
+```http
+HTTP/1.1 204 No Content
+Access-Control-Allow-Origin: https://shop.example
+Access-Control-Allow-Credentials: true
+Access-Control-Allow-Methods: GET,HEAD,PUT,PATCH,POST,DELETE
+Access-Control-Allow-Headers: authorization,content-type
+```
+
+The preflight carries **no token**, because the browser sends it before the page can attach one. That is why
+`cors` sits above the routers and above `requireAuth` in `createApp`. If auth ran first, every preflight would
+get 401, and the browser would never send the real request. The first symptom of the wrong order is a CORS
+error in the console for a route that works fine in `curl`.
+
+## Rate limiting
+<StepMeta short="Rate limit" kind="technique" />
+
+<Flow
+  label="express-rate-limit counts tries per client address, lets five through and answers 429 to the sixth"
+  w={24}
+  h={10}
+  nodes={[
+    { id: 'bot', label: 'guessing script', sub: 'one address', x: 0.5, y: 4.9, w: 5.5, h: 2, kind: 'external' },
+    { id: 'lim', label: 'rateLimit', sub: '5 per 15 min', x: 9.5, y: 2.4, w: 5, h: 2, kind: 'pattern' },
+    { id: 'login', label: 'POST /auth/login', sub: 'handler', x: 18.5, y: 0.8, w: 5, h: 2, kind: 'server' },
+    { id: 'eh', label: 'errorHandler', sub: '429 problem', x: 9.5, y: 7.8, w: 5, h: 2, kind: 'plain' },
+  ]}
+  hops={[
+    { from: 'bot', to: 'lim', label: 'try 1 of 5', note: 'The limiter counts per client address. With trust proxy set, that is the real client, not the load balancer.', tag: { lim: '1 / 5' } },
+    { from: 'lim', to: 'login', label: 'next()', note: 'Under the limit, the request goes on to the password check.' },
+    { from: 'bot', to: 'lim', label: 'try 6', note: 'Five tries later the script is still guessing.', tag: { lim: '6 / 5' } },
+    { from: 'lim', to: 'eh', label: 'next(HttpError 429)', kind: 'error', note: 'Over the limit, the limiter does not call the handler. It passes a 429 error on.', set: { lim: 'hot' } },
+    { from: 'eh', to: 'bot', label: '429 rate-limited', kind: 'error', note: 'The shop\'s own error handler writes the Problem Details body, so a 429 looks like every other error.', set: { eh: 'hot' } },
+  ]}
+/>
+
+How many tries is too many? A person mistypes a password two or three times. A script tries thousands.
+**Rate limiting** counts requests per client in a time window and refuses the rest. The `express-rate-limit`
+package does it as middleware:
+
+```ts
+const authLimiter = () =>
+  rateLimit({
+    windowMs: 15 * 60 * 1000,
+    limit: 5,
+    standardHeaders: 'draft-8',
+    legacyHeaders: false,
+    handler: (req, res, next) =>
+      next(new HttpError(429, 'rate-limited', 'Too many attempts')),
+  });
+
+app.use('/auth/login', authLimiter());
+app.use('/auth/refresh', authLimiter());
+```
+
+`windowMs` is 15 minutes in milliseconds and `limit` is 5 tries inside it. `standardHeaders: 'draft-8'` sends the
+`RateLimit` and `RateLimit-Policy` headers, so a client can see its budget, and `legacyHeaders: false` drops the
+old `X-RateLimit-*` ones. The `handler` hands the refusal to the error middleware from
+[Error Middleware & Problem Details](#/frameworks/ex-error-handling), so the 429 uses the same body as every
+error. A script now gets 5 tries per 15 minutes, which is at most 5 × 96 = 480 guesses a day instead of 1,000
+a minute.
+
+Two traps. The limiter keys on `req.ip`, and behind a load balancer every `req.ip` is the balancer's address
+unless you set `trust proxy`, so all shoppers share one counter and one bad actor locks out everyone. The
+`trust proxy` step of [App Settings, Locals & Proxies](#/frameworks/ex-settings-proxies) shows the fix. And the default store is
+memory in one process: with three replicas each keeps its own count, so use a shared store such as Redis once you
+scale out. [Rate Limiting](#/system-design/rate-limiting) compares the algorithms. Ana's mistyped password is not
+the target, so keep the limit generous enough for her and tight enough for the script.
+
+## XSS and CSRF with tokens
+<StepMeta short="XSS and CSRF" kind="technique" />
+
+<Flow
+  label="A forged cross-site request carries no Bearer header, the one cookie route is protected by SameSite and an Origin check"
+  w={24}
+  h={11}
+  nodes={[
+    { id: 'evil', label: 'evil.example', sub: 'forged form or fetch', x: 0.5, y: 0.8, w: 5.5, h: 2, kind: 'external' },
+    { id: 'br', label: 'Ana\'s browser', sub: 'has the rt cookie', x: 0.5, y: 7.6, w: 5.5, h: 2, kind: 'client' },
+    { id: 'orders', label: 'POST /orders', sub: 'needs Bearer', x: 10, y: 0.8, w: 5, h: 2, kind: 'server' },
+    { id: 'ref', label: 'POST /auth/refresh', sub: 'uses the cookie', x: 10, y: 7.6, w: 5.5, h: 2, kind: 'server' },
+    { id: 'chk', label: 'checkOrigin', sub: 'Origin must match', x: 10, y: 4.2, w: 5.2, h: 2, kind: 'pattern' },
+  ]}
+  hops={[
+    { from: 'evil', to: 'orders', label: 'forged POST', note: 'A hidden form on another site posts to /orders. The browser will not add Authorization on its own.' },
+    { from: 'orders', to: 'evil', label: '401 unauthorized', kind: 'error', note: 'No Bearer header, no order. Routes that read the header cannot be forged this way.', set: { orders: 'good' } },
+    { from: 'evil', to: 'br', label: 'forged POST', note: 'The same page tries the cookie route, hoping the browser attaches rt by itself.' },
+    { from: 'br', to: 'ref', label: 'cookie? no', kind: 'error', note: 'The cookie is SameSite=Strict, so the browser leaves it off any request that starts on another site.', tag: { br: 'not sent' }, set: { br: 'good' } },
+    { from: 'br', to: 'chk', label: 'Origin: evil.example', note: 'Even if a browser did send it, the Origin header names the site that started the request.', tag: { chk: 'mismatch' } },
+    { from: 'chk', to: 'br', label: '403 forbidden', kind: 'error', note: 'A wrong Origin is refused before the cookie is read.', set: { chk: 'hot' } },
+  ]}
+/>
+
+Can another website make Ana's browser act on her behalf? That attack is **CSRF**, cross-site request forgery: a
+page on `evil.example` sends a request to the shop, and the browser attaches the shop's cookies automatically.
+The defence depends on how a route proves identity.
+
+**Routes that read the Bearer header** are safe. A browser never adds `Authorization` by itself. The web shop's
+own code adds it from a variable in memory, and the other site cannot reach that variable.
+
+**The one cookie route**, `POST /auth/refresh`, is the exposed one. The `rt` cookie from
+[Login with JWT](#/frameworks/ex-jwt-auth) has three guards: `httpOnly` (scripts cannot read it),
+`SameSite=Strict` (the browser sends it only on requests that start on the shop's own site) and `path: '/auth'`
+(it is not even attached to `/orders`). Add a cheap server check as a second line:
+
+```ts
+export function checkOrigin(req: Request, res: Response, next: NextFunction) {
+  const origin = req.get('origin');
+  if (origin && origin !== 'https://shop.example') {
+    throw new HttpError(403, 'forbidden', 'Bad origin');
+  }
+  next();
+}
+```
+
+Browsers send `Origin` on every cross-origin `POST`, so a forged call names `evil.example` and gets 403. A request
+with no `Origin` at all comes from something other than a browser page, such as a script or the mobile app, and a
+script is not forged by a victim's browser. The old `csurf` package is deprecated, so do not reach for it.
+
+The real enemy of a token is **XSS**, cross-site scripting: a script injected into the shop's own page runs with
+the page's full rights. Whatever it can read, it can send away. A token in `localStorage` is readable by it, so the
+web shop keeps the access token in memory (see [Login with JWT](#/frameworks/ex-jwt-auth)) and relies on the CSP from
+step 2 to refuse injected scripts. Neither is perfect, and together they narrow the window to a few minutes.
+
+## Input limits
+<StepMeta short="Input limits" kind="technique" />
+
+<Flow
+  label="A huge body gets 413, an unknown key gets 422, and a hostile id is only ever data in a numbered parameter"
+  w={24}
+  h={11}
+  nodes={[
+    { id: 'c', label: 'caller', x: 0.5, y: 4.4, w: 3.8, h: 2, kind: 'client' },
+    { id: 'json', label: 'express.json', sub: 'limit 10kb', x: 7.5, y: 0.8, w: 4.8, h: 2, kind: 'pattern' },
+    { id: 'val', label: 'validate', sub: '.strict()', x: 7.5, y: 7.6, w: 4.8, h: 2, kind: 'pattern' },
+    { id: 'svc', label: 'OrdersService', sub: 'queries with $1', x: 15.5, y: 4.4, w: 4.5, h: 2, kind: 'server' },
+    { id: 'pg', label: 'Postgres', x: 20.5, y: 8.2, w: 3.3, h: 2, kind: 'db' },
+  ]}
+  hops={[
+    { from: 'c', to: 'json', label: '5 MB body', note: 'A client posts 5,242,880 bytes of JSON.' },
+    { from: 'json', to: 'c', label: '413 too-large', kind: 'error', note: 'The size is over 10,240 bytes, so the parser refuses it without reading the rest into memory.', set: { json: 'hot' } },
+    { from: 'c', to: 'val', label: 'role: admin in body', note: 'A small body, but with a key the schema does not know.', set: { json: 'normal' } },
+    { from: 'val', to: 'c', label: '422 validation', kind: 'error', note: 'A strict schema treats an unknown key as an error. Nothing reaches the service.', set: { val: 'hot' } },
+    { from: 'c', to: 'svc', label: 'id: 1 OR 1=1', note: 'A valid body, but a hostile text where a number should be. The service still runs it.', set: { val: 'normal' } },
+    { from: 'svc', to: 'pg', label: 'WHERE id = $1', kind: 'data', note: 'The text travels as a parameter, separate from the SQL. It is compared as a value and matches no row.', set: { pg: 'good' } },
+  ]}
+/>
+
+What is the cheapest defence against bad input? Refusing it early, before it costs memory, CPU or trust. Three
+limits do most of the work.
+
+**Size.** [Body Parsing](#/frameworks/ex-body-parsing) showed `express.json({ limit })`. A real order is about 40
+bytes, so a global `10kb` is already 250 times what a checkout needs, and a bigger body ends in a 413. File routes
+set their own bigger cap with the multer `limits.fileSize` from
+[Uploads, Downloads & Streaming](#/frameworks/ex-uploads-streaming).
+
+**Shape.** A zod schema with `.strict()` rejects keys it does not list, as in
+[Validation Middleware with Zod](#/frameworks/ex-validation). Without it, a client that sends `role: 'admin'` hopes
+that some code copies the body onto a row. With it, the request ends at 422 first:
+
+```ts
+const orderBody = z
+  .object({ items: z.array(itemSchema).min(1) })
+  .strict();
+```
+
+**Values.** An id from a URL is text until you prove otherwise. Never build SQL by gluing text together. Pass it as
+a parameter, and Postgres never reads it as code:
+
+```ts
+// bad: the id becomes part of the SQL
+pool.query(`SELECT * FROM orders WHERE id = ${req.params.id}`);
+
+// good: the id is a value in $1
+pool.query('SELECT * FROM orders WHERE id = $1', [id]);
+```
+
+The first query runs `id = 1 OR 1=1` and returns every order. The second compares one column to one value
+and finds nothing. [Validation & Errors](#/backend/validation-errors) covers why this is the rule, and the
+[Postgres lesson](#/frameworks/ex-postgres) uses `$1` everywhere.
+
+## Nothing leaks
+<StepMeta short="Nothing leaks" kind="idea" />
+
+<Flow
+  label="An unexpected error goes to the log with its stack, and the client sees only a generic 500 with a request id"
+  w={24}
+  h={10}
+  nodes={[
+    { id: 'c', label: 'web shop', x: 0.5, y: 3.9, w: 4.2, h: 2, kind: 'client' },
+    { id: 'svc', label: 'OrdersService', sub: 'a pg error', x: 8.5, y: 0.6, w: 5, h: 2, kind: 'server' },
+    { id: 'eh', label: 'errorHandler', sub: 'req_8f2a91', x: 8.5, y: 7.2, w: 5, h: 2, kind: 'pattern' },
+    { id: 'log', label: 'stdout log', sub: 'private', x: 18.5, y: 0.6, w: 5, h: 2, kind: 'plain' },
+  ]}
+  hops={[
+    { from: 'c', to: 'svc', label: 'POST /orders', note: 'A normal call, but the database connection drops in the middle of it.' },
+    { from: 'svc', to: 'eh', label: 'next(err)', kind: 'error', note: 'The error is not an HttpError, so the handler treats it as unexpected.', set: { svc: 'hot' } },
+    { from: 'eh', to: 'log', label: 'stack + id', kind: 'data', note: 'The full error, the stack and the request id go to the log. The log is private.' },
+    { from: 'eh', to: 'c', label: '500 internal', kind: 'error', note: 'The client gets a generic title and the id. No message, no stack, no table names.', tag: { c: 'req_8f2a91' }, set: { eh: 'good' } },
+  ]}
+/>
+
+What can an attacker learn without breaking anything? Whatever your replies tell them. The scan list is short.
+The framework name in `X-Powered-By` is gone with `helmet`. A stack trace in a 500 shows file paths and library
+versions, which is why the response never carries one and `NODE_ENV=production` hides it even from Express's
+own error page. A raw `pg` message names tables and constraints. A 404 for someone else's order, from
+[Authorization](#/frameworks/ex-authorization), does not even confirm the id exists.
+
+The reply to the client is the generic problem from [Error Middleware & Problem Details](#/frameworks/ex-error-handling):
+
+```http
+HTTP/1.1 500 Internal Server Error
+Content-Type: application/problem+json
+
+{ "type": "https://shop.example/problems/internal",
+  "title": "Internal Server Error", "status": 500,
+  "instance": "/orders", "requestId": "req_8f2a91" }
+```
+
+Support gets `req_8f2a91` from Ana and finds the stack in the log with one search.
+
+Two more leaks hide in plain sight. **Tokens in URLs** (`/orders?token=eyJ…`) land in access logs, proxy logs and
+the `Referer` header, so a token travels in a header or a cookie, never in a path or query string. And **tokens in
+logs**: redact `authorization` and `cookie` before the logger writes a line, because a logged token is a stolen
+login for the next 15 minutes ([Logging & Request IDs](#/frameworks/ex-logging)). The same checklist in the Nest
+lesson is [Security Essentials](#/frameworks/nest-security-essentials).
+
+## Recap
+<StepMeta short="Recap" kind="recap" />
+
+<Flow
+  label="A request meets helmet, cors, the limiter and the parsers before the auth check, and each layer closes one door"
+  w={24}
+  h={10}
+  nodes={[
+    { id: 'c', label: 'client', x: 0.3, y: 3.9, w: 2.6, h: 2, kind: 'client' },
+    { id: 'hm', label: 'helmet', sub: 'headers', x: 5.7, y: 3.9, w: 2.6, h: 2, kind: 'plain' },
+    { id: 'co', label: 'cors', sub: 'origin', x: 11.1, y: 3.9, w: 2.6, h: 2, kind: 'plain' },
+    { id: 'rl', label: 'rateLimit', sub: '/auth only', x: 16.5, y: 3.9, w: 2.6, h: 2, kind: 'pattern' },
+    { id: 'in', label: 'limits', sub: 'size, shape', x: 21.4, y: 3.9, w: 2.4, h: 2, kind: 'pattern' },
+  ]}
+  hops={[
+    { from: 'c', to: 'hm', label: 'request', note: 'helmet prepares the response headers and the CSP.' },
+    { from: 'hm', to: 'co', label: 'next()', note: 'cors decides whether a browser may read the answer, and ends a preflight.' },
+    { from: 'co', to: 'rl', label: 'next()', note: 'On login and refresh, the limiter allows 5 tries per 15 minutes per client.' },
+    { from: 'rl', to: 'in', label: 'next()', note: 'Body limit, strict schema and numbered parameters keep input small and inert.' },
+    { at: 'in', note: 'Only now do the token checks and the handler run. Errors leave as one generic problem and a request id.', tag: { in: 'safe' }, set: { in: 'good' } },
+  ]}
+/>
+
+The shop API now refuses a lot before its own logic runs.
+
+- `app.use(helmet())` sets security headers and removes `X-Powered-By`. CSP is the backstop against XSS.
+- `cors({ origin: 'https://shop.example', credentials: true })` answers the preflight `OPTIONS` before auth. It
+  guards the reader of an answer, not the server, and `credentials` matters only for the `rt` cookie.
+- `express-rate-limit` gives `/auth/login` and `/auth/refresh` 5 tries per 15 minutes and a 429 problem. It
+  needs a correct `trust proxy`, and a shared store when there are several replicas.
+- Bearer routes cannot be forged by another site. The cookie route uses `SameSite=Strict`, `path: '/auth'` and an
+  Origin check. The access token stays in memory, so XSS has less to steal.
+- Limit the body, use `.strict()` schemas and `$1` parameters. Reply with a generic 500 and a request id, and keep
+  tokens out of URLs and logs.
+
+Next, [Production-Ready Express](#/frameworks/ex-production) takes the hardened API through health checks, a
+graceful shutdown and a Docker build.

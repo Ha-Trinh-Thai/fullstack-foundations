@@ -1,0 +1,433 @@
+---
+title: "WebSockets & Server-Sent Events"
+order: 25
+group: "Integrations"
+summary: "Push order status to shoppers: server-sent events with plain res.write, a Socket.IO server sharing Express's HTTP server, rooms per order, token auth on connect, and many instances."
+minutes: 15
+level: intermediate
+status: ready
+learn:
+  - text: Why polling wastes requests, and how an SSE route streams with res.write
+    step: 2
+  - text: Why EventSource cannot carry the Bearer token, and why the token never goes in the URL
+    step: 3
+  - text: How Socket.IO shares the HTTP server that Express runs on
+    step: 4
+  - text: How rooms group sockets, after an ownership check on watchOrder
+    step: 5
+  - text: How io.use verifies the token on connect and disconnects the socket when it expires
+    step: 6
+  - text: Why rooms and streams stop at one instance, and what the Redis adapter does
+    step: 8
+---
+
+An order page that shows "shipped" the moment the warehouse says so needs the **server** to speak first. Plain
+HTTP does not allow that: the client asks and the server answers. This lesson gives the shop API two ways to
+push. **Server-sent events** (SSE) are a normal response that never ends. A **WebSocket** is a connection either
+side can write to at any time; you use it through **Socket.IO**, a library that adds named messages, rooms and
+reconnection. For the system view of push, polling and connections, see
+[Real-time Updates](#/system-design/realtime). Here you build both on Express.
+
+Every step has a **flow** on the stage. Boxes are the shopper's browser and parts of the API, the messages are
+requests, events and replies, and tags show state. **Pause**, **Step** and **Replay** sit beside the note.
+The NestJS module builds the same push with a gateway in [WebSockets & Gateways](#/frameworks/nest-websockets).
+
+## Polling for shipped
+<StepMeta short="Polling" kind="problem" />
+
+<Flow
+  label="The order page asks every 5 seconds whether order 42 has shipped, and almost every answer is the same"
+  w={24}
+  h={10}
+  nodes={[
+    { id: 'web', label: 'web shop', sub: 'order page', x: 0.5, y: 3.8, w: 4.5, h: 2.2, kind: 'client' },
+    { id: 'app', label: 'Express app', sub: 'GET /orders/:id', x: 9.5, y: 3.8, w: 5.5, h: 2.2, kind: 'server' },
+    { id: 'db', label: 'Postgres', sub: 'orders', x: 19.5, y: 3.8, w: 4, h: 2.2, kind: 'db' },
+  ]}
+  hops={[
+    { from: 'web', to: 'app', label: 'GET /orders/42', note: 'Ana opens order 42. The page asks for its status, then asks again every 5 seconds.' },
+    { from: 'app', to: 'db', label: 'SELECT order', kind: 'data', note: 'Each ask is a full request: parsers, requireAuth, the handler and a query.' },
+    { from: 'app', to: 'web', label: '200 pending', kind: 'response', note: 'The answer is the same as 5 seconds ago.', tag: { web: 'pending' } },
+    { from: 'web', to: 'app', label: 'GET /orders/42', note: 'Twelve times a minute, for as long as the tab stays open.', tag: { app: '12 per min' } },
+    { from: 'app', to: 'web', label: '200 pending', kind: 'response', note: '1,000 open tabs make 12,000 requests a minute, and an order ships once.', set: { app: 'hot' } },
+    { from: 'app', to: 'web', label: '200 shipped', kind: 'response', note: 'Up to 5 seconds after it happened, one answer finally differs.', set: { app: 'normal' }, tag: { web: 'shipped' } },
+  ]}
+/>
+
+How does the order page learn that order 42 shipped? The simple way is **polling**: ask again and again. Say Ana
+keeps the page open and it asks every 5 seconds. That is 12 requests a minute. For 1,000 shoppers it is 12,000 a
+minute, almost all with the answer `pending` again. The cost has two sides. The server does real work for answers
+nobody needed, and Ana still sees "shipped" up to 5 seconds late. A shorter interval cuts the delay and
+multiplies the load.
+
+You want the opposite arrangement: Ana says once "I am watching order 42", and the server speaks when the status
+changes. That needs a response or a connection that stays open.
+
+In plain words: polling asks "is it done yet?" a thousand times, and a push says "done" once.
+
+## Server-sent events
+<StepMeta short="SSE" kind="technique" />
+
+<Flow
+  label="The SSE route checks the token and the owner, sends headers once, then writes an event whenever the status changes"
+  w={24}
+  h={10}
+  nodes={[
+    { id: 'web', label: 'web shop', sub: 'order page', x: 0.5, y: 3.8, w: 4.5, h: 2.2, kind: 'client' },
+    { id: 'auth', label: 'requireAuth', sub: 'router.use', x: 8, y: 0.6, w: 4.5, h: 2.2, kind: 'pattern' },
+    { id: 'ev', label: 'GET /:id/events', sub: 'orders router', x: 8, y: 7, w: 5.5, h: 2.2, kind: 'server' },
+    { id: 'bus', label: 'events', sub: 'EventEmitter', x: 18.5, y: 3.8, w: 5, h: 2.2, kind: 'queue' },
+  ]}
+  hops={[
+    { from: 'web', to: 'auth', label: 'GET .../events', note: 'The request carries the Bearer token like any other call.' },
+    { from: 'auth', to: 'ev', label: 'req.user', kind: 'data', note: 'requireAuth fills req.user, so the route knows who is asking.' },
+    { at: 'ev', note: 'It checks that Ana owns order 42 before sending any header. A failure here still becomes a normal 403 problem.', tag: { ev: 'owner ok' } },
+    { from: 'ev', to: 'web', label: 'text/event-stream', kind: 'response', note: 'Headers go out once, and the response never ends. The browser keeps reading it.', set: { ev: 'active' } },
+    { from: 'bus', to: 'ev', label: 'status: shipped', kind: 'event', note: 'Later, something emits a status change. The open route hears it.', tag: { bus: 'order 42' } },
+    { from: 'ev', to: 'web', label: 'data: {...}', kind: 'event', note: 'The route writes one event down the open response. No polling, no delay.', tag: { web: 'shipped' } },
+  ]}
+/>
+
+How do you keep a response open? Write to `res` and do not call `res.end()`. SSE is a tiny format on top of that:
+a response with `Content-Type: text/event-stream`, then text frames that each end with a blank line. The browser
+reads them as they arrive. Here is the route, mounted in the orders router behind `requireAuth`:
+
+```ts
+router.get('/:id/events', async (req, res) => {
+  const id = Number(req.params.id);
+  await deps.orders.getForUser(id, req.user!);
+  res.set({ 'Content-Type': 'text/event-stream',
+            'Cache-Control': 'no-cache' });
+  res.flushHeaders();
+  const send = (e: StatusEvent) => {
+    if (e.orderId === id) res.write(`data: ${JSON.stringify(e)}\n\n`);
+  };
+  events.on('order.status', send);
+  req.on('close', () => events.off('order.status', send));
+});
+```
+
+`getForUser` runs first and throws a 404 or 403 before any header is sent, so the error handler can still answer
+with a problem. `flushHeaders()` sends the headers now, without waiting for a body. `events` is a Node
+`EventEmitter`, the in-process bus, defined once in `src/events.ts` as `export const events = new EventEmitter()`. The [next lesson](#/frameworks/ex-jobs-queues) reuses it. Each open stream adds a listener, and Node warns past 10, so that file also calls `events.setMaxListeners(0)`. The last line matters
+most: when the shopper closes the tab, `close` fires and the listener is removed. Without it, every closed tab
+leaves a dead listener behind, and the server writes to sockets nobody reads.
+
+On the wire, one event looks like this:
+
+```http
+HTTP/1.1 200 OK
+Content-Type: text/event-stream
+Cache-Control: no-cache
+
+data: {"orderId":42,"status":"shipped"}
+
+```
+
+The blank line ends the frame. Proxies close connections that stay silent too long, so many servers also write a
+comment line, `: ping`, every 25 seconds or so.
+
+## What SSE cannot do
+<StepMeta short="SSE limits" kind="idea" />
+
+<Flow
+  label="EventSource cannot send an Authorization header and is refused, while fetch can and reads the stream"
+  w={24}
+  h={10}
+  nodes={[
+    { id: 'es', label: 'EventSource', sub: 'browser API', x: 0.5, y: 0.8, w: 4.5, h: 2.2, kind: 'client' },
+    { id: 'ft', label: 'fetch', sub: 'streamed body', x: 0.5, y: 7, w: 4.5, h: 2.2, kind: 'client' },
+    { id: 'ev', label: 'GET /:id/events', sub: 'behind requireAuth', x: 10, y: 3.9, w: 5.5, h: 2.2, kind: 'server' },
+    { id: 'log', label: 'access log', sub: 'URLs are kept', x: 19.5, y: 7, w: 4, h: 2.2, kind: 'plain' },
+  ]}
+  hops={[
+    { from: 'es', to: 'ev', label: 'GET, no header', note: 'EventSource has no way to set headers. The request arrives without Authorization.' },
+    { from: 'ev', to: 'es', label: '401 unauthorized', kind: 'error', note: 'requireAuth refuses it. The stream never opens.', set: { es: 'down' } },
+    { from: 'es', to: 'ev', label: '?token=eyJhbGci...', note: 'The tempting fix puts the token in the URL. It works, and it is a mistake.', set: { es: 'hot' } },
+    { from: 'ev', to: 'log', label: 'GET ...?token=eyJ', kind: 'data', note: 'URLs land in access logs, proxies and browser history. A logged token is a stolen login for 15 minutes.', tag: { log: 'token leaked' }, set: { log: 'down' } },
+    { from: 'ft', to: 'ev', label: 'Bearer eyJhbGci...', note: 'fetch can send the header, and it can read the response body as it arrives.', set: { es: 'normal' } },
+    { from: 'ev', to: 'ft', label: '200 event-stream', kind: 'response', note: 'The same route answers, with the token where it belongs: in a header, never in a log.', set: { ft: 'good' } },
+  ]}
+/>
+
+Why not use the browser's `EventSource`? It is the built-in SSE client, and it reconnects by itself, but it cannot
+send an `Authorization` header. The shop sends its access token that way, so `EventSource` would hit `requireAuth`
+without a token and get a 401. Putting the token in the URL fixes the 401 and creates a worse problem: the URL is
+copied into server logs, proxy logs and browser history. So the web shop reads the stream with `fetch` instead:
+
+```ts
+const res = await fetch('/orders/42/events', {
+  headers: { Authorization: 'Bearer ' + token },
+});
+const reader = res.body!.pipeThrough(new TextDecoderStream()).getReader();
+for (;;) {
+  const { value, done } = await reader.read();
+  if (done) break;
+  console.log(value); // 'data: {"orderId":42,"status":"shipped"}\n\n'
+}
+```
+
+`reader.read()` waits until the next chunk arrives. A real client splits the text on blank lines and handles a
+chunk that ends mid-frame; libraries such as `@microsoft/fetch-event-source` do that for you. Two more limits.
+SSE is **one way**: the browser cannot send messages back on the same stream. And it carries **text** only. If you
+need messages in both directions, you want a WebSocket.
+
+## Socket.IO beside Express
+<StepMeta short="Socket.IO" kind="technique" />
+
+<Flow
+  label="One Node HTTP server hands ordinary requests to Express and upgraded connections to Socket.IO"
+  w={24}
+  h={10}
+  nodes={[
+    { id: 'web', label: 'web shop', x: 0.5, y: 7, w: 4.5, h: 2.2, kind: 'client' },
+    { id: 'srv', label: 'http.Server', sub: 'createServer(app)', x: 8.5, y: 3.8, w: 5.5, h: 2.2, kind: 'server' },
+    { id: 'app', label: 'Express app', sub: 'routes', x: 18.5, y: 0.6, w: 5, h: 2.2, kind: 'server' },
+    { id: 'io', label: 'Socket.IO', sub: 'new Server(server)', x: 18.5, y: 7, w: 5, h: 2.2, kind: 'pattern' },
+  ]}
+  hops={[
+    { from: 'web', to: 'srv', label: 'GET /products', note: 'An ordinary request comes in on port 3000.' },
+    { from: 'srv', to: 'app', label: 'request', note: 'The server hands it to the Express app, which is just a function (req, res).', set: { app: 'good' } },
+    { from: 'web', to: 'srv', label: 'Upgrade: websocket', note: 'The browser asks the same port to switch protocols. Same address, so CORS and the load balancer see one service.' },
+    { from: 'srv', to: 'io', label: 'upgrade', kind: 'data', note: 'Socket.IO listens for upgrade requests on that server. Express never sees them.', set: { io: 'good' } },
+    { from: 'io', to: 'web', label: 'connected', kind: 'event', note: 'The connection stays open, and either side can now send named messages.', tag: { web: 'socket open' } },
+  ]}
+/>
+
+How do you add sockets without a second server? `app.listen(3000)` is a shortcut: it builds a Node HTTP server
+around the app and starts it. For Socket.IO you do that step by hand, so you hold the server in a variable.
+In `server.ts`, after `createApp(deps)`:
+
+```ts
+import { createServer } from 'node:http';
+import { Server } from 'socket.io';
+
+const server = createServer(app);
+const io = new Server(server, {
+  cors: { origin: 'https://shop.example' },
+});
+server.listen(config.PORT);
+```
+
+`createServer(app)` is the same server `app.listen` would make. `new Server(server, ...)` attaches Socket.IO to
+it, so one port serves both. The `cors` option is the socket twin of the `cors()` middleware: only the shop's
+origin may connect from a browser. Socket.IO connects over plain HTTP first and upgrades to a WebSocket when it
+can, which is why it works behind proxies that block WebSockets. The `ws` package is plain WebSockets without
+those extras; with it you pass `noServer` and call `handleUpgrade` from the server's `upgrade` event yourself.
+This lesson uses Socket.IO.
+
+## Rooms
+<StepMeta short="Rooms" kind="technique" />
+
+<Flow
+  label="Ana joins the room order:42 after an ownership check, and Ben is refused because order 42 is not his"
+  w={24}
+  h={10}
+  nodes={[
+    { id: 'ana', label: 'Ana', sub: 'user 1', x: 0.5, y: 0.8, w: 4, h: 2.2, kind: 'client' },
+    { id: 'ben', label: 'Ben', sub: 'user 3', x: 0.5, y: 7, w: 4, h: 2.2, kind: 'client' },
+    { id: 'h', label: 'watchOrder', sub: 'socket handler', x: 9.5, y: 3.9, w: 5, h: 2.2, kind: 'pattern' },
+    { id: 'room', label: 'room order:42', sub: 'Socket.IO', x: 19, y: 0.8, w: 4.5, h: 2.2, kind: 'cache' },
+    { id: 'svc', label: 'OrdersService', sub: 'getForUser', x: 19, y: 7, w: 4.5, h: 2.2, kind: 'server' },
+  ]}
+  hops={[
+    { from: 'ana', to: 'h', label: 'watchOrder: 42', note: 'Ana asks to watch order 42.' },
+    { from: 'h', to: 'svc', label: 'getForUser(42)', kind: 'data', note: 'The handler checks ownership first. Without this, any socket could join any room.' },
+    { from: 'h', to: 'room', label: 'join', kind: 'data', note: 'Order 42 is Ana\'s, so her socket joins the room.', set: { room: 'good' }, tag: { room: '1 socket' } },
+    { from: 'h', to: 'ana', label: 'watching: 42', kind: 'response', note: 'The acknowledgement callback runs in her browser.' },
+    { from: 'ben', to: 'h', label: 'watchOrder: 42', note: 'Ben, another shopper, tries the same id.', set: { ben: 'hot' } },
+    { from: 'h', to: 'ben', label: 'error not-found', kind: 'error', note: 'The check fails, so he never joins. A wrong owner looks the same as a missing order.', set: { ben: 'down' } },
+  ]}
+/>
+
+How does the server know whom to tell? Socket.IO groups sockets into **rooms**, named sets you join and leave.
+Emit to a room and every socket inside gets the message. The shop uses one room per order, named `order:42`.
+A client joins by sending a message, and the handler decides whether to allow it. Assume `socket.data.user` holds
+the signed-in shopper; step 6 fills it.
+
+```ts
+io.on('connection', (socket) => {
+  socket.on('watchOrder', async (orderId: number, ack) => {
+    try {
+      await deps.orders.getForUser(orderId, socket.data.user);
+      await socket.join('order:' + orderId);
+      ack?.({ watching: orderId });
+    } catch {
+      ack?.({ error: 'not-found' });
+    }
+  });
+});
+```
+
+`socket.on('watchOrder', ...)` is a message handler, the socket twin of a route. `getForUser` is the same service
+call as `GET /orders/:id`, so the ownership rule from [Authorization](#/frameworks/ex-authorization) holds for
+sockets too. Joining a room is a read of someone's data, so it needs the same check as a read. The last argument,
+`ack`, is the callback the browser passed to `emit`; calling it answers that one message.
+
+## Auth on connect
+<StepMeta short="Socket auth" kind="technique" />
+
+<Flow
+  label="io.use verifies the handshake token, attaches the user, and a timer disconnects the socket when the token expires"
+  w={24}
+  h={10}
+  nodes={[
+    { id: 'web', label: 'web shop', sub: 'io(url, { auth })', x: 0.5, y: 7, w: 4.5, h: 2.2, kind: 'client' },
+    { id: 'mw', label: 'io.use', sub: 'handshake middleware', x: 8.5, y: 3.8, w: 5.5, h: 2.2, kind: 'pattern' },
+    { id: 'jose', label: 'verifyAccessToken', sub: 'jose', x: 18.5, y: 0.6, w: 5, h: 2.2, kind: 'server' },
+    { id: 'sock', label: 'socket', sub: 'socket.data.user', x: 18.5, y: 7, w: 5, h: 2.2, kind: 'server' },
+  ]}
+  hops={[
+    { from: 'web', to: 'mw', label: 'auth.token', note: 'The client sends the access token once, inside the handshake. Not in the URL, not in every message.' },
+    { from: 'mw', to: 'jose', label: 'verify', kind: 'data', note: 'The same function requireAuth uses checks signature, algorithm, issuer, audience and expiry.' },
+    { from: 'jose', to: 'mw', label: 'claims', kind: 'data', note: 'The claims come back: sub 1, role customer, exp in 15 minutes.', tag: { jose: 'exp 15m' } },
+    { from: 'mw', to: 'sock', label: 'next()', kind: 'data', note: 'The user is stored on the socket, and the connection is allowed.', set: { sock: 'good' }, tag: { sock: 'Ana' } },
+    { at: 'sock', note: 'A socket can stay open for hours, but the token is good for 15 minutes. A timer set to exp closes the socket on time.', tag: { sock: 'timer: exp' } },
+    { from: 'sock', to: 'web', label: 'disconnect', kind: 'error', note: 'The client gets a fresh token from /auth/refresh and reconnects. A revoked or stolen token cannot keep a socket forever.', set: { sock: 'down' } },
+  ]}
+/>
+
+Who is on the other end of a socket? The handshake is the one moment you can find out. `io.use` registers
+middleware that runs on each new connection, like `app.use` does for requests. The browser passes the token in
+the `auth` option of `io(url, { auth: { token } })`, and the server reads it from `socket.handshake.auth.token`:
+
+```ts
+io.use(async (socket, next) => {
+  try {
+    const token = String(socket.handshake.auth.token);
+    const claims = await verifyAccessToken(token, config.JWT_SECRET);
+    const { email, role } = claims;
+    socket.data.user = { id: Number(claims.sub), email, role };
+    const ms = claims.exp! * 1000 - Date.now();
+    const timer = setTimeout(() => socket.disconnect(true), ms);
+    socket.on('disconnect', () => clearTimeout(timer));
+    next();
+  } catch {
+    next(new Error('unauthorized'));
+  }
+});
+```
+
+`verifyAccessToken` is the function from [Login with JWT](#/frameworks/ex-jwt-auth), so a socket gets exactly the
+checks a request does. `next(new Error(...))` refuses the connection. The timer is the part people forget. HTTP
+checks the token on every request, but a socket checks it once, so a token that expires, or a user who is signed
+out, would stay connected forever. Disconnecting at `exp` caps it at 15 minutes. The client listens for
+`disconnect`, calls `/auth/refresh` and reconnects with the new token.
+
+## Pushing from a route
+<StepMeta short="Pushing" kind="technique" />
+
+<Flow
+  label="The admin's PATCH commits the new status, emits one event, and both the SSE stream and the Socket.IO room receive it"
+  w={24}
+  h={11}
+  nodes={[
+    { id: 'adm', label: 'admin', sub: 'warehouse', x: 0.5, y: 5.3, w: 4, h: 2.2, kind: 'client' },
+    { id: 'rt', label: 'PATCH /:id/status', sub: 'requireRole(admin)', x: 8, y: 5.3, w: 5.5, h: 2.2, kind: 'server' },
+    { id: 'bus', label: 'events', sub: 'status', x: 8, y: 0.4, w: 5.5, h: 2.2, kind: 'queue' },
+    { id: 'sse', label: 'SSE stream', sub: 'order 42', x: 18, y: 0.4, w: 5.5, h: 2.2, kind: 'client' },
+    { id: 'io', label: 'room order:42', sub: 'Socket.IO', x: 18, y: 8.4, w: 5.5, h: 2.2, kind: 'cache' },
+  ]}
+  hops={[
+    { from: 'adm', to: 'rt', label: 'status: shipped', note: 'The warehouse marks order 42 as shipped.' },
+    { at: 'rt', note: 'The route saves the status first. Only a committed change is worth announcing.', tag: { rt: 'saved' } },
+    { from: 'rt', to: 'bus', label: 'emit status', kind: 'event', note: 'The route emits one event and knows nothing about who listens. That keeps it small.' },
+    { from: 'bus', to: ['sse', 'io'], label: 'order 42', kind: 'event', note: 'Each listener forwards it: the SSE route writes a frame, the bridge emits to the room.', tag: { sse: 'data', io: 'orderStatus' } },
+    { from: 'rt', to: 'adm', label: '200 shipped', kind: 'response', note: 'The admin gets the reply without waiting for any client to receive anything.' },
+  ]}
+/>
+
+Where does the push start? In the route that changes the status. `PATCH /orders/:id/status` is admin-only; it saves
+the new status, then announces it:
+
+```ts
+router.patch('/:id/status', requireRole('admin'), async (req, res) => {
+  const id = Number(req.params.id);
+  const { status } = req.body as { status: OrderStatus };
+  await deps.orders.setStatus(id, status);
+  events.emit('order.status', { orderId: id, status });
+  res.json({ id, status });
+});
+```
+
+The route emits on `events` and does not touch `io`, so the order router needs no socket and the tests need
+no server. In `server.ts`, one line forwards each event to the right room:
+
+```ts
+events.on('order.status', (e) => {
+  io.to('order:' + e.orderId).emit('orderStatus', e);
+});
+```
+
+`io.to('order:42').emit('orderStatus', { orderId: 42, status: 'shipped' })` reaches every socket in that room, and
+the SSE listener from step 2 hears the same event. If the process crashes between the commit and the `emit`, the
+push is lost; the order is still saved, and the page shows the right status on its next load. When a lost push
+costs money, use the [Transactional Outbox](#/backend/dp-outbox).
+
+## Many instances
+<StepMeta short="Many instances" kind="case" />
+
+<Flow
+  label="With two API instances, the status change lands on instance 2 while Ana's socket is on instance 1, and Redis carries it across"
+  w={24}
+  h={11}
+  nodes={[
+    { id: 'ana', label: 'Ana', sub: 'socket', x: 0.5, y: 0.6, w: 4, h: 2.2, kind: 'client' },
+    { id: 'adm', label: 'admin', sub: 'PATCH', x: 0.5, y: 8.2, w: 4, h: 2.2, kind: 'client' },
+    { id: 'a1', label: 'API instance 1', sub: 'holds Ana\'s socket', x: 9, y: 0.6, w: 5.5, h: 2.2, kind: 'server' },
+    { id: 'a2', label: 'API instance 2', sub: 'takes the PATCH', x: 9, y: 8.2, w: 5.5, h: 2.2, kind: 'server' },
+    { id: 'rd', label: 'Redis', sub: 'pub/sub', x: 19, y: 4.4, w: 4.5, h: 2.2, kind: 'cache' },
+  ]}
+  hops={[
+    { from: 'adm', to: 'a2', label: 'PATCH shipped', note: 'The load balancer sends the admin\'s request to instance 2.' },
+    { at: 'a2', note: 'Instance 2 emits to room order:42, but its own room is empty. Ana\'s socket lives on instance 1.', tag: { a2: 'room empty' }, set: { a2: 'hot' } },
+    { from: 'a2', to: 'rd', label: 'publish', kind: 'event', note: 'The Redis adapter publishes the emit to a shared channel.', set: { rd: 'active' } },
+    { from: 'rd', to: 'a1', label: 'deliver', kind: 'event', note: 'Every instance subscribes, so instance 1 receives it and finds Ana in the room.', set: { a2: 'normal' } },
+    { from: 'a1', to: 'ana', label: 'orderStatus', kind: 'event', note: 'Ana sees "shipped" no matter which instance handled the PATCH.', tag: { ana: 'shipped' }, set: { ana: 'good' } },
+  ]}
+/>
+
+What breaks when you run two copies of the API behind a load balancer? A room lives in the memory of one process.
+Ana's socket is on instance 1, but the admin's `PATCH` reaches instance 2, and `io.to('order:42')` there
+reaches nobody. The shop already scales the HTTP side by adding instances (see
+[Load Balancing](#/system-design/load-balancing)); sockets need one more piece.
+
+The fix is an **adapter**: `@socket.io/redis-adapter` publishes every `emit` to Redis, and every instance
+subscribes, so the message reaches the instance that holds the socket. You pass the adapter in the `Server`
+options and the rest of the code does not change. Two smaller needs remain. Without sticky sessions, Socket.IO's
+HTTP long-polling fallback may land on different instances during the handshake; the load balancer should send one
+client to one instance, or the client should be set to WebSockets only. And the SSE route has the same gap,
+because `events` is in-process; a Redis channel fed by the status route covers it. NestJS wraps the same
+adapter idea in [WebSockets & Gateways](#/frameworks/nest-websockets).
+
+## Recap
+<StepMeta short="Recap" kind="recap" />
+
+<Flow
+  label="One status change fans out to an SSE stream and a Socket.IO room, both behind the same token check"
+  w={24}
+  h={10}
+  nodes={[
+    { id: 'rt', label: 'PATCH /:id/status', sub: 'admin only', x: 0.5, y: 3.9, w: 5.5, h: 2.2, kind: 'server' },
+    { id: 'bus', label: 'events', sub: 'emit status', x: 9, y: 3.9, w: 5, h: 2.2, kind: 'queue' },
+    { id: 'sse', label: 'SSE route', sub: 'res.write', x: 18.5, y: 0.6, w: 5, h: 2.2, kind: 'server' },
+    { id: 'io', label: 'Socket.IO room', sub: 'order:42', x: 18.5, y: 7, w: 5, h: 2.2, kind: 'pattern' },
+  ]}
+  hops={[
+    { from: 'rt', to: 'bus', label: 'emit status', kind: 'event', note: 'A saved change becomes one event.' },
+    { from: 'bus', to: ['sse', 'io'], label: 'order 42', kind: 'event', note: 'Two transports, one source. Both were checked for token and owner before they could listen.', tag: { sse: 'fetch + Bearer', io: 'io.use' } },
+    { at: 'io', note: 'Many instances need the Redis adapter, and every socket needs an expiry timer.', tag: { io: 'adapter' } },
+  ]}
+/>
+
+- Polling costs 12 requests a minute per open tab, and an answer up to 5 seconds late. A push sends one message
+  when the status changes.
+- **SSE** is a response that stays open: `text/event-stream`, `res.flushHeaders()`, `res.write('data: ...\n\n')`,
+  and cleanup on `req.on('close')`. It is one-way text.
+- `EventSource` cannot send `Authorization`, so read the stream with `fetch`. Never put the token in the URL.
+- Socket.IO needs `createServer(app)` so it shares the port with Express. Rooms such as `order:42` group sockets,
+  and joining one needs the same ownership check as a read.
+- `io.use` verifies the handshake token with `verifyAccessToken`, and a timer disconnects the socket at `exp`.
+- Push from the route with an event, after the commit. Several instances need the Redis adapter.
+
+Next, [Events, Jobs & Queues](#/frameworks/ex-jobs-queues) moves slow work out of the request.

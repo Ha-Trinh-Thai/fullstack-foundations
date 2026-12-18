@@ -1,0 +1,395 @@
+---
+title: "Transactions in Routes"
+order: 14
+group: "Data & Configuration"
+summary: "Place an order atomically: a dedicated client per transaction, BEGIN, COMMIT and ROLLBACK with release in finally, a conditional stock update, and a 409 when the Mug runs out."
+minutes: 16
+level: advanced
+status: ready
+learn:
+  - text: Why an order is several writes that must succeed or fail together
+    step: 1
+  - text: Why a transaction needs one dedicated client and cannot use pool.query
+    step: 2
+  - text: How BEGIN, COMMIT, ROLLBACK and release in finally fit together
+    step: 3
+  - text: How a withTransaction helper removes the boilerplate
+    step: 4
+  - text: How a conditional UPDATE and rowCount stop two buyers taking the last Mug
+    step: 5
+  - text: How a client that is never released empties the pool
+    step: 7
+---
+
+[Postgres with pg](#/frameworks/ex-postgres) ran one statement per `pool.query`. Placing an order is not one
+statement. This lesson wraps the steps of `POST /orders` in a **transaction**, a group of statements that
+Postgres treats as one: all of them happen, or none. What a transaction promises, and the isolation levels
+behind it, are in [Transactions](#/backend/transactions). Here you learn how to hold one open from an Express
+route, and the mistakes that empty the pool.
+
+Every step has a **flow** on the stage. Boxes are the parts of the API, the coloured messages are requests,
+queries and replies, and tags show state such as the stock. **Pause**, **Step** and **Replay** sit beside the
+note, and the dots under it jump to any hop.
+
+## An order is four writes
+<StepMeta short="Four writes" kind="problem" />
+
+<Flow
+  label="An order inserts a row, inserts lines and lowers stock, and a crash in the middle leaves a half order"
+  w={24}
+  h={10}
+  nodes={[
+    { id: 'r', label: 'POST /orders', sub: 'route handler', x: 0.5, y: 3.5, w: 5, h: 2, kind: 'server' },
+    { id: 'pool', label: 'Pool', sub: 'pool.query', x: 9.5, y: 3.5, w: 4.5, h: 2, kind: 'plain' },
+    { id: 'pg', label: 'Postgres', sub: 'orders, stock', x: 19, y: 3.5, w: 4.5, h: 2, kind: 'db' },
+  ]}
+  hops={[
+    { from: 'r', to: 'pool', label: 'INSERT order', note: 'Ana orders 2 Mugs and 1 Cap. Write one: the orders row, status pending.' },
+    { from: 'pool', to: 'pg', label: 'order 43', kind: 'data', note: 'It commits at once, on its own. Order 43 exists.', tag: { pg: 'order 43' } },
+    { from: 'r', to: 'pool', label: 'INSERT lines', note: 'Writes two and three: the two order_items rows (Mug x 2, Cap x 1).' },
+    { from: 'pool', to: 'pg', label: '2 lines', kind: 'data', note: 'Also committed, also alone.', tag: { pg: '+ lines' } },
+    { at: 'r', note: 'The process dies here, before the stock update. Nothing tells Postgres to undo the first two writes.', tag: { r: 'crash' }, set: { r: 'down' } },
+    { at: 'pg', note: 'Order 43 sits in the table with its lines, but the stock never went down. The shop will sell the same Mugs again.', tag: { pg: 'half order' }, set: { pg: 'hot' } },
+  ]}
+/>
+
+What can go wrong when an order is saved step by step? Placing order 43 takes four writes: the `orders` row,
+two `order_items` rows (Mug x 2, Cap x 1), and a stock update per product. Each `pool.query` commits as soon
+as it returns. If the process stops after the second write, the table holds an order whose stock was never
+taken, and no code path will ever repair it. Postgres cannot know that these writes belong together.
+
+A **transaction** says it: `BEGIN`, then the statements, then `COMMIT`. Until `COMMIT`, nobody else sees the
+changes, and `ROLLBACK` throws them all away. The same idea is in
+[Transactions](#/backend/transactions) ("An order that half-happens"). What is new in Express is the plumbing.
+
+## One client
+<StepMeta short="One client" kind="idea" />
+
+<Flow
+  label="pool.query may use a different connection each time, so BEGIN and the next statement can land apart"
+  w={24}
+  h={10}
+  nodes={[
+    { id: 'r', label: 'route handler', x: 0.5, y: 3.5, w: 4.5, h: 2, kind: 'server' },
+    { id: 'pool', label: 'Pool', x: 9, y: 3.5, w: 4, h: 2, kind: 'plain' },
+    { id: 'c1', label: 'connection A', x: 18, y: 0.6, w: 5, h: 2, kind: 'db' },
+    { id: 'c2', label: 'connection B', x: 18, y: 6.8, w: 5, h: 2, kind: 'db' },
+  ]}
+  hops={[
+    { from: 'r', to: 'pool', label: 'pool.query(BEGIN)', note: 'The pool picks any idle connection for this one statement.' },
+    { from: 'pool', to: 'c1', label: 'BEGIN', kind: 'data', note: 'Connection A opens a transaction. Only A knows about it.', tag: { c1: 'in tx' } },
+    { from: 'r', to: 'pool', label: 'pool.query(INSERT)', note: 'The next statement asks the pool again. A is busy with another request, so the pool picks B.' },
+    { from: 'pool', to: 'c2', label: 'INSERT order', kind: 'data', note: 'B is not in a transaction. The insert commits on its own, outside the one you started.', tag: { c2: 'autocommit' }, set: { c2: 'hot' } },
+    { from: 'pool', to: 'c1', label: 'ROLLBACK', kind: 'error', note: 'Rolling back later undoes nothing the order did. The transaction was on the wrong connection.', set: { c1: 'normal' } },
+  ]}
+/>
+
+Why can't `pool.query('BEGIN')` start one? A transaction lives on a **connection**, not in the pool. Each
+`pool.query` borrows any idle connection and gives it back before you can run the next statement. Your
+`BEGIN` opens a transaction on connection A, and the `INSERT` may run on connection B, where it commits
+alone. Nothing fails, and nothing is atomic.
+
+The fix is to borrow one connection yourself and keep it for the whole transaction. `pool.connect()` returns
+a **client**, a single connection that is yours until you call `client.release()`. Every statement of the
+order goes through that one client, so they share one transaction.
+
+In plain words: `pool.query` is for one statement. A group of statements needs one client held by hand.
+
+## The pattern
+<StepMeta short="The pattern" kind="technique" />
+
+<Flow
+  label="The route borrows a client, runs BEGIN, the writes and COMMIT, rolls back on error, and always releases"
+  w={24}
+  h={10}
+  nodes={[
+    { id: 'r', label: 'placeOrder', sub: 'async function', x: 0.5, y: 3.5, w: 4.5, h: 2, kind: 'server' },
+    { id: 'pool', label: 'Pool', x: 9, y: 0.6, w: 4, h: 2, kind: 'plain' },
+    { id: 'cl', label: 'client', sub: 'one connection', x: 9, y: 6.8, w: 4.5, h: 2, kind: 'pattern' },
+    { id: 'pg', label: 'Postgres', x: 19, y: 6.8, w: 4.5, h: 2, kind: 'db' },
+  ]}
+  hops={[
+    { from: 'r', to: 'pool', label: 'connect()', note: 'Borrow one connection. From here on it belongs to this order.' },
+    { from: 'pool', to: 'cl', label: 'client', kind: 'data', note: 'The pool hands over the client.', tag: { cl: 'borrowed' } },
+    { from: 'cl', to: 'pg', label: 'BEGIN', kind: 'data', note: 'The transaction opens on this connection.', tag: { pg: 'in tx' } },
+    { from: 'cl', to: 'pg', label: 'INSERT + UPDATE', kind: 'data', note: 'The order, its lines and the stock updates, all through the same client.' },
+    { from: 'cl', to: 'pg', label: 'COMMIT', kind: 'data', note: 'All the changes become visible at the same instant.', set: { pg: 'good' } },
+    { from: 'cl', to: 'pool', label: 'release()', kind: 'response', note: 'finally runs on success and on error. The connection goes back to the pool for the next request.', tag: { cl: 'released' } },
+  ]}
+/>
+
+What does the code look like? Five parts, in a fixed order:
+
+```ts
+const client = await pool.connect();
+try {
+  await client.query('BEGIN');
+  // ...the order's statements, all on client...
+  await client.query('COMMIT');
+} catch (e) {
+  await client.query('ROLLBACK');
+  throw e;
+} finally {
+  client.release();
+}
+```
+
+`connect()` borrows the client. The `try` block is the transaction. If any statement throws, `catch` sends
+`ROLLBACK`, which discards every change since `BEGIN`, and `throw e` rethrows the same error so the caller
+(and later the error handler) still sees it. `finally` runs in both cases. That is where `release()` belongs:
+it must happen on success, on a thrown error, and on a rollback.
+
+Compare with the code in the transaction lesson of the Backend track: the idea is identical, only the API
+is `pg`'s own.
+
+## A withTransaction helper
+<StepMeta short="withTransaction" kind="technique" />
+
+<Flow
+  label="withTransaction wraps any function in BEGIN, COMMIT or ROLLBACK and release, so services write only their statements"
+  w={24}
+  h={10}
+  nodes={[
+    { id: 'svc', label: 'OrdersService', sub: 'place()', x: 0.5, y: 3.5, w: 5, h: 2, kind: 'server' },
+    { id: 'wt', label: 'withTransaction', sub: 'src/db.ts', x: 9.5, y: 3.5, w: 5, h: 2, kind: 'pattern' },
+    { id: 'pg', label: 'Postgres', x: 19, y: 3.5, w: 4.5, h: 2, kind: 'db' },
+  ]}
+  hops={[
+    { from: 'svc', to: 'wt', label: 'fn(client)', note: 'The service hands over a function: "run this inside a transaction".' },
+    { from: 'wt', to: 'pg', label: 'BEGIN', kind: 'data', note: 'The helper borrows a client and opens the transaction.', tag: { pg: 'in tx' } },
+    { from: 'wt', to: 'svc', label: 'client', kind: 'data', note: 'It calls your function with the client. Your statements run here.' },
+    { from: 'svc', to: 'wt', label: 'result', kind: 'response', note: 'Your function returns a value, or throws.' },
+    { from: 'wt', to: 'pg', label: 'COMMIT', kind: 'data', note: 'No throw, so the helper commits. A throw would send ROLLBACK instead.', set: { pg: 'good' } },
+    { at: 'wt', note: 'Either way it releases the client and returns your value or rethrows your error.', tag: { wt: 'released' } },
+  ]}
+/>
+
+Do you write that block in every service method? No. The five parts are the same each time, so move them into
+one function that takes **your** statements as an argument:
+
+```ts
+export async function withTransaction<T>(
+  pool: Pool,
+  fn: (client: PoolClient) => Promise<T>,
+): Promise<T> {
+  const client = await pool.connect();
+  try {
+    await client.query('BEGIN');
+    const result = await fn(client);
+    await client.query('COMMIT');
+    return result;
+  } catch (e) {
+    await client.query('ROLLBACK');
+    throw e;
+  } finally {
+    client.release();
+  }
+}
+```
+
+`T` is the type of whatever `fn` returns. The helper runs `fn(client)` between `BEGIN` and `COMMIT` and
+passes the result back. A service then reads like its own story:
+
+```ts
+const order = await withTransaction(pool, async (client) => {
+  // insert the order, its lines, and lower the stock, on client
+  return created;
+});
+```
+
+Only `withTransaction` touches `BEGIN`, `COMMIT`, `ROLLBACK` and `release`, so a missing `release()` cannot
+hide in a service. Step 7 shows what happens when it does.
+
+## Locking stock
+<StepMeta short="Locking stock" kind="technique" />
+
+<Flow
+  label="A conditional UPDATE takes stock only while enough is left, and rowCount says whether it worked"
+  w={24}
+  h={10}
+  nodes={[
+    { id: 'svc', label: 'OrdersService', sub: 'on one client', x: 0.5, y: 3.5, w: 5, h: 2, kind: 'server' },
+    { id: 'pg', label: 'Postgres', sub: 'Mug stock: 12', x: 19, y: 3.5, w: 4.5, h: 2, kind: 'db' },
+  ]}
+  hops={[
+    { from: 'svc', to: 'pg', label: 'stock - 2 if >= 2', kind: 'data', note: 'Ana wants 2 Mugs. One statement lowers the stock only if at least 2 are left.', tag: { pg: 'stock 12' } },
+    { from: 'pg', to: 'svc', label: 'rowCount 1', kind: 'response', note: 'One row changed: 12 - 2 = 10. The Mug had enough.', tag: { pg: 'stock 10' }, set: { pg: 'good' } },
+    { at: 'svc', note: 'Later the Mug has one left, and a buyer asks for 2.', tag: { pg: 'stock 1' }, set: { pg: 'normal' } },
+    { from: 'svc', to: 'pg', label: 'stock - 2 if >= 2', kind: 'data', note: 'The same statement runs. The condition stock >= 2 is false for stock 1.' },
+    { from: 'pg', to: 'svc', label: 'rowCount 0', kind: 'error', note: 'Zero rows changed, so the stock stays 1. The count is the answer: the shelf was too empty.', set: { pg: 'hot' } },
+  ]}
+/>
+
+How do you stop two buyers from taking the last Mug? Do not read the stock and then write it. Between the
+`SELECT` and the `UPDATE`, another request can read the same `1`, and both would subtract. Put the check
+inside the write:
+
+```ts
+const { rowCount } = await client.query(
+  'UPDATE products SET stock = stock - $1 WHERE id = $2 AND stock >= $1',
+  [qty, productId],
+);
+if (rowCount === 0) throw new OutOfStockError(productId);
+```
+
+`$1` appears twice and means the same value, `qty`. The `WHERE ... stock >= $1` makes the row match only
+while enough is left. `rowCount` is the number of rows changed: 1 when the stock went down, 0 when the
+condition failed. For 2 Mugs against stock 12, the row matches and the stock becomes 10. For 2 Mugs against
+stock 1, nothing matches, `rowCount` is `0`, and the service throws. Postgres locks a row while it updates it,
+so two such statements on the last Mug run one after the other, and the second sees the new, lower stock. The
+[Transactions](#/backend/transactions) lesson calls this "Let the database decide".
+
+## Errors inside
+<StepMeta short="Errors inside" kind="technique" />
+
+<Flow
+  label="OutOfStockError rolls the transaction back, travels to the error handler, and becomes a 409 problem"
+  w={24}
+  h={10}
+  nodes={[
+    { id: 'svc', label: 'OrdersService', sub: 'inside the tx', x: 0.5, y: 3.5, w: 5, h: 2, kind: 'server' },
+    { id: 'wt', label: 'withTransaction', x: 9.5, y: 3.5, w: 5, h: 2, kind: 'pattern' },
+    { id: 'eh', label: 'errorHandler', sub: 'src/middleware', x: 18.5, y: 0.6, w: 5, h: 2, kind: 'worker' },
+    { id: 'web', label: 'web shop', x: 18.5, y: 6.8, w: 5, h: 2, kind: 'client' },
+  ]}
+  hops={[
+    { at: 'svc', note: 'The order row and the Cap line are already written inside the transaction. The Tote line finds stock 0.', tag: { svc: 'Tote: 0' } },
+    { from: 'svc', to: 'wt', label: 'OutOfStockError', kind: 'error', note: 'The service throws a domain error. It does not know about HTTP or status codes.', set: { svc: 'hot' } },
+    { at: 'wt', note: 'catch sends ROLLBACK: the order row and the Cap line vanish as if they never happened. finally releases the client.', tag: { wt: 'ROLLBACK' } },
+    { from: 'wt', to: 'eh', label: 'next(err)', kind: 'error', note: 'The helper rethrows. Express 5 forwards the rejection from the async handler.' },
+    { from: 'eh', to: 'web', label: '409 out-of-stock', kind: 'error', note: 'The handler maps OutOfStockError to a Problem Details body with status 409.', set: { eh: 'good' } },
+  ]}
+/>
+
+What happens to the writes that already ran? Take an order for 1 Cap and 1 Tote. The `orders` row and the Cap
+line go in, then the Tote update finds `stock = 0`, `rowCount` is `0`, and the service throws
+`OutOfStockError`. The throw leaves the function that `withTransaction` runs, so `catch` sends `ROLLBACK`.
+The order row and the Cap line disappear, and the Cap's stock goes back up. The database looks as if the
+request never came.
+
+The service throws a **domain error**: a class that names a shop rule and imports nothing from Express. The
+route does not catch it. [Error Middleware & Problem Details](#/frameworks/ex-error-handling) maps
+`OutOfStockError` to a 409 with type `https://shop.example/problems/out-of-stock`. Order of work matters: the
+rollback happens first, then the error travels up. A 409 never goes out with half an order left behind.
+
+## The leaked client
+<StepMeta short="Leaked client" kind="case" />
+
+<Flow
+  label="A path that skips release leaves a client borrowed, and after 10 orders the pool has nothing to lend"
+  w={24}
+  h={10}
+  nodes={[
+    { id: 'web', label: 'web shop', x: 0.5, y: 3.5, w: 4.5, h: 2, kind: 'client' },
+    { id: 'r', label: 'POST /orders', sub: 'release missing', x: 9, y: 3.5, w: 5.5, h: 2, kind: 'server' },
+    { id: 'pool', label: 'Pool', sub: 'max 10', x: 19, y: 3.5, w: 4.5, h: 2, kind: 'plain' },
+  ]}
+  hops={[
+    { from: 'web', to: 'r', label: 'order 1', note: 'The first order on a handler whose error path forgets release().' },
+    { from: 'r', to: 'pool', label: 'connect()', note: 'The handler borrows a client.', tag: { pool: '1 of 10' } },
+    { at: 'r', note: 'The stock check throws. The code has catch and ROLLBACK but no finally, so release() never runs.', tag: { r: 'no release' }, set: { r: 'hot' } },
+    { from: 'r', to: 'web', label: '409', kind: 'error', note: 'The shopper sees a clean 409. Nothing looks wrong.' },
+    { at: 'pool', note: 'Nine more out-of-stock orders borrow clients and never return them. The pool now has 10 of 10 borrowed.', tag: { pool: '10 of 10' }, set: { pool: 'down' } },
+    { from: 'web', to: 'r', label: 'order 11', note: 'A normal order for the Mug arrives.' },
+    { from: 'r', to: 'pool', label: 'connect()', kind: 'error', note: 'connect() waits for a free client forever. The request hangs, and so does every other route that uses the pool.', set: { r: 'down' } },
+  ]}
+/>
+
+What does a missing `release()` cost? Each borrowed client is one of the `max: 10`. A route that skips
+`release()` on one path, usually the error path, loses one client per failure. After 10 out-of-stock orders
+the pool is empty. The 11th request calls `connect()` and waits with no timeout. The server is still up and
+`/healthz` still answers, yet every database route hangs. It looks like a Postgres outage and is not.
+
+The cause is almost always a `release()` outside `finally`, or an early `return` between `connect()` and the
+`try`. Three rules prevent it:
+
+- Put `release()` in `finally`, never after the `try`.
+- Borrow the client **right before** the `try`, with no code in between that can throw.
+- Prefer `withTransaction`, so the pattern exists once.
+
+Look for it with a spike in waiting queries: `pool.waitingCount` is the number of requests queued for a
+client, and `pool.idleCount` the number of free ones. A `waitingCount` that only grows is a leak.
+
+<Callout kind="watch-out">A catch with ROLLBACK is not enough. Without finally, the client stays borrowed even though the transaction is gone.</Callout>
+
+## POST /orders end to end
+<StepMeta short="End to end" kind="case" />
+
+<Flow
+  label="Two buyers want the last Mug: the first order commits with 201 and the second rolls back with 409"
+  w={24}
+  h={11}
+  nodes={[
+    { id: 'ana', label: 'Ana', sub: 'buyer 1', x: 0.5, y: 0.8, w: 4, h: 2, kind: 'client' },
+    { id: 'bo', label: 'Bo', sub: 'buyer 2', x: 0.5, y: 7.8, w: 4, h: 2, kind: 'client' },
+    { id: 'svc', label: 'OrdersService', sub: 'withTransaction', x: 9.5, y: 4.3, w: 5.5, h: 2.4, kind: 'pattern' },
+    { id: 'pg', label: 'Postgres', sub: 'Mug stock: 1', x: 19.5, y: 4.3, w: 4, h: 2.4, kind: 'db' },
+  ]}
+  hops={[
+    { from: 'ana', to: 'svc', label: 'POST /orders', note: 'The Mug has one left. Ana orders 1 Mug.' },
+    { from: 'bo', to: 'svc', label: 'POST /orders', note: 'At the same moment Bo orders the same Mug. Each request gets its own client and its own transaction.' },
+    { from: 'svc', to: 'pg', label: 'stock - 1 if >= 1', kind: 'data', note: 'Ana\'s UPDATE reaches the row first and locks it. Bo\'s statement waits for her transaction to finish.', tag: { pg: 'locked' } },
+    { from: 'svc', to: 'ana', label: '201 /orders/43', kind: 'response', note: 'rowCount 1, COMMIT. Ana gets 201 with Location /orders/43, and the stock is now 0.', tag: { pg: 'stock 0' }, set: { pg: 'good' } },
+    { at: 'svc', note: 'The lock is released. Bo\'s statement now sees stock 0, so the condition fails and rowCount is 0.', tag: { svc: 'rowCount 0' }, set: { pg: 'hot' } },
+    { from: 'svc', to: 'bo', label: '409 out-of-stock', kind: 'error', note: 'Bo\'s transaction rolls back, his client is released, and he gets a 409. One Mug, one order, no oversell.' },
+  ]}
+/>
+
+Put it together. The handler validates the body, then calls the service. The service runs everything inside
+`withTransaction`:
+
+```ts
+router.post('/', async (req, res) => {
+  const body = req.body as CreateOrder;
+  const order = await deps.orders.place(req.user!.id, body.items);
+  res.status(201).location(`/orders/${order.id}`).json(order);
+});
+```
+
+`place` opens the transaction, inserts the `orders` row with status `'pending'`, inserts each line, and runs
+the conditional update from step 5 for each product. It computes `total_cents` from the **database prices**,
+never from the client: 2 Mugs and 1 Cap is 2 x 800 + 1200 = 2800 cents. On success it commits and returns the
+order. The handler answers `201` with a `Location` header.
+
+On the stage, the Mug has one left and two buyers arrive together. Postgres serialises the two updates on that
+row. Ana's matches, her transaction commits, and she gets `201`. Bo's finds stock 0, `rowCount` is `0`, his
+transaction rolls back, and the error handler answers `409`. The tests for this race are in
+[Testing Routes with supertest](#/frameworks/ex-testing-routes), and the retry rules for other isolation
+levels are in [Transactions](#/backend/transactions) ("Retries and deadlocks").
+
+## Recap
+<StepMeta short="Recap" kind="recap" />
+
+<Flow
+  label="A route calls the service, which runs its statements on one client between BEGIN and COMMIT"
+  w={24}
+  h={10}
+  nodes={[
+    { id: 'r', label: 'route', sub: '201 or 409', x: 0.2, y: 3.5, w: 3.8, h: 2, kind: 'server' },
+    { id: 'svc', label: 'service', sub: 'rules', x: 6.7, y: 3.5, w: 3.8, h: 2, kind: 'server' },
+    { id: 'wt', label: 'withTransaction', sub: 'one client', x: 13.2, y: 3.5, w: 3.8, h: 2, kind: 'pattern' },
+    { id: 'pg', label: 'Postgres', x: 19.8, y: 3.5, w: 3.8, h: 2, kind: 'db' },
+  ]}
+  hops={[
+    { from: 'r', to: 'svc', label: 'place()', note: 'The route hands the order to the service.' },
+    { from: 'svc', to: 'wt', label: 'fn(client)', note: 'The service wraps its statements in the helper.' },
+    { from: 'wt', to: 'pg', label: 'BEGIN ... COMMIT', kind: 'data', note: 'Every statement runs on the same client.', set: { pg: 'good' } },
+    { from: 'wt', to: 'svc', label: 'order or error', kind: 'response', note: 'Success returns the order. A throw rolls back and rethrows.' },
+    { from: 'svc', to: 'r', label: 'order 43', kind: 'response', note: 'The route maps it to 201, or the error handler maps the error to 409.' },
+  ]}
+/>
+
+An order is one unit of work, and Postgres needs to be told so.
+
+- An order is several writes. Separate `pool.query` calls commit one by one and can leave half an order.
+- A transaction lives on one connection: borrow it with `pool.connect()` and run every statement on that
+  client.
+- The pattern is `BEGIN`, the work, `COMMIT`, `ROLLBACK` in `catch`, `release()` in `finally`. Put it in
+  `withTransaction` once.
+- `UPDATE products SET stock = stock - $1 WHERE id = $2 AND stock >= $1` plus `rowCount` decides who gets the
+  last Mug.
+- A domain error such as `OutOfStockError` rolls back, then becomes a 409 in the error handler.
+- A client that is not released is a pool that slowly empties. `finally` prevents it.
+
+Next, [Structuring a Larger App](#/frameworks/ex-app-structure) puts routes, services and repositories in
+their own layers, so a route like this stays thin.

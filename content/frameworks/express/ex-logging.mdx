@@ -1,0 +1,365 @@
+---
+title: "Logging & Request IDs"
+order: 27
+group: "Production"
+summary: "Log every request as one JSON line with pino-http: a request id that follows the request, req.log in handlers, levels by status, redacted tokens and quiet health checks."
+minutes: 13
+level: intermediate
+status: ready
+learn:
+  - text: Why logs from two overlapping requests are unreadable without a request id
+    step: 1
+  - text: How pino-http writes one JSON line per request
+    step: 2
+  - text: How to reuse an incoming x-request-id or make one, and echo it in the response
+    step: 3
+  - text: How req.log carries the id and the user id into your own log lines
+    step: 4
+  - text: How to set the level from the status, redact secrets and silence health checks
+    step: 6
+  - text: Why the error handler logs an unexpected error once
+    step: 7
+---
+
+When Ana says "my order failed at 10:42", someone has to find that one request among thousands of lines. Logging is
+how a running API explains itself. The ideas (levels, structured JSON lines, what to leave out) are in
+[Logging](#/backend/logging) and are not repeated here. This lesson wires them into Express with **pino**, a fast
+JSON logger, and **pino-http**, the middleware that logs each request. The point is one thing: every line about a
+request carries the same **request id**.
+
+Every step has a **flow** on the stage. Boxes are the shopper, the middleware and the log, and tags show state such
+as the id on a request. **Pause**, **Step** and **Replay** sit beside the note.
+
+## Which line was Ana's?
+<StepMeta short="Which line?" kind="problem" />
+
+<Flow
+  label="Two requests overlap, both write lines to one log, and an error line cannot be matched to the request that caused it"
+  w={24}
+  h={10}
+  nodes={[
+    { id: 'ana', label: 'Ana', sub: 'POST /orders', x: 0.5, y: 0.8, w: 4, h: 2.2, kind: 'client' },
+    { id: 'ben', label: 'Ben', sub: 'GET /products', x: 0.5, y: 7, w: 4, h: 2.2, kind: 'client' },
+    { id: 'app', label: 'Express app', sub: 'console.log', x: 9, y: 3.9, w: 5, h: 2.2, kind: 'server' },
+    { id: 'log', label: 'log', sub: 'one stream', x: 18.5, y: 3.9, w: 5, h: 2.2, kind: 'plain' },
+  ]}
+  hops={[
+    { from: 'ana', to: 'app', label: 'POST /orders', note: 'Ana places an order at the same moment Ben browses.' },
+    { from: 'ben', to: 'app', label: 'GET /products', note: 'The server handles both at once, switching between them while each waits for the database.' },
+    { from: 'app', to: 'log', label: 'saving order', kind: 'data', note: 'Each handler writes a line. The lines of the two requests arrive mixed together.', tag: { log: 'mixed' } },
+    { from: 'app', to: 'log', label: 'out of stock', kind: 'error', note: 'Which request failed, Ana\'s or Ben\'s? The line does not say. At 1,000 requests a minute you cannot guess.', set: { log: 'down' } },
+    { from: 'app', to: 'ana', label: '409 out-of-stock', kind: 'error', note: 'Ana reports a failure. You search the log for a line and find a dozen candidates.', set: { ana: 'hot' } },
+  ]}
+/>
+
+Why is a plain log hard to read? Node serves many requests at once. While one waits for Postgres, another runs, so
+their lines interleave like two people talking over each other:
+
+```text
+saving order
+loaded products
+out of stock
+loaded products
+```
+
+Which `out of stock` belongs to Ana's `POST /orders`? No line says. The fix is small: stamp every line about a
+request with the same short id, and put the id in the response, so the shopper can quote it. The next steps build
+that, starting with the middleware that writes the access log for you.
+
+In plain words: a request id is a name tag that every log line about one request wears.
+
+## pino-http
+<StepMeta short="pino-http" kind="technique" />
+
+<Flow
+  label="pino-http starts a clock when the request arrives and writes one JSON line when the response finishes"
+  w={24}
+  h={10}
+  nodes={[
+    { id: 'web', label: 'web shop', x: 0.5, y: 3.9, w: 4, h: 2.2, kind: 'client' },
+    { id: 'ph', label: 'pinoHttp', sub: 'app.use', x: 8, y: 0.6, w: 4.5, h: 2.2, kind: 'pattern' },
+    { id: 'rt', label: 'GET /orders/42', sub: 'route handler', x: 8, y: 7, w: 5.5, h: 2.2, kind: 'server' },
+    { id: 'log', label: 'stdout', sub: 'JSON lines', x: 17.5, y: 3.9, w: 5, h: 2.2, kind: 'plain' },
+  ]}
+  hops={[
+    { from: 'web', to: 'ph', label: 'GET /orders/42', note: 'The request reaches the middleware early in the chain, before the routers.' },
+    { at: 'ph', note: 'It notes the start time and attaches a logger to the request as req.log.', tag: { ph: 'timer on' } },
+    { from: 'ph', to: 'rt', label: 'next()', note: 'It lets the request go on. The handler runs as usual.' },
+    { from: 'rt', to: 'web', label: '200 order 42', kind: 'response', note: 'The reply goes out. pino-http listens for the response finishing.' },
+    { from: 'ph', to: 'log', label: 'request completed', kind: 'data', note: 'One line holds the method, URL, status and time in ms. One line per request is easy to search.', set: { log: 'good' }, tag: { log: '1 line' } },
+  ]}
+/>
+
+What does the middleware give you for free? One line per finished request. You create a pino logger once, in
+`server.ts`, pass it in `deps.log`, and mount `pino-http` near the top of `createApp`:
+
+```ts
+import pino from 'pino';
+import { pinoHttp } from 'pino-http';
+
+const log = pino();
+
+app.use(pinoHttp({ logger: deps.log }));
+```
+
+The `pino()` line belongs in `server.ts`, where `deps.log` is built; the `app.use` line goes in `createApp`. For `GET /orders/42`, the output is one
+JSON line (shortened):
+
+```json
+{"level":30,"time":1766000000000,"req":{"id":1,"method":"GET",
+"url":"/orders/42"},"res":{"statusCode":200},"responseTime":14,
+"msg":"request completed"}
+```
+
+`level: 30` is pino's number for `info`, `responseTime` is in milliseconds, and `req.id` is a counter that starts at
+1. A counter is no use when you search across several servers, so the next step replaces it with a real id. Pino
+writes to stdout and does nothing more; a log collector reads it from there, which is also what Docker and your
+platform expect.
+
+## Request ids
+<StepMeta short="Request ids" kind="technique" />
+
+<Flow
+  label="The requestId middleware reuses a valid incoming x-request-id or makes req_8f2a91, and echoes it in the response header"
+  w={24}
+  h={10}
+  nodes={[
+    { id: 'web', label: 'web shop', x: 0.5, y: 5, w: 4, h: 2.2, kind: 'client' },
+    { id: 'rid', label: 'requestId', sub: 'middleware', x: 8, y: 0.6, w: 4.5, h: 2.2, kind: 'pattern' },
+    { id: 'ph', label: 'pinoHttp', sub: 'genReqId', x: 16.5, y: 5, w: 4.5, h: 2.2, kind: 'server' },
+  ]}
+  hops={[
+    { from: 'web', to: 'rid', label: 'GET /orders/42', note: 'Usually there is no x-request-id yet. A load balancer or a gateway may add one.' },
+    { at: 'rid', note: 'A valid incoming id is reused, so one id covers the gateway and the API. Otherwise the middleware makes req_ plus 6 hex characters.', tag: { rid: 'req_8f2a91' } },
+    { from: 'rid', to: 'ph', label: 'next()', kind: 'data', note: 'The id is already on the response header, where pino-http can read it.' },
+    { from: 'ph', to: 'web', label: 'x-request-id', kind: 'response', note: 'The response carries the header, so the shopper or the web shop can quote it in a bug report.', tag: { ph: 'id on req.id' } },
+  ]}
+/>
+
+Where does the id come from? A small middleware, registered **before** `pinoHttp`, so the logger can read it. It
+takes the caller's `x-request-id` if it looks safe, or makes a new one, and sets it on the response:
+
+```ts
+export const requestId: RequestHandler = (req, res, next) => {
+  const given = req.get('x-request-id');
+  const id = given && /^[\w-]{1,64}$/.test(given)
+    ? given
+    : 'req_' + randomBytes(3).toString('hex');
+  res.set('x-request-id', id);
+  next();
+};
+```
+
+The regular expression allows letters, digits, `_` and `-`, up to 64 characters. Never trust the header blindly: a
+client that sends a line break could forge fake log lines. `randomBytes(3)` from `node:crypto` gives 3 random
+bytes, which `toString('hex')` writes as 6 characters, for example `req_8f2a91`. Then tell pino-http to use it
+instead of its counter:
+
+```ts
+app.use(requestId);
+app.use(pinoHttp({
+  logger: deps.log,
+  genReqId: (req, res) => String(res.getHeader('x-request-id')),
+}));
+```
+
+Now `req.id` is `req_8f2a91` in the access line, and the same id comes back to the client in `x-request-id`. The
+error handler from [Error Middleware & Problem Details](#/frameworks/ex-error-handling) puts it in the `requestId`
+field of every problem body, so the id on Ana's screen is the id in your log.
+
+## req.log
+<StepMeta short="req.log" kind="technique" />
+
+<Flow
+  label="requireAuth adds the user id to the request logger, so the lines a handler writes carry both the request id and the user"
+  w={24}
+  h={10}
+  nodes={[
+    { id: 'ph', label: 'pinoHttp', sub: 'req.log + id', x: 0.5, y: 3.9, w: 4.5, h: 2.2, kind: 'pattern' },
+    { id: 'auth', label: 'requireAuth', sub: 'req.user', x: 8, y: 3.9, w: 4.5, h: 2.2, kind: 'server' },
+    { id: 'h', label: 'POST /orders', sub: 'route handler', x: 15.5, y: 4.8, w: 4.5, h: 2.2, kind: 'server' },
+    { id: 'log', label: 'log', sub: 'JSON lines', x: 20.3, y: 0, w: 3.4, h: 2, kind: 'plain' },
+  ]}
+  hops={[
+    { from: 'ph', to: 'auth', label: 'req.log', kind: 'data', note: 'pino-http gives each request a child logger. It already prints the request id on every line.', tag: { ph: 'req_8f2a91' } },
+    { at: 'auth', note: 'After the token checks out, requireAuth wraps the logger with the user id. The token itself is never logged.', tag: { auth: 'userId 1' } },
+    { from: 'auth', to: 'h', label: 'req.log + user', kind: 'data', note: 'The handler gets a logger that already knows who and which request.' },
+    { from: 'h', to: 'log', label: 'order placed', kind: 'data', note: 'One call adds the order id. The line holds the message, the order id, the user id and the request id.', set: { log: 'good' }, tag: { log: 'orderId 42' } },
+  ]}
+/>
+
+How do your own handlers write lines that carry the id? Use `req.log` instead of a global logger. pino-http made it
+for this request, and it adds the request id to every line you write. In `requireAuth`, after it sets `req.user`,
+add the user:
+
+```ts
+req.user = { id: Number(claims.sub), email, role };
+req.log = req.log.child({ userId: req.user.id });
+```
+
+`child` makes a new logger that copies the parent and adds fields. Then in a handler:
+
+```ts
+req.log.info({ orderId: 42, totalCents: 2800 }, 'order placed');
+```
+
+The line carries `req.id` (`req_8f2a91`), `userId: 1`, `orderId: 42`, `totalCents: 2800` and the message. Search
+for one id and you see the whole story of Ana's request: access line, "order placed", the lot. Log ids and
+numbers, not whole objects. Never log the token, the password or the email address when an id is enough; the user
+id is the joinable handle.
+
+The same logger helps outside handlers: pass `req.log` to a service call when you need its lines tied to the
+request, and put `req.id` into a queue job's data (see [Events, Jobs & Queues](#/frameworks/ex-jobs-queues)) so the
+worker's lines join the same story.
+
+## Levels by status
+<StepMeta short="Levels" kind="technique" />
+
+<Flow
+  label="customLogLevel turns a 200 into info, a 404 into warn and a 500 into error, so alerts watch one level"
+  w={24}
+  h={10}
+  nodes={[
+    { id: 'res', label: 'response', sub: 'finished', x: 0.5, y: 3.9, w: 4.5, h: 2.2, kind: 'server' },
+    { id: 'cl', label: 'customLogLevel', sub: '(req, res, err)', x: 8.5, y: 3.9, w: 5.5, h: 2.2, kind: 'pattern' },
+    { id: 'info', label: 'info', sub: '2xx, 3xx', x: 18.5, y: 0.6, w: 4.5, h: 2, kind: 'plain' },
+    { id: 'warn', label: 'warn', sub: '4xx', x: 18.5, y: 4, w: 4.5, h: 2, kind: 'plain' },
+    { id: 'err', label: 'error', sub: '5xx, thrown', x: 18.5, y: 7.4, w: 4.5, h: 2, kind: 'plain' },
+  ]}
+  hops={[
+    { from: 'res', to: 'cl', label: '200', kind: 'response', note: 'When the response finishes, pino-http asks which level this line gets.' },
+    { from: 'cl', to: 'info', label: 'info', kind: 'data', note: 'A normal success is routine and fills most of the log.', set: { info: 'good' } },
+    { from: 'res', to: 'cl', label: '404', kind: 'error', note: 'A 404 is the client\'s mistake, not yours.' },
+    { from: 'cl', to: 'warn', label: 'warn', kind: 'data', note: 'It is worth seeing in a count, not worth waking someone.', set: { warn: 'hot' } },
+    { from: 'res', to: 'cl', label: '500', kind: 'error', note: 'A 500 means your code failed.' },
+    { from: 'cl', to: 'err', label: 'error', kind: 'data', note: 'An alert on the error level now fires for real failures only.', set: { err: 'down' } },
+  ]}
+/>
+
+Should a 404 and a 500 get the same level? No. By default every completed request is `info`, so a burst of 500s
+looks like normal traffic. The `customLogLevel` option takes `(req, res, err)` and returns a level:
+
+```ts
+customLogLevel: (req, res, err) => {
+  if (err || res.statusCode >= 500) return 'error';
+  if (res.statusCode >= 400) return 'warn';
+  return 'info';
+},
+```
+
+Now a `GET /orders/99` that finds nothing logs `warn`, and a crashed handler logs `error`. The 4xx and 5xx split
+matches the problem types in [Error Middleware & Problem Details](#/frameworks/ex-error-handling): a `409
+out-of-stock` is normal business, a `500 internal` is a bug. An alert that fires on `error` lines is then worth
+reading. If the 4xx rate jumps from 20 a minute to 2,000, `warn` is where you notice an attack or a broken client.
+
+## Redact and ignore
+<StepMeta short="Redact, ignore" kind="technique" />
+
+<Flow
+  label="Redaction replaces the authorization and cookie headers before a line is written, and health checks are not logged at all"
+  w={24}
+  h={10}
+  nodes={[
+    { id: 'web', label: 'web shop', x: 0.5, y: 0.8, w: 4, h: 2.2, kind: 'client' },
+    { id: 'lb', label: 'load balancer', sub: 'GET /healthz', x: 0.5, y: 7, w: 4.5, h: 2.2, kind: 'external' },
+    { id: 'ph', label: 'pinoHttp', sub: 'ignore + redact', x: 9, y: 3.9, w: 5, h: 2.2, kind: 'pattern' },
+    { id: 'log', label: 'log', sub: 'stdout', x: 18.5, y: 3.9, w: 4.5, h: 2.2, kind: 'plain' },
+  ]}
+  hops={[
+    { from: 'web', to: 'ph', label: 'Bearer eyJhbGci...', note: 'The request header holds Ana\'s access token. Written to a log, it works as a login for 15 minutes.', set: { web: 'hot' } },
+    { from: 'ph', to: 'log', label: '[Redacted]', kind: 'data', note: 'redact replaces the value before the line is written. The log shows that a header existed, not what it said.', set: { log: 'good' }, tag: { log: 'authorization' } },
+    { from: 'lb', to: 'ph', label: 'GET /healthz', note: 'The balancer checks the API every few seconds, all day.' },
+    { at: 'ph', note: 'autoLogging.ignore skips it. 2 instances checked every 5 seconds would otherwise add 34,560 empty lines a day.', tag: { ph: 'ignored' } },
+  ]}
+/>
+
+What must never reach the log? Anything that lets a reader act as someone else. pino-http logs the request headers by
+default, and one of them is `Authorization: Bearer eyJhbGci...`. Anyone who can read the log (a tool, a colleague, a
+leaked export) then holds a working token until it expires in 15 minutes. The `Cookie` header carries the `rt` refresh
+token, which lasts 7 days. So the logger redacts both. And the load balancer's health check should not drown the
+real traffic:
+
+```ts
+const log = pino({
+  redact: ['req.headers.authorization', 'req.headers.cookie'],
+});
+
+app.use(pinoHttp({
+  logger: deps.log,
+  autoLogging: { ignore: (req) => req.url === '/healthz' },
+}));
+```
+
+`redact` takes paths into the log object and writes `[Redacted]` in their place. It belongs on the logger, so it
+covers lines from `req.log` too. `autoLogging.ignore` returns `true` for requests that should write no access line.
+The `/readyz` check hits the database, so you may want to keep it or sample it. A request body is not logged by
+default; keep it that way, because bodies carry passwords at `POST /auth/login`.
+
+## Errors once
+<StepMeta short="Log errors once" kind="case" />
+
+<Flow
+  label="A service throws, the error handler logs the stack once with the request id, and pino-http adds only the short access line"
+  w={24}
+  h={10}
+  nodes={[
+    { id: 'svc', label: 'OrdersService', sub: 'throws, no log', x: 0.5, y: 3.9, w: 5, h: 2.2, kind: 'server' },
+    { id: 'eh', label: 'errorHandler', sub: '(err, req, res, next)', x: 9, y: 3.9, w: 6, h: 2.2, kind: 'pattern' },
+    { id: 'log', label: 'log', sub: 'stack + id', x: 19, y: 0.6, w: 4.5, h: 2.2, kind: 'plain' },
+    { id: 'web', label: 'web shop', x: 19, y: 7, w: 4.5, h: 2.2, kind: 'client' },
+  ]}
+  hops={[
+    { from: 'svc', to: 'eh', label: 'next(err)', kind: 'error', note: 'The service throws and does not log. Express passes the error to the error handler.' },
+    { from: 'eh', to: 'log', label: 'error + stack', kind: 'data', note: 'The handler is the one place every error passes. It logs the stack once, with req.id on the line.', tag: { log: '1 error line' } },
+    { from: 'eh', to: 'web', label: '500 req_8f2a91', kind: 'error', note: 'The client gets the generic problem and the id, never the stack.' },
+    { from: 'eh', to: 'log', label: 'request completed', kind: 'data', note: 'pino-http then writes its access line at level error, status 500. Two lines, two jobs: the stack, and the summary.', set: { log: 'good' } },
+  ]}
+/>
+
+Who writes the error line? Pick one place. If a service logs the error and also throws it, the error middleware
+logs it again, and one failure shows up as two stacks. The rule from the error lesson holds: let the service throw
+and the error handler log, and only for unexpected errors (status 500 and up):
+
+```ts
+if (problem.status >= 500) {
+  req.log.error({ err }, 'unhandled error');
+}
+```
+
+`err` is a field name pino knows: it prints the message, the type and the stack as JSON. The line carries
+`req.id`, so a search for `req_8f2a91` shows the stack and the access line next to each other, and the id Ana quotes
+leads straight to the cause. Expected errors, such as a `409 out-of-stock`, already appear in the access line at
+`warn`, so they need no stack. For where this sits among metrics and traces, see
+[Metrics & Tracing](#/backend/metrics-tracing); NestJS has its own logger and an interceptor for the same job.
+
+## Recap
+<StepMeta short="Recap" kind="recap" />
+
+<Flow
+  label="One request id ties the access line, your own lines and the error line, and comes back to the client in a header"
+  w={24}
+  h={10}
+  nodes={[
+    { id: 'web', label: 'web shop', x: 0.5, y: 5, w: 4, h: 2.2, kind: 'client' },
+    { id: 'rid', label: 'requestId', sub: 'req_8f2a91', x: 8, y: 0.6, w: 4.5, h: 2.2, kind: 'pattern' },
+    { id: 'ph', label: 'pinoHttp', sub: 'req.log', x: 16, y: 5, w: 4.5, h: 2.2, kind: 'server' },
+    { id: 'log', label: 'log', sub: 'same id', x: 19.5, y: 0.2, w: 4, h: 2.2, kind: 'plain' },
+  ]}
+  hops={[
+    { from: 'web', to: 'rid', label: 'POST /orders', note: 'The id is made or reused first.' },
+    { from: 'rid', to: 'ph', label: 'x-request-id', kind: 'data', note: 'pino-http reads it as req.id, and every line wears it.', tag: { ph: 'req.log' } },
+    { from: 'ph', to: 'log', label: 'lines with the id', kind: 'data', note: 'Access line by level, your lines with userId, one error with the stack. Headers redacted, health checks skipped.', set: { log: 'good' } },
+    { from: 'ph', to: 'web', label: 'x-request-id', kind: 'response', note: 'The id returns in the header and in problem bodies.' },
+  ]}
+/>
+
+- A request id is a short name tag on every log line of one request, so interleaved requests can be told apart.
+- `pino-http` writes one JSON line per request. Mount it early, with a pino logger from `deps.log`.
+- Reuse a valid `x-request-id` or make `req_` plus 6 hex characters, set it on the response, and pass it to
+  pino-http with `genReqId`.
+- Write your lines with `req.log`, add `userId` after `requireAuth`, and never log a token.
+- `customLogLevel` maps 5xx to `error` and 4xx to `warn`; `redact` hides `authorization` and `cookie`;
+  `autoLogging.ignore` skips `/healthz`.
+- Log an unexpected error once, in the error handler.
+
+Next, [Security Hardening](#/frameworks/ex-security) protects the same API from the outside.

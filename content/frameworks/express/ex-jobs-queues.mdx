@@ -1,0 +1,395 @@
+---
+title: "Events, Jobs & Queues"
+order: 26
+group: "Integrations"
+summary: "Move slow work out of the request: in-process events, a BullMQ queue and a separate worker process, retries with backoff, and a nightly job that runs once."
+minutes: 15
+level: intermediate
+status: ready
+learn:
+  - text: Why a slow email should not run inside POST /orders
+    step: 1
+  - text: How an EventEmitter decouples the route from its side effects, and the cost
+    step: 2
+  - text: What an in-process event does not promise, and when you need a queue
+    step: 3
+  - text: How a BullMQ queue and a separate worker process share one Redis
+    step: 5
+  - text: How retries with backoff work, and why the job must be safe to run twice
+    step: 6
+  - text: How a job scheduler runs a nightly job once across many instances
+    step: 7
+---
+
+Some work is slow, and a shopper should not wait for it. After `POST /orders` saves order 42, the shop sends a
+confirmation email, which takes about 800 ms because the mail server is another company's computer. This lesson
+moves that work out of the request in three stages: an in-process **event**, a **queue** with a separate
+**worker**, and a scheduled job. The concepts are in [Background Jobs](#/backend/background-jobs) and
+[Message Queues](#/system-design/queues); here you wire them into Express with BullMQ and Redis.
+
+Every step has a **flow** on the stage. Boxes are the shopper, parts of the API and the worker, and the messages
+are requests, events and jobs. **Pause**, **Step** and **Replay** sit beside the note. The NestJS module reaches
+the same tools through [Events, Scheduling & Queues](#/frameworks/nest-events-queues).
+
+## Checkout waits for the email
+<StepMeta short="Slow checkout" kind="problem" />
+
+<Flow
+  label="POST /orders saves the order, then waits 800 ms for the mail server before it answers 201"
+  w={24}
+  h={10}
+  nodes={[
+    { id: 'web', label: 'web shop', x: 0.5, y: 3.8, w: 4, h: 2.2, kind: 'client' },
+    { id: 'h', label: 'POST /orders', sub: 'route handler', x: 8, y: 3.8, w: 5, h: 2.2, kind: 'server' },
+    { id: 'db', label: 'Postgres', x: 17.5, y: 0.6, w: 4.5, h: 2.2, kind: 'db' },
+    { id: 'mail', label: 'mail server', sub: 'about 800 ms', x: 17.5, y: 7, w: 4.5, h: 2.2, kind: 'external' },
+  ]}
+  hops={[
+    { from: 'web', to: 'h', label: 'POST /orders', note: 'Ana pays for order 42: 2 Mugs and 1 Cap, 2800 cents.' },
+    { from: 'h', to: 'db', label: 'INSERT order', kind: 'data', note: 'The order is saved in about 20 ms. This part the shopper must wait for.', tag: { db: 'order 42' } },
+    { from: 'h', to: 'mail', label: 'send email', kind: 'data', note: 'The handler then calls the mail server and waits for its answer.', set: { h: 'hot' } },
+    { from: 'mail', to: 'h', label: 'accepted', kind: 'response', note: 'About 800 ms later. If the mail server is down, this never returns, or the whole order fails over an email.', tag: { mail: '800 ms' } },
+    { from: 'h', to: 'web', label: '201 order 42', kind: 'response', note: 'Ana waited 820 ms for a 20 ms job, because an email she can read later got in the way.', set: { h: 'normal' } },
+  ]}
+/>
+
+Why does checkout feel slow? The handler does its jobs one after another, and the email is the slowest. Two
+problems follow. The shopper waits 800 ms for something she does not need before she sees the success page. And
+the email's failure becomes the order's failure: if the mail server is down, the handler throws and Ana sees an
+error for an order that was saved.
+
+The order and the email are different kinds of work. The order must be done before the reply. The email must
+happen **soon**, and may happen a moment after. Work like that goes in the background: the handler records the
+intent and replies, and something else does the rest.
+
+In plain words: the shopper needs the receipt now and the email later, so answer first and send second.
+
+## EventEmitter
+<StepMeta short="EventEmitter" kind="technique" />
+
+<Flow
+  label="The handler emits order.paid and carries on, and a listener sends the email in the same process"
+  w={24}
+  h={10}
+  nodes={[
+    { id: 'web', label: 'web shop', x: 0.5, y: 3.8, w: 4, h: 2.2, kind: 'client' },
+    { id: 'h', label: 'POST /orders', sub: 'route handler', x: 7.5, y: 3.8, w: 5, h: 2.2, kind: 'server' },
+    { id: 'bus', label: 'events', sub: 'EventEmitter', x: 16.5, y: 0.6, w: 5, h: 2.2, kind: 'pattern' },
+    { id: 'ls', label: 'email listener', sub: 'src/listeners.ts', x: 16.5, y: 7, w: 5.5, h: 2.2, kind: 'worker' },
+  ]}
+  hops={[
+    { from: 'web', to: 'h', label: 'POST /orders', note: 'The order is saved, as before.' },
+    { from: 'h', to: 'bus', label: 'emit order.paid', kind: 'event', note: 'The handler announces what happened. It does not say who should care.', tag: { bus: 'order 42' } },
+    { from: 'h', to: 'web', label: '201 order 42', kind: 'response', note: 'The handler goes on right away and replies.', set: { h: 'good' } },
+    { from: 'bus', to: 'ls', label: 'order.paid', kind: 'event', note: 'Every listener on this name is called, in the same Node process.' },
+    { at: 'ls', note: 'The listener sends the email. If it fails, Ana already has her 201.', tag: { ls: 'sending' } },
+  ]}
+/>
+
+What is the cheapest way to decouple the two? Node's `EventEmitter` from `node:events`. One module owns a shared
+emitter, the handler emits a named event, and other modules listen for it. Neither side imports the other.
+
+```ts
+export const events = new EventEmitter();
+
+events.emit('order.paid', { orderId: 42 });
+
+events.on('order.paid', async ({ orderId }) => {
+  try {
+    await sendConfirmation(orderId);
+  } catch (err) {
+    log.error({ err, orderId }, 'confirmation failed');
+  }
+});
+```
+
+The first line is the shared bus, the same `src/events.ts` the last lesson used for `order.status`. The `emit` goes at the end of the handler, **after** the
+transaction commits, so a rolled-back order never announces anything. `events.on` registers a listener. Calling
+`emit` runs every listener right away, one after the other, and does not wait for an `async` listener to finish,
+which is why the handler can reply while the email is still being sent. The `try` and `catch` matter: Node does
+not catch a rejected promise from a listener, and an unhandled rejection can stop the process.
+
+The last lesson used the same idea for pushing status to sockets. For adding a second reaction to a paid order,
+such as a stock alert, you write one more `events.on` and touch no route.
+
+## What events do not promise
+<StepMeta short="No promises" kind="idea" />
+
+<Flow
+  label="An event lives in one process's memory, so a crash loses it, a failure is not retried, and a second instance never hears it"
+  w={24}
+  h={11}
+  nodes={[
+    { id: 'a1', label: 'API instance 1', sub: 'emits order.paid', x: 0.5, y: 1, w: 5.5, h: 2.2, kind: 'server' },
+    { id: 'bus', label: 'events', sub: 'in memory', x: 9.5, y: 1, w: 4.5, h: 2.2, kind: 'pattern' },
+    { id: 'ls', label: 'email listener', x: 18.5, y: 1, w: 5, h: 2.2, kind: 'worker' },
+    { id: 'a2', label: 'API instance 2', sub: 'has its own bus', x: 9.5, y: 7.8, w: 5.5, h: 2.2, kind: 'server' },
+  ]}
+  hops={[
+    { from: 'a1', to: 'bus', label: 'emit order.paid', kind: 'event', note: 'The event exists only in this process\'s memory. Nothing is written down.' },
+    { at: 'bus', note: 'The process crashes or is redeployed before the listener runs. The event is gone, and Ana never gets her email.', tag: { bus: 'lost' }, set: { bus: 'down' } },
+    { from: 'bus', to: 'ls', label: 'order.paid', kind: 'event', note: 'Suppose it did run, and the mail server times out.', set: { bus: 'normal' } },
+    { at: 'ls', note: 'Nobody retries. The emitter does not know the listener failed, and the order is already sold.', tag: { ls: 'failed' }, set: { ls: 'down' } },
+    { at: 'a2', note: 'An event emitted on instance 2 never reaches a listener on instance 1. Each process has its own bus.', tag: { a2: 'other bus' } },
+  ]}
+/>
+
+Is an event enough for the email? It is enough when losing it is harmless. An `EventEmitter` gives you three
+things and withholds four. It gives you decoupling, speed (a function call) and no extra servers. It does not give
+you:
+
+- **Durability.** The event lives in memory. If the process stops between the commit and the listener, it is lost.
+- **Retries.** If the listener throws, nothing calls it again.
+- **Delivery across processes.** Each instance has its own emitter, so a listener on another instance never hears
+  it.
+- **Backpressure.** If 5,000 orders arrive in a minute, 5,000 emails start at once in the same process.
+
+For a log line or a cache clear, those gaps do not matter. For a confirmation email, a lost event is a shopper who
+wonders if her order worked. You need the work written down somewhere that survives a crash, and read by a process
+that can retry. That is a queue.
+
+## A queue
+<StepMeta short="A queue" kind="technique" />
+
+<Flow
+  label="The handler adds a job to a Redis-backed queue, and the queue keeps it until a worker takes it"
+  w={24}
+  h={10}
+  nodes={[
+    { id: 'web', label: 'web shop', x: 0.5, y: 3.8, w: 4, h: 2.2, kind: 'client' },
+    { id: 'h', label: 'POST /orders', sub: 'route handler', x: 7.5, y: 3.8, w: 5, h: 2.2, kind: 'server' },
+    { id: 'q', label: 'email queue', sub: 'BullMQ', x: 16.5, y: 0.6, w: 5, h: 2.2, kind: 'queue' },
+    { id: 'rd', label: 'Redis', sub: 'job stored here', x: 16.5, y: 7, w: 5, h: 2.2, kind: 'cache' },
+  ]}
+  hops={[
+    { from: 'web', to: 'h', label: 'POST /orders', note: 'The order is saved as before.' },
+    { from: 'h', to: 'q', label: 'add order-confirmed', kind: 'event', note: 'The handler adds a job: a name and a small payload, not the whole order.', tag: { q: 'order 42' } },
+    { from: 'q', to: 'rd', label: 'store job', kind: 'data', note: 'BullMQ writes the job into Redis, so it survives a restart of this API process.', set: { rd: 'good' } },
+    { from: 'h', to: 'web', label: '201 order 42', kind: 'response', note: 'The reply takes a few milliseconds longer, not 800.', set: { h: 'good' } },
+  ]}
+/>
+
+How does the job survive a crash? **BullMQ** is a queue library that stores jobs in **Redis**, a fast in-memory
+database that can also persist to disk. A **queue** is an ordered list of jobs waiting for a worker. The API only
+adds to it:
+
+```ts
+const connection = { host: 'localhost', port: 6379 };
+export const emailQueue = new Queue('email', { connection });
+
+await emailQueue.add(
+  'order-confirmed',
+  { orderId: 42 },
+  { attempts: 3, backoff: { type: 'exponential', delay: 1000 } },
+);
+```
+
+`new Queue('email', { connection })` opens a queue named `email` in Redis. `add` takes the job name, the **data**
+(only the id, `{ orderId: 42 }`; the worker loads the fresh order itself, so the job never holds stale copies of
+prices), and options. `attempts: 3` allows three tries in total, with a `backoff`: wait about 1 second after the
+first failure, 2 after the second. Step 6 shows them in action. Put the `add` after the order commits, as with
+the event. In production, put `connection` in `config` (`REDIS_URL`), not in code.
+
+The handler awaits `add`, which takes a few milliseconds, and then replies. What the queue does not do is send
+the email. Something has to read the queue.
+
+## A worker process
+<StepMeta short="The worker" kind="technique" />
+
+<Flow
+  label="A separate worker process takes the job from Redis, loads order 42 and sends the email, while the API keeps answering"
+  w={24}
+  h={10}
+  zones={[
+    { x: 0.2, y: 0.2, w: 9.6, h: 9.6, title: 'API process' },
+    { x: 11.5, y: 0.2, w: 12.3, h: 9.6, title: 'worker process (src/worker.ts)' },
+  ]}
+  nodes={[
+    { id: 'h', label: 'POST /orders', sub: 'route handler', x: 2, y: 3.8, w: 5.5, h: 2.2, kind: 'server' },
+    { id: 'rd', label: 'Redis', sub: 'email queue', x: 13, y: 0.9, w: 4.5, h: 2.2, kind: 'cache' },
+    { id: 'w', label: 'Worker', sub: 'new Worker(\'email\')', x: 13, y: 6.9, w: 5, h: 2.2, kind: 'worker' },
+    { id: 'db', label: 'Postgres', x: 20.8, y: 3.9, w: 3, h: 2.2, kind: 'db' },
+  ]}
+  hops={[
+    { from: 'h', to: 'rd', label: 'add job', kind: 'event', note: 'The API adds the job and forgets about it.', tag: { rd: '1 waiting' } },
+    { from: 'rd', to: 'w', label: 'order-confirmed', kind: 'event', note: 'The worker, a different process, takes the next waiting job. A crash in either process does not stop the other.', set: { w: 'active' } },
+    { from: 'w', to: 'db', label: 'load order 42', kind: 'data', note: 'It loads the order by id, so the email shows the current data.' },
+    { at: 'w', note: 'It sends the email, taking its 800 ms. Nobody is waiting for it.', tag: { w: 'sending' } },
+    { from: 'w', to: 'rd', label: 'completed', kind: 'response', note: 'Redis marks the job done and removes it after a while.', set: { w: 'good' }, tag: { rd: 'done' } },
+  ]}
+/>
+
+Who runs the jobs? A **worker**. It is a normal Node program that connects to the same Redis, and it runs as its
+own process (`node dist/worker.js`), separate from the API. That is the point of the split: the API is for
+fast, user-facing work, and the worker is for slow work, and they scale and restart independently.
+
+```ts
+const worker = new Worker(
+  'email',
+  async (job) => {
+    const order = await orders.findById(job.data.orderId);
+    await sendConfirmation(order);
+  },
+  { connection },
+);
+```
+
+The first argument is the queue name, `email`, the same as in the API. The function is the **processor**; BullMQ
+calls it once per job. If it returns, the job is complete. If it throws, the job failed. The worker builds its own
+`pool`, `log` and `orders` service from `config`, the way `server.ts` does; both entry points reuse the same
+building code from [Structuring a Larger App](#/frameworks/ex-app-structure). Run two workers and BullMQ hands
+each job to only one of them. With a worker running, the 800 ms is no longer on the shopper's clock.
+
+## Retries and failures
+<StepMeta short="Retries" kind="technique" />
+
+<Flow
+  label="The job fails twice, waits 1 and 2 seconds between tries, and succeeds on the third attempt"
+  w={24}
+  h={10}
+  nodes={[
+    { id: 'q', label: 'email queue', sub: 'attempts: 3', x: 0.5, y: 3.9, w: 5, h: 2.2, kind: 'queue' },
+    { id: 'w', label: 'Worker', sub: 'processor', x: 9, y: 3.9, w: 5, h: 2.2, kind: 'worker' },
+    { id: 'mail', label: 'mail server', x: 18.5, y: 0.8, w: 4.5, h: 2.2, kind: 'external' },
+    { id: 'log', label: 'failed handler', sub: 'worker.on', x: 18.5, y: 7, w: 5, h: 2.2, kind: 'plain' },
+  ]}
+  hops={[
+    { from: 'q', to: 'w', label: 'attempt 1', kind: 'event', note: 'The worker takes the job for the first time.' },
+    { from: 'w', to: 'mail', label: 'send', kind: 'data', note: 'The mail server times out.', set: { mail: 'down' } },
+    { from: 'w', to: 'log', label: 'failed 1 of 3', kind: 'error', note: 'The processor throws, and the failed event fires. The job is put back with a delay of about 1 second.', tag: { q: 'wait 1s' } },
+    { from: 'q', to: 'w', label: 'attempt 2', kind: 'event', note: 'A second failure waits twice as long, about 2 seconds. Doubling gives a struggling server room to recover.', tag: { q: 'wait 2s' } },
+    { from: 'q', to: 'w', label: 'attempt 3', kind: 'event', note: 'About 4 seconds in total later, the mail server answers.', set: { mail: 'good' } },
+    { from: 'w', to: 'mail', label: 'send', kind: 'data', note: 'The email goes out. After 3 failures the job would stay in the failed set for you to inspect.', tag: { w: 'done' } },
+  ]}
+/>
+
+What happens when the mail server is down? The processor throws, and BullMQ applies the options from the `add`.
+With `attempts: 3` and exponential backoff from 1000 ms, the job waits about 1 second, then 2, and tries again.
+Waiting longer each time is **backoff**; it avoids hammering a server that is already struggling. After the last
+failed attempt the job moves to the **failed** set, where you can look at it. You hear about it on the worker:
+
+```ts
+worker.on('failed', (job, err) => {
+  log.error({ err, jobId: job?.id, orderId: job?.data.orderId,
+             attempt: job?.attemptsMade }, 'email job failed');
+});
+```
+
+The event fires on every failed attempt, so log the attempt number and alert only when it reaches 3.
+
+Retries bring a rule: **the job must be safe to run twice**. The mail server may accept the email and then lose
+the connection before it replies. BullMQ sees a failure and tries again, and Ana gets two emails. This is
+[Idempotency](#/backend/idempotency) again. The simplest guard is a `sent_emails` table with a unique key on
+`(order_id, kind)`: the job inserts a row first, and a `'23505'` unique violation means "already sent, stop". For
+the producer side of the same problem, the [Transactional Outbox](#/backend/dp-outbox) makes the `add` itself
+safe.
+
+## Nightly report
+<StepMeta short="Nightly job" kind="technique" />
+
+<Flow
+  label="Both API instances register the same nightly scheduler on start-up, Redis keeps one, and a worker runs it at 03:00 once"
+  w={24}
+  h={11}
+  nodes={[
+    { id: 'a1', label: 'API instance 1', sub: 'upsertJobScheduler', x: 0.5, y: 0.6, w: 5.5, h: 2.2, kind: 'server' },
+    { id: 'a2', label: 'API instance 2', sub: 'upsertJobScheduler', x: 0.5, y: 8.2, w: 5.5, h: 2.2, kind: 'server' },
+    { id: 'rd', label: 'Redis', sub: 'nightly-report', x: 9.5, y: 4.4, w: 4.5, h: 2.2, kind: 'cache' },
+    { id: 'w', label: 'Worker', sub: 'reports queue', x: 18.5, y: 4.4, w: 5, h: 2.2, kind: 'worker' },
+  ]}
+  hops={[
+    { from: 'a1', to: 'rd', label: 'upsert 0 3 * * *', kind: 'data', note: 'On start-up each instance registers the schedule under the same id.', tag: { rd: '1 scheduler' } },
+    { from: 'a2', to: 'rd', label: 'upsert 0 3 * * *', kind: 'data', note: 'Upsert means create or update. The second call finds the first and changes nothing, so there are not two.' },
+    { at: 'rd', note: 'At 03:00 Redis creates exactly one job from the scheduler, however many API instances run.', tag: { rd: '03:00' }, set: { rd: 'active' } },
+    { from: 'rd', to: 'w', label: 'report', kind: 'event', note: 'One worker takes it and builds the nightly sales report.' },
+    { at: 'w', note: 'No instance owns the clock. Restarting or adding instances never double-runs the report.', tag: { w: 'ran once' }, set: { w: 'good' } },
+  ]}
+/>
+
+How do you run something every night? The cron idea, a pattern like `0 3 * * *` (minute 0, hour 3, every day),
+meets a problem when the API runs on several instances. A `setInterval` or a cron library inside the API would
+fire once **per instance**, and the report would run twice. BullMQ keeps the schedule in Redis instead:
+
+```ts
+const reports = new Queue('reports', { connection });
+
+await reports.upsertJobScheduler(
+  'nightly-report',
+  { pattern: '0 3 * * *' },
+  { name: 'report' },
+);
+```
+
+`upsertJobScheduler` takes a scheduler id, the repeat rule and a job template. Because the id is
+`nightly-report`, every instance that calls it refers to the same scheduler, so calling it at every start-up is
+safe and keeps the rule in code. A `Worker` on `reports` runs each job, with the same retry options and the same
+`failed` handler as before.
+
+## Choosing
+<StepMeta short="Choosing" kind="case" />
+
+<Flow
+  label="Three kinds of work leave POST /orders: a cache clear by event, the confirmation email by queue, and a payment capture by outbox"
+  w={24}
+  h={11}
+  nodes={[
+    { id: 'h', label: 'POST /orders', sub: 'after commit', x: 0.5, y: 4.4, w: 5, h: 2.2, kind: 'server' },
+    { id: 'ev', label: 'event', sub: 'clear cache, log', x: 10, y: 0.6, w: 5, h: 2.2, kind: 'pattern' },
+    { id: 'q', label: 'queue', sub: 'confirmation email', x: 10, y: 4.4, w: 5, h: 2.2, kind: 'queue' },
+    { id: 'ob', label: 'outbox', sub: 'charge the card', x: 10, y: 8.2, w: 5, h: 2.2, kind: 'db' },
+    { id: 'out', label: 'result', sub: 'what survives', x: 19, y: 4.4, w: 4.5, h: 2.2, kind: 'plain' },
+  ]}
+  hops={[
+    { from: 'h', to: 'ev', label: 'emit', kind: 'event', note: 'Losing it is harmless: the next request rebuilds the cache. A function call is enough.', tag: { ev: 'may be lost' } },
+    { from: 'h', to: 'q', label: 'add job', kind: 'event', note: 'It must happen, soon, with retries. The queue survives a crash and the worker retries.', tag: { q: 'retried' } },
+    { from: 'h', to: 'ob', label: 'INSERT outbox', kind: 'data', note: 'It must happen, and it must match the order exactly. The row is written in the same transaction as the order.', tag: { ob: 'atomic' } },
+    { from: 'q', to: 'out', label: 'email sent', kind: 'response', note: 'At least once, so the job has to be idempotent.', set: { out: 'good' } },
+  ]}
+/>
+
+Which tool for which job? Ask what a lost or doubled run would cost:
+
+| Work | Lost is... | Use |
+|---|---|---|
+| Clear the products cache, write a metric | harmless | `EventEmitter` |
+| Confirmation email, thumbnail, nightly report | bad; doubled is fine if idempotent | BullMQ queue |
+| Charge a card, reserve stock elsewhere | never acceptable, must match the order | transactional outbox |
+
+The queue has one gap left: the `add` is a second write, so a crash between the commit and the `add` still loses
+the job. The outbox closes it by writing the job into the same Postgres transaction as the order, and a small
+relay moves it to the queue. Use it where that gap costs money. Many shops run on events and queues for years.
+
+NestJS wraps the same tools: `@nestjs/event-emitter` for events and `@nestjs/bullmq` for queues, in
+[Events, Scheduling & Queues](#/frameworks/nest-events-queues). Underneath, it is the `Queue`, `Worker` and
+`upsertJobScheduler` you wrote here.
+
+## Recap
+<StepMeta short="Recap" kind="recap" />
+
+<Flow
+  label="The handler replies fast, the queue holds the job in Redis, and a worker retries it until the email is sent"
+  w={24}
+  h={10}
+  nodes={[
+    { id: 'h', label: 'POST /orders', sub: 'replies in ms', x: 0.5, y: 3.9, w: 5, h: 2.2, kind: 'server' },
+    { id: 'q', label: 'email queue', sub: 'Redis', x: 9, y: 3.9, w: 5, h: 2.2, kind: 'queue' },
+    { id: 'w', label: 'Worker', sub: 'src/worker.ts', x: 18, y: 3.9, w: 5, h: 2.2, kind: 'worker' },
+  ]}
+  hops={[
+    { from: 'h', to: 'q', label: 'add job', kind: 'event', note: 'Write the intent after the commit, and reply.' },
+    { from: 'q', to: 'w', label: 'order-confirmed', kind: 'event', note: 'A separate process does the slow part, with retries and backoff.', tag: { w: 'attempts: 3' } },
+    { at: 'w', note: 'The job is safe to run twice, so a retry never sends two emails.', set: { w: 'good' }, tag: { w: 'idempotent' } },
+  ]}
+/>
+
+- Slow, non-essential work does not belong in the request: answer first, do it after.
+- An `EventEmitter` decouples code inside one process. It is not durable, not retried and not shared across
+  instances.
+- A BullMQ `Queue` stores jobs in Redis. `add(name, data, { attempts, backoff })` goes in the handler, after the
+  commit, with ids as data.
+- A `Worker` in `src/worker.ts` is a separate process that runs the jobs. Failed jobs retry with backoff, so jobs
+  must be idempotent.
+- `upsertJobScheduler` keeps a nightly job in Redis, so it runs once however many API instances you have.
+- Pick the tool by what a lost run costs: event, queue, or outbox.
+
+Next, [Logging & Request IDs](#/frameworks/ex-logging) shows how to follow one request through all of this.

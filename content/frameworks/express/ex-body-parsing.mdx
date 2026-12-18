@@ -1,0 +1,398 @@
+---
+title: "Body Parsing"
+order: 7
+group: "Routing & Middleware"
+summary: "Turn request bodies into values: express.json and its limits, forms, raw bodies for webhook signatures, Content-Type matching, and what happens to bad or huge JSON."
+minutes: 13
+level: intermediate
+status: ready
+learn:
+  - text: Why req.body is undefined until a body parser runs
+    step: 1
+  - text: How express.json is mounted, and what its limit and strict options do
+    step: 2
+  - text: How Content-Type decides whether a parser touches the request
+    step: 3
+  - text: How malformed or oversized JSON becomes a 400 or 413 problem
+    step: 4
+  - text: When to use express.raw, and why it must come before express.json
+    step: 7
+---
+
+A request body is a stream of bytes. Your handler wants an object: `{ items: [{ productId: 1, qty: 2 }] }`.
+Something has to read the bytes, check the format and build that object. In Express that something is
+**body-parsing middleware**, and nothing parses unless you mount it.
+
+This lesson covers the four parsers that ship with Express, the two errors they raise, and the one route of the
+shop API that must **not** be parsed as JSON. Checking what the object contains is a separate job, done in
+[Validation Middleware with Zod](#/frameworks/ex-validation).
+
+Every step has a **flow** on the stage: a request moving through the Express stack. It plays by itself. **Pause**,
+**Step** and **Replay** sit next to the note, and the dots under the note jump to any hop.
+
+## req.body is undefined
+<StepMeta short="Undefined body" kind="problem" />
+
+<Flow
+  label="Without a body parser a POST to /orders reaches the handler with req.body undefined, and the handler crashes"
+  w={24}
+  h={10}
+  nodes={[
+    { id: 'shop', label: 'web shop', x: 0.5, y: 7, w: 4, h: 2, kind: 'client' },
+    { id: 'app', label: 'Express app', sub: 'no parser mounted', x: 9.5, y: 3.5, w: 5, h: 2, kind: 'server' },
+    { id: 'h', label: 'POST /orders', sub: 'createOrder', x: 19, y: 0.8, w: 4.5, h: 2, kind: 'server' },
+    { id: 'eh', label: 'default handler', sub: '500 HTML page', x: 19, y: 6.2, w: 4.5, h: 2, kind: 'worker' },
+  ]}
+  hops={[
+    { from: 'shop', to: 'app', label: 'POST /orders', note: 'The request carries a JSON body of about 40 bytes, and the header Content-Type: application/json.' },
+    { from: 'app', to: 'h', label: 'next()', note: 'No middleware read the stream, so the bytes are still waiting on the socket.', tag: { h: 'body undefined' } },
+    { at: 'h', note: 'The handler writes req.body.items. In Express 5, req.body is undefined until a parser runs, so this is a TypeError.', set: { h: 'hot' } },
+    { from: 'h', to: 'eh', label: 'next(err) TypeError', kind: 'error', note: 'Express 5 forwards the thrown error. With no error handler of yours, the default one answers.', set: { eh: 'hot' } },
+    { from: 'eh', to: 'shop', label: '500 HTML', kind: 'error', note: 'The shop gets a 500 page for what is really a missing line in app.ts. Parsing is not automatic.' },
+  ]}
+/>
+
+Why is `req.body` empty? Node gives you the request as a **stream**: a body that arrives in chunks. Express does
+not read it unless you ask. In Express 5, `req.body` is `undefined` until a parser has run. (On Express 4 it was
+an empty object `{}`, which hid the mistake until you read a field.)
+
+Say the shop sends `POST /orders` with `{ "items": [{ "productId": 1, "qty": 2 }] }`. A handler that does
+`req.body.items` throws `TypeError: Cannot read properties of undefined`. A parser fixes it: it collects the
+chunks, decodes the text, and sets `req.body` before your handler is called.
+
+In plain words: a body parser is an ordinary middleware that fills `req.body` for the routes after it.
+
+## express.json
+<StepMeta short="express.json" kind="technique" />
+
+<Flow
+  label="express.json reads the body stream, checks the size and the JSON syntax, and sets req.body"
+  w={24}
+  h={10}
+  nodes={[
+    { id: 'shop', label: 'web shop', x: 0.5, y: 7, w: 4, h: 2, kind: 'client' },
+    { id: 'json', label: 'express.json', sub: 'limit 100kb', x: 9.5, y: 3.5, w: 5, h: 2, kind: 'pattern' },
+    { id: 'h', label: 'POST /orders', sub: 'createOrder', x: 19, y: 3.5, w: 4.5, h: 2, kind: 'server' },
+  ]}
+  hops={[
+    { from: 'shop', to: 'json', label: 'POST /orders', note: 'The header says application/json and the body is about 40 bytes.' },
+    { at: 'json', note: 'The parser reads the stream and stops with an error if it passes the limit, 100kb by default.', tag: { json: '40 B' } },
+    { at: 'json', note: 'It runs JSON.parse on the text. In strict mode, the default, the top level must be an object or an array.', tag: { json: 'strict' } },
+    { from: 'json', to: 'h', label: 'req.body set', kind: 'data', note: 'req.body is now a plain object. Nothing checked what is inside it yet.', set: { h: 'good' }, tag: { h: 'req.body' } },
+    { from: 'h', to: 'shop', label: '201 order 43', kind: 'response', note: 'The handler creates the order and answers 201 Created.' },
+  ]}
+/>
+
+How do you mount it? Once, before the routers that read bodies:
+
+```ts
+app.use(express.json());                 // limit '100kb', strict true
+
+router.post('/', (req, res) => {
+  req.body;   // { items: [{ productId: 1, qty: 2 }] }
+});
+```
+
+`express.json()` is a **factory** (see [Middleware in Depth](#/frameworks/ex-middleware)): it returns the
+middleware. Two options matter:
+
+- **`limit`** (default `'100kb'`) caps the size of the body. A real order is about 40 bytes, so 100kb is
+  already 2,500 times what a checkout needs. Pass `{ limit: '10kb' }` and a bigger body is refused.
+- **`strict`** (default `true`) accepts only objects and arrays. A body of `"hello"` or `42` is valid JSON
+  but not what an API expects, so it is rejected with 400.
+
+The result is a **plain object**. It has not been checked: `{ "items": "none", "isAdmin": true }` also arrives as
+`req.body`. TypeScript types it as `any`, as [Typing the Express + pg API](#/typescript/typing-express-api)
+warns. Treat it as untrusted until a schema accepts it.
+
+## Content-Type decides
+<StepMeta short="Content-Type" kind="idea" />
+
+<Flow
+  label="Each parser looks at the Content-Type header and only handles a body that matches its type"
+  w={24}
+  h={10}
+  nodes={[
+    { id: 'json', label: 'POST as JSON', sub: 'application/json', x: 0.5, y: 0.8, w: 5, h: 2, kind: 'client' },
+    { id: 'txt', label: 'POST as text', sub: 'text/plain', x: 0.5, y: 6.2, w: 5, h: 2, kind: 'client' },
+    { id: 'parser', label: 'express.json', sub: 'type: json', x: 10, y: 3.5, w: 4.5, h: 2, kind: 'pattern' },
+    { id: 'h', label: 'createOrder', sub: 'handler', x: 19, y: 3.5, w: 4.5, h: 2, kind: 'server' },
+  ]}
+  hops={[
+    { from: 'json', to: 'parser', label: 'application/json', note: 'The type matches what express.json handles, so it parses the body.' },
+    { from: 'parser', to: 'h', label: 'req.body object', kind: 'data', note: 'The handler gets an object.', set: { h: 'good' } },
+    { from: 'txt', to: 'parser', label: 'text/plain', note: 'The same bytes arrive, but the header says text. The parser is not for this type and does not touch the stream.', set: { h: 'normal' } },
+    { from: 'parser', to: 'h', label: 'next(), no body', note: 'It calls next() without reading anything. req.body stays undefined and the stream stays unread.', set: { h: 'hot' }, tag: { h: 'undefined' } },
+    { at: 'h', note: 'The fix is on the schema side: safeParse(undefined) fails, so the client gets a clear 422 and not a crash.' },
+  ]}
+/>
+
+When does a parser skip a request? The header `Content-Type` decides. `express.json()` handles
+`application/json` (and variants such as `application/vnd.api+json` only if you widen `type`). Anything else, or
+no header at all, goes through untouched, and `req.body` stays `undefined`.
+
+That is a feature: four parsers can sit side by side and each takes only its own type:
+
+| Parser | Handles | Result in `req.body` |
+|---|---|---|
+| `express.json()` | `application/json` | an object or array |
+| `express.urlencoded()` | `application/x-www-form-urlencoded` | an object of strings |
+| `express.text()` | `text/plain` | a string |
+| `express.raw()` | `application/octet-stream` by default | a `Buffer` |
+
+A client that forgets the header, say `fetch` with a string body and no `Content-Type: application/json`, sends
+`text/plain`. The shop API sees `undefined`. Do not "fix" it by parsing every type as JSON. Validate the body
+with a schema, so `undefined` becomes a clear 422 problem and the client learns what it forgot.
+
+## Bad JSON
+<StepMeta short="Bad JSON" kind="case" />
+
+<Flow
+  label="express.json fails on a body with a missing bracket, and the error handler turns it into a 400 problem"
+  w={24}
+  h={10}
+  nodes={[
+    { id: 'shop', label: 'web shop', x: 0.5, y: 3.5, w: 4, h: 2, kind: 'client' },
+    { id: 'json', label: 'express.json', sub: 'JSON.parse', x: 9.5, y: 0.8, w: 5, h: 2, kind: 'pattern' },
+    { id: 'eh', label: 'errorHandler', sub: '4 parameters', x: 9.5, y: 6.2, w: 5, h: 2, kind: 'worker' },
+    { id: 'h', label: 'createOrder', sub: 'never runs', x: 19, y: 3.5, w: 4.5, h: 2, kind: 'server' },
+  ]}
+  hops={[
+    { from: 'shop', to: 'json', label: 'POST /orders', note: 'The body is cut off after the first item: the closing bracket is missing, say because a proxy truncated it.' },
+    { at: 'json', note: 'JSON.parse throws. The parser wraps it in an error with status 400 and type entity.parse.failed.', tag: { json: 'parse failed' }, set: { json: 'hot' } },
+    { from: 'json', to: 'eh', label: 'next(err)', kind: 'error', note: 'The parser calls next with that error. The route handler below is skipped.' },
+    { at: 'eh', note: 'The handler recognises the type and builds a Problem Details body instead of the default HTML page.', tag: { eh: 'bad-request' } },
+    { from: 'eh', to: 'shop', label: '400 bad-request', kind: 'error', note: 'The client learns the body is not valid JSON. It is a syntax error, so 400, not the 422 for a valid JSON with wrong content.', set: { json: 'normal' } },
+  ]}
+/>
+
+What happens to a body that is not JSON at all? The parser fails with an error that has `status: 400` and
+`type: 'entity.parse.failed'`. Without your own handler, Express answers with the default HTML error page. The
+shop API translates parser errors into its own problem type, in the `errorHandler` that
+[Error Middleware & Problem Details](#/frameworks/ex-error-handling) builds:
+
+```ts
+if (err.type === 'entity.parse.failed') {
+  err = new HttpError(400, 'bad-request', 'The body is not valid JSON');
+}
+if (err.type === 'entity.too.large') {
+  err = new HttpError(413, 'too-large', 'The body is over the size limit');
+}
+```
+
+The `type` string belongs to the parser's error. The `HttpError` type slug is ours, so
+`https://shop.example/problems/bad-request` is new here. The client then gets:
+
+```json
+{
+  "type": "https://shop.example/problems/bad-request",
+  "title": "Bad request",
+  "status": 400,
+  "detail": "The body is not valid JSON",
+  "instance": "/orders",
+  "requestId": "req_8f2a91"
+}
+```
+
+400 means the request is **malformed**, and 422 means it is well-formed but wrong (the split from
+[Never trust input](#/backend/validation-errors)). A truncated body is the first kind.
+
+## Too large
+<StepMeta short="Too large" kind="technique" />
+
+<Flow
+  label="express.json refuses a body over the limit before reading it all, and the shop answers 413"
+  w={24}
+  h={10}
+  nodes={[
+    { id: 'shop', label: 'client', sub: 'sends 5 MB', x: 0.5, y: 7.5, w: 4, h: 2, kind: 'client' },
+    { id: 'json', label: 'express.json', sub: 'limit 10kb', x: 9.5, y: 3.5, w: 5, h: 2, kind: 'pattern' },
+    { id: 'eh', label: 'errorHandler', sub: 'too-large', x: 19, y: 3.5, w: 4.5, h: 2, kind: 'worker' },
+    { id: 'mem', label: 'server memory', sub: 'stays small', x: 9.5, y: 0.5, w: 5, h: 2, kind: 'plain' },
+  ]}
+  hops={[
+    { from: 'shop', to: 'json', label: 'POST 5 MB', note: 'Someone posts a 5 MB body to /orders, by mistake or on purpose.' },
+    { at: 'json', note: 'The Content-Length header says 5,242,880 bytes, over the limit of 10,240. The parser rejects it without reading the stream.', tag: { json: 'over limit' }, set: { json: 'hot' } },
+    { from: 'json', to: 'eh', label: 'next(err) 413', kind: 'error', note: 'The error has status 413 and type entity.too.large.' },
+    { from: 'eh', to: 'shop', label: '413 too-large', kind: 'error', note: 'The client gets a Problem Details body with the type too-large. 413 means Content Too Large.', set: { mem: 'good' } },
+    { at: 'mem', note: 'Memory use did not change. Without a limit, 100 such requests at once would hold 500 MB while they parse.', tag: { mem: 'unchanged' } },
+  ]}
+/>
+
+Why limit the size? A parser holds the whole body in memory while it parses it. One client posting 5 MB is
+rude; a hundred posting it at once is an outage. `express.json()` therefore refuses anything over `limit`,
+and when the request announces its size in `Content-Length` it refuses **before** reading a byte.
+
+The limit is yours to tune. The shop knows that a checkout is far under 1kb, so it lowers the global limit and
+raises it only where needed:
+
+```ts
+app.use(express.json({ limit: '10kb' }));
+```
+
+Over the limit the parser raises an error with `status: 413` and `type: 'entity.too.large'`. The
+mapping you saw in the previous step turns it into the `too-large` problem. For a limit that fits a file upload,
+use a separate parser or a multipart library: see [Uploads, Downloads &
+Streaming](#/frameworks/ex-uploads-streaming).
+
+Express's default of 100kb is generous for JSON APIs. A lower limit turns many abuses into one cheap 413.
+
+## Forms
+<StepMeta short="Forms" kind="technique" />
+
+<Flow
+  label="A browser form posts key=value pairs, and express.urlencoded with extended false turns them into a flat object of strings"
+  w={24}
+  h={10}
+  nodes={[
+    { id: 'form', label: 'HTML form', sub: 'receipt request', x: 0.5, y: 3.5, w: 4.5, h: 2, kind: 'client' },
+    { id: 'url', label: 'express.urlencoded', sub: 'extended: false', x: 9, y: 3.5, w: 6, h: 2, kind: 'pattern' },
+    { id: 'h', label: 'POST /receipts', sub: 'handler', x: 19, y: 3.5, w: 4.5, h: 2, kind: 'server' },
+  ]}
+  hops={[
+    { from: 'form', to: 'url', label: 'orderId=42&email=…', note: 'A form without JavaScript posts text in the form-urlencoded format, a flat list of key=value pairs.' },
+    { at: 'url', note: 'The parser splits on & and =, and decodes %40 back to @. Every value is a string.', tag: { url: 'strings' } },
+    { from: 'url', to: 'h', label: 'req.body set', kind: 'data', note: 'req.body is { orderId: "42", email: "ana@shop.test" }. The 42 is still text.', set: { h: 'good' } },
+    { at: 'h', note: 'A key like a[b]=1 stays one flat key named a[b]. Nested objects need extended: true, which is the surface where past bugs lived.' },
+  ]}
+/>
+
+What about an HTML form? A plain `<form method="post">` sends `application/x-www-form-urlencoded`: text such as
+`orderId=42&email=ana%40shop.test`. `express.urlencoded` parses it:
+
+```ts
+app.use(express.urlencoded({ extended: false }));
+// POST body: orderId=42&email=ana%40shop.test
+// req.body:  { orderId: '42', email: 'ana@shop.test' }
+```
+
+In Express 5, `extended` defaults to `false`, and the shop keeps it that way. With `false` the parser handles flat
+key-value pairs and nothing else, so `a[b]=1` stays the key `a[b]`. `extended: true` builds nested objects (it uses
+the `qs` library), which is more surface for surprises. The web shop sends JSON, so it needs the form parser only
+for the rare plain HTML form, such as a receipt download.
+
+Every value is a string, as with `req.params`. Convert with `Number('42')` after a schema accepts it.
+
+## Raw bodies
+<StepMeta short="Raw bodies" kind="technique" />
+
+<Flow
+  label="The payment webhook route uses express.raw to keep the exact bytes, so the signature can be checked before parsing"
+  w={24}
+  h={10}
+  nodes={[
+    { id: 'pay', label: 'payment provider', sub: 'signs the body', x: 0.5, y: 7, w: 5, h: 2, kind: 'external' },
+    { id: 'raw', label: 'express.raw', sub: 'webhooks only', x: 9.5, y: 0.8, w: 5, h: 2, kind: 'pattern' },
+    { id: 'h', label: 'POST /webhooks', sub: 'handler', x: 19, y: 0.8, w: 4.5, h: 2, kind: 'server' },
+    { id: 'json', label: 'express.json', sub: 'after webhooks', x: 9.5, y: 7.6, w: 5, h: 2, kind: 'pattern' },
+  ]}
+  hops={[
+    { from: 'pay', to: 'raw', label: 'POST + signature', note: 'The provider sends JSON and an x-signature header: a hash of the exact bytes with a shared secret.' },
+    { from: 'raw', to: 'h', label: 'req.body Buffer', kind: 'data', note: 'express.raw leaves the bytes alone. req.body is a Buffer, byte for byte what was sent.', set: { h: 'good' }, tag: { h: 'Buffer' } },
+    { at: 'h', note: 'The handler hashes the Buffer and compares it with the header. A match means the provider sent it. Then it runs JSON.parse itself.', tag: { h: 'signature ok' } },
+    { from: 'h', to: 'pay', label: '204', kind: 'response', note: 'The handler answers 204 so the provider stops retrying.' },
+    { at: 'json', note: 'express.json comes after this route. Placed before it, it would read the stream first and the raw parser would find nothing.', tag: { json: 'later' }, set: { json: 'active' } },
+  ]}
+/>
+
+When do you need the **exact bytes**? Webhooks. The payment provider signs the request body with a shared secret
+and sends the signature in a header. To check it, you hash the bytes you received. A parsed object serialised
+again may differ by one space, and the signature then fails. `express.raw` keeps the bytes:
+
+```ts
+app.post('/webhooks/payments',
+  express.raw({ type: 'application/json' }),
+  (req, res) => {
+    const raw: Buffer = req.body;                 // exact bytes
+    if (!verifySignature(raw, req.get('x-signature'))) {
+      return res.sendStatus(400);
+    }
+    const event = JSON.parse(raw.toString('utf8'));
+    res.sendStatus(204);
+  });
+```
+
+`verifySignature` is the HMAC check you write for the provider. A webhook is an
+[Adapter](#/backend/dp-adapter-facade) at the edge: it turns the provider's event into one of your own. The
+`type` option makes `express.raw` take `application/json`, which it would otherwise ignore.
+
+Order matters. The route must be registered **before** the global `express.json()`:
+
+```ts
+app.use('/webhooks', webhooksRouter(deps));   // uses express.raw inside
+app.use(express.json());                      // everything after is JSON
+```
+
+A body stream can be read once. If `express.json` ran first, it would consume the stream and `express.raw` would
+see nothing.
+
+## Where parsers go
+<StepMeta short="Where they go" kind="solution" />
+
+<Flow
+  label="The shop mounts the raw parser on webhooks, the JSON parser on the app, and leaves uploads to a multipart parser"
+  w={24}
+  h={10}
+  nodes={[
+    { id: 'c', label: 'clients', x: 0.5, y: 3.5, w: 4, h: 2, kind: 'client' },
+    { id: 'wh', label: '/webhooks', sub: 'express.raw', x: 9.5, y: 0.5, w: 5, h: 2, kind: 'pattern' },
+    { id: 'api', label: '/orders, /auth', sub: 'express.json', x: 9.5, y: 3.5, w: 5, h: 2, kind: 'pattern' },
+    { id: 'up', label: '/products/:id/image', sub: 'multer', x: 9.5, y: 6.5, w: 5.5, h: 2, kind: 'pattern' },
+    { id: 'h', label: 'handlers', x: 19.5, y: 3.5, w: 4, h: 2, kind: 'server' },
+  ]}
+  hops={[
+    { from: 'c', to: 'wh', label: 'webhook', note: 'The provider\'s request meets the raw parser first, because the webhooks router is mounted above the JSON parser.' },
+    { from: 'c', to: 'api', label: 'POST /orders', note: 'Order and login requests are JSON, so the global express.json handles them.' },
+    { from: 'c', to: 'up', label: 'multipart', note: 'An image upload is neither JSON nor form-urlencoded. It is multipart, and a different parser reads it.' },
+    { from: 'api', to: 'h', label: 'req.body object', kind: 'data', note: 'One global express.json is enough for every JSON route. A per-router parser would repeat the same line.', set: { h: 'good' } },
+  ]}
+/>
+
+Where does each parser go? A parser applies to the routes **mounted after it**, so you choose between global and
+local:
+
+- **Global `express.json({ limit: '10kb' })`**: the default for an API in which nearly every route takes JSON.
+- **On one router or route**: for an exception, such as `express.raw` on the webhook route or a bigger `limit`
+  for one bulk endpoint.
+- **Not a body parser at all**: an upload with `multipart/form-data`. `express.json` ignores that type (step 3) and
+  `multer` reads it in [Uploads, Downloads & Streaming](#/frameworks/ex-uploads-streaming).
+
+The `createApp` order from [Middleware in Depth](#/frameworks/ex-middleware) puts the webhook router above
+`express.json()`, then the JSON parser, then the other routers. Keep parsers close to the routes that need them.
+A parser on the wrong route is not a security problem, but it hides the fact that this route reads a body.
+
+Nest does this for you. Its body parsing is switched on by default and tuned in `NestFactory.create`, so the order
+decision above disappears. The cost is that a raw route needs an explicit option there.
+
+## Recap
+<StepMeta short="Recap" kind="recap" />
+
+<Flow
+  label="A parser turns the bytes into req.body only for matching types, and fails with 400 or 413 on bad or large bodies"
+  w={24}
+  h={10}
+  nodes={[
+    { id: 'c', label: 'client', x: 0.5, y: 3.5, w: 4, h: 2, kind: 'client' },
+    { id: 'p', label: 'body parser', sub: 'json, urlencoded, raw', x: 9.5, y: 3.5, w: 5, h: 2, kind: 'pattern' },
+    { id: 'h', label: 'handler', sub: 'req.body', x: 19, y: 0.8, w: 4.5, h: 2, kind: 'server' },
+    { id: 'eh', label: 'errorHandler', sub: '400, 413', x: 19, y: 6.2, w: 4.5, h: 2, kind: 'worker' },
+  ]}
+  hops={[
+    { from: 'c', to: 'p', label: 'POST /orders', note: 'The parser checks the Content-Type before it reads anything.' },
+    { from: 'p', to: 'h', label: 'req.body set', kind: 'data', note: 'A matching, valid body becomes an object. A schema then checks its content.', set: { h: 'good' } },
+    { from: 'p', to: 'eh', label: 'next(err)', kind: 'error', note: 'Bad JSON gives 400 and an oversized body gives 413. Both go through the error handler as problems.', set: { eh: 'hot', h: 'normal' } },
+    { at: 'p', note: 'A body with another type passes untouched and req.body stays undefined.', tag: { p: 'no match' } },
+  ]}
+/>
+
+Body parsing is three decisions: which parsers, in which order, with which limits.
+
+- In Express 5, `req.body` is `undefined` until a parser runs. Mount `express.json()` before the routers.
+- `express.json({ limit })` caps the size (default 100kb) and `strict` accepts only objects and arrays.
+- A parser handles only its own `Content-Type`. Other types leave `req.body` undefined, so validate it.
+- Malformed JSON raises `entity.parse.failed` (400). A body over the limit raises `entity.too.large` (413). The
+  error handler turns both into problems.
+- `express.urlencoded({ extended: false })` reads flat forms. `express.raw` keeps the exact bytes for a webhook
+  signature and must be mounted before `express.json`.
+
+Next, [How Express Works Inside](#/frameworks/ex-internals) opens the stack that all of this middleware sits in.

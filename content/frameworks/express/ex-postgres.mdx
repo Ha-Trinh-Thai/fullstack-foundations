@@ -1,0 +1,426 @@
+---
+title: "Postgres with pg"
+order: 13
+group: "Data & Configuration"
+summary: "Connect the shop API to Postgres: one Pool for the process, parameterised queries in a small repository, mapping rows to objects, and pool errors and sizing."
+minutes: 15
+level: intermediate
+status: ready
+learn:
+  - text: Why a new connection per request fails, and what a Pool changes
+    step: 1
+  - text: How to create one Pool at startup and share it
+    step: 2
+  - text: Why values go in as $1 parameters and never into the SQL string
+    step: 3
+  - text: How a small repository keeps SQL out of the route handlers
+    step: 4
+  - text: How to map snake_case rows to camelCase objects, and why bigint arrives as a string
+    step: 5
+  - text: How a route turns a missing row into a 404 and a unique violation into a 409
+    step: 6
+---
+
+The shop API so far answers from memory. This lesson connects it to Postgres with the `pg` package. The SQL
+itself ([SQL Basics](#/backend/sql-basics)) and the row types
+([Typing pg queries](#/typescript/typing-express-api)) are taught elsewhere. Here you learn the Express side:
+where the connection lives, how a route reaches it, and what can go wrong.
+
+Every step has a **flow** on the stage. Boxes are the parts of the API, and the coloured messages are requests,
+queries and replies. It plays by itself. **Pause**, **Step** and **Replay** sit beside the note, and the dots
+under it jump to any hop.
+
+## A client per request
+<StepMeta short="Client per request" kind="problem" />
+
+<Flow
+  label="Each request opens its own connection to Postgres, and the connections run out"
+  w={24}
+  h={10}
+  nodes={[
+    { id: 'web', label: 'web shop', x: 0.5, y: 3.5, w: 4.5, h: 2, kind: 'client' },
+    { id: 'h', label: 'GET /products/2', sub: 'route handler', x: 9.5, y: 3.5, w: 5.5, h: 2, kind: 'server' },
+    { id: 'pg', label: 'Postgres', sub: 'max 100 connections', x: 19, y: 3.5, w: 4.5, h: 2, kind: 'db' },
+  ]}
+  hops={[
+    { from: 'web', to: 'h', label: 'GET /products/2', note: 'A shopper opens the Cap. One request, one handler call.' },
+    { from: 'h', to: 'pg', label: 'connect + login', kind: 'data', note: 'The handler opens a new connection. Postgres starts a process for it and checks the password. That costs tens of milliseconds.', tag: { pg: '1 conn' } },
+    { from: 'h', to: 'pg', label: 'SELECT Cap', kind: 'data', note: 'The real work is one short query, much cheaper than the connection that carried it.' },
+    { from: 'pg', to: 'h', label: 'Cap, 1200', kind: 'response', note: 'The row comes back.' },
+    { from: 'h', to: 'web', label: '200 Cap', kind: 'response', note: 'The reply goes out, and the connection is closed again.' },
+    { at: 'pg', note: 'At 100 requests at once, Postgres holds 100 connections and refuses the 101st with too many clients. A traffic spike becomes an outage.', tag: { pg: '100 conns' }, set: { pg: 'down' } },
+  ]}
+/>
+
+What happens if every request connects on its own? Say `GET /products/2` runs `new Client()`, then
+`connect()`, then one query, then `end()`. The connect step is the expensive part: Postgres starts a process
+per connection and checks the login. The query takes a few milliseconds, and the connection takes ten times
+that.
+
+There is a hard limit too. Postgres allows `max_connections` at once, 100 by default. A flash sale sends 150
+requests in the same second, and 50 of them fail with an error from the database. Nothing is wrong with the
+queries. The API wastes a scarce thing, the connection.
+
+The fix is to open a few connections once and **lend** them out. Step 2 builds that pool.
+
+In plain words: connecting is slow and limited, so connect once and reuse.
+
+## One Pool
+<StepMeta short="One Pool" kind="idea" />
+
+<Flow
+  label="A Pool opened at startup lends one of its connections to each query and takes it back"
+  w={24}
+  h={10}
+  nodes={[
+    { id: 'srv', label: 'server.ts', sub: 'startup', x: 0.5, y: 0.5, w: 4.5, h: 2, kind: 'server' },
+    { id: 'pool', label: 'Pool', sub: 'src/db.ts, max 10', x: 9.5, y: 3.8, w: 5.5, h: 2.4, kind: 'pattern' },
+    { id: 'h', label: 'route handlers', sub: 'pool.query()', x: 0.5, y: 7, w: 5, h: 2, kind: 'server' },
+    { id: 'pg', label: 'Postgres', x: 19.5, y: 3.8, w: 4, h: 2.4, kind: 'db' },
+  ]}
+  hops={[
+    { from: 'srv', to: 'pool', label: 'new Pool()', note: 'The Pool is created once, before the server listens. It is an object, not a connection: it opens connections when they are needed.', tag: { pool: '0 open' } },
+    { from: 'h', to: 'pool', label: 'pool.query', note: 'A handler asks the pool to run one query. It does not know or care which connection will carry it.' },
+    { from: 'pool', to: 'pg', label: 'SELECT Mug', kind: 'data', note: 'No idle connection exists yet, so the pool opens the first one and runs the query on it.', tag: { pool: '1 busy' } },
+    { from: 'pool', to: 'h', label: 'rows', kind: 'response', note: 'The rows travel back through the pool to the handler, and the pool marks the connection idle.', tag: { pool: '1 idle' } },
+    { from: 'h', to: 'pool', label: 'pool.query', note: 'The next request finds the idle connection and reuses it. No connect, no login.', set: { pool: 'good' } },
+    { at: 'pool', note: 'At most 10 queries run at once. The 11th waits in line inside the pool instead of piling onto Postgres.', tag: { pool: 'max 10' } },
+  ]}
+/>
+
+What is a pool? A **Pool** keeps up to `max` connections open and hands one to each query. When the query
+ends, the connection goes back and the next query reuses it. Create it once, in its own file, and import it
+where the app is built:
+
+```ts
+// src/db.ts
+import { Pool } from 'pg';
+import type { Config } from './config.js';
+
+export function createPool(config: Config): Pool {
+  return new Pool({ connectionString: config.DATABASE_URL, max: 10 });
+}
+```
+
+`DATABASE_URL` comes from the validated config of [Configuration](#/frameworks/ex-configuration). `max: 10`
+means at most 10 connections from this process. The function returns the pool and does not store it in a
+module variable, so `server.ts` builds it once and passes it into `createApp` as `deps.pool`. That is the
+shape from [Dependency Injection](#/backend/dp-dependency-injection), and it lets tests give the app a
+different pool.
+
+`pool.query(text, values)` is the call you use for a single statement. It borrows a connection, runs the
+statement and returns it, all in one `await`. A statement that needs several steps on the **same** connection,
+such as a transaction, borrows a client by hand. That is the next lesson.
+
+## Parameters
+<StepMeta short="Parameters" kind="technique" />
+
+<Flow
+  label="The SQL text and the value travel separately, so a hostile id is only ever a value"
+  w={24}
+  h={10}
+  nodes={[
+    { id: 'h', label: 'GET /products/:id', sub: 'route handler', x: 0.5, y: 3.5, w: 5.5, h: 2, kind: 'server' },
+    { id: 'pool', label: 'Pool', sub: 'pool.query(text, values)', x: 9.5, y: 3.5, w: 5.5, h: 2, kind: 'pattern' },
+    { id: 'pg', label: 'Postgres', sub: 'plan + value', x: 19.5, y: 3.5, w: 4, h: 2, kind: 'db' },
+  ]}
+  hops={[
+    { from: 'h', to: 'pool', label: 'text + [2]', note: 'The handler sends two things: the SQL with a $1 hole, and the array of values for the holes.' },
+    { from: 'pool', to: 'pg', label: 'parse + bind', kind: 'data', note: 'Postgres reads the SQL first and plans it. Only then does it plug the value 2 into the hole as data.', tag: { pg: 'id = 2' } },
+    { from: 'pool', to: 'h', label: 'Cap row', kind: 'response', note: 'One row: the Cap, 1200 cents.' },
+    { from: 'h', to: 'pool', label: '2 OR 1=1', note: 'An attacker sends the id "2 OR 1=1" instead.', tag: { h: 'hostile' } },
+    { from: 'pool', to: 'pg', label: 'parse + bind', kind: 'data', note: 'The SQL text is the same. The hostile string is one value, compared with an integer column, so it never becomes a command.', set: { pg: 'good' }, tag: { pg: 'no match' } },
+    { from: 'pool', to: 'h', label: '0 rows', kind: 'error', note: 'Postgres finds no id equal to that string and the handler answers 404 (or 422 once validated). Nothing leaked.' },
+  ]}
+/>
+
+How do you put the id into the query? Not by gluing it into the string:
+
+```ts
+// error: the id becomes part of the SQL
+await pool.query(`SELECT * FROM products WHERE id = ${req.params.id}`);
+
+// the id travels as a value
+await pool.query('SELECT * FROM products WHERE id = $1', [req.params.id]);
+```
+
+The first call builds `SELECT * FROM products WHERE id = 2 OR 1=1` for the hostile request, and returns
+every product. This attack is **SQL injection**. The second call sends the text with a **placeholder**, `$1`,
+and the values in an array. Postgres parses the text before it sees the values, so a value can never change
+the shape of the statement. Placeholders are numbered: `$1`, `$2`, in the order of the array.
+
+Use `$n` for **values** only. A column or table name cannot be a placeholder; if one must vary, pick it from
+a fixed list in code (`sort` is `price` or `name`, never raw input). Every param in `req.params` is a string.
+Postgres converts `'2'` to the integer for an `id` column, and a non-number such as `'abc'` fails with an
+error. [Validation Middleware with Zod](#/frameworks/ex-validation) rejects it earlier with a 422.
+
+<Callout kind="watch-out">Template literals look safe and are not. A `$1` in the SQL text and a value in the array is the only form that keeps data out of the command.</Callout>
+
+## A repository
+<StepMeta short="Repository" kind="technique" />
+
+<Flow
+  label="A route calls the products repository, which owns the SQL and talks to the pool"
+  w={24}
+  h={10}
+  nodes={[
+    { id: 'r', label: 'GET /products/:id', sub: 'routes/products.ts', x: 0.5, y: 3.5, w: 5.5, h: 2, kind: 'server' },
+    { id: 'repo', label: 'productsRepo', sub: 'findById, list', x: 9.5, y: 3.5, w: 5, h: 2, kind: 'pattern' },
+    { id: 'pool', label: 'Pool', x: 18, y: 0.8, w: 3.5, h: 2, kind: 'plain' },
+    { id: 'pg', label: 'Postgres', x: 18, y: 6.4, w: 3.5, h: 2, kind: 'db' },
+  ]}
+  hops={[
+    { from: 'r', to: 'repo', label: 'findById(2)', note: 'The route asks a question in the shop\'s words. It holds no SQL.' },
+    { from: 'repo', to: 'pool', label: 'query + [2]', note: 'The repository owns the statement text and the placeholder.' },
+    { from: 'pool', to: 'pg', label: 'SELECT', kind: 'data', note: 'The pool lends a connection and runs it.' },
+    { from: 'pg', to: 'repo', label: 'row', kind: 'response', note: 'The raw row comes back with snake_case column names.', tag: { repo: 'price_cents' } },
+    { at: 'repo', note: 'The repository converts the row to a Product and returns null when there is no row.', tag: { repo: 'Product' }, set: { repo: 'good' } },
+    { from: 'repo', to: 'r', label: 'Product | null', kind: 'response', note: 'The route gets an object it can use, and never sees a rows array.' },
+  ]}
+/>
+
+Where should the SQL live? In one small module per table, so a column rename is one edit. A
+**repository** is an object with a few named methods, one query each. A factory takes the pool and returns it:
+
+```ts
+export function productsRepo(pool: Pool) {
+  return {
+    async findById(id: number): Promise<Product | null> {
+      const { rows } = await pool.query(
+        'SELECT id, name, price_cents, stock FROM products WHERE id = $1',
+        [id],
+      );
+      return rows[0] ? toProduct(rows[0]) : null;
+    },
+    async list(sort: 'price' | 'name'): Promise<Product[]> {
+      const order = sort === 'price' ? 'price_cents' : 'name';
+      const { rows } = await pool.query(
+        `SELECT id, name, price_cents, stock FROM products ORDER BY ${order}`,
+      );
+      return rows.map(toProduct);
+    },
+  };
+}
+```
+
+Read it top to bottom. `pool.query` returns `{ rows, rowCount }`. `findById(2)` returns the Cap, and
+`findById(99)` returns `null`: the repository reports "no such product" as a value, and the route decides it
+is a 404. In `list`, the template literal is safe because `order` is one of two constants chosen by code, not
+by the client. The columns are named instead of `SELECT *`, so a new column does not leak into responses by
+accident. The factory shape is the same as the router factories of [Routers & Mounting](#/frameworks/ex-routers).
+
+## Rows to objects
+<StepMeta short="Rows to objects" kind="technique" />
+
+<Flow
+  label="A mapper turns the snake_case row into a camelCase product and converts types that pg returns as strings"
+  w={24}
+  h={10}
+  nodes={[
+    { id: 'pg', label: 'Postgres', sub: 'row', x: 0.5, y: 3.5, w: 4.5, h: 2, kind: 'db' },
+    { id: 'map', label: 'toProduct', sub: 'mapper', x: 9.5, y: 3.5, w: 5, h: 2, kind: 'pattern' },
+    { id: 'obj', label: 'Product', sub: 'camelCase', x: 19, y: 3.5, w: 4.5, h: 2, kind: 'interface' },
+  ]}
+  hops={[
+    { from: 'pg', to: 'map', label: 'price_cents: 1200', kind: 'data', note: 'The Cap arrives as a plain object with the column names as keys.', tag: { pg: 'snake_case' } },
+    { at: 'map', note: 'Integer columns arrive as JavaScript numbers. A bigint or numeric column would arrive as the string "1200", because a number cannot hold every bigint.', tag: { map: 'checks types' } },
+    { from: 'map', to: 'obj', label: 'priceCents: 1200', kind: 'data', note: 'The mapper renames the key and keeps the cents. Money stays an integer.', set: { obj: 'good' } },
+    { at: 'obj', note: 'Handlers and the JSON response now use one naming style. The database naming never leaves the repository.', tag: { obj: 'Product' } },
+  ]}
+/>
+
+Why not return `rows[0]` as it is? Two reasons. Postgres columns are `snake_case` (`price_cents`) and the
+JSON of the web shop is `camelCase` (`priceCents`). And `pg` has a type rule you must know: a column typed
+`bigint` or `numeric` comes back as a **string**, because a JavaScript number cannot hold every 64-bit
+integer. An `integer` column such as `price_cents` or `stock` arrives as a number.
+
+A mapper handles both in one place:
+
+```ts
+function toProduct(row: ProductRow): Product {
+  return {
+    id: row.id,
+    name: row.name,
+    priceCents: row.price_cents,
+    stock: row.stock,
+  };
+}
+```
+
+For the Cap, `{ id: 2, name: 'Cap', price_cents: 1200, stock: 4 }` becomes
+`{ id: 2, name: 'Cap', priceCents: 1200, stock: 4 }`. If `total_cents` on `orders` were a `bigint`, you would
+write `totalCents: Number(row.total_cents)` here, and nowhere else. `ProductRow` is the row type from
+[Typing pg queries](#/typescript/typing-express-api). The mapper is a pure function, so you can test it with
+no database.
+
+## Using it in a route
+<StepMeta short="In a route" kind="technique" />
+
+<Flow
+  label="The route asks the repository, then answers 200 with the product or a 404 problem"
+  w={24}
+  h={10}
+  nodes={[
+    { id: 'web', label: 'web shop', x: 0.5, y: 3.5, w: 4, h: 2, kind: 'client' },
+    { id: 'r', label: 'GET /products/:id', sub: 'routes/products.ts', x: 8.5, y: 3.5, w: 5.5, h: 2, kind: 'server' },
+    { id: 'repo', label: 'productsRepo', sub: 'findById', x: 18.5, y: 3.5, w: 5, h: 2, kind: 'pattern' },
+    { id: 'eh', label: 'errorHandler', sub: '404 problem', x: 8.5, y: 8.5, w: 5.5, h: 1.5, kind: 'worker' },
+  ]}
+  hops={[
+    { from: 'web', to: 'r', label: 'GET /products/2', note: 'The Cap.' },
+    { from: 'r', to: 'repo', label: 'findById(2)', note: 'The handler converts the string param to a number, then asks.' },
+    { from: 'repo', to: 'r', label: 'Cap', kind: 'response', note: 'A product comes back.', tag: { r: 'found' } },
+    { from: 'r', to: 'web', label: '200 Cap', kind: 'response', note: 'res.json sends it as JSON.' },
+    { from: 'web', to: 'r', label: 'GET /products/99', note: 'A product that does not exist.', tag: { r: '' } },
+    { from: 'repo', to: 'r', label: 'null', kind: 'data', note: 'The repository returns null, not an error. Whether that is a 404 is the route\'s call.', tag: { r: 'null' } },
+    { from: 'r', to: 'eh', label: 'next(HttpError)', kind: 'error', note: 'The handler throws a 404. Express 5 forwards it to the error handler, which writes the problem body.', set: { eh: 'hot' } },
+  ]}
+/>
+
+How does the route use it? Build the repository once in `createApp`, hand it to the router, and read the id
+from the path:
+
+```ts
+router.get('/:id', async (req, res) => {
+  const product = await deps.products.findById(Number(req.params.id));
+  if (!product) {
+    throw new HttpError(404, 'not-found', 'No product with that id');
+  }
+  res.json(product);
+});
+```
+
+`Number('2')` is `2`. The handler `await`s the repository and checks for `null`. For id 2 it answers
+`200` with the Cap. For id 99 it throws an `HttpError` with status 404. In Express 5 a throw inside an async
+handler reaches the error middleware by itself ([Async Handlers & Errors](#/frameworks/ex-async-errors)), and
+[Error Middleware & Problem Details](#/frameworks/ex-error-handling) turns it into the
+`application/problem+json` body with the `not-found` type.
+
+The route knows HTTP: params, status codes, the body. It does not know SQL. The repository knows SQL and not
+HTTP. Neither imports the other's world, which is the split of
+[Structuring a Larger App](#/frameworks/ex-app-structure).
+
+## Unique violations
+<StepMeta short="Unique violations" kind="case" />
+
+<Flow
+  label="Registering a second account with the same email fails on a unique index, and the route answers 409"
+  w={24}
+  h={10}
+  nodes={[
+    { id: 'web', label: 'web shop', x: 0.5, y: 3.5, w: 4, h: 2, kind: 'client' },
+    { id: 'r', label: 'POST /users', sub: 'route handler', x: 8.5, y: 3.5, w: 5, h: 2, kind: 'server' },
+    { id: 'pg', label: 'Postgres', sub: 'unique(email)', x: 18.5, y: 3.5, w: 5, h: 2, kind: 'db' },
+    { id: 'eh', label: 'errorHandler', x: 8.5, y: 7.8, w: 5, h: 2, kind: 'worker' },
+  ]}
+  hops={[
+    { from: 'web', to: 'r', label: 'ana@shop.test', note: 'Someone signs up with the email Ana already uses.' },
+    { from: 'r', to: 'pg', label: 'INSERT user', kind: 'data', note: 'Checking first with a SELECT would race with a second sign-up. Let the database decide.' },
+    { from: 'pg', to: 'r', label: 'error 23505', kind: 'error', note: 'The unique index rejects the row. pg throws an error whose code is the string 23505.', set: { pg: 'hot' }, tag: { pg: '23505' } },
+    { at: 'r', note: 'The route catches it, checks err.code, and rethrows a domain error. Any other code is a real bug and goes on untouched.', tag: { r: 'code check' } },
+    { from: 'r', to: 'eh', label: 'next(HttpError 409)', kind: 'error', note: 'One shape for every conflict, like the other 4xx answers.' },
+    { from: 'eh', to: 'web', label: '409 invalid-state', kind: 'error', note: 'The shopper learns the email is taken. They did not cause a 500.', set: { eh: 'good' } },
+  ]}
+/>
+
+What if the database refuses the write? A table with `UNIQUE (email)` rejects a second `ana@shop.test`. `pg`
+throws an error with a `code` property set to the Postgres error code. `'23505'` means a unique violation. A
+route maps it to a 409:
+
+```ts
+try {
+  await deps.users.insert(email, passwordHash);
+} catch (err) {
+  if ((err as { code?: string }).code === '23505') {
+    throw new HttpError(409, 'invalid-state', 'Email already registered');
+  }
+  throw err;
+}
+```
+
+The last line matters: only the one code you expect is translated, and every other failure keeps travelling
+up as a 500. Do not run a `SELECT` first to see if the email is free. Two sign-ups can pass that check at the
+same moment, and both would insert. The index is the only judge that cannot be raced, so let the insert fail
+and read the code. The `40001` code, a serialization failure, is a retry case for
+[Transactions in Routes](#/frameworks/ex-transactions).
+
+The `users` table also has a `role` column, `'customer'` or `'admin'` with a default of `'customer'`, added by migration `005_user_role`. New sign-ups get the default.
+
+## Pool health
+<StepMeta short="Pool health" kind="technique" />
+
+<Flow
+  label="The pool reports idle connection errors, and its size must fit under Postgres's connection limit"
+  w={24}
+  h={10}
+  nodes={[
+    { id: 'a1', label: 'API instance 1', sub: 'max 10', x: 0.5, y: 0.8, w: 5, h: 2, kind: 'server' },
+    { id: 'a2', label: 'API instance 2', sub: 'max 10', x: 0.5, y: 3.9, w: 5, h: 2, kind: 'server' },
+    { id: 'a3', label: 'API instance 3', sub: 'max 10', x: 0.5, y: 7, w: 5, h: 2, kind: 'server' },
+    { id: 'pg', label: 'Postgres', sub: 'max_connections 100', x: 17.5, y: 3.9, w: 6, h: 2, kind: 'db' },
+  ]}
+  hops={[
+    { from: 'a1', to: 'pg', label: '10 conns', kind: 'data', note: 'Each process has its own pool, so three instances can open 3 x 10 = 30 connections.', tag: { pg: '10' } },
+    { from: 'a2', to: 'pg', label: '10 conns', kind: 'data', note: 'Sizing is a sum, not a per-process guess.', tag: { pg: '20' } },
+    { from: 'a3', to: 'pg', label: '10 conns', kind: 'data', note: '30 of 100. Twelve instances would need 120, and the last ones would be refused.', tag: { pg: '30' } },
+    { from: 'pg', to: 'a1', label: 'connection reset', kind: 'error', note: 'A restart or a network blip kills an idle connection that no query is using.', set: { pg: 'hot' } },
+    { at: 'a1', note: 'The pool emits an error event. With no listener, Node treats it as uncaught and the process dies.', tag: { a1: 'no listener' }, set: { a1: 'down' } },
+    { at: 'a1', note: 'pool.on(\'error\') logs it and carries on. The pool drops the dead connection and opens another when needed.', tag: { a1: 'logged' }, set: { a1: 'good', pg: 'normal' } },
+  ]}
+/>
+
+How big should the pool be, and what happens when a connection dies? Size first. `max` is per process. Three
+instances with `max: 10` can hold 30 connections, and Postgres allows 100 by default, shared with migrations,
+admin tools and background workers. Keep the sum across all instances below `max_connections` with some room.
+A bigger pool does not make queries faster: past a few connections per CPU core, Postgres only does more
+queuing. Start at 10 and measure.
+
+Now failures. An idle connection can die while nobody uses it. `pg` reports that as an `error` event on the
+pool, and in Node an `error` event with no listener crashes the process:
+
+```ts
+pool.on('error', (err) => {
+  log.error({ err }, 'idle pg client failed');
+});
+```
+
+Register it where the pool is created. On shutdown, call `await pool.end()` so connections close cleanly
+([Production-Ready Express](#/frameworks/ex-production)). A query that waits too long for a free connection
+is a sign that `max` is too small, or that a client was borrowed and never returned, the bug of the next
+lesson.
+
+## Recap
+<StepMeta short="Recap" kind="recap" />
+
+<Flow
+  label="A route calls a repository, which uses the shared Pool with parameters, and maps the row back"
+  w={24}
+  h={10}
+  nodes={[
+    { id: 'r', label: 'route', sub: 'HTTP only', x: 0.2, y: 3.5, w: 3.8, h: 2, kind: 'server' },
+    { id: 'repo', label: 'repository', sub: 'SQL + mapper', x: 6.7, y: 3.5, w: 3.8, h: 2, kind: 'pattern' },
+    { id: 'pool', label: 'Pool', sub: 'max 10', x: 13.2, y: 3.5, w: 3.8, h: 2, kind: 'plain' },
+    { id: 'pg', label: 'Postgres', x: 19.8, y: 3.5, w: 3.8, h: 2, kind: 'db' },
+  ]}
+  hops={[
+    { from: 'r', to: 'repo', label: 'findById(2)', note: 'The route speaks in shop words.' },
+    { from: 'repo', to: 'pool', label: 'text + [2]', note: 'SQL with $1, value in an array.' },
+    { from: 'pool', to: 'pg', label: 'SELECT', kind: 'data', note: 'One shared pool lends a connection.' },
+    { from: 'pool', to: 'repo', label: 'row', kind: 'response', note: 'The repository maps snake_case to camelCase.', set: { repo: 'good' } },
+    { from: 'repo', to: 'r', label: 'Product | null', kind: 'response', note: 'The route turns null into a 404 and 23505 into a 409.' },
+  ]}
+/>
+
+The database is one more dependency of the app, and `pg` asks you to treat it with care.
+
+- Connecting is slow and limited, so create **one** `Pool` at startup and pass it into `createApp`.
+- `pool.query(text, values)` borrows a connection for one statement. Values always go in as `$1`, `$2`,
+  never into the SQL string.
+- A repository per table keeps SQL out of handlers and returns `null` for a missing row. The route chooses
+  the 404.
+- Map rows to objects once. `price_cents` becomes `priceCents`, and `bigint` and `numeric` arrive as strings.
+- Translate only the codes you expect: `'23505'` is a 409, anything else stays a 500.
+- Size the pool as a sum across instances, and listen for `pool.on('error')`.
+
+Next, [Transactions in Routes](#/frameworks/ex-transactions) borrows one client for several statements, so an
+order is saved all together or not at all.

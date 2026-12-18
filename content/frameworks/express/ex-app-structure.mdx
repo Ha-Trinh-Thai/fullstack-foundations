@@ -1,0 +1,395 @@
+---
+title: "Structuring a Larger App"
+order: 15
+group: "Data & Configuration"
+summary: "Grow the shop API without a fat app.ts: routers that only translate HTTP, services that hold the rules, createApp as the composition root, and fakes swapped in for tests."
+minutes: 15
+level: intermediate
+status: ready
+learn:
+  - text: Why one route that mixes SQL, rules and HTTP becomes hard to change and test
+    step: 1
+  - text: What the router, the service and the repository each own
+    step: 2
+  - text: How to write an OrdersService that never sees req or res
+    step: 3
+  - text: How a thin handler parses, calls the service and maps the result to a status
+    step: 4
+  - text: How createApp and server.ts build and wire the real dependencies
+    step: 5
+  - text: How a test swaps in a fake service without a database
+    step: 6
+---
+
+The shop API now has routers, validation, a pool and transactions. The risk is no longer a missing feature. It
+is a route handler that grows to 80 lines because it is the only place anything can go. This lesson gives each
+kind of code a home. The layering ideas are taught in [Layered Architecture](#/backend/dp-layered) and
+[Ports & Adapters](#/backend/dp-hexagonal), and the wiring in
+[Dependency Injection](#/backend/dp-dependency-injection). Here you apply them to Express files.
+
+Every step has a **flow** on the stage. Boxes are the layers of the API, and the coloured messages are
+requests, calls and replies. **Pause**, **Step** and **Replay** sit beside the note, and the dots under it
+jump to any hop.
+
+## The fat route
+<StepMeta short="Fat route" kind="problem" />
+
+<Flow
+  label="One handler parses the request, checks stock rules, writes SQL and builds the response"
+  w={24}
+  h={10}
+  nodes={[
+    { id: 'web', label: 'web shop', x: 0.5, y: 3.5, w: 4.5, h: 2, kind: 'client' },
+    { id: 'h', label: 'POST /orders', sub: 'one 80-line handler', x: 9.5, y: 3.5, w: 5.5, h: 2, kind: 'server' },
+    { id: 'pg', label: 'Postgres', x: 19.5, y: 3.5, w: 4, h: 2, kind: 'db' },
+  ]}
+  hops={[
+    { from: 'web', to: 'h', label: 'POST /orders', note: 'Ana orders 2 Mugs and 1 Cap.' },
+    { at: 'h', note: 'The handler reads req.body, checks the quantities, and decides which product ids are valid.', tag: { h: 'HTTP + rules' } },
+    { from: 'h', to: 'pg', label: 'BEGIN, INSERT...', kind: 'data', note: 'It builds SQL strings, opens a transaction and updates stock, all in the same function.', tag: { h: 'SQL too' } },
+    { from: 'pg', to: 'h', label: 'rows', kind: 'data', note: 'It maps rows by hand, and computes the total: 2 x 800 + 1200 = 2800 cents.' },
+    { from: 'h', to: 'web', label: '201 order 43', kind: 'response', note: 'Then it picks the status code and writes the JSON. Four jobs in one place.', set: { h: 'hot' } },
+    { at: 'h', note: 'To test the stock rule you now need a running Express app and a database. To add a second entry point, such as a CLI, you copy the whole body.', tag: { h: 'stuck' } },
+  ]}
+/>
+
+What is wrong with one handler that does everything? It works, and it is what a first version looks like.
+The `POST /orders` handler reads the body, applies the rules (quantity 1 to 10, enough stock), writes SQL,
+computes the total and chooses the status code. Every change to any of those touches the same function.
+
+Two costs appear fast. **Testing:** to check "2 Mugs and 1 Cap total 2800 cents" you need an HTTP request and
+a real database, because the rule is tangled with both. **Reuse:** an admin script that places an order for a
+customer cannot call the route, so it copies the rules, and the copy drifts. The fix is to separate the jobs,
+the idea of [Layered Architecture](#/backend/dp-layered) ("The fat controller").
+
+In plain words: when one function does four jobs, you cannot test or reuse any of them alone.
+
+## Three jobs
+<StepMeta short="Three jobs" kind="idea" />
+
+<Flow
+  label="The router translates HTTP, the service holds the shop rules, and the repository holds the SQL"
+  w={24}
+  h={10}
+  nodes={[
+    { id: 'web', label: 'web shop', x: 0.3, y: 3.5, w: 3.2, h: 2, kind: 'client' },
+    { id: 'r', label: 'router', sub: 'HTTP only', x: 6, y: 3.5, w: 3.6, h: 2, kind: 'server' },
+    { id: 's', label: 'service', sub: 'shop rules', x: 12.2, y: 3.5, w: 3.6, h: 2, kind: 'pattern' },
+    { id: 'repo', label: 'repository', sub: 'SQL', x: 18.4, y: 3.5, w: 3.6, h: 2, kind: 'plain' },
+    { id: 'pg', label: 'Postgres', x: 18.4, y: 7.8, w: 3.6, h: 1.8, kind: 'db' },
+  ]}
+  zones={[
+    { x: 5.2, y: 1.8, w: 17.6, h: 8.2, title: 'src/' },
+  ]}
+  hops={[
+    { from: 'web', to: 'r', label: 'POST /orders', note: 'The router is the only layer that knows req and res.' },
+    { from: 'r', to: 's', label: 'place(1, items)', note: 'It turns HTTP into a plain call: user id 1 and a list of items. No Express types cross this line.' },
+    { from: 's', to: 'repo', label: 'save', note: 'The service decides what is allowed and what the total is, then asks for storage.' },
+    { from: 'repo', to: 'pg', label: 'INSERT', kind: 'data', note: 'Only the repository writes SQL, so a column change touches one file.' },
+    { from: 's', to: 'r', label: 'order 43', kind: 'response', note: 'The service returns an order object, or throws a domain error.' },
+    { from: 'r', to: 'web', label: '201', kind: 'response', note: 'The router picks the status and the body. 201 and the Location header are HTTP, so they belong here.' },
+  ]}
+/>
+
+What is each layer for? Three jobs, three kinds of file, and a rule about who may call whom:
+
+- The **router** translates. It reads `req`, calls a service, and writes `res`. It knows status codes and
+  headers.
+- The **service** holds the **shop rules**: quantity limits, the total, "only a `'pending'` order can be
+  cancelled". It knows nothing about HTTP or SQL syntax.
+- The **repository** holds the SQL for one table, as in [Postgres with pg](#/frameworks/ex-postgres).
+
+Calls go **down**: the router calls the service, the service calls the repository, never the other way. A
+repository that imported Express could not be used by a script, and a service that read `req.user` could not
+be tested without a request. The difference from a classic "controller" is only the name: in Express the
+router file plays that part.
+
+## OrdersService
+<StepMeta short="OrdersService" kind="technique" />
+
+<Flow
+  label="OrdersService receives plain values, applies the rules, writes inside a transaction and returns an Order"
+  w={24}
+  h={10}
+  nodes={[
+    { id: 'in', label: 'place(1, items)', sub: 'plain values', x: 0.5, y: 3.5, w: 5, h: 2, kind: 'interface' },
+    { id: 's', label: 'OrdersService', sub: 'services/orders.ts', x: 9.5, y: 3.5, w: 5.5, h: 2, kind: 'pattern' },
+    { id: 'repo', label: 'repositories', sub: 'products, orders', x: 19, y: 0.8, w: 4.5, h: 2, kind: 'plain' },
+    { id: 'pg', label: 'Postgres', x: 19, y: 6.4, w: 4.5, h: 2, kind: 'db' },
+  ]}
+  hops={[
+    { from: 'in', to: 's', label: 'userId, items', note: 'No req, no res. The same call works from a route, a test or a script.' },
+    { from: 's', to: 'repo', label: 'findById', note: 'The service loads each product to get the real price. It never trusts a price sent by the client.' },
+    { at: 's', note: 'Total: 2 Mugs x 800 + 1 Cap x 1200 = 2800 cents.', tag: { s: '2800' } },
+    { from: 's', to: 'pg', label: 'withTransaction', kind: 'data', note: 'It saves the order and lowers stock in one transaction, from the previous lesson.' },
+    { from: 's', to: 'in', label: 'Order 43', kind: 'response', note: 'It returns an Order, or throws OutOfStockError when the Tote is empty.', set: { s: 'good' } },
+  ]}
+/>
+
+What does a service look like? A class that gets its dependencies in the constructor and has methods named
+in shop words:
+
+```ts
+export class OrdersService {
+  constructor(
+    private pool: Pool,
+    private products: ProductsRepo,
+    private orders: OrdersRepo,
+  ) {}
+
+  async place(userId: number, items: Item[]): Promise<Order> {
+    const total = await this.totalFor(items);
+    return withTransaction(this.pool, async (client) => {
+      const order = await this.orders.insert(client, userId, total);
+      await this.orders.insertLines(client, order.id, items);
+      return order;
+    });
+  }
+}
+```
+
+`totalFor` loads each product and sums `qty * priceCents`: 2 x 800 + 1 x 1200 = 2800. `place` then saves the
+order and its lines in one transaction (and, in the real file, lowers the stock as in
+[Transactions in Routes](#/frameworks/ex-transactions)). The signature carries the point: `userId: number`
+and `items: Item[]`, not `req`. Nothing here imports `express`. A failure is a thrown `OutOfStockError`, and
+the error handler turns it into a 409. The service decides **what** happened, and HTTP decides **how to say it**.
+
+## Thin handlers
+<StepMeta short="Thin handlers" kind="technique" />
+
+<Flow
+  label="A handler validates, calls the service once, and maps the result to a status and a header"
+  w={24}
+  h={10}
+  nodes={[
+    { id: 'web', label: 'web shop', x: 0.5, y: 3.5, w: 4.5, h: 2, kind: 'client' },
+    { id: 'mw', label: 'requireAuth', sub: 'validate()', x: 8.5, y: 0.6, w: 5, h: 2, kind: 'plain' },
+    { id: 'h', label: 'handler', sub: 'routes/orders.ts', x: 8.5, y: 6.4, w: 5, h: 2, kind: 'server' },
+    { id: 's', label: 'OrdersService', x: 18.5, y: 6.4, w: 5, h: 2, kind: 'pattern' },
+  ]}
+  hops={[
+    { from: 'web', to: 'mw', label: 'POST /orders', note: 'Authentication and validation run before the handler, as middleware.' },
+    { from: 'mw', to: 'h', label: 'req.user, body', kind: 'data', note: 'The handler gets a verified user and a validated body. It checks nothing itself.', set: { h: 'good' } },
+    { from: 'h', to: 's', label: 'place(1, items)', note: 'Parse, call: one line of real work.' },
+    { from: 's', to: 'h', label: 'Order 43', kind: 'response', note: 'The service returns the order.' },
+    { from: 'h', to: 'web', label: '201 + Location', kind: 'response', note: 'Map to HTTP: status 201 and Location /orders/43. A thrown error would skip this line and go to the error handler.' },
+  ]}
+/>
+
+How much should a handler do? Three things: **parse** what Express hands it, **call** the service once, and
+**map** the answer to HTTP. Here is the router factory for orders:
+
+```ts
+export function ordersRouter(deps: AppDeps): Router {
+  const router = express.Router();
+  router.use(requireAuth(deps));
+
+  router.post('/', validate({ body: createOrder }), async (req, res) => {
+    const { items } = req.body as CreateOrder;
+    const order = await deps.orders.place(req.user!.id, items);
+    res.status(201).location(`/orders/${order.id}`).json(order);
+  });
+
+  return router;
+}
+```
+
+`requireAuth` and `validate` run first, so the handler reads `req.user!.id` (set by the token check, see
+[Login with JWT](#/frameworks/ex-jwt-auth)) and the validated body in `req.body`. The handler has no
+`if`, no SQL and no rule. If it throws, Express 5 sends the error to the error middleware. A good test of
+thinness: if you can describe the handler as "call X, answer with status Y", it is thin enough.
+
+## The composition root
+<StepMeta short="Composition root" kind="technique" />
+
+<Flow
+  label="server.ts builds the real dependencies once and passes them to createApp, which wires the routers"
+  w={24}
+  h={10}
+  nodes={[
+    { id: 'srv', label: 'server.ts', sub: 'composition root', x: 0.5, y: 3.5, w: 5, h: 2, kind: 'server' },
+    { id: 'deps', label: 'deps', sub: 'config, pool, services', x: 9.2, y: 0.6, w: 5.5, h: 2, kind: 'interface' },
+    { id: 'app', label: 'createApp(deps)', sub: 'src/app.ts', x: 9.2, y: 6.4, w: 5.5, h: 2, kind: 'pattern' },
+    { id: 'rt', label: 'routers', sub: 'ordersRouter(deps)', x: 19, y: 6.4, w: 4.5, h: 2, kind: 'server' },
+  ]}
+  hops={[
+    { at: 'srv', note: 'This is the only place that calls new: the pool from the config, the repositories from the pool, the services from the repositories.', tag: { srv: 'new ...' } },
+    { from: 'srv', to: 'deps', label: 'build', kind: 'data', note: 'The result is one AppDeps object: config, pool, orders, products, users, log.' },
+    { from: 'deps', to: 'app', label: 'createApp(deps)', kind: 'data', note: 'The app does not build anything. It receives its dependencies and returns an Express app.' },
+    { from: 'app', to: 'rt', label: 'ordersRouter(deps)', note: 'Each router factory takes the pieces it needs and mounts its routes.', set: { rt: 'good' } },
+    { from: 'srv', to: 'app', label: 'listen(3000)', note: 'server.ts then listens. createApp never does, which is what lets tests use the app.', set: { app: 'good' } },
+  ]}
+/>
+
+Who creates all these objects? One place, the **composition root**, which is `server.ts`. It builds the real
+things in order, and hands them to `createApp`:
+
+```ts
+const config = loadConfig();
+const pool = createPool(config);
+const products = new ProductsService(productsRepo(pool));
+const orders = new OrdersService(pool, productsRepo(pool), ordersRepo());
+const app = createApp({ config, pool, orders, products, users, log });
+app.listen(config.PORT);
+```
+
+Read it as a recipe: the config first, the pool from the config, the services from the pool. `createApp` takes
+the finished `deps` and mounts `ordersRouter(deps)` and the others. No router imports the pool from a
+module; it receives what it needs. That is
+[Dependency Injection](#/backend/dp-dependency-injection) with plain function arguments and no container.
+The cost is that adding a dependency means touching `server.ts` and `AppDeps`. The benefit is that you can see
+the whole graph in 10 lines.
+
+## Swapping fakes
+<StepMeta short="Fakes" kind="technique" />
+
+<Flow
+  label="A test builds the same app with a fake OrdersService, so the route runs without a database"
+  w={24}
+  h={10}
+  nodes={[
+    { id: 't', label: 'test', sub: 'supertest', x: 0.5, y: 3.5, w: 4.5, h: 2, kind: 'client' },
+    { id: 'app', label: 'createApp', sub: '{ ...deps, orders: fake }', x: 8.5, y: 3.5, w: 6, h: 2, kind: 'pattern' },
+    { id: 'fake', label: 'fake OrdersService', sub: 'returns order 43', x: 18.5, y: 0.6, w: 5, h: 2, kind: 'interface' },
+    { id: 'pg', label: 'Postgres', sub: 'not used', x: 18.5, y: 6.8, w: 5, h: 2, kind: 'db' },
+  ]}
+  hops={[
+    { at: 'app', note: 'The test spreads the real deps and replaces only orders. Everything else stays as built.', tag: { app: 'orders: fake' } },
+    { from: 't', to: 'app', label: 'POST /orders', note: 'A request goes through the real router, auth and validation.' },
+    { from: 'app', to: 'fake', label: 'place(1, items)', note: 'The handler calls the service it was given. It cannot tell the difference.' },
+    { from: 'fake', to: 'app', label: 'Order 43', kind: 'response', note: 'The fake returns a ready order, or throws OutOfStockError on demand.', set: { fake: 'good' } },
+    { from: 'app', to: 't', label: '201', kind: 'response', note: 'The test checks the status and the Location header. It never touched Postgres.', set: { pg: 'normal' } },
+  ]}
+/>
+
+What does this buy you? Because the router receives `deps.orders`, a test can pass a different one:
+
+```ts
+const fakeOrders = { place: async () => ({ id: 43, totalCents: 2800 }) };
+const app = createApp({ ...deps, orders: fakeOrders as OrdersService });
+await request(app).post('/orders').set('Authorization', token).send(body)
+  .expect(201).expect('Location', '/orders/43');
+```
+
+`{ ...deps, orders: fakeOrders }` copies the real dependencies and overrides one. To test the 409 path, the
+fake throws `new OutOfStockError(3)` and the test expects `409`. This checks the router, the middleware and
+the error handler together, with no database. The service's own rules get their own tests with a fake
+repository ([Testing Routes with supertest](#/frameworks/ex-testing-routes) and
+[Testing Middleware & Services](#/frameworks/ex-testing-units)). A fake like this is a hand-written stand-in, a
+**test double**.
+
+## Feature folders
+<StepMeta short="Feature folders" kind="case" />
+
+<Flow
+  label="Everything about orders sits in one folder: router, service, repository and schemas"
+  w={24}
+  h={11}
+  nodes={[
+    { id: 'app', label: 'app.ts', sub: 'mounts routers', x: 0.5, y: 4.5, w: 4.5, h: 2, kind: 'pattern' },
+    { id: 'rt', label: 'router.ts', sub: 'orders/', x: 9, y: 0.4, w: 4.5, h: 1.6, kind: 'server' },
+    { id: 'sv', label: 'service.ts', sub: 'orders/', x: 9, y: 4.6, w: 4.5, h: 1.6, kind: 'server' },
+    { id: 'rp', label: 'repo.ts', sub: 'orders/', x: 9, y: 8.8, w: 4.5, h: 1.6, kind: 'plain' },
+    { id: 'sc', label: 'schemas.ts', sub: 'zod, orders/', x: 18.5, y: 4.5, w: 5, h: 2, kind: 'interface' },
+  ]}
+  zones={[
+    { x: 8.2, y: 0, w: 6.1, h: 10.8, title: 'src/orders/' },
+  ]}
+  hops={[
+    { from: 'app', to: 'rt', label: 'ordersRouter', note: 'app.ts imports one thing from the folder: the router factory.' },
+    { from: 'rt', to: 'sv', label: 'place()', note: 'Inside the folder, calls still go down.' },
+    { from: 'sv', to: 'rp', label: 'insert()', note: 'The repository is private to the feature. Nothing outside should call it.' },
+    { from: 'rt', to: 'sc', label: 'createOrder', kind: 'data', note: 'The router and its tests share the schema that validates the body.', set: { sc: 'good' } },
+    { at: 'app', note: 'A new teammate adds order export by opening src/orders/ and nothing else.', tag: { app: 'one folder' } },
+  ]}
+/>
+
+How should the files be arranged? You can group by **kind** (`routes/`, `services/`, `repos/`), or by
+**feature** (`orders/`, `products/`, `auth/`). A first project works with the first. Once there are ten
+features, the second is easier: changing orders means opening one folder instead of four.
+
+```text
+src/
+  app.ts            createApp
+  server.ts         composition root
+  orders/
+    router.ts       ordersRouter(deps)
+    service.ts      OrdersService
+    repo.ts         SQL for orders
+    schemas.ts      createOrder, orderParams
+  products/         the same four files
+  auth/             router, tokens, schemas
+  middleware/       requireAuth, validate, errorHandler
+```
+
+The rule that keeps it tidy: a feature folder exports its router factory and its service type, and other
+folders import only those. `orders` may call `ProductsService`, but never reach into `products/repo.ts`. The
+shared pieces that every feature uses (`middleware/`, `errors.ts`, `db.ts`) stay at the top.
+
+## When it is too much
+<StepMeta short="When too much" kind="idea" />
+
+<Flow
+  label="A three-route app needs one file, a thirty-route app needs layers, and Nest generates the wiring for you"
+  w={24}
+  h={10}
+  nodes={[
+    { id: 'small', label: 'small app', sub: '3 routes, 1 file', x: 0.5, y: 3.5, w: 5, h: 2, kind: 'server' },
+    { id: 'big', label: 'shop API', sub: '30 routes, layers', x: 9.5, y: 3.5, w: 5, h: 2, kind: 'pattern' },
+    { id: 'nest', label: 'NestJS', sub: 'modules + DI', x: 19, y: 3.5, w: 4.5, h: 2, kind: 'worker' },
+  ]}
+  hops={[
+    { at: 'small', note: 'Three routes and one table: a service that only forwards to the repository adds files and no clarity.', tag: { small: 'too much' } },
+    { from: 'small', to: 'big', label: 'grows', note: 'The signs it is time: a rule is needed in two places, a test needs a database to check arithmetic, app.ts passes 300 lines.', set: { big: 'good' } },
+    { at: 'big', note: 'You now keep AppDeps, the factories and server.ts in step by hand. That is the cost of plain Express.', tag: { big: 'manual wiring' } },
+    { from: 'big', to: 'nest', label: 'same shape', note: 'Nest keeps the same three jobs and automates the wiring with decorators and a container.', set: { nest: 'good' } },
+    { at: 'nest', note: 'Controllers are routers, providers are services and repositories, modules are feature folders.', tag: { nest: 'same idea' } },
+  ]}
+/>
+
+Is all this structure always worth it? No. For three routes and one table, a service that only forwards a call
+to the repository is a file you must read and learn nothing from. [Layered Architecture](#/backend/dp-layered)
+("When layers become ceremony") says the same. Add a layer when it removes a pain: a rule needed in two
+entry points, a test that needs a database to check an addition, or an `app.ts` nobody wants to open.
+
+The shop API crossed that line, so it has the layers. The price is wiring by hand: every new dependency goes
+into `AppDeps`, the factories and `server.ts`. NestJS keeps the same three jobs and automates this part. A
+controller is a router, a provider is a service or repository, a module is a feature folder, and the
+container does what `server.ts` did. Read [Modules](#/frameworks/nest-modules) and
+[Providers & Dependency Injection](#/frameworks/nest-providers-di) with this lesson open, and each Nest idea
+maps to a file you already wrote.
+
+## Recap
+<StepMeta short="Recap" kind="recap" />
+
+<Flow
+  label="The router speaks HTTP, the service speaks shop, the repository speaks SQL, and server.ts wires them"
+  w={24}
+  h={10}
+  nodes={[
+    { id: 'r', label: 'router', sub: 'HTTP', x: 0.2, y: 3.5, w: 3.8, h: 2, kind: 'server' },
+    { id: 's', label: 'service', sub: 'rules', x: 6.7, y: 3.5, w: 3.8, h: 2, kind: 'pattern' },
+    { id: 'repo', label: 'repository', sub: 'SQL', x: 13.2, y: 3.5, w: 3.8, h: 2, kind: 'plain' },
+    { id: 'pg', label: 'Postgres', x: 19.8, y: 3.5, w: 3.8, h: 2, kind: 'db' },
+  ]}
+  hops={[
+    { from: 'r', to: 's', label: 'place()', note: 'Plain values go down. No req or res.' },
+    { from: 's', to: 'repo', label: 'insert()', note: 'The service decides, the repository stores.' },
+    { from: 'repo', to: 'pg', label: 'SQL', kind: 'data', note: 'Only this layer writes SQL.' },
+    { from: 's', to: 'r', label: 'Order or error', kind: 'response', note: 'Objects and domain errors come back up.', set: { s: 'good' } },
+    { at: 'r', note: 'The router maps the result to 201 or lets the error handler map it to 409.', tag: { r: '201 / 409' } },
+  ]}
+/>
+
+A larger app stays easy to change when each file does one job.
+
+- A fat route mixes parsing, rules, SQL and status codes, so you cannot test or reuse any of them alone.
+- The router translates HTTP, the service holds the shop rules, the repository holds the SQL. Calls go down.
+- `OrdersService` takes plain values and throws domain errors. It never imports Express.
+- A handler parses, calls the service once and maps the result to a status.
+- `createApp(deps)` wires routers and never listens. `server.ts` builds the real dependencies and listens.
+- Tests call `createApp({ ...deps, orders: fake })`. Layers are worth their files once the app has the pains
+  they remove.
+
+Next, [Login with JWT](#/frameworks/ex-jwt-auth) fills in `requireAuth`, the middleware every router above
+relies on.

@@ -1,0 +1,460 @@
+---
+title: "Error Middleware & Problem Details"
+order: 10
+group: "Errors & Validation"
+summary: "Answer every failure in one shape: a four-argument error handler, HttpError and domain errors, Problem Details bodies, the 404 handler, headersSent, and what never leaks."
+minutes: 15
+level: intermediate
+status: ready
+learn:
+  - text: Why Express 5 needs an error middleware with four parameters, registered last
+    step: 2
+  - text: How to write HttpError and throw it from a handler
+    step: 3
+  - text: How one handler maps HttpError, domain errors and parser errors to Problem Details
+    step: 4
+  - text: Why services throw domain errors and never import Express
+    step: 5
+  - text: What to do when headers are already sent, and what to log versus what to return
+    step: 7
+  - text: How 401, 422, 404, 409 and 500 look side by side for POST /orders
+    step: 8
+---
+
+The [last lesson](#/frameworks/ex-async-errors) got every failure to `next(err)`. This one builds the place it lands:
+a single error handler that turns any error into one JSON shape, and keeps stack traces and SQL away from the client.
+
+The Backend track argued for that shape in [Validation & Errors](#/backend/validation-errors) ("A consistent error
+body" and "Do not leak internals"). It is *Problem Details*, a standard JSON error format (RFC 9457) with the media
+type `application/problem+json`. Here you write the Express side: the middleware, the error classes and the mapping.
+
+Every step has a **flow** on the stage. Boxes are parts of the Express stack, and the coloured messages are requests,
+errors and replies. It plays by itself; **Pause**, **Step** and **Replay** sit next to the note, and the dots under
+the note jump to any hop.
+
+## A 500 for an empty shelf
+<StepMeta short="Empty shelf" kind="problem" />
+
+<Flow
+  label="OrdersService throws OutOfStockError for the Tote, no error middleware exists, and Express sends an HTML 500"
+  w={24}
+  h={10}
+  nodes={[
+    { id: 'c', label: 'web shop', x: 0.5, y: 3.9, w: 4, h: 2, kind: 'client' },
+    { id: 'rt', label: 'POST /orders', sub: 'ordersRouter', x: 8.5, y: 0.6, w: 5.5, h: 2, kind: 'server' },
+    { id: 'svc', label: 'OrdersService', sub: 'stock check', x: 18, y: 0.6, w: 5.5, h: 2, kind: 'server' },
+    { id: 'def', label: 'default handler', sub: 'built into Express', x: 14.5, y: 6.8, w: 6, h: 2, kind: 'plain' },
+  ]}
+  hops={[
+    { from: 'c', to: 'rt', label: 'POST /orders', note: 'Ana orders 1 Tote. The Tote has stock 0.' },
+    { from: 'rt', to: 'svc', label: 'create(1, body)', kind: 'data', note: 'The route hands the body to the service.' },
+    { at: 'svc', note: 'The stock check fails, so the service throws its own OutOfStockError.', tag: { svc: 'OutOfStockError' }, set: { svc: 'hot' } },
+    { from: 'svc', to: 'def', label: 'next(err)', kind: 'error', note: 'Express 5 forwards the rejection. No error middleware exists, so the built-in handler takes it.' },
+    { from: 'def', to: 'c', label: '500 HTML page', kind: 'error', note: 'The default handler does not know this class, so it answers 500 with an HTML page. Outside production it adds the stack.', set: { def: 'down' } },
+  ]}
+/>
+
+What does Ana's web shop receive when she orders the Tote and the shelf is empty? The service throws a plain error
+class of its own:
+
+```ts
+export class OutOfStockError extends Error {
+  constructor(readonly productId: number) {
+    super(`Product ${productId} is out of stock`);
+  }
+}
+```
+
+Nothing catches it, so Express's built-in handler answers. That handler reads `err.status` or `err.statusCode`, and
+finds neither on this class, so it sends a **500** and an HTML page. In development the page includes the stack
+trace, and the web shop cannot parse HTML as JSON.
+
+Two things are wrong. A 500 says the server broke, but the request asked for something that cannot be had. That is a
+**409**, a conflict with the current state. And the body is not the JSON shape the rest of the API uses. The next four
+steps build the fix without teaching the service about HTTP.
+
+## Error middleware
+<StepMeta short="Error middleware" kind="idea" />
+
+<Flow
+  label="After next(err), Express skips the normal middleware and runs the first layer with four parameters"
+  w={24}
+  h={10}
+  nodes={[
+    { id: 'c', label: 'web shop', x: 0.5, y: 3.9, w: 4, h: 2, kind: 'client' },
+    { id: 'auth', label: 'requireAuth', sub: '3 parameters', x: 8, y: 0.6, w: 5, h: 2, kind: 'plain' },
+    { id: 'h', label: 'POST /orders', sub: 'handler', x: 8, y: 7.2, w: 5, h: 2, kind: 'server' },
+    { id: 'eh', label: 'errorHandler', sub: '4 parameters', x: 18, y: 3.9, w: 5.5, h: 2, kind: 'pattern' },
+  ]}
+  zones={[
+    { x: 7, y: 0, w: 7, h: 10, title: 'normal layers' },
+  ]}
+  hops={[
+    { from: 'c', to: 'auth', label: 'POST /orders', note: 'A request goes through the layers in the order they were registered.' },
+    { from: 'auth', to: 'h', label: 'next()', note: 'Ana is signed in, so requireAuth passes the request on.' },
+    { from: 'h', to: 'eh', label: 'next(err)', kind: 'error', note: 'The handler fails. Calling next with an argument switches Express into error mode: it skips every three-parameter layer after this point.', set: { h: 'hot' } },
+    { at: 'eh', note: 'Express counts a function\'s declared parameters. Four means "error handler", so this is the first layer allowed to run.', tag: { eh: 'arity 4' }, set: { eh: 'active' } },
+    { from: 'eh', to: 'c', label: 'problem+json', kind: 'error', note: 'It sends the reply, so the request ends here.', set: { eh: 'good' } },
+  ]}
+/>
+
+How does Express know a function is meant for errors? By its **arity**, the number of parameters it declares. A
+normal middleware takes `(req, res, next)`. An *error middleware* takes four: `(err, req, res, next)`. Once any layer
+calls `next(err)`, Express skips normal layers and runs the next four-parameter layer. The chain is the one from
+[Chain of Responsibility & Middleware](#/backend/dp-chain-middleware) ("Errors take their own path").
+
+```ts
+export const errorHandler: ErrorRequestHandler = (err, req, res, next) => {
+  const problem = toProblem(err, problemFor(req, res));
+  res
+    .status(problem.status)
+    .type('application/problem+json')
+    .json(problem);
+};
+
+app.use(errorHandler); // last, after every router and notFound
+```
+
+Two rules. Register it **last**: Express only sends errors forward, so a handler registered before the routers never
+sees their errors. And keep all four parameters even when `next` is unused. If you write three, Express treats it as
+a normal middleware and the errors skip it. `toProblem` and `problemFor` come in step 4.
+
+## HttpError
+<StepMeta short="HttpError" kind="technique" />
+
+<Flow
+  label="A handler throws HttpError with a status and a problem type, and the error middleware reads both"
+  w={24}
+  h={10}
+  nodes={[
+    { id: 'c', label: 'web shop', x: 0.5, y: 3.9, w: 4, h: 2, kind: 'client' },
+    { id: 'h', label: 'GET /products/:id', sub: 'throws HttpError', x: 8.5, y: 0.6, w: 6.5, h: 2, kind: 'server' },
+    { id: 'pg', label: 'Postgres', x: 8.5, y: 7.2, w: 5, h: 2, kind: 'db' },
+    { id: 'eh', label: 'errorHandler', sub: 'status + type', x: 19, y: 3.9, w: 4.5, h: 2, kind: 'pattern' },
+  ]}
+  hops={[
+    { from: 'c', to: 'h', label: 'GET /products/99', note: 'There is no product 99.' },
+    { from: 'h', to: 'pg', label: 'SELECT id = 99', kind: 'data', note: 'The handler looks the product up.' },
+    { from: 'pg', to: 'h', label: '0 rows', kind: 'response', note: 'Nothing found. The handler must tell the client it asked for something missing.' },
+    { from: 'h', to: 'eh', label: 'HttpError 404', kind: 'error', note: 'It throws an HttpError that carries status 404 and the problem type not-found.', tag: { h: '404 not-found' }, set: { h: 'hot' } },
+    { from: 'eh', to: 'c', label: '404 problem', kind: 'error', note: 'The error middleware needs no case for this route: the error already says what the answer is.', set: { eh: 'good' } },
+  ]}
+/>
+
+Which class should handlers throw when the answer is a known HTTP error? `HttpError` is a subclass of `Error` with
+two extra fields: the status, and a short problem type (a slug such as `not-found`). It lives in `src/errors.ts`.
+
+```ts
+export type FieldError = { field: string; message: string };
+
+export class HttpError extends Error {
+  constructor(
+    public status: number,
+    public type: string,
+    message: string,
+    public errors?: FieldError[],
+  ) {
+    super(message);
+  }
+}
+```
+
+`public status` in a constructor parameter declares and assigns the field in one go. `errors` is optional: only
+validation failures fill it, and [Validation Middleware with Zod](#/frameworks/ex-validation) uses it. Now a handler
+throws it:
+
+```ts
+const row = await products.findById(id);
+if (!row) throw new HttpError(404, 'not-found', `No product ${id}`);
+```
+
+For product 99 this ends the function, rejects the promise, and Express 5 forwards the error. A bonus: Express's
+default handler already reads a field named `status`, so even without your middleware this error would get a 404.
+
+## One handler, one shape
+<StepMeta short="The mapping" kind="technique" />
+
+<Flow
+  label="The error handler maps HttpError, OutOfStockError and a body-parser error to problems, and anything else to a 500"
+  w={24}
+  h={10}
+  nodes={[
+    { id: 'in', label: 'errors in', sub: 'from any layer', x: 0.5, y: 3.9, w: 4.5, h: 2, kind: 'plain' },
+    { id: 'eh', label: 'toProblem', sub: 'errors.ts', x: 9, y: 3.9, w: 5, h: 2, kind: 'pattern' },
+    { id: 'out', label: 'web shop', x: 19, y: 3.9, w: 4.5, h: 2, kind: 'client' },
+  ]}
+  hops={[
+    { from: 'in', to: 'eh', label: 'HttpError 404', kind: 'error', note: 'An error you wrote on purpose. Its status and type are used as they are.' },
+    { at: 'eh', note: 'It becomes a problem: type URL, title, status, detail, the path and the request id.', tag: { eh: '404' } },
+    { from: 'in', to: 'eh', label: 'OutOfStockError', kind: 'error', note: 'A domain error from OrdersService. The handler knows this class and picks 409.' },
+    { at: 'eh', note: 'The type is out-of-stock and the detail is the service\'s own message.', tag: { eh: '409' } },
+    { from: 'in', to: 'eh', label: 'entity.parse.failed', kind: 'error', note: 'A broken JSON body. The body parser tags its error with this type and status 400.' },
+    { at: 'eh', note: 'A 400 problem that says the body is not valid JSON. Parser errors are mapped, never passed through raw.', tag: { eh: '400' } },
+    { from: 'in', to: 'eh', label: 'TypeError', kind: 'error', note: 'Anything unknown is a bug. The handler cannot know what it means, so it must not describe it.' },
+    { from: 'eh', to: 'out', label: '500 internal', kind: 'error', note: 'The client gets no detail, only the request id. The cause stays in the log (step 7).', tag: { eh: '500' } },
+  ]}
+/>
+
+How do four kinds of error end up in one shape? A small helper builds the problem, and a mapping function decides the
+status. First the helper. `STATUS_CODES` from `node:http` gives the title for a status (`409` is `'Conflict'`):
+
+```ts
+const base = 'https://shop.example/problems/';
+
+export const problemFor = (req: Request, res: Response) =>
+  (status: number, slug: string, detail?: string) => ({
+    type: base + slug,
+    title: STATUS_CODES[status],
+    status,
+    detail,
+    instance: req.originalUrl,
+    requestId: res.get('x-request-id'),
+  });
+```
+
+`problemFor` closes over the request, so every problem carries the path (`instance`) and the id the request-id
+middleware echoed in `x-request-id`. Then the mapping:
+
+```ts
+function toProblem(err: unknown, make: ReturnType<typeof problemFor>) {
+  if (err instanceof HttpError) {
+    const p = make(err.status, err.type, err.message);
+    return err.errors ? { ...p, errors: err.errors } : p;
+  }
+  if (err instanceof OutOfStockError)
+    return make(409, 'out-of-stock', err.message);
+  if (err instanceof ProductNotFoundError)
+    return make(404, 'not-found', err.message);
+  const kind = (err as { type?: string }).type;
+  if (kind === 'entity.parse.failed')
+    return make(400, 'bad-request', 'Body is not valid JSON');
+  if (kind === 'entity.too.large')
+    return make(413, 'too-large', 'Body is too large');
+  return make(500, 'internal');
+}
+```
+
+Read it top to bottom. Your own `HttpError` passes through, and `errors` is added only when present. Two domain errors
+map to their statuses. The body parser tags its errors with a `type` field (`entity.parse.failed` for bad JSON,
+`entity.too.large` for a body over the limit), and those map to 400 and 413. Everything else, including a `TypeError`,
+falls to `make(500, 'internal')`, which passes no `detail`, so the body has none.
+
+## Domain errors stay domain
+<StepMeta short="Domain errors" kind="idea" />
+
+<Flow
+  label="OrdersService throws a domain error with no HTTP in it, and only the error middleware turns it into 409"
+  w={24}
+  h={10}
+  nodes={[
+    { id: 'c', label: 'web shop', x: 0.5, y: 8, w: 4, h: 2, kind: 'client' },
+    { id: 'rt', label: 'ordersRouter', sub: 'thin handler', x: 8, y: 5.2, w: 5, h: 2, kind: 'server' },
+    { id: 'svc', label: 'OrdersService', sub: 'no req, no res', x: 8, y: 0.6, w: 5, h: 2, kind: 'server' },
+    { id: 'eh', label: 'errorHandler', sub: 'knows HTTP', x: 18.5, y: 8, w: 5, h: 2, kind: 'pattern' },
+  ]}
+  zones={[
+    { x: 7, y: 0, w: 7, h: 3.4, title: 'rules, no HTTP' },
+  ]}
+  hops={[
+    { from: 'c', to: 'rt', label: 'POST /orders', note: 'Ana orders 1 Tote.' },
+    { from: 'rt', to: 'svc', label: 'create(1, body)', kind: 'data', note: 'The handler passes plain values: the user id and the parsed body. No req or res.' },
+    { at: 'svc', note: 'The Tote has stock 0. The service throws OutOfStockError, which is a rule of the shop, not of HTTP.', tag: { svc: 'OutOfStockError' }, set: { svc: 'hot' } },
+    { from: 'svc', to: 'eh', label: 'OutOfStockError', kind: 'error', note: 'The rejection travels up through the handler to the error middleware.' },
+    { from: 'eh', to: 'c', label: '409 out-of-stock', kind: 'error', note: 'Only here does the error become a status. A queue worker or a CLI script could reuse the service and map the error its own way.', set: { eh: 'good' } },
+  ]}
+/>
+
+Why not let `OrdersService` throw `HttpError(409, ...)` directly? Because then the service knows about HTTP. A queue
+worker that creates orders, or a test that calls the service, would get a "409" that means nothing there. The
+layering is the one in [Layered Architecture](#/backend/dp-layered): the service knows the shop's rules, and the edge
+knows the protocol.
+
+A **domain error** is an error named after a rule, with no status in it. `OutOfStockError` is the one from step 1.
+The service throws it from a conditional `UPDATE` (the same one [Transactions in Routes](#/frameworks/ex-transactions)
+builds on), and a sibling class covers a missing product:
+
+```ts
+export class ProductNotFoundError extends Error {
+  constructor(readonly productId: number) {
+    super(`Product ${productId} does not exist`);
+  }
+}
+
+// in OrdersService, with no Express import in the file
+if (rowCount === 0) throw new OutOfStockError(productId);
+```
+
+The service throws them when Ana orders the Tote or product 99. The mapping from step 4 turns the first into a 409
+and the second into a 404. Rule of thumb: a handler that checks one thing for itself may throw `HttpError`. A rule
+that belongs to the shop gets its own class, and the table of classes to statuses lives in one function.
+
+## When headers are already sent
+<StepMeta short="headersSent" kind="technique" />
+
+<Flow
+  label="A CSV export fails after the first chunk was written, so the handler cannot send a new status and passes the error on"
+  w={24}
+  h={10}
+  nodes={[
+    { id: 'c', label: 'admin', x: 0.5, y: 3.9, w: 4, h: 2, kind: 'client' },
+    { id: 'rt', label: 'GET /orders/export', sub: 'streams a CSV', x: 8.5, y: 0.6, w: 6, h: 2, kind: 'server' },
+    { id: 'eh', label: 'errorHandler', sub: 'checks headersSent', x: 8.5, y: 7.2, w: 6, h: 2, kind: 'pattern' },
+    { id: 'def', label: 'default handler', sub: 'closes the socket', x: 18.5, y: 3.9, w: 5, h: 2, kind: 'plain' },
+  ]}
+  hops={[
+    { from: 'rt', to: 'c', label: '200 + first rows', kind: 'response', note: 'The route has sent the status line, the headers and 500 rows. The 200 is on the wire.', tag: { rt: 'headersSent' } },
+    { at: 'rt', note: 'Postgres drops the connection halfway through the export. The route now has an error and no way to change the status.', set: { rt: 'hot' } },
+    { from: 'rt', to: 'eh', label: 'next(err)', kind: 'error', note: 'The error still goes to the error middleware, as always.' },
+    { at: 'eh', note: 'res.headersSent is true. Calling res.status().json() now would throw a second error, and a second body would corrupt the CSV.', tag: { eh: 'headersSent' } },
+    { from: 'eh', to: 'def', label: 'next(err)', kind: 'error', note: 'It hands over to Express\'s default handler, which sees the same flag.' },
+    { from: 'def', to: 'c', label: 'connection closed', kind: 'error', note: 'The default handler closes the connection. The admin sees a broken download instead of a half file that looks complete.', set: { def: 'down' } },
+  ]}
+/>
+
+What if the error arrives after part of the response is already out? HTTP sends the status and headers first. After the
+first `res.write`, they are gone: you cannot swap a 200 for a 500. Express keeps a flag for this, `res.headersSent`.
+
+The rule is short. At the top of the error middleware:
+
+```ts
+if (res.headersSent) return next(err);
+```
+
+`next(err)` passes the error to the next error handler, and the last one is Express's built-in handler. It sees the
+same flag and **closes the connection**, which the browser reports as a failed download. That is the right outcome:
+a truncated CSV that ends cleanly would pass for a complete one. Without this line, `res.status(500).json(...)` throws
+`ERR_HTTP_HEADERS_SENT` inside the error handler, and you lose the original error.
+
+## Log once, leak nothing
+<StepMeta short="Log, don't leak" kind="technique" />
+
+<Flow
+  label="The error middleware writes the stack and request id to the log and returns only a generic problem and the id to the client"
+  w={24}
+  h={10}
+  nodes={[
+    { id: 'c', label: 'web shop', x: 0.5, y: 5, w: 4, h: 2, kind: 'client' },
+    { id: 'eh', label: 'errorHandler', sub: 'req_8f2a91', x: 9, y: 1.6, w: 5, h: 2, kind: 'pattern' },
+    { id: 'log', label: 'stdout log', sub: 'pino', x: 19, y: 0.6, w: 4.5, h: 2, kind: 'plain' },
+    { id: 'sup', label: 'support', sub: 'has the id', x: 19, y: 7.2, w: 4.5, h: 2, kind: 'client' },
+  ]}
+  hops={[
+    { from: 'eh', to: 'log', label: 'error + stack', kind: 'data', note: 'An unexpected error is logged once, with the full stack and the request id. The log is private.' },
+    { from: 'eh', to: 'c', label: '500 internal', kind: 'error', note: 'The client gets a generic title, the status and the id req_8f2a91. No message, no stack, no SQL.', tag: { c: 'req_8f2a91' } },
+    { from: 'c', to: 'sup', label: 'quotes req_8f2a91', kind: 'event', note: 'Ana reports the id with her screenshot. The id is all support needs.' },
+    { from: 'sup', to: 'log', label: 'search req_8f2a91', note: 'One search finds the exact line with the stack. The client never saw the cause, and you can still find it.', set: { log: 'good' } },
+  ]}
+/>
+
+What belongs in the log, and what in the response? Two lists, with no overlap. The **log** gets everything that helps
+you: the stack, the original message, the request id. The **response** gets only what the caller may know. A raw
+`pg` message such as `relation "orders" does not exist` or `duplicate key value violates unique constraint` shows
+table and index names to anyone, which is the leak that [Validation & Errors](#/backend/validation-errors) warns about.
+
+Log inside the error middleware, because it is the one place every error passes. Only unexpected errors need the
+stack. The 404 and 409 problems are normal traffic.
+
+```ts
+if (problem.status >= 500) {
+  req.log.error({ err, requestId: problem.requestId }, 'unhandled error');
+}
+```
+
+`req.log` is the request-scoped logger from `pino-http`, set up in [Logging & Request IDs](#/frameworks/ex-logging);
+[Logging](#/backend/logging) explains why one line per error is enough. Log **once**: if a service logs the error and
+also throws it, the middleware logs it again and the same failure shows up as two lines. Let the service throw, and let
+the error middleware log.
+
+## POST /orders failing
+<StepMeta short="Five failures" kind="case" />
+
+<Flow
+  label="POST /orders fails five ways at five places, and each reaches the same error handler"
+  w={24}
+  h={10}
+  nodes={[
+    { id: 'c', label: 'web shop', x: 0.5, y: 3.9, w: 4, h: 2, kind: 'client' },
+    { id: 'eh', label: 'errorHandler', sub: 'one shape', x: 8.5, y: 3.9, w: 5, h: 2, kind: 'pattern' },
+    { id: 'auth', label: 'requireAuth', x: 18.5, y: 0, w: 5, h: 1.8, kind: 'plain' },
+    { id: 'val', label: 'validate', x: 18.5, y: 2.5, w: 5, h: 1.8, kind: 'plain' },
+    { id: 'svc', label: 'OrdersService', x: 18.5, y: 5, w: 5, h: 1.8, kind: 'server' },
+    { id: 'pg', label: 'Postgres', x: 18.5, y: 7.9, w: 5, h: 1.8, kind: 'db' },
+  ]}
+  hops={[
+    { from: 'auth', to: 'eh', label: '401 unauthorized', kind: 'error', note: 'No Authorization header: the caller is unknown.' },
+    { from: 'val', to: 'eh', label: '422 validation', kind: 'error', note: 'The body parses, but qty 11 is not allowed.' },
+    { from: 'svc', to: 'eh', label: '404 not-found', kind: 'error', note: 'The body is valid, but product 99 does not exist.' },
+    { from: 'svc', to: 'eh', label: '409 out-of-stock', kind: 'error', note: 'The product exists, but the Tote has stock 0.' },
+    { from: 'pg', to: 'eh', label: 'connection lost', kind: 'error', note: 'Postgres drops the connection while the order is saved.', set: { pg: 'down' } },
+    { from: 'eh', to: 'c', label: 'problem+json', kind: 'error', note: 'Five different causes, one body shape: the client needs one parser for all of them, and never sees the pg error.', set: { eh: 'good' } },
+  ]}
+/>
+
+Do the five failures really look alike? Ana sends `POST /orders` and each of these goes wrong in a different layer.
+The stage shows where. Here are the bodies. The 401 has the header `WWW-Authenticate: Bearer`, and a 500 only has the
+type, status, request id and instance. First the **422**, from `validate`: Ana sent `qty: 11` for the Mug.
+
+```json
+{
+  "type": "https://shop.example/problems/validation",
+  "title": "Unprocessable Entity",
+  "status": 422,
+  "detail": "Request is invalid",
+  "instance": "/orders",
+  "requestId": "req_8f2a91",
+  "errors": [{ "field": "items.0.qty", "message": "must be at most 10" }]
+}
+```
+
+Then the **409**, from `OrdersService`: the Tote has stock 0.
+
+```json
+{
+  "type": "https://shop.example/problems/out-of-stock",
+  "title": "Conflict",
+  "status": 409,
+  "detail": "Product 3 is out of stock",
+  "instance": "/orders",
+  "requestId": "req_5c01d7"
+}
+```
+
+The 401 and the 404 are the same shape with `unauthorized` and `not-found` as the type. The 500 for a lost connection
+reads `"title": "Internal Server Error"` and `"type": "https://shop.example/problems/internal"`, without a `detail`.
+Every body has a `type` the client can switch on, and `requestId` ties it to a log line. Note that this shop returns
+**422** for invalid input; the NestJS module's default is 400 (see [From Express to NestJS](#/frameworks/ex-to-nestjs)).
+
+<Callout kind="watch-out">Unknown routes also need an answer in this shape. Add a final `notFound` middleware that calls `next(new HttpError(404, 'not-found', 'No such route'))`, before the error handler.</Callout>
+
+## Recap
+<StepMeta short="Recap" kind="recap" />
+
+<Flow
+  label="Any layer's error reaches the last four-parameter middleware, which maps it to Problem Details and logs the unexpected ones"
+  w={24}
+  h={10}
+  nodes={[
+    { id: 'l', label: 'any layer', sub: 'throw / next(err)', x: 0.5, y: 3.9, w: 5, h: 2, kind: 'server' },
+    { id: 'eh', label: 'errorHandler', sub: 'registered last', x: 9, y: 3.9, w: 5, h: 2, kind: 'pattern' },
+    { id: 'log', label: 'log', sub: 'stack + id', x: 18.5, y: 0.6, w: 5, h: 2, kind: 'plain' },
+    { id: 'c', label: 'web shop', x: 18.5, y: 7.2, w: 5, h: 2, kind: 'client' },
+  ]}
+  hops={[
+    { from: 'l', to: 'eh', label: 'error', kind: 'error', note: 'Every failure travels the same road, whoever caused it.' },
+    { at: 'eh', note: 'headersSent? Pass it on. Otherwise map HttpError, domain errors and parser errors to a status and a type.', tag: { eh: 'map' } },
+    { from: 'eh', to: 'log', label: 'stack + id', kind: 'data', note: 'Only unexpected errors are logged, once.' },
+    { from: 'eh', to: 'c', label: 'problem+json', kind: 'error', note: 'The client gets one shape, a request id and no internals.', set: { eh: 'good' } },
+  ]}
+/>
+
+Failures are part of the API, so give them one shape. What to remember:
+
+- An error middleware has four parameters, `(err, req, res, next)`, and is registered after every router.
+- `HttpError` carries a status and a problem type for errors a handler finds itself. Services throw domain errors such
+  as `OutOfStockError` and never import Express.
+- One function maps every error to a Problem Details body: `type`, `title`, `status`, `detail`, `instance`,
+  `requestId`. Parser errors map to 400 and 413, and anything unknown to a bare 500.
+- If `res.headersSent` is true, call `next(err)` and let Express close the connection.
+- Log the stack once, with the request id, and return only the id.
+
+Next, [Validation Middleware with Zod](#/frameworks/ex-validation) produces the 422 body you saw in step 8.

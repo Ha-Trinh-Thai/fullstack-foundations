@@ -1,0 +1,431 @@
+---
+title: "Production-Ready Express"
+order: 29
+group: "Production"
+summary: "Ship the shop API: NODE_ENV=production, health and readiness checks, graceful shutdown on SIGTERM, keep-alive timeouts behind a load balancer, and a Docker build."
+minutes: 18
+level: intermediate
+status: ready
+learn:
+  - text: What a laptop hides that a deploy shows, and what to add first
+    step: 1
+  - text: What NODE_ENV=production changes in Express and in the install
+    step: 2
+  - text: How /healthz and /readyz differ, and what each one checks
+    step: 3
+  - text: How a SIGTERM drains requests, closes the pool and exits in time
+    step: 4
+  - text: Why keep-alive timeouts must outlast the load balancer's idle timeout
+    step: 5
+  - text: How a multi-stage Docker build ships only compiled code
+    step: 7
+---
+
+The shop API runs on your laptop. A production server lives differently: it restarts on every deploy, it sits
+behind a load balancer, several copies run side by side, and nobody types into it. This lesson covers the few
+things that make an Express app good at being run: environment, probes, shutdown, timeouts and a container
+image. It builds on [Configuration](#/frameworks/ex-configuration), [Logging &
+Request IDs](#/frameworks/ex-logging) and [Security Hardening](#/frameworks/ex-security).
+
+For the thinking behind it, see [Load Balancing](#/system-design/load-balancing),
+[Stateless Services](#/system-design/stateless) and [Observability](#/system-design/observability). The Nest
+version of this lesson is [Production-Ready Nest](#/frameworks/nest-production-ready).
+
+Every step has a **flow** on the stage. Boxes are the orchestrator, the balancer and the API; messages are
+requests and signals. **Pause**, **Step** and **Replay** sit next to the note.
+
+## It works on my laptop
+<StepMeta short="My laptop" kind="problem" />
+
+<Flow
+  label="A deploy sends SIGTERM, the process dies in the middle of an order, and the balancer keeps sending traffic to it"
+  w={24}
+  h={11}
+  nodes={[
+    { id: 'orch', label: 'orchestrator', sub: 'deploys v2', x: 0.5, y: 4.5, w: 4.8, h: 2, kind: 'external' },
+    { id: 'lb', label: 'load balancer', x: 9, y: 0.6, w: 4.8, h: 2, kind: 'external' },
+    { id: 'api', label: 'shop API', sub: 'v1, no shutdown code', x: 9, y: 4.5, w: 5.5, h: 2, kind: 'server' },
+    { id: 'pg', label: 'Postgres', x: 19, y: 4.5, w: 4.5, h: 2, kind: 'db' },
+    { id: 'c', label: 'web shop', sub: 'Ana checks out', x: 19, y: 8.4, w: 4.5, h: 2, kind: 'client' },
+  ]}
+  hops={[
+    { from: 'c', to: 'api', label: 'POST /orders', note: 'Ana is in the middle of an order when the deploy starts.' },
+    { from: 'api', to: 'pg', label: 'BEGIN, INSERT', kind: 'data', note: 'The API opened a transaction and has not committed it yet.' },
+    { from: 'orch', to: 'api', label: 'SIGTERM', kind: 'event', note: 'The orchestrator asks the old process to stop. With no handler, Node exits at once.', set: { api: 'down' } },
+    { from: 'api', to: 'c', label: 'connection reset', kind: 'error', note: 'Ana sees an error, and the transaction rolls back when the connection dies. The order may or may not exist.', set: { c: 'hot' } },
+    { from: 'lb', to: 'api', label: 'next request', note: 'Nothing told the balancer the process is gone, so it keeps routing traffic there for seconds.', tag: { lb: '502s' }, set: { lb: 'hot' } },
+  ]}
+/>
+
+What does a deploy break that `npm run dev` never does? Say v2 ships at 14:00 while Ana pays for 2 Mugs and a Cap
+(order 42, 2,800 cents). The orchestrator, the program that runs your containers, starts the new version and
+sends `SIGTERM` to the old one. **`SIGTERM`** is the signal that means "please stop". Node's default is to exit on
+the spot, so the order in flight dies and the balancer, which does not know the process is gone, sends it more
+requests for a few seconds. Those answers are 502s.
+
+Five pieces fix this, and each has a step below:
+
+- an **environment** set for production (step 2),
+- two **probes**, small routes that say "alive" and "ready" (step 3),
+- a **graceful shutdown** that finishes work before exiting (step 4),
+- **timeouts** that agree with the balancer (step 5),
+- a **container image** that holds only what runs (step 7).
+
+In plain words: a production app announces when it can take work and finishes its work before it leaves.
+
+## NODE_ENV
+<StepMeta short="NODE_ENV" kind="technique" />
+
+<Flow
+  label="NODE_ENV=production is read once at startup, hides the stack from the error page and keeps dev tools out of the image"
+  w={24}
+  h={10}
+  nodes={[
+    { id: 'env', label: 'environment', sub: 'NODE_ENV=production', x: 0.5, y: 3.9, w: 5.5, h: 2, kind: 'plain' },
+    { id: 'ex', label: 'Express', sub: 'reads it at startup', x: 9.5, y: 0.6, w: 5, h: 2, kind: 'pattern' },
+    { id: 'npm', label: 'npm ci', sub: '--omit=dev', x: 9.5, y: 7.2, w: 5, h: 2, kind: 'worker' },
+    { id: 'out', label: 'running app', sub: 'no stack on 500', x: 19, y: 3.9, w: 4.8, h: 2, kind: 'server' },
+  ]}
+  hops={[
+    { from: 'env', to: 'ex', label: 'NODE_ENV', kind: 'data', note: 'Express looks at the variable once, when express() is called. Set it before the process starts, not in code.' },
+    { at: 'ex', note: 'Production turns on view caching and drops the stack trace from the built-in error page.', tag: { ex: 'production' }, set: { ex: 'good' } },
+    { from: 'env', to: 'npm', label: 'omit dev', kind: 'data', note: 'The install step skips devDependencies, so tsx, the type packages and test tools never reach the server.' },
+    { from: 'ex', to: 'out', label: 'safe defaults', kind: 'response', note: 'Your own error handler already hides internals. This setting covers the default page for anything that slips past it.' },
+    { from: 'npm', to: 'out', label: 'smaller install', kind: 'response', note: 'Fewer packages means a smaller image and less code to patch.', set: { out: 'good' } },
+  ]}
+/>
+
+What does `NODE_ENV=production` change? [Configuration](#/frameworks/ex-configuration) explained how the
+shop validates it with zod. Here is what the value does once the app runs:
+
+- Express reads it once, in `express()`, and stores it as the setting `env`. In production the built-in error page
+  shows the status and no stack, and view templates are cached.
+- Many libraries read the same variable to skip debug work.
+- `npm ci --omit=dev` installs only what the app needs at runtime. The dev packages, from `tsx` to the type
+  definitions stay out of the image.
+
+The same `NODE_ENV` also decides how the logger prints (pretty in development, one JSON line in production), as in
+[Logging & Request IDs](#/frameworks/ex-logging). Keep the values at three (`development`, `test`,
+`production`) and never branch on it deep inside a route: the code you test should be the code you ship.
+
+<Callout kind="watch-out">`NODE_ENV=staging` is not a thing Express understands. Anything other than `production` behaves like development, with stack traces on the error page. Use three values, and run staging as production with other config.</Callout>
+
+## Health and readiness
+<StepMeta short="Probes" kind="technique" />
+
+<Flow
+  label="The balancer asks /readyz before sending traffic, and the orchestrator asks /healthz to decide whether to restart"
+  w={24}
+  h={11}
+  nodes={[
+    { id: 'orch', label: 'orchestrator', sub: 'restarts if dead', x: 0.5, y: 0.8, w: 4.8, h: 2, kind: 'external' },
+    { id: 'lb', label: 'load balancer', sub: 'sends traffic', x: 0.5, y: 7.6, w: 4.8, h: 2, kind: 'external' },
+    { id: 'hz', label: '/healthz', sub: 'alive: 200', x: 10, y: 0.8, w: 4.5, h: 2, kind: 'server' },
+    { id: 'rz', label: '/readyz', sub: 'ready: SELECT 1', x: 10, y: 7.6, w: 4.5, h: 2, kind: 'server' },
+    { id: 'pg', label: 'Postgres', x: 19.5, y: 7.6, w: 4, h: 2, kind: 'db' },
+  ]}
+  hops={[
+    { from: 'orch', to: 'hz', label: 'GET /healthz', note: 'Is the process alive? This route touches nothing else, so it can only fail if the process is stuck.' },
+    { from: 'hz', to: 'orch', label: '200 ok', kind: 'response', note: 'No restart needed.', set: { hz: 'good' } },
+    { from: 'lb', to: 'rz', label: 'GET /readyz', note: 'Can this copy take work right now? That depends on its neighbours.' },
+    { from: 'rz', to: 'pg', label: 'SELECT 1', kind: 'data', note: 'The cheapest query that proves the pool can reach the database.' },
+    { from: 'pg', to: 'rz', label: 'ok', kind: 'response', note: 'The database answers.' },
+    { from: 'rz', to: 'lb', label: '200 ready', kind: 'response', note: 'The balancer adds this copy to its list. During shutdown it will say 503 instead, and traffic moves away.', set: { rz: 'good' } },
+  ]}
+/>
+
+How does the balancer know a new copy may receive traffic? It asks. A **probe** is a route that only reports state.
+The shop has two, and the difference matters:
+
+```ts
+const state = { shuttingDown: false };
+
+app.get('/healthz', (req, res) => res.sendStatus(200));
+
+app.get('/readyz', async (req, res) => {
+  if (state.shuttingDown) return res.sendStatus(503);
+  try {
+    await pool.query('SELECT 1');
+    res.sendStatus(200);
+  } catch {
+    res.sendStatus(503);
+  }
+});
+```
+
+`/healthz` answers **liveness**: the process runs. If it fails, restarting is the cure. `/readyz` answers
+**readiness**: the process can serve. It runs `SELECT 1`, and it says 503 when the database is down or the app is
+shutting down. A readiness failure takes the copy out of rotation and does not restart it, which is what you want
+when Postgres has a bad minute.
+
+Do not put the database in `/healthz`. If Postgres goes down and every copy fails liveness, the orchestrator
+restarts all of them, and they all come back to a database that is still down. Mount both routes **above**
+`requireAuth` and the limiter, so the balancer needs no token, and keep them out of the request log, as
+[Logging & Request IDs](#/frameworks/ex-logging) shows.
+
+## Graceful shutdown
+<StepMeta short="Shutdown" kind="technique" />
+
+<Flow
+  label="On SIGTERM the API goes unready, stops accepting, finishes in-flight requests, closes the pool and exits before the hard timer"
+  w={24}
+  h={11}
+  nodes={[
+    { id: 'orch', label: 'orchestrator', x: 0.5, y: 4.5, w: 4.5, h: 2, kind: 'external' },
+    { id: 'sh', label: 'SIGTERM handler', sub: 'server.ts', x: 8.5, y: 0.4, w: 5.5, h: 2, kind: 'pattern' },
+    { id: 'srv', label: 'http.Server', sub: 'in-flight: 2', x: 8.5, y: 4.9, w: 5.5, h: 2, kind: 'server' },
+    { id: 'pool', label: 'pg Pool', x: 18.5, y: 8.6, w: 4.8, h: 2, kind: 'db' },
+    { id: 'tm', label: 'hard timer', sub: '10 s', x: 18.5, y: 0.4, w: 4.8, h: 2, kind: 'worker' },
+  ]}
+  hops={[
+    { from: 'orch', to: 'sh', label: 'SIGTERM', kind: 'event', note: 'The deploy starts. The orchestrator waits about 30 s before it kills the process, so the app has time.' },
+    { from: 'sh', to: 'tm', label: 'start 10 s', kind: 'data', note: 'First a safety net: if something hangs, the process exits at 10 s with an error code, before the orchestrator kills it.', tag: { tm: '10 s' } },
+    { from: 'sh', to: 'srv', label: 'server.close()', note: 'After a 5 s drain, so the balancer has seen /readyz return 503, the server stops accepting new connections and waits for the 2 requests in flight, Ana\'s order among them.', tag: { srv: 'closing' }, set: { srv: 'active' } },
+    { from: 'srv', to: 'sh', label: 'all done', kind: 'response', note: 'The close callback fires when the last response is sent.', set: { srv: 'good' } },
+    { from: 'sh', to: 'pool', label: 'pool.end()', kind: 'data', note: 'Only now close the database connections, because a request still running needed them.', set: { pool: 'good' } },
+    { at: 'sh', note: 'process.exit(0) ends a clean stop. The timer never fires.', tag: { sh: 'exit 0' } },
+  ]}
+/>
+
+How do you finish Ana's order before the process exits? Catch `SIGTERM` and shut down in the right order. `server`
+is the value `app.listen` returns, a Node `http.Server`:
+
+```ts
+process.on('SIGTERM', () => {
+  state.shuttingDown = true;
+  setTimeout(() => process.exit(1), 10_000).unref();
+  setTimeout(() => {
+    server.close(async () => {
+      await pool.end();
+      process.exit(0);
+    });
+    server.closeIdleConnections();
+  }, 5_000); // long enough for one readiness probe
+});
+```
+
+The first line flips the flag that makes `/readyz` say 503. The 5 s pause lets the balancer see it and stop sending
+new traffic before the server stops accepting; closing in the same tick would hide the 503. The hard timer is
+the safety net: `.unref()` stops it from keeping the process alive by itself. `server.close()` stops accepting
+connections and calls back after the last in-flight request finishes. `closeIdleConnections()` shuts sockets that
+have no request running, so the wait covers real work only (recent Node versions do this inside `close()`, and the
+call is harmless). Then `pool.end()` waits for checked-out connections and closes them. The order matters:
+closing the pool first would break the very requests you are letting finish.
+
+Pick the hard timer **below** the orchestrator's kill delay. A clean exit is better than a `SIGKILL` that cannot
+be caught. The Nest equivalent is `app.enableShutdownHooks()`, in [Production-Ready
+Nest](#/frameworks/nest-production-ready).
+
+## Keep-alive timeouts
+<StepMeta short="Keep-alive" kind="case" />
+
+<Flow
+  label="Node closes an idle connection after 5 s while the balancer still thinks it is open, so a reused connection gets a 502"
+  w={24}
+  h={10}
+  nodes={[
+    { id: 'c', label: 'web shop', x: 0.5, y: 3.9, w: 4.2, h: 2, kind: 'client' },
+    { id: 'lb', label: 'load balancer', sub: 'idle timeout 60 s', x: 8.5, y: 3.9, w: 5.5, h: 2, kind: 'external' },
+    { id: 'api', label: 'shop API', sub: 'keepAliveTimeout', x: 18.5, y: 3.9, w: 5, h: 2, kind: 'server' },
+  ]}
+  hops={[
+    { from: 'c', to: 'lb', label: 'GET /products', note: 'The balancer opens a connection to the API and keeps it for the next request: keep-alive.' },
+    { from: 'lb', to: 'api', label: 'GET /products', note: 'The API answers over that connection, which stays open and idle.' },
+    { at: 'api', note: 'Node\'s default keepAliveTimeout is 5 s. After 5 s of silence the API closes its end.', tag: { api: 'closed 5 s' }, set: { api: 'down' } },
+    { from: 'c', to: 'lb', label: 'GET /orders', note: 'At 5.0 s the next request arrives. The balancer has not noticed the close: for it, the connection is still good for 55 s.', set: { api: 'normal' } },
+    { from: 'lb', to: 'api', label: 'reused socket', kind: 'error', note: 'It writes to the closed socket and gets a reset. The race happens only when the two timers are close.', set: { lb: 'hot' } },
+    { from: 'lb', to: 'c', label: '502 bad gateway', kind: 'error', note: 'The client sees a 502 that appears at random and never in logs. The cure: the API must outlast the balancer.' },
+  ]}
+/>
+
+Why do 502s show up under steady traffic, with nothing in the app log? Both sides keep idle connections open to
+save the cost of reconnecting, and each has a timer. A balancer typically waits 60 s. Node's `http.Server`
+waits only 5 s by default (`keepAliveTimeout`). In the window where Node has just closed a connection and the balancer
+has not noticed, a request on that connection fails, and the balancer answers 502. It is rare, so it is hard to
+find: one request in a few thousand.
+
+The rule is that the one who is **behind** must wait **longer** than the one in front:
+
+```ts
+server.keepAliveTimeout = 65_000; // 5 s longer than the balancer's 60 s
+server.headersTimeout = 66_000;   // must stay above keepAliveTimeout
+```
+
+Now the balancer is always the first to close an idle connection, so it never writes to a dead socket.
+`headersTimeout` is how long Node waits for the request headers, and Node expects it to be larger than
+`keepAliveTimeout`. Check your balancer's real idle timeout in its docs; 60 s is a common value, not a law.
+
+## Many processes
+<StepMeta short="Replicas" kind="idea" />
+
+<Flow
+  label="Three identical copies share one JWT_SECRET and one Postgres, so any copy can verify a token any other copy issued"
+  w={24}
+  h={11}
+  nodes={[
+    { id: 'c', label: 'web shop', x: 0.5, y: 4.5, w: 4, h: 2, kind: 'client' },
+    { id: 'lb', label: 'load balancer', x: 7.5, y: 4.5, w: 4.8, h: 2, kind: 'external' },
+    { id: 'a', label: 'API copy A', sub: 'JWT_SECRET', x: 15, y: 0.6, w: 4.6, h: 2, kind: 'server' },
+    { id: 'b', label: 'API copy B', sub: 'JWT_SECRET', x: 15, y: 4.5, w: 4.6, h: 2, kind: 'server' },
+    { id: 'pg', label: 'Postgres', x: 20.4, y: 8.4, w: 3.4, h: 2, kind: 'db' },
+  ]}
+  hops={[
+    { from: 'c', to: 'lb', label: 'POST /auth/login', note: 'Ana signs in. The balancer picks any copy.' },
+    { from: 'lb', to: 'a', label: 'login', note: 'Copy A checks the password and signs a 15-minute token with its JWT_SECRET.', tag: { a: 'signs' } },
+    { from: 'a', to: 'c', label: 'accessToken', kind: 'response', note: 'The token goes back. Copy A keeps no record of it: no session, no memory.' },
+    { from: 'c', to: 'lb', label: 'GET /orders/42', note: 'The next call carries the token and may land on a different copy.' },
+    { from: 'lb', to: 'b', label: 'Bearer token', note: 'Copy B has the same secret, so it verifies the signature on its own.', tag: { b: 'verifies' }, set: { b: 'good' } },
+    { from: 'b', to: 'pg', label: 'SELECT order', kind: 'data', note: 'Shared state lives in Postgres, not in the process. Refresh tokens are rows there too.' },
+  ]}
+/>
+
+How do you serve more than one request at a time? Node runs your JavaScript on one thread, so one process uses one
+CPU core for it. You scale by running **replicas**: identical copies of the container, with the balancer in front.
+That works because the API is [stateless](#/system-design/stateless): nothing needed by the next request lives in
+one process.
+
+The token design pays off here. A server-side session would need a store that every copy can reach. A JWT carries
+its claims and its signature, so the only thing the copies share is the signing secret. Every replica needs the
+**same `JWT_SECRET`** (from `config`), and a token signed by copy A passes `verifyAccessToken` on copy B. Rotating
+the secret makes every access token fail at once and the web shop silently refreshes, as noted in
+[Configuration](#/frameworks/ex-configuration).
+
+Check what else you kept in memory. The in-memory rate-limit counter from
+[Security Hardening](#/frameworks/ex-security) is per process, so with 3 copies a client gets 3 × 5 tries before it
+is blocked; a shared Redis store fixes that. A cache in a module variable is per process too.
+
+Node can also fork workers (`node:cluster`) or a tool such as PM2 can run several processes on one machine. Inside
+a container platform, one process per container with the orchestrator scaling replicas is simpler, and that is
+what the shop does. Compare strategies in [Load Balancing](#/system-design/load-balancing).
+
+## A Docker build
+<StepMeta short="Docker" kind="technique" />
+
+<Flow
+  label="A build stage compiles TypeScript, and a slim runtime stage copies only dist and production dependencies"
+  w={24}
+  h={10}
+  nodes={[
+    { id: 'src', label: 'source', sub: 'src, package.json', x: 0.5, y: 3.9, w: 4.8, h: 2, kind: 'plain' },
+    { id: 'b', label: 'build stage', sub: 'npm ci, tsc', x: 8, y: 0.6, w: 5, h: 2, kind: 'worker' },
+    { id: 'rt', label: 'runtime stage', sub: 'npm ci --omit=dev', x: 8, y: 7.2, w: 5.5, h: 2, kind: 'pattern' },
+    { id: 'img', label: 'image', sub: 'node dist/server.js', x: 18, y: 3.9, w: 5, h: 2, kind: 'server' },
+  ]}
+  hops={[
+    { from: 'src', to: 'b', label: 'COPY src', kind: 'data', note: 'The first stage has everything: dev dependencies, the compiler and the sources.' },
+    { at: 'b', note: 'npm ci installs the exact versions from the lock file, and tsc writes the JavaScript into dist/.', tag: { b: 'dist/' }, set: { b: 'good' } },
+    { from: 'b', to: 'rt', label: 'COPY dist', kind: 'data', note: 'Only dist/ crosses to the second stage. The compiler and the sources stay behind.' },
+    { at: 'rt', note: 'This stage installs production dependencies only and runs as the node user, not root.', tag: { rt: 'prod deps' } },
+    { from: 'rt', to: 'img', label: 'CMD node', kind: 'response', note: 'The container starts node directly, so SIGTERM reaches your handler.', set: { img: 'good' } },
+  ]}
+/>
+
+How do you ship the compiled app and nothing else? A **multi-stage build** uses one image to build and another to
+run. The first stage can be large, because it is thrown away. The second keeps only what the server needs:
+
+```text
+FROM node:22-slim AS build
+WORKDIR /app
+COPY package*.json ./
+RUN npm ci
+COPY tsconfig.json ./
+COPY src ./src
+RUN npx tsc
+
+FROM node:22-slim
+ENV NODE_ENV=production
+WORKDIR /app
+COPY package*.json ./
+RUN npm ci --omit=dev
+COPY --from=build /app/dist ./dist
+USER node
+EXPOSE 3000
+CMD ["node", "dist/server.js"]
+```
+
+`npm ci` installs exactly what the lock file says, which makes two builds the same. `COPY package*.json` comes
+before the sources, so Docker reuses the install layer until the dependencies change. The last stage sets
+`NODE_ENV=production`, installs without dev packages and copies `dist` from the build stage. `USER node` runs the
+server without root rights.
+
+The last line uses the **exec form**, a JSON array. `CMD ["npm", "start"]` would make npm the main process, and
+npm does not forward `SIGTERM`, so step 4's handler would never run. Config comes in at run time, not in the image.
+Pass `DATABASE_URL` and `JWT_SECRET` with `docker run --env-file .env`, and keep `.env` in `.dockerignore`.
+
+## One request, every piece
+<StepMeta short="Whole stack" kind="case" />
+
+<Flow
+  label="POST /orders crosses the balancer, the middleware stack, the service and Postgres, and each piece is a lesson of this module"
+  w={24}
+  h={12.5}
+  nodes={[
+    { id: 'c', label: 'web shop', x: 0.5, y: 5.0, w: 3.8, h: 2, kind: 'client' },
+    { id: 'lb', label: 'load balancer', sub: '60 s idle', x: 7, y: 5.0, w: 4, h: 2, kind: 'external' },
+    { id: 'mw', label: 'middleware', sub: 'id, log, helmet, cors', x: 13, y: 0.6, w: 5.2, h: 2, kind: 'pattern' },
+    { id: 'chk', label: 'checks', sub: 'json, auth, validate', x: 13, y: 5.3, w: 5.2, h: 2, kind: 'pattern' },
+    { id: 'svc', label: 'OrdersService', sub: 'transaction', x: 20.2, y: 5.3, w: 3.6, h: 2, kind: 'server' },
+    { id: 'pg', label: 'Postgres', x: 20.2, y: 9.8, w: 3.6, h: 2, kind: 'db' },
+  ]}
+  hops={[
+    { from: 'c', to: 'lb', label: 'POST /orders', note: 'Ana sends 2 Mugs and 1 Cap with her Bearer token. The balancer picks one copy.' },
+    { from: 'lb', to: 'mw', label: 'to a copy', note: 'The request id, logger, helmet and cors run first, so every reply carries them, even an error.' },
+    { from: 'mw', to: 'chk', label: 'next()', note: 'express.json reads the body under its limit, requireAuth sets req.user, validate parses the items.', tag: { chk: 'req.user 1' } },
+    { from: 'chk', to: 'svc', label: 'items', kind: 'data', note: 'The handler is thin. OrdersService owns the rules.' },
+    { from: 'svc', to: 'pg', label: 'BEGIN ... COMMIT', kind: 'data', note: 'A transaction locks the stock rows, writes order 43 and its lines, and commits.', set: { pg: 'good' } },
+    { at: 'svc', note: 'The reply goes back through the stack as 201 with Location /orders/43.', tag: { svc: '201 created' }, set: { svc: 'good' } },
+  ]}
+/>
+
+What does a single checkout touch? Follow `POST /orders` for Ana, who orders 2 Mugs and 1 Cap (2 × 800 + 1,200 =
+2,800 cents), through the whole module.
+
+1. The **balancer** picks a healthy copy. It knows which are healthy from `/readyz` (step 3) and keeps connections
+   open with the timeouts from step 5.
+2. **Middleware** runs in the order from [Middleware in Depth](#/frameworks/ex-middleware): request id, logger,
+   `helmet`, `cors` ([Security Hardening](#/frameworks/ex-security)).
+3. **`express.json`** with its limit, **`requireAuth`** and **`validate`** follow
+   ([Body Parsing](#/frameworks/ex-body-parsing), [Login with JWT](#/frameworks/ex-jwt-auth),
+   [Validation Middleware with Zod](#/frameworks/ex-validation)).
+4. The thin **handler** calls `OrdersService` ([Structuring a Larger App](#/frameworks/ex-app-structure)), which runs one
+   [transaction](#/frameworks/ex-transactions) in Postgres.
+5. The reply is a 201 with `Location: /orders/43`. Any error on the way would have gone to the one
+   [error handler](#/frameworks/ex-error-handling) and come back as a Problem Details body.
+
+If a deploy lands in the middle, step 4's shutdown lets this request finish before the copy exits.
+
+## Recap
+<StepMeta short="Recap" kind="recap" />
+
+<Flow
+  label="A shippable API sets its environment, reports its state, shuts down cleanly, outlasts the balancer and runs in a lean image"
+  w={24}
+  h={10}
+  nodes={[
+    { id: 'env', label: 'environment', sub: 'NODE_ENV', x: 0.2, y: 3.9, w: 2.9, h: 2, kind: 'plain' },
+    { id: 'pr', label: 'probes', sub: 'healthz, readyz', x: 5.8, y: 3.9, w: 2.9, h: 2, kind: 'server' },
+    { id: 'sd', label: 'shutdown', sub: 'SIGTERM', x: 11.4, y: 3.9, w: 2.9, h: 2, kind: 'pattern' },
+    { id: 'to', label: 'timeouts', sub: '65 s', x: 15.8, y: 3.9, w: 2.9, h: 2, kind: 'pattern' },
+    { id: 'im', label: 'image', sub: 'multi-stage', x: 21.2, y: 3.9, w: 2.6, h: 2, kind: 'worker' },
+  ]}
+  hops={[
+    { from: 'env', to: 'pr', label: 'production', note: 'The environment is fixed before the process starts.' },
+    { from: 'pr', to: 'sd', label: '503 on stop', note: 'Probes tell the balancer when to send traffic and when to stop.' },
+    { from: 'sd', to: 'to', label: 'drained', note: 'A clean stop finishes requests, then closes the pool.' },
+    { from: 'to', to: 'im', label: 'agreed', note: 'Timeouts longer than the balancer\'s remove the random 502s.' },
+    { at: 'im', note: 'One process per container, built in two stages, with config passed at run time.', tag: { im: 'shipped' }, set: { im: 'good' } },
+  ]}
+/>
+
+The shop API is ready to run.
+
+- `NODE_ENV=production` hides stacks from the default error page and, with `npm ci --omit=dev`, keeps dev tools out.
+- `/healthz` says the process is alive, and `/readyz` runs `SELECT 1` and says 503 while the app shuts down.
+- On `SIGTERM`: set the flag, start a 10 s timer, wait 5 s for the balancer, `server.close()`, `closeIdleConnections()`, `pool.end()`, exit.
+- `keepAliveTimeout = 65_000` and `headersTimeout = 66_000` beat a 60 s balancer and end the random 502s.
+- JWTs need no shared session store, so replicas only share `JWT_SECRET` and Postgres. Run one process per
+  container and scale by replicas.
+- A multi-stage Dockerfile compiles in one stage and runs `node dist/server.js` in another, in exec form so
+  `SIGTERM` arrives.
+
+Last, [From Express to NestJS](#/frameworks/ex-to-nestjs) maps every piece you built by hand to its Nest equivalent.

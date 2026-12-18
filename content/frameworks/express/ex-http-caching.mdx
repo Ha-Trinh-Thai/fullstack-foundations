@@ -1,0 +1,367 @@
+---
+title: "HTTP Caching & Redis"
+order: 21
+group: "Web Features"
+summary: "Make GET /products cheap: Cache-Control headers, ETags and 304s that Express sends for you, private responses that must never be cached, and a Redis cache shared by every instance."
+minutes: 14
+level: intermediate
+status: ready
+learn:
+  - text: Why a cache-friendly GET /products saves queries before the request reaches Express
+    step: 1
+  - text: How Cache-Control public and max-age let the browser reuse a response for 60 seconds
+    step: 2
+  - text: How an ETag and If-None-Match turn a repeat request into a 304 with no body
+    step: 3
+  - text: Why responses read with a Bearer token get private, no-store
+    step: 4
+  - text: How cache-aside with ioredis shares one products cache between instances
+    step: 6
+  - text: Why you delete the Redis key after the PATCH commits
+    step: 7
+---
+
+The shop's home page lists every product. Each page view calls `GET /products`, and each call runs the same
+query. The answer changes only when an admin edits a product. This lesson makes that call cheap in three layers:
+the browser, Redis and Postgres. The browser layer costs you two headers. The Redis layer is code you own.
+
+The concepts (what to cache, keys, expiry, a stampede) are in [Caching in an App](#/backend/app-caching), and the
+header basics are in [Headers & Cookies](#/backend/headers-cookies) ("Telling the browser how long to keep it"). Here
+you wire them into Express. NestJS does the same with an interceptor in [Caching](#/frameworks/nest-caching).
+
+Every step has a **flow** on the stage. It plays by itself; **Pause**, **Step** and **Replay** sit beside the note,
+and the dots under it jump to any hop.
+
+## GET /products on every page view
+<StepMeta short="Every page view" kind="problem" />
+
+<Flow
+  label="Every page view sends GET /products to Express, which runs the same Postgres query and returns the same 3 products"
+  w={24}
+  h={10}
+  nodes={[
+    { id: 'web', label: 'web shop', sub: 'home page', x: 0.5, y: 3.5, w: 4.5, h: 2, kind: 'client' },
+    { id: 'app', label: 'Express app', sub: 'GET /products', x: 9.5, y: 3.5, w: 5, h: 2, kind: 'server' },
+    { id: 'db', label: 'Postgres', sub: 'products', x: 19, y: 3.5, w: 4.5, h: 2, kind: 'db' },
+  ]}
+  hops={[
+    { from: 'web', to: 'app', label: 'GET /products', note: 'A shopper opens the home page. 1,200 page views a minute means 1,200 of these.' },
+    { from: 'app', to: 'db', label: 'SELECT products', kind: 'data', note: 'Every request runs the same query.' },
+    { from: 'db', to: 'app', label: '3 rows', kind: 'response', note: 'Mug 800, Cap 1200, Tote 2000. Nothing changed since the last request.', set: { db: 'hot' } },
+    { from: 'app', to: 'web', label: '200 JSON', kind: 'response', note: 'The body is identical to the one sent a second ago.', tag: { app: '1,200 / min' } },
+    { at: 'web', note: 'Back to the home page and the whole trip repeats. Nothing tells the browser it may keep the answer.', tag: { web: 'asks again' } },
+  ]}
+/>
+
+Why is this wasteful? The product list changes maybe twice a day, and it is the same for every shopper. At 1,200
+views a minute, Postgres runs 1,200 identical queries and Express builds 1,200 identical JSON bodies. A **cache**
+is a stored copy of an answer, kept so the next request skips the work. You can keep that copy in three places,
+from nearest to the shopper to farthest:
+
+- **The browser** (and any shared proxy or CDN on the way) reuses the response and sends no request at all.
+- **Redis**, one store that every Express instance shares, skips the query.
+- **Postgres** is the source of truth, and only runs when both layers miss.
+
+HTTP gives the first layer its own vocabulary, so start there.
+
+## Cache-Control
+<StepMeta short="Cache-Control" kind="technique" />
+
+<Flow
+  label="Express sends Cache-Control public, max-age 60 with the products, and the browser reuses the copy for 60 seconds without a request"
+  w={24}
+  h={10}
+  nodes={[
+    { id: 'web', label: 'browser', sub: 'cache', x: 0.5, y: 3.5, w: 4.5, h: 2, kind: 'client' },
+    { id: 'app', label: 'Express app', sub: 'GET /products', x: 11, y: 3.5, w: 5, h: 2, kind: 'server' },
+    { id: 'db', label: 'Postgres', x: 19.5, y: 3.5, w: 4, h: 2, kind: 'db' },
+  ]}
+  hops={[
+    { from: 'web', to: 'app', label: 'GET /products', note: 'First visit, empty browser cache. The request goes all the way.' },
+    { from: 'app', to: 'db', label: 'SELECT', kind: 'data', note: 'One query for this request.' },
+    { from: 'app', to: 'web', label: '200 + max-age=60', kind: 'response', note: 'The response carries Cache-Control: public, max-age=60. That is a promise: this is good for 60 seconds.', set: { web: 'good' }, tag: { web: 'fresh 60 s' } },
+    { at: 'web', note: '20 seconds later Ana reloads the page. The copy is fresh, so the browser answers itself. No request, no query, no JSON built.', tag: { web: 'hit, 0 requests' } },
+  ]}
+/>
+
+How does Express tell the browser to keep a response? With a header. `Cache-Control` carries the rules, and you
+set it like any header:
+
+```ts
+router.get('/', async (req, res) => {
+  const rows = await deps.products.list();
+  res.set('Cache-Control', 'public, max-age=60');
+  res.json(rows);
+});
+```
+
+`max-age=60` says the copy is fresh for 60 seconds, counted from when it was received. While it is fresh, the browser
+never asks. `public` allows shared caches (a CDN, a proxy) to keep it too, which is safe here because the product
+list is the same for every shopper. Once the 60 seconds pass, the copy is **stale** and the next page view asks again.
+
+The price of that speed is staleness. If an admin changes the Mug from 800 to 900 cents, shoppers who loaded the page
+a few seconds earlier keep seeing 800 for up to 60 seconds. For a catalogue that is a fair deal. For a stock count
+at checkout it is not, and checkout reads the database anyway.
+
+## ETags and 304
+<StepMeta short="ETag and 304" kind="technique" />
+
+<Flow
+  label="After max-age expires the browser asks again with If-None-Match, Express sees the same tag and answers 304 with no body"
+  w={24}
+  h={10}
+  nodes={[
+    { id: 'web', label: 'browser', sub: 'stale copy', x: 0.5, y: 3.5, w: 4.5, h: 2, kind: 'client' },
+    { id: 'app', label: 'Express app', sub: 'etag: weak', x: 11, y: 3.5, w: 5, h: 2, kind: 'server' },
+    { id: 'db', label: 'Postgres', x: 19.5, y: 3.5, w: 4, h: 2, kind: 'db' },
+  ]}
+  hops={[
+    { from: 'web', to: 'app', label: 'If-None-Match: W/3fa9', note: 'The copy is stale, but the browser kept its ETag. It asks: has it changed?' },
+    { from: 'app', to: 'db', label: 'SELECT', kind: 'data', note: 'The handler still runs and still queries. Express needs the body to hash it.' },
+    { at: 'app', note: 'res.json hashes the body and gets W/3fa9 again. req.fresh is true: the validator matches.', tag: { app: 'req.fresh' } },
+    { from: 'app', to: 'web', label: '304, no body', kind: 'response', note: 'The reply is 304 Not Modified: about 200 bytes instead of the whole list.', set: { web: 'good' }, tag: { web: 'fresh again' } },
+  ]}
+/>
+
+What happens after the 60 seconds? The browser can ask again cheaply. An **ETag** is a short fingerprint of a
+response body. Express adds one to every `res.json` and `res.send` for you (the default `etag` setting, from
+[App Settings](#/frameworks/ex-settings-proxies)). The browser stores it with the copy and sends it back as
+`If-None-Match`. The exchange looks like this:
+
+```http
+GET /products HTTP/1.1
+If-None-Match: W/"3fa9"
+
+HTTP/1.1 304 Not Modified
+ETag: W/"3fa9"
+Cache-Control: public, max-age=60
+```
+
+Express compares the tag it just computed with the one in the request. If they match, `res.json` sends **304 Not
+Modified** with no body, and the browser keeps its copy and starts a fresh 60 seconds. You write nothing for this.
+
+Note what a 304 does **not** save. The handler runs and Postgres is queried, because Express has to build the body to
+hash it. The network and the parsing cost go away, the work stays. That gap is why the Redis layer exists.
+
+## Private data
+<StepMeta short="Private data" kind="idea" />
+
+<Flow
+  label="A response to GET /orders/42 marked private, no-store is kept by neither the shared cache nor the browser disk"
+  w={24}
+  h={10}
+  nodes={[
+    { id: 'ana', label: 'Ana', sub: 'Bearer token', x: 0.5, y: 3.5, w: 4, h: 2, kind: 'client' },
+    { id: 'cdn', label: 'shared cache', sub: 'CDN or proxy', x: 8.5, y: 3.5, w: 4.5, h: 2, kind: 'external' },
+    { id: 'app', label: 'Express app', sub: 'GET /orders/42', x: 17.5, y: 3.5, w: 6, h: 2, kind: 'server' },
+  ]}
+  hops={[
+    { from: 'ana', to: 'cdn', label: 'GET /orders/42', note: 'Ana is signed in. The token is in the Authorization header.' },
+    { from: 'cdn', to: 'app', label: 'GET /orders/42', note: 'The shared cache has no copy and passes the request on.' },
+    { from: 'app', to: 'cdn', label: '200 private', kind: 'response', note: 'Cache-Control: private, no-store. The body holds Ana\'s address and her 2800 cents.', tag: { app: 'no-store' } },
+    { at: 'cdn', note: 'no-store forbids keeping the response. Bo\'s request for the same URL cannot be answered from a stored copy of Ana\'s order.', tag: { cdn: 'stores nothing' }, set: { cdn: 'good' } },
+  ]}
+/>
+
+Is every GET safe to cache? No. A response that depends on **who is asking** must never be `public`. The URL
+`/orders/42` is the same for everybody, but its answer depends on the `Authorization` header. A shared cache that
+keeps Ana's response under that URL could hand it to Bo.
+
+The two directives to know:
+
+- `private` means only the user's own browser may keep it, never a shared cache.
+- `no-store` means nobody keeps it at all, not even on disk. Use it for anything sensitive.
+
+The shop rule is simple. Everything read with a Bearer token (`/orders/*`, `/auth/*`, including `/auth/me`) answers
+`private, no-store`. Only the public catalogue is `public`. Set it once per router, right after `requireAuth`:
+
+```ts
+const noStore: RequestHandler = (req, res, next) => {
+  res.set('Cache-Control', 'private, no-store');
+  next();
+};
+
+router.use(requireAuth(deps), noStore);
+```
+
+`router.use` runs `requireAuth` first, then `noStore`, for every route in the orders router. A route that needs
+something different can overwrite the header later. The default errs on the safe side: a forgotten header on a new
+private route is a leak, a forgotten header on a public route is only a missed saving.
+
+## One cache for many instances
+<StepMeta short="Many instances" kind="idea" />
+
+<Flow
+  label="Two Express instances each keep their own in-memory Map, while one Redis is shared by both"
+  w={24}
+  h={11}
+  nodes={[
+    { id: 'lb', label: 'load balancer', x: 0.5, y: 4.5, w: 4.5, h: 2, kind: 'external' },
+    { id: 'a', label: 'instance A', sub: 'Map: warm', x: 9, y: 0.8, w: 5, h: 2, kind: 'server' },
+    { id: 'b', label: 'instance B', sub: 'Map: empty', x: 9, y: 8.2, w: 5, h: 2, kind: 'server' },
+    { id: 'r', label: 'Redis', sub: 'products:all', x: 19, y: 4.5, w: 4.5, h: 2, kind: 'cache' },
+  ]}
+  hops={[
+    { from: 'lb', to: 'a', label: 'GET /products', note: 'Instance A answers from its own Map. It was warmed earlier.', tag: { a: 'hit' } },
+    { from: 'lb', to: 'b', label: 'GET /products', note: 'The next request goes to B. Its Map is empty, so B runs the query. Each instance warms up alone.', tag: { b: 'miss' } },
+    { from: 'b', to: 'r', label: 'get products:all', kind: 'data', note: 'With Redis, B asks the shared store instead of its own memory.' },
+    { from: 'r', to: 'b', label: 'JSON', kind: 'response', note: 'A put the value there. B gets a hit on its very first request, and a PATCH can delete it for both.', set: { b: 'good' }, tag: { b: 'hit' } },
+  ]}
+/>
+
+Why not keep the cache in a `Map` inside the process? That works with one instance, and
+[Caching in an App](#/backend/app-caching) builds it. With 2 or more instances behind a load balancer, each has its
+own `Map`. Every instance warms up alone, so you run N queries a minute instead of 1. Worse, after an admin's `PATCH`
+the instance that handled it clears its `Map`, and the others keep serving the old Mug price until their time-to-live
+(TTL) runs out. A restart also empties the `Map`.
+
+**Redis** is an in-memory key-value store that runs as its own process. All instances read and write the same keys,
+keys can expire by themselves, and a restart of Express loses nothing. The cost is one more thing to run and a
+network call of about 1 ms. Express reaches it with `ioredis`, an `npm i ioredis` client.
+
+## Cache-aside with ioredis
+<StepMeta short="Cache-aside" kind="technique" />
+
+<Flow
+  label="The handler asks Redis for products:all first, queries Postgres on a miss, then stores the result for 60 seconds"
+  w={24}
+  h={10}
+  nodes={[
+    { id: 'h', label: 'GET /products', sub: 'handler', x: 0.5, y: 3.5, w: 5, h: 2, kind: 'server' },
+    { id: 'r', label: 'Redis', sub: 'products:all', x: 10, y: 0.6, w: 4.5, h: 2, kind: 'cache' },
+    { id: 'db', label: 'Postgres', x: 10, y: 6.8, w: 4.5, h: 2, kind: 'db' },
+  ]}
+  hops={[
+    { from: 'h', to: 'r', label: 'get products:all', kind: 'data', note: 'Look in the cache first.' },
+    { from: 'r', to: 'h', label: 'null (miss)', kind: 'response', note: 'Nothing stored yet, or the key expired.', tag: { r: 'empty' } },
+    { from: 'h', to: 'db', label: 'SELECT', kind: 'data', note: 'Only on a miss does the handler ask the database.' },
+    { from: 'db', to: 'h', label: '3 rows', kind: 'response', note: 'The source of truth answers.' },
+    { from: 'h', to: 'r', label: 'set EX 60', kind: 'data', note: 'Store the JSON text with a 60 second lifetime, so a lost invalidation fixes itself.', set: { r: 'good' }, tag: { r: '60 s' } },
+  ]}
+/>
+
+What does the code look like? **Cache-aside** means the handler manages the cache itself: read, and on a miss load
+and store. The `redis` client comes in through `deps`, like the pool, so tests can fake it:
+
+```ts
+const KEY = 'products:all';
+
+router.get('/', async (req, res) => {
+  const hit = await deps.redis.get(KEY);
+  res.set('Cache-Control', 'public, max-age=60');
+  if (hit) return res.type('json').send(hit);
+  const rows = await deps.products.list();
+  await deps.redis.set(KEY, JSON.stringify(rows), 'EX', 60);
+  res.json(rows);
+});
+```
+
+`deps.redis` is `new Redis(config.REDIS_URL)` built in `server.ts`, so `AppDeps` grows one field. Redis stores
+text, so the value is `JSON.stringify(rows)`, and a hit goes out as it is with `res.type('json')`, skipping a parse
+and a stringify. `'EX', 60` sets the lifetime in seconds. Note that the browser header is set on both paths. The
+two layers add up: the browser skips the request for 60 seconds, and after that the request hits Redis, not Postgres.
+
+## Invalidate after commit
+<StepMeta short="Invalidate" kind="technique" />
+
+<Flow
+  label="After the PATCH commits in Postgres the handler deletes products:all, so the next GET rebuilds it with the new price"
+  w={24}
+  h={10}
+  nodes={[
+    { id: 'ad', label: 'admin', sub: 'PATCH /products/1', x: 0.5, y: 3.5, w: 4.5, h: 2, kind: 'client' },
+    { id: 'h', label: 'PATCH handler', x: 9, y: 3.5, w: 5, h: 2, kind: 'server' },
+    { id: 'db', label: 'Postgres', x: 19, y: 0.6, w: 4.5, h: 2, kind: 'db' },
+    { id: 'r', label: 'Redis', sub: 'products:all', x: 19, y: 6.8, w: 4.5, h: 2, kind: 'cache' },
+  ]}
+  hops={[
+    { from: 'ad', to: 'h', label: 'price 900', note: 'The admin raises the Mug from 800 to 900 cents.' },
+    { from: 'h', to: 'db', label: 'UPDATE + COMMIT', kind: 'data', note: 'The row changes first. Postgres is the truth.', set: { db: 'good' } },
+    { from: 'h', to: 'r', label: 'del products:all', kind: 'data', note: 'Only after the commit succeeds does the handler delete the key. Deleting before it would let a reader re-cache the old price.', tag: { r: 'deleted' } },
+    { from: 'h', to: 'ad', label: '200', kind: 'response', note: 'The next GET misses, reads 900 and stores it again.' },
+  ]}
+/>
+
+When should the cache forget? When the data changes. After `PATCH /products/1` succeeds, delete the key:
+
+```ts
+router.patch('/:id', requireRole('admin'), async (req, res) => {
+  const product = await deps.products.update(Number(req.params.id), req.body);
+  await deps.redis.del(KEY);
+  res.json(product);
+});
+```
+
+`products.update` runs the `UPDATE` and returns after it commits. The `del` comes **after** that line. Reverse them
+and a reader that arrives between the two calls misses, reads the old 800 from Postgres, and stores it again; the
+stale value then lives for 60 seconds. If the `UPDATE` throws, the line with `del` never runs, and the cache keeps
+the still-correct old value.
+
+Deleting beats updating the key: the next read rebuilds it from one query, and you cannot store a half-built value. The
+60 second TTL stays as a safety net for the case where the `del` itself fails. The browser copy is the one layer
+you cannot clear, which is the price of `max-age`.
+
+## Layers together
+<StepMeta short="All layers" kind="case" />
+
+<Flow
+  label="One request meets the browser cache, then Redis, then Postgres, and each layer that hits saves the ones behind it"
+  w={24}
+  h={10}
+  nodes={[
+    { id: 'web', label: 'browser', sub: 'max-age 60', x: 0.5, y: 3.5, w: 4, h: 2, kind: 'client' },
+    { id: 'app', label: 'Express app', x: 8, y: 3.5, w: 4.5, h: 2, kind: 'server' },
+    { id: 'r', label: 'Redis', sub: 'EX 60', x: 16, y: 3.5, w: 3.5, h: 2, kind: 'cache' },
+    { id: 'db', label: 'Postgres', x: 20.5, y: 7.2, w: 3.3, h: 2, kind: 'db' },
+  ]}
+  hops={[
+    { at: 'web', note: 'Layer 1. A reload inside 60 seconds ends here: no request. Expect most page views to stop in this layer.', tag: { web: 'layer 1' } },
+    { from: 'web', to: 'app', label: 'GET /products', note: 'Stale copy: the browser asks, with If-None-Match.' },
+    { from: 'app', to: 'r', label: 'get products:all', kind: 'data', note: 'Layer 2. A hit saves the query and ends here, as a 304 or a 200.', set: { r: 'good' } },
+    { from: 'r', to: 'app', label: 'miss', kind: 'response', note: 'The key expired or an admin edited a product.', tag: { r: 'miss' } },
+    { from: 'app', to: 'db', label: 'SELECT', kind: 'data', note: 'Layer 3. Only now does Postgres work, once for everyone.', set: { db: 'hot' } },
+    { from: 'app', to: 'web', label: '200 + max-age', kind: 'response', note: 'The answer refills both layers above it.', tag: { web: 'fresh 60 s' } },
+  ]}
+/>
+
+Put numbers on it. The home page gets 1,200 views a minute from 600 shoppers (2 views each). Without caching that is
+1,200 queries. With `max-age=60`, each browser asks at most once a minute: 600 requests reach Express, and ETags turn
+the unchanged ones into tiny 304s. With Redis behind them, those 600 requests cause 1 query a minute, however many
+instances run. That is 1,200 down to 1.
+
+Each layer has a job. The browser header saves the request. Redis saves the query and is shared by every instance.
+Postgres stays the truth. What you must not do is cache **per-user** data in the public layers: orders stay
+`private, no-store` and read the database, which is the right trade for data that changes often and is
+cheap to read by primary key.
+
+## Recap
+<StepMeta short="Recap" kind="recap" />
+
+<Flow
+  label="Public product data passes the browser cache and Redis before Postgres, while private order data goes straight through"
+  w={24}
+  h={10}
+  nodes={[
+    { id: 'web', label: 'web shop', x: 0.5, y: 3.5, w: 4, h: 2, kind: 'client' },
+    { id: 'app', label: 'Express app', x: 8.5, y: 3.5, w: 4.5, h: 2, kind: 'pattern' },
+    { id: 'r', label: 'Redis', x: 17, y: 0.6, w: 3.8, h: 2, kind: 'cache' },
+    { id: 'db', label: 'Postgres', x: 17, y: 6.8, w: 3.8, h: 2, kind: 'db' },
+  ]}
+  hops={[
+    { from: 'web', to: 'app', label: 'GET /products', note: 'Public data: the response says public, max-age=60 and carries an ETag.' },
+    { from: 'app', to: 'r', label: 'get / set', kind: 'data', note: 'Cache-aside keeps one copy for all instances.' },
+    { from: 'app', to: 'web', label: '200 or 304', kind: 'response', note: 'A matching If-None-Match gets a 304 with no body.' },
+    { from: 'web', to: 'app', label: 'GET /orders/42', note: 'Private data: it skips the shared layers.' },
+    { from: 'app', to: 'db', label: 'SELECT', kind: 'data', note: 'It is read from Postgres and answered with private, no-store.', set: { db: 'good' } },
+  ]}
+/>
+
+- `Cache-Control: public, max-age=60` lets the browser and shared caches reuse the product list without a request.
+- Express adds an ETag to `res.json`; a matching `If-None-Match` gets a 304 with no body, but the handler still runs.
+- Anything that depends on the Bearer token is `private, no-store`. Set it once after `requireAuth`.
+- A `Map` is per process. Redis is shared, so every instance sees the same cache and the same `del`.
+- Cache-aside: `get`, on a miss query and `set ... 'EX', 60`. Keep the TTL as a safety net.
+- Delete the key after the `PATCH` commits, never before.
+
+Next, [Testing Routes with supertest](#/frameworks/ex-testing-routes) checks these headers and every status in the
+API without starting a server.

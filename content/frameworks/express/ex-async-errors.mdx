@@ -1,0 +1,395 @@
+---
+title: "Async Handlers & Errors"
+order: 9
+group: "Errors & Validation"
+summary: "Make failures in async code reach your error handler: rejected promises in Express 5, throwing vs next(err), callbacks and timers that escape, and the old asyncHandler wrapper."
+minutes: 14
+level: intermediate
+status: ready
+learn:
+  - text: Why a rejected promise in an Express 4 handler left the request unanswered
+    step: 1
+  - text: How Express 5 passes a rejected promise to next(err) for you
+    step: 2
+  - text: That throw and next(err) end up in the same error handler
+    step: 3
+  - text: "Which failures Express cannot see: timers, event listeners and streams"
+    step: 4
+  - text: What to do on an unhandled rejection, and why not to keep serving
+    step: 5
+  - text: What the asyncHandler wrapper in old code did, and why you can delete it
+    step: 6
+---
+
+Nearly every handler in the shop API awaits something: a `pg` query, a hash, a Redis call. Any of them can fail.
+This lesson follows a failure from the `await` that throws to the error handler that answers. The handler itself
+comes in [Error Middleware & Problem Details](#/frameworks/ex-error-handling); here you make sure the error gets
+there.
+
+Promise basics are in [The Node.js Event Loop](#/backend/node-event-loop), and the types of async handlers in
+[Typing the Express + pg API](#/typescript/typing-express-api) ("Async handlers and errors"). Here you only need one
+fact: an `async` function always returns a promise, and a `throw` inside it **rejects** that promise.
+
+Every step has a **flow** on the stage. Boxes are parts of the Express stack, and the coloured messages are
+requests, errors and replies. It plays by itself; **Pause**, **Step** and **Replay** sit next to the note, and the
+dots under the note jump to any hop.
+
+## The request that never answered
+<StepMeta short="No answer" kind="problem" />
+
+<Flow
+  label="On Express 4 a rejected promise in an async handler never reaches next, so the request gets no answer"
+  w={24}
+  h={10}
+  nodes={[
+    { id: 'c', label: 'browser', x: 0.5, y: 3.9, w: 4, h: 2, kind: 'client' },
+    { id: 'app', label: 'Express 4 router', sub: 'next(err) never called', x: 8.5, y: 3.9, w: 5.5, h: 2, kind: 'server' },
+    { id: 'h', label: 'GET /products/:id', sub: 'async handler', x: 17.5, y: 0.6, w: 6, h: 2, kind: 'server' },
+    { id: 'pg', label: 'Postgres', x: 17.5, y: 7.2, w: 6, h: 2, kind: 'db' },
+  ]}
+  hops={[
+    { from: 'c', to: 'app', label: 'GET /products/3', note: 'A shopper opens the Tote page. The route handler is an async function.' },
+    { from: 'app', to: 'h', label: 'handler(req, res)', note: 'Express calls the handler and ignores what it returns. In Express 4 that includes the promise.' },
+    { from: 'h', to: 'pg', label: 'SELECT', kind: 'data', note: 'The handler awaits a query. Postgres is restarting, so the connection is refused.' },
+    { from: 'pg', to: 'h', label: 'ECONNREFUSED', kind: 'error', note: 'The query throws inside the handler.', set: { pg: 'down' } },
+    { at: 'h', note: 'The await throws, so the handler\'s promise rejects before res.json runs. No one attached a catch to it, so no one calls next(err).', tag: { h: 'rejected' }, set: { h: 'hot' } },
+    { at: 'c', note: 'The browser waits for a reply that never comes. Express does not know the request failed, and your error handler never runs.', tag: { c: 'waiting' } },
+  ]}
+/>
+
+What happens when a query fails inside an `async` handler? In Express 4 this code looks safe:
+
+```ts
+// Express 4: the rejection is never caught
+app.get('/products/:id', async (req, res) => {
+  const { rows } = await pool.query(
+    'SELECT * FROM products WHERE id = $1',
+    [req.params.id],
+  );
+  res.json(rows[0]);
+});
+```
+
+Follow the stage. Express 4 calls the function and throws away its return value, which is the promise. When the
+`await` rejects, the promise rejects, and nothing was listening. The shopper's request gets no status and no body.
+Node reports an *unhandled rejection* (a rejected promise with no handler), and since Node 15 its default is to end
+the whole process. So one failed query can also drop every other request in flight.
+
+A plain `throw` in a **synchronous** handler never had this problem: Express wrapped the call in a `try`. The gap was
+only for promises. In plain words: Express 4 caught errors that were thrown, not errors that were rejected.
+
+## Express 5 forwards rejections
+<StepMeta short="Express 5" kind="idea" />
+
+<Flow
+  label="Express 5 attaches a catch to the promise a handler returns and passes the rejection to next, so the error handler answers"
+  w={24}
+  h={10}
+  nodes={[
+    { id: 'c', label: 'browser', x: 0.5, y: 3.9, w: 4, h: 2, kind: 'client' },
+    { id: 'r', label: 'Express 5 router', sub: 'catches the promise', x: 9.5, y: 7, w: 5.5, h: 2, kind: 'server' },
+    { id: 'h', label: 'GET /products/:id', sub: 'async handler', x: 9.5, y: 0.8, w: 5.5, h: 2, kind: 'server' },
+    { id: 'eh', label: 'errorHandler', sub: '4 parameters', x: 19, y: 3.9, w: 4.5, h: 2, kind: 'pattern' },
+  ]}
+  hops={[
+    { from: 'c', to: 'r', label: 'GET /products/3', note: 'The same request as before, now on Express 5.' },
+    { from: 'r', to: 'h', label: 'handler(req, res)', note: 'This time Express keeps the promise the handler returns.' },
+    { from: 'h', to: 'r', label: 'rejected promise', kind: 'error', note: 'The query failed, so the promise rejects with ECONNREFUSED.', set: { h: 'hot' } },
+    { at: 'r', note: 'Express had attached a catch that calls next(err). It does this for every handler and middleware that returns a promise, so you write nothing extra.', tag: { r: '.catch(next)' } },
+    { from: 'r', to: 'eh', label: 'next(err)', kind: 'error', note: 'Express skips every normal layer and jumps to error middleware, the same path a thrown error takes.' },
+    { from: 'eh', to: 'c', label: '500 problem', kind: 'error', note: 'The shopper gets an answer, and the server keeps running. One failed query costs one request.', set: { eh: 'good', h: 'normal' } },
+  ]}
+/>
+
+Express 5 fixes the gap in one place. After it calls a handler or a middleware, it checks whether the return value is
+a promise. If so, it adds a `.catch` that calls `next(err)`. The rule: **a rejected promise becomes `next(err)`**. You
+do not wrap anything.
+
+This applies to every layer that returns a promise: route handlers, `app.use` middleware, `router.param` callbacks.
+The handler from step 1 now needs no change at all. The rejection with `ECONNREFUSED` reaches your error handler, and
+the shopper sees a 500 instead of a hang.
+
+One detail: the catch is attached to the promise the function **returns**. Anything that runs outside that promise,
+for example inside a timer, is out of reach. Step 4 shows what that costs.
+
+## throw or next(err)
+<StepMeta short="throw vs next" kind="technique" />
+
+<Flow
+  label="Both throw inside an async handler and next(err) reach the same error handler"
+  w={24}
+  h={10}
+  nodes={[
+    { id: 'c', label: 'browser', x: 0.5, y: 3.9, w: 4, h: 2, kind: 'client' },
+    { id: 'a', label: 'GET /:id', sub: 'throw HttpError', x: 9, y: 0.6, w: 5, h: 2, kind: 'server' },
+    { id: 'b', label: 'GET /:id/stock', sub: 'next(new HttpError)', x: 9, y: 7.2, w: 5, h: 2, kind: 'server' },
+    { id: 'eh', label: 'errorHandler', sub: 'one place', x: 18.5, y: 3.9, w: 5, h: 2, kind: 'pattern' },
+  ]}
+  hops={[
+    { from: 'c', to: 'a', label: 'GET /products/9', note: 'Product 9 does not exist.' },
+    { from: 'a', to: 'eh', label: 'throw (rejects)', kind: 'error', note: 'throw inside an async function rejects its promise. Express 5 turns that into next(err) for you.', set: { a: 'hot' } },
+    { from: 'eh', to: 'c', label: '404 not-found', kind: 'error', note: 'The handler turns the HttpError into a 404 problem.', set: { a: 'normal' } },
+    { from: 'c', to: 'b', label: 'GET /products/9/stock', note: 'A second route says the same thing the other way.' },
+    { from: 'b', to: 'eh', label: 'next(err)', kind: 'error', note: 'Calling next with an error does the same by hand. It is the only way inside a callback, where throw cannot reach.', set: { b: 'hot' } },
+    { from: 'eh', to: 'c', label: '404 not-found', kind: 'error', note: 'The same body comes back. Both styles end in one place, so the client cannot tell them apart.', set: { b: 'normal' } },
+  ]}
+/>
+
+Which one do you write: `throw` or `next(err)`? Inside an `async` function, both do the same thing. Say a shopper asks
+for product 9 and there is no row. `HttpError` is a small class from `src/errors.ts` that carries a status and a
+problem type; you build it in the [next lesson](#/frameworks/ex-error-handling).
+
+```ts
+router.get('/:id', async (req, res) => {
+  const row = await products.findById(Number(req.params.id));
+  if (!row) throw new HttpError(404, 'not-found', 'No product 9');
+  res.json(row);
+});
+```
+
+The `throw` rejects the promise, and Express 5 calls `next(err)`. The other style gives the same result:
+
+```ts
+router.get('/:id/stock', async (req, res, next) => {
+  const stock = await products.stockOf(Number(req.params.id));
+  if (stock === undefined) {
+    return next(new HttpError(404, 'not-found', 'No product 9'));
+  }
+  res.json({ stock });
+});
+```
+
+Prefer `throw` in async handlers: it stops the function on the spot, so no code after it can run by mistake. Note the
+`return` before `next`. Without it, `res.json` would run after `next(err)` and the handler would try to send a second
+response. Reach for `next(err)` where `throw` cannot work: in a callback, as the next step shows.
+
+## What escapes
+<StepMeta short="What escapes" kind="case" />
+
+<Flow
+  label="An async listener on an event emitter rejects after the response is sent, and no Express layer can catch it"
+  w={24}
+  h={10}
+  nodes={[
+    { id: 'c', label: 'browser', x: 0.5, y: 3.9, w: 4, h: 2, kind: 'client' },
+    { id: 'rt', label: 'POST /orders/42/pay', sub: 'route', x: 8.5, y: 0.6, w: 6, h: 2, kind: 'server' },
+    { id: 'ev', label: 'events', sub: 'EventEmitter', x: 8.5, y: 7.2, w: 6, h: 2, kind: 'plain' },
+    { id: 'ls', label: 'mail listener', sub: 'async callback', x: 18, y: 7.2, w: 5.5, h: 2, kind: 'worker' },
+  ]}
+  hops={[
+    { from: 'c', to: 'rt', label: 'POST /orders/42/pay', note: 'Ana pays order 42. The route marks it paid.' },
+    { from: 'rt', to: 'ev', label: 'emit order.paid', kind: 'event', note: 'The route announces the payment and does not wait for listeners.' },
+    { from: 'rt', to: 'c', label: '204', kind: 'response', note: 'The route answers at once. As far as Express is concerned, the request is over.' },
+    { from: 'ev', to: 'ls', label: 'order.paid', kind: 'event', note: 'The emitter calls the listener on its own, later, from outside any request.' },
+    { at: 'ls', note: 'mailer.send rejects. The listener\'s promise belongs to the emitter, not to Express, so no catch is attached and no next(err) exists.', tag: { ls: 'unhandled' }, set: { ls: 'hot' } },
+    { at: 'ls', note: 'The fix is a catch inside the listener: log the error with the order id. Nothing outside can do it for you.', tag: { ls: '.catch + log' }, set: { ls: 'good' } },
+  ]}
+/>
+
+What can Express 5 still not see? Anything that runs outside the promise a handler returns. Three common cases are
+event listeners, timers and streams. Say the shop emits `order.paid` after payment and a listener sends the receipt
+mail:
+
+```ts
+events.on('order.paid', async ({ orderId }) => {
+  await mailer.send(orderId); // error: rejects, nobody catches it
+});
+
+events.on('order.paid', ({ orderId }) => {
+  mailer.send(orderId).catch((err) => {
+    log.error({ err, orderId }, 'receipt mail failed');
+  });
+});
+```
+
+The first listener is `async`, so a failure rejects a promise that only the emitter holds. The route already answered
+204, so there is no request left to fail. The second listener handles its own error: it logs it with the order id and
+moves on. A timer callback (`setTimeout`) is the same: a `throw` inside it has no caller to reach.
+
+Streams are the third case. A failing stream emits an `error` *event*, not a rejection. In an async handler, let
+`pipeline` from `node:stream/promises` turn that event back into a rejection:
+
+```ts
+router.get('/export', async (req, res) => {
+  const csv = createReadStream('orders.csv');
+  await pipeline(csv, res); // an error event becomes a rejection
+});
+```
+
+If the file cannot be read, `pipeline` rejects, and Express 5 forwards the rejection to `next(err)`. `pipeline` has
+also destroyed `res`, so the client sees a dropped connection, not a problem body. Without it you
+would have to write `csv.on('error', next)` by hand. [Uploads, Downloads & Streaming](#/frameworks/ex-uploads-streaming)
+builds a streamed export for real.
+
+## Unhandled rejections
+<StepMeta short="Unhandled" kind="technique" />
+
+<Flow
+  label="An unhandled rejection reaches the process, which logs it, stops accepting requests and exits so the platform restarts it"
+  w={24}
+  h={10}
+  nodes={[
+    { id: 'ls', label: 'mail listener', sub: 'forgot the catch', x: 0.5, y: 3.9, w: 5, h: 2, kind: 'worker' },
+    { id: 'pr', label: 'process', sub: 'unhandledRejection', x: 9, y: 3.9, w: 5.5, h: 2, kind: 'pattern' },
+    { id: 'log', label: 'log', sub: 'pino, with the stack', x: 18.5, y: 0.6, w: 5, h: 2, kind: 'plain' },
+    { id: 'srv', label: 'http.Server', sub: 'server.close()', x: 18.5, y: 7.2, w: 5, h: 2, kind: 'server' },
+  ]}
+  hops={[
+    { from: 'ls', to: 'pr', label: 'rejected promise', kind: 'error', note: 'A promise rejected and nobody had attached a handler. This is the leftover from step 4.', set: { ls: 'hot' } },
+    { from: 'pr', to: 'log', label: 'fatal + stack', kind: 'data', note: 'Your handler logs first. After the exit this line is all you have to debug with.' },
+    { from: 'pr', to: 'srv', label: 'server.close()', note: 'Then stop accepting new requests and let the running ones finish.', set: { srv: 'active' } },
+    { at: 'pr', note: 'The process exits with code 1 after the close, or after 10 seconds, whichever comes first.', tag: { pr: 'exit 1' }, set: { pr: 'down' } },
+    { at: 'srv', note: 'The platform sees the exit and starts a fresh process. The shop is back in seconds, with clean memory.', tag: { srv: 'restarted' }, set: { srv: 'good', pr: 'normal' } },
+  ]}
+/>
+
+What should the process do when a rejection slips through anyway? Node's default already ends the process. You can
+replace that default with a handler that logs the error properly and shuts down in an orderly way:
+
+```ts
+process.on('unhandledRejection', (reason) => {
+  log.fatal({ err: reason }, 'unhandled rejection');
+  server.close(() => process.exit(1));
+  setTimeout(() => process.exit(1), 10_000).unref();
+});
+```
+
+The first line writes the stack with the logger from [Logging](#/backend/logging). `server.close` stops new
+connections and calls back when the running requests end. The timer is the safety net: if a connection never ends, the
+process exits after 10 seconds. `.unref()` stops that timer from keeping the process alive on its own.
+
+Why exit instead of carrying on? Something threw that you did not plan for. A half-finished write, a lock never
+released or a variable in a wrong state may be left behind, and the next request can run into it. A restart costs a
+second; a corrupted order costs much more. [Production-Ready Express](#/frameworks/ex-production) covers the
+`SIGTERM` side of the same shutdown.
+
+## The Express 4 wrapper
+<StepMeta short="asyncHandler" kind="idea" />
+
+<Flow
+  label="The old asyncHandler wrapper calls the handler and attaches a catch that calls next, doing by hand what Express 5 does"
+  w={24}
+  h={10}
+  nodes={[
+    { id: 'c', label: 'browser', x: 0.5, y: 7.2, w: 4, h: 2, kind: 'client' },
+    { id: 'w', label: 'asyncHandler', sub: 'Express 4 wrapper', x: 8.5, y: 3.9, w: 5, h: 2, kind: 'pattern' },
+    { id: 'h', label: 'your handler', sub: 'async', x: 17.5, y: 0.6, w: 5.5, h: 2, kind: 'server' },
+    { id: 'eh', label: 'errorHandler', x: 17.5, y: 7.2, w: 5.5, h: 2, kind: 'server' },
+  ]}
+  hops={[
+    { from: 'c', to: 'w', label: 'GET /products/3', note: 'On Express 4 the route is registered as asyncHandler(handler), not as the bare handler.' },
+    { from: 'w', to: 'h', label: 'fn(req, res, next)', note: 'The wrapper calls your function and keeps the promise it returns.' },
+    { from: 'h', to: 'w', label: 'rejected promise', kind: 'error', note: 'The query fails and the promise rejects.', set: { h: 'hot' } },
+    { at: 'w', note: 'The wrapper had attached .catch(next). It is the same line Express 5 now runs for you.', tag: { w: '.catch(next)' } },
+    { from: 'w', to: 'eh', label: 'next(err)', kind: 'error', note: 'The error finally reaches the error handler.' },
+    { from: 'eh', to: 'c', label: '500 problem', kind: 'error', note: 'On Express 5 you can delete the wrapper. Leaving it in is harmless, but it adds noise to every route.', set: { eh: 'good' } },
+  ]}
+/>
+
+Why do older tutorials wrap every route in a function? Because they were written for Express 4. You will meet this
+helper in many code bases, and in `express-async-errors`-style packages that patch Express to do the same:
+
+```ts
+// Express 4 only. Express 5 does this for you.
+const asyncHandler =
+  (fn: RequestHandler): RequestHandler =>
+  (req, res, next) => {
+    Promise.resolve(fn(req, res, next)).catch(next);
+  };
+
+app.get('/products/:id', asyncHandler(async (req, res) => { /* ... */ }));
+```
+
+`Promise.resolve(...)` makes sure the result is a promise, even if `fn` returned nothing. `.catch(next)` passes any
+rejection to `next`, and a rejection is an `Error`, so it becomes `next(err)`. That one line is the whole feature.
+
+Express 5 runs it for you, so on a new project you skip the wrapper. When you upgrade an old app, you can remove the
+wrapper route by route, or leave it until you touch the file. Nothing breaks either way.
+
+<Callout kind="watch-out">The wrapper only protects the function it wraps. A timer or listener inside that function still escapes, on Express 4 and on Express 5.</Callout>
+
+## Fire and forget
+<StepMeta short="Fire and forget" kind="case" />
+
+<Flow
+  label="A route starts an audit write without awaiting it, answers 201, and the write fails later with nobody to tell"
+  w={24}
+  h={10}
+  nodes={[
+    { id: 'c', label: 'browser', x: 0.5, y: 3.9, w: 4, h: 2, kind: 'client' },
+    { id: 'rt', label: 'POST /orders', sub: 'handler', x: 9, y: 3.9, w: 5, h: 2, kind: 'server' },
+    { id: 'au', label: 'audit.record', sub: 'not awaited', x: 18.5, y: 0.6, w: 5, h: 2, kind: 'worker' },
+    { id: 'pg', label: 'Postgres', x: 18.5, y: 7.2, w: 5, h: 2, kind: 'db' },
+  ]}
+  hops={[
+    { from: 'c', to: 'rt', label: 'POST /orders', note: 'Ana places order 43.' },
+    { from: 'rt', to: 'au', label: 'record(43)', kind: 'data', note: 'The route starts the audit write and moves on. There is no await in front of the call.' },
+    { from: 'rt', to: 'c', label: '201 Created', kind: 'response', note: 'The route answers right away. That is the speed gain the author wanted.' },
+    { from: 'au', to: 'pg', label: 'INSERT audit', kind: 'data', note: 'Meanwhile the audit write runs on its own.' },
+    { from: 'pg', to: 'au', label: 'deadlock', kind: 'error', note: 'The insert fails. Nobody awaits the promise, so nobody learns about it.', set: { au: 'hot' }, tag: { au: 'unhandled' } },
+    { at: 'au', note: 'Either await it before replying, or keep it in the background with a catch that logs. Never leave a promise with no owner.', tag: { au: 'owned' }, set: { au: 'good' } },
+  ]}
+/>
+
+What if you start a promise and never `await` it? That is *fire and forget*: the call runs, the code after it does not
+wait, and the result is dropped. The bug looks like this:
+
+```ts
+router.post('/', async (req, res) => {
+  const order = await deps.orders.place(req.user!.id, req.body.items);
+  audit.record(order.id); // not awaited: a failure is unhandled
+  res.status(201).json(order);
+});
+```
+
+Two honest choices. If the write must succeed, `await` it. Then a failure rejects the handler's promise and Express 5
+sends the error response. If it can fail without hurting the order, keep it in the background and own the failure:
+
+```ts
+  audit.record(order.id).catch((err) => {
+    req.log.warn({ err, orderId: order.id }, 'audit failed');
+  });
+```
+
+The route still answers fast, and a deadlock now costs one warning line with the order id. A lint rule such as
+`@typescript-eslint/no-floating-promises` flags the first version for you (see "Floating promises" in
+[Errors & Async Code](#/typescript/errors-async)). For work that must survive a crash or retry, the answer is a queue
+([Events, Jobs & Queues](#/frameworks/ex-jobs-queues)), not a loose promise.
+
+## Recap
+<StepMeta short="Recap" kind="recap" />
+
+<Flow
+  label="A failure in async code reaches the error handler through the returned promise, and anything outside it needs its own catch"
+  w={24}
+  h={10}
+  nodes={[
+    { id: 'c', label: 'client', x: 0.5, y: 7.4, w: 4, h: 2, kind: 'client' },
+    { id: 'h', label: 'async handler', sub: 'throw / reject', x: 6, y: 1.5, w: 4.3, h: 2, kind: 'server' },
+    { id: 'r', label: 'Express 5', sub: '.catch(next)', x: 13.2, y: 1.5, w: 4.2, h: 2, kind: 'pattern' },
+    { id: 'eh', label: 'errorHandler', x: 20.4, y: 1.5, w: 3.4, h: 2, kind: 'server' },
+  ]}
+  hops={[
+    { from: 'c', to: 'h', label: 'request', note: 'Every handler may await something that fails.' },
+    { from: 'h', to: 'r', label: 'rejected promise', kind: 'error', note: 'throw and a failed await both reject the promise the handler returns.', set: { h: 'hot' } },
+    { from: 'r', to: 'eh', label: 'next(err)', kind: 'error', note: 'Express 5 forwards it. On Express 4 this was your asyncHandler.', tag: { r: 'forwarded' } },
+    { from: 'eh', to: 'c', label: 'problem', kind: 'error', note: 'One place answers every failure.', set: { eh: 'good' } },
+    { at: 'h', note: 'Timers, listeners and unawaited promises live outside that promise: catch them yourself and log.', tag: { h: 'own catch' }, set: { h: 'normal' } },
+  ]}
+/>
+
+A failure only helps the shopper if something answers. What to remember:
+
+- A rejected promise from a handler or middleware becomes `next(err)` on Express 5. On Express 4 it left the request
+  unanswered.
+- `throw` and `next(err)` reach the same error handler. Prefer `throw` in async functions, and `return next(err)` in
+  callbacks.
+- Express only sees the promise a handler **returns**. Timers, event listeners and streams need their own `.catch`,
+  or `pipeline` for streams.
+- An unhandled rejection means the process state is unknown: log it, close the server and exit, and let the platform
+  restart you.
+- `asyncHandler` is Express 4 code. Do not add it on Express 5. A promise you start and do not await still needs an
+  owner: `await` it or catch and log.
+
+Next, [Error Middleware & Problem Details](#/frameworks/ex-error-handling) builds the handler that all these errors
+reach.

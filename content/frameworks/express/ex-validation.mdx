@@ -1,0 +1,416 @@
+---
+title: "Validation Middleware with Zod"
+order: 11
+group: "Errors & Validation"
+summary: "Validate params, query and body at the edge with zod schemas and one validate middleware, return all problems as a 422, and hand typed values to handlers."
+minutes: 14
+level: intermediate
+status: ready
+learn:
+  - text: Why a body that only looks right must be checked at runtime before it reaches the service
+    step: 1
+  - text: How to write a zod schema per route, with .strict() to reject unknown keys
+    step: 2
+  - text: How safeParse reports every problem as an issue with a path and a message
+    step: 3
+  - text: How to build a validate middleware that collects all errors and passes them to next
+    step: 4
+  - text: How query strings are coerced and why req.query is read-only in Express 5
+    step: 6
+  - text: Which rules belong to validation and which to the service (422 vs 409 and 403)
+    step: 8
+---
+
+A request body is text that a stranger wrote. The `express.json` parser from [Body Parsing](#/frameworks/ex-body-parsing)
+only checks that it is valid JSON. It does not check that it is an order. This lesson puts a gate in front of each
+route: a schema that says what a good request looks like, and a middleware that stops the bad ones.
+
+The ideas are in [Validation & Errors](#/backend/validation-errors) ("Validate at the edge", "All errors at once"), the
+zod basics in [Runtime Validation with Zod & Valibot](#/typescript/runtime-validation), and the types in
+[Typing the Express + pg API](#/typescript/typing-express-api) ("Validate, then trust"). Here you wire them into Express.
+
+Every step has a **flow** on the stage. Boxes are parts of the Express stack, and the coloured messages are requests,
+data and replies. It plays by itself; **Pause**, **Step** and **Replay** sit next to the note, and the dots under the
+note jump to any hop.
+
+## The body that lied
+<StepMeta short="Lying body" kind="problem" />
+
+<Flow
+  label="A body with qty 0 and an isAdmin key passes the JSON parser and reaches OrdersService and Postgres unchecked"
+  w={24}
+  h={10}
+  nodes={[
+    { id: 'c', label: 'client', x: 0.5, y: 7.2, w: 4, h: 2, kind: 'client' },
+    { id: 'j', label: 'express.json', sub: 'only checks syntax', x: 7.5, y: 1.2, w: 5, h: 2, kind: 'plain' },
+    { id: 'rt', label: 'POST /orders', sub: 'handler', x: 15.5, y: 1.2, w: 4.2, h: 2, kind: 'server' },
+    { id: 'pg', label: 'Postgres', x: 20, y: 7.4, w: 3.8, h: 2, kind: 'db' },
+  ]}
+  hops={[
+    { from: 'c', to: 'j', label: 'POST /orders', note: 'The body is valid JSON, and a lie in two places: qty 0 and a key called isAdmin.' },
+    { at: 'j', note: 'The parser checks the syntax. Braces match and quotes close, so it sets req.body and moves on.', tag: { j: 'valid JSON' } },
+    { from: 'j', to: 'rt', label: 'req.body', kind: 'data', note: 'The handler receives whatever the client wrote. TypeScript says any, so nothing warns you.' },
+    { from: 'rt', to: 'pg', label: 'INSERT qty 0', kind: 'data', note: 'An order line with 0 Mugs is saved. Nobody wanted that, and isAdmin may leak into a later update.', set: { pg: 'hot' } },
+    { from: 'rt', to: 'c', label: '201 Created', kind: 'response', note: 'The client is told all is well, and now the data is wrong.', set: { rt: 'down' } },
+  ]}
+/>
+
+What can a client send that is valid JSON and still wrong? Everything in this body:
+
+```json
+{ "items": [{ "productId": 1, "qty": 0 }], "isAdmin": true }
+```
+
+`qty: 0` is an order for nothing. `isAdmin` is a key no order has; if the handler ever copies the body into an
+`UPDATE`, a client has just tried to promote itself. The route accepted both, because `express.json` checks syntax and
+nothing else. A TypeScript type does not help: it is erased at runtime, and `req.body` is `any` anyway.
+
+You need a gate that runs at the edge, before the service. It states the allowed shape once, rejects the rest with
+a 422, and the handler can trust what comes through.
+
+## A schema per route
+<StepMeta short="Schema" kind="technique" />
+
+<Flow
+  label="The schema is a value that describes an order: it limits items to 1, qty to 1-10 and refuses unknown keys"
+  w={24}
+  h={10}
+  nodes={[
+    { id: 'sc', label: 'createOrderSchema', sub: 'orders.schema.ts', x: 9, y: 3.9, w: 6, h: 2, kind: 'pattern' },
+    { id: 'body', label: 'req.body', sub: 'unknown data', x: 0.5, y: 3.9, w: 4.5, h: 2, kind: 'client' },
+    { id: 'ok', label: 'typed order', sub: 'items: 1+ lines', x: 19, y: 0.6, w: 4.5, h: 2, kind: 'server' },
+    { id: 'no', label: 'issues', sub: 'path + message', x: 19, y: 7.2, w: 4.5, h: 2, kind: 'plain' },
+  ]}
+  hops={[
+    { from: 'body', to: 'sc', label: 'parse', kind: 'data', note: 'The schema takes unknown data and checks it against the rules, field by field.' },
+    { at: 'sc', note: 'items must be an array with at least one line. Each line needs an integer productId and a qty from 1 to 10.', tag: { sc: 'rules' } },
+    { from: 'sc', to: 'ok', label: 'items: 2 lines', kind: 'response', note: 'A body that obeys every rule comes out as typed data.', set: { ok: 'good' } },
+    { from: 'sc', to: 'no', label: 'qty 0, isAdmin', kind: 'error', note: '.strict() makes extra keys an error. Without it, zod silently drops them, and a typo goes unnoticed.', set: { no: 'hot' } },
+  ]}
+/>
+
+What does "valid" mean for `POST /orders`? Write it as a **schema**: a value that describes the allowed shape. The
+shop's rule from [Request & Response](#/frameworks/ex-request-response) is a whole number of 1 to 10 per line:
+
+```ts
+const item = z.object({
+  productId: z.number().int().min(1),
+  qty: z
+    .number()
+    .int()
+    .min(1, 'must be at least 1')
+    .max(10, 'must be at most 10'),
+});
+
+export const createOrderSchema = z
+  .object({ items: z.array(item).min(1, 'add at least one item') })
+  .strict();
+```
+
+The second argument of `min` and `max` is the message the client will read. `.strict()` on the outer object turns an
+unknown key such as `isAdmin` into an error. The schema is a plain value in `orders.schema.ts`. Router, tests and the
+[OpenAPI file](#/frameworks/ex-openapi) can all import it, so the rule exists once.
+
+## safeParse and issues
+<StepMeta short="safeParse" kind="technique" />
+
+<Flow
+  label="safeParse returns a success flag and either the data or a list of issues, each with a path array and a message"
+  w={24}
+  h={10}
+  nodes={[
+    { id: 'in', label: 'body', sub: 'qty 0, isAdmin', x: 0.5, y: 3.9, w: 4.5, h: 2, kind: 'client' },
+    { id: 'sp', label: 'safeParse', sub: 'never throws', x: 9, y: 3.9, w: 5, h: 2, kind: 'pattern' },
+    { id: 'is', label: 'error.issues', sub: '2 entries', x: 18.5, y: 3.9, w: 5, h: 2, kind: 'plain' },
+  ]}
+  hops={[
+    { from: 'in', to: 'sp', label: 'safeParse(body)', kind: 'data', note: 'safeParse checks the whole value and keeps going after the first problem.' },
+    { at: 'sp', note: 'It found two problems, so success is false. parse would have thrown here; safeParse returns the result as a value.', tag: { sp: 'success: false' } },
+    { from: 'sp', to: 'is', label: '2 issues', kind: 'error', note: 'Each issue says where (path) and what (message). All problems come back at once, not one per round trip.' },
+    { at: 'is', note: 'A path is an array: items, 0, qty. Joined with dots it becomes items.0.qty, a name the client can point at.', tag: { is: 'items.0.qty' } },
+  ]}
+/>
+
+How do you read the result? `schema.safeParse(value)` never throws. It returns an object with a `success` flag:
+`{ success: true, data }` or `{ success: false, error }`. The `error.issues` array has one item per problem, each with
+a `path` (an array of keys and indexes) and a `message`.
+
+```ts
+const result = createOrderSchema.safeParse({
+  items: [{ productId: 1, qty: 0 }],
+  isAdmin: true,
+});
+// result.success is false, with 2 issues:
+//   path ['items', 0, 'qty'], message 'must be at least 1'
+//   the unknown key isAdmin, reported on the root object
+```
+
+The first issue points at `items.0.qty`: the first line of `items`, field `qty`. The second is about the object itself,
+so its `path` is empty and the message names the key. Turn issues into the client-facing shape with a small helper:
+
+```ts
+export function toFieldErrors(error: z.ZodError, prefix = ''): FieldError[] {
+  return error.issues.map((issue) => {
+    const path = issue.path.map(String).join('.');
+    return { field: prefix + path || 'body', message: issue.message };
+  });
+}
+```
+
+`map(String)` turns the index `0` into `'0'`, then `join('.')` gives `items.0.qty`. An empty path falls back to `'body'`.
+`FieldError` is the type from [the error handler lesson](#/frameworks/ex-error-handling).
+
+## validate()
+<StepMeta short="validate()" kind="technique" />
+
+<Flow
+  label="The validate middleware parses body, params and query, collects every issue, and calls next with a 422 error or next with no argument"
+  w={24}
+  h={10}
+  nodes={[
+    { id: 'c', label: 'client', x: 0.5, y: 7.2, w: 4, h: 2, kind: 'client' },
+    { id: 'v', label: 'validate', sub: 'body, params, query', x: 8, y: 3.9, w: 5.5, h: 2, kind: 'pattern' },
+    { id: 'h', label: 'POST /orders', sub: 'handler', x: 18.5, y: 0.6, w: 5, h: 2, kind: 'server' },
+    { id: 'eh', label: 'errorHandler', sub: 'writes the 422', x: 18.5, y: 7.2, w: 5, h: 2, kind: 'plain' },
+  ]}
+  hops={[
+    { from: 'c', to: 'v', label: 'POST /orders', note: 'The route lists validate before its handler: validate({ body: createOrderSchema }).' },
+    { at: 'v', note: 'It parses each part that has a schema and keeps every issue, instead of stopping at the first.', tag: { v: 'body ok' } },
+    { from: 'v', to: 'h', label: 'next()', note: 'No issues: req.body now holds the parsed value, and the handler runs.', set: { h: 'good' } },
+    { from: 'c', to: 'v', label: 'POST /orders', note: 'A second request, the one from step 1.', set: { h: 'normal' } },
+    { at: 'v', note: 'Two issues found. validate does not answer by itself: it builds an HttpError with status 422 and the field errors.', tag: { v: '2 issues' }, set: { v: 'hot' } },
+    { from: 'v', to: 'eh', label: 'next(HttpError)', kind: 'error', note: 'The shared error handler writes the body, so a 422 looks like every other error.' },
+    { from: 'eh', to: 'c', label: '422 problem', kind: 'error', note: 'The client gets every problem in one reply.', set: { eh: 'good' } },
+  ]}
+/>
+
+Do you repeat the `safeParse` block in every route? No: wrap it once. `validate` is a **factory**, a function that
+returns a middleware, like the `requireRole('admin')` of [Middleware in Depth](#/frameworks/ex-middleware). You give
+it a schema for each part of the request:
+
+```ts
+type Parts = { body?: z.ZodType; params?: z.ZodType; query?: z.ZodType };
+
+export const validate = (parts: Parts): RequestHandler => (req, res, next) => {
+  const errors: FieldError[] = [];
+  for (const part of ['body', 'params', 'query'] as const) {
+    const schema = parts[part];
+    if (!schema) continue;
+    const result = schema.safeParse(req[part]);
+    if (!result.success) {
+      const prefix = part === 'body' ? '' : part + '.';
+      errors.push(...toFieldErrors(result.error, prefix));
+    } else if (part === 'body') req.body = result.data;
+    else res.locals[part] = result.data;
+  }
+  if (errors.length === 0) return next();
+  next(new HttpError(422, 'validation', 'Request is invalid', errors));
+};
+```
+
+Use it in the route: `router.post('/', validate({ body: createOrderSchema }), handler)`. Read the loop. For each
+part with a schema, parse the matching `req` field. A failure adds its field errors, with `query.` or `params.` in
+front for those two, so the client knows where a name came from. A success stores the parsed value: the body replaces
+`req.body`, and the others go to `res.locals`, for a reason that step 6 explains. At the end, no errors means `next()`,
+and otherwise one `HttpError(422, ...)` carries them all.
+
+## The 422 body
+<StepMeta short="422 body" kind="case" />
+
+<Flow
+  label="Ana sends two bad lines, validate finds both, and the client receives one 422 problem listing both fields"
+  w={24}
+  h={10}
+  nodes={[
+    { id: 'c', label: 'web shop', x: 0.5, y: 3.9, w: 4, h: 2, kind: 'client' },
+    { id: 'v', label: 'validate', sub: 'createOrderSchema', x: 9, y: 3.9, w: 5.5, h: 2, kind: 'pattern' },
+    { id: 'svc', label: 'OrdersService', sub: 'never called', x: 19, y: 3.9, w: 4.5, h: 2, kind: 'server' },
+  ]}
+  hops={[
+    { from: 'c', to: 'v', label: 'POST /orders', note: 'Ana\'s cart has 0 Mugs on one line and 11 Caps on the next.' },
+    { at: 'v', note: 'Line 0 breaks the minimum and line 1 breaks the maximum. Both issues are collected before anything is sent.', tag: { v: '2 issues' }, set: { v: 'hot' } },
+    { from: 'v', to: 'c', label: '422 problem', kind: 'error', note: 'One reply lists both fields, so the form can mark two inputs red at once.' },
+    { at: 'svc', note: 'The service is never called: no query, no transaction, no stock read. The bad request cost a few microseconds.', tag: { svc: 'untouched' } },
+  ]}
+/>
+
+What does the web shop get back? Ana's request has two bad lines:
+
+```json
+{ "items": [{ "productId": 1, "qty": 0 }, { "productId": 2, "qty": 11 }] }
+```
+
+The reply is a `422 Unprocessable Content`, in the Problem Details shape from the error handler lesson, plus the
+`errors` list:
+
+```json
+{
+  "type": "https://shop.example/problems/validation",
+  "title": "Unprocessable Entity",
+  "status": 422,
+  "detail": "Request is invalid",
+  "instance": "/orders",
+  "requestId": "req_8f2a91",
+  "errors": [
+    { "field": "items.0.qty", "message": "must be at least 1" },
+    { "field": "items.1.qty", "message": "must be at most 10" }
+  ]
+}
+```
+
+Two fields, two messages, and the `requestId` for the log. Why 422 and not 400? [Methods & Status Codes](#/backend/methods-status-codes)
+separates the two: 400 says the request could not be understood (broken JSON), and 422 says it was understood and the
+content breaks the rules. The service never runs, which is the point of putting the gate first.
+
+## Query strings
+<StepMeta short="Query strings" kind="technique" />
+
+<Flow
+  label="The query schema turns the string 20 into a number, applies the default when limit is missing, and stores the result in res.locals"
+  w={24}
+  h={10}
+  nodes={[
+    { id: 'c', label: 'web shop', x: 0.5, y: 7.8, w: 4, h: 2, kind: 'client' },
+    { id: 'v', label: 'validate', sub: 'query schema', x: 8, y: 4.6, w: 5, h: 2, kind: 'pattern' },
+    { id: 'q', label: 'req.query', sub: 'read-only strings', x: 8, y: 0, w: 5, h: 2, kind: 'plain' },
+    { id: 'h', label: 'GET /orders', sub: 'reads res.locals', x: 18, y: 4.6, w: 5.5, h: 2, kind: 'server' },
+  ]}
+  hops={[
+    { from: 'c', to: 'v', label: 'GET /orders?limit=5', note: 'Query values always arrive as strings: limit is the text 5, not the number 5.' },
+    { from: 'q', to: 'v', label: 'limit: 5 (text)', kind: 'data', note: 'validate reads req.query. In Express 5 it is a getter you can read but not assign to.' },
+    { at: 'v', note: 'z.coerce.number() turns the text 5 into the number 5 and checks 1 to 100. A missing limit gets the default 20. The text abc is an issue.', tag: { v: 'limit: 5' } },
+    { from: 'v', to: 'h', label: 'res.locals.query', kind: 'data', note: 'Because req.query cannot be replaced, the parsed copy goes to res.locals, which lives for this request only.', tag: { h: 'limit 5' } },
+    { from: 'h', to: 'c', label: '200 + 5 orders', kind: 'response', note: 'The handler reads a real number.', set: { h: 'good' } },
+  ]}
+/>
+
+Why do query values need extra care? `GET /orders?limit=5` puts `"5"` in `req.query.limit`, a string. Params are strings
+too. **Coercion** converts a string into the type you want, and zod does it with `z.coerce`. The paging rule from
+[Pagination](#/backend/pagination) is a limit of 1-100 with a default of 20:
+
+```ts
+const listOrdersQuery = z.object({
+  limit: z.coerce.number().int().min(1).max(100).default(20),
+  cursor: z.string().min(1).optional(),
+});
+
+router.get('/', validate({ query: listOrdersQuery }), (req, res) => {
+  const { limit } = res.locals.query as z.infer<typeof listOrdersQuery>;
+  // limit is 5 for ?limit=5, and 20 when the query string has no limit
+});
+```
+
+`?limit=abc` fails the number check and returns a 422 with the field `query.limit`. Where does the result go? On Express 4
+you could write `req.query = parsed`. In Express 5 `req.query` is a read-only getter, and its default parser is
+`'simple'`: `?a[b]=1` stays the plain key `a[b]`, with no nested objects. So `validate` parses the query and leaves the
+result in `res.locals.query`. Params go to `res.locals.params` the same way.
+
+## Typed handlers
+<StepMeta short="Typed handlers" kind="technique" />
+
+<Flow
+  label="z.infer turns the schema into a type, and after validate the handler reads req.body with that type and calls the service"
+  w={24}
+  h={10}
+  nodes={[
+    { id: 'sc', label: 'createOrderSchema', sub: 'one source of truth', x: 0.5, y: 0.6, w: 6.5, h: 2, kind: 'pattern' },
+    { id: 'ty', label: 'CreateOrder', sub: 'z.infer type', x: 9.5, y: 0.6, w: 5, h: 2, kind: 'interface' },
+    { id: 'v', label: 'validate', x: 0.5, y: 7.2, w: 4.5, h: 2, kind: 'plain' },
+    { id: 'h', label: 'POST /orders', sub: 'typed handler', x: 9.5, y: 7.2, w: 5.5, h: 2, kind: 'server' },
+    { id: 'svc', label: 'OrdersService', sub: 'create(userId, body)', x: 18.5, y: 7.2, w: 5, h: 2, kind: 'server' },
+  ]}
+  hops={[
+    { from: 'sc', to: 'ty', label: 'z.infer', kind: 'data', note: 'The type is computed from the schema, so the two cannot drift apart. Add a field to the schema and the type has it.' },
+    { from: 'sc', to: 'v', label: 'used by', kind: 'data', note: 'The same schema checks the data at runtime.' },
+    { from: 'v', to: 'h', label: 'next()', note: 'After validate, req.body holds a parsed value. The handler can trust it, so it needs no manual checks.', set: { h: 'good' } },
+    { from: 'h', to: 'svc', label: 'create(1, body)', kind: 'data', note: 'The handler passes the typed body on. The service takes a CreateOrder, not an any.' },
+    { from: 'svc', to: 'h', label: 'order 43', kind: 'response', note: 'The service returns the saved order, and the handler maps it to a 201 with a Location header.' },
+  ]}
+/>
+
+How does the handler know the body's type? You compute it from the schema, so it cannot go stale:
+
+```ts
+export type CreateOrder = z.infer<typeof createOrderSchema>;
+
+router.post('/', validate({ body: createOrderSchema }), async (req, res) => {
+  const body: CreateOrder = req.body; // parsed by validate
+  const order = await deps.orders.place(req.user!.id, body.items);
+  res.status(201).location(`/orders/${order.id}`).json(order);
+});
+```
+
+`req.body` is still `any` to TypeScript. The line `const body: CreateOrder = req.body` is the one place where you
+claim its type, and the claim is safe because `validate` ran first. The handler only translates: pass the typed body to
+the service, and answer `201` with `Location: /orders/43`. This is the "Validate, then trust" rule from
+[Typing the Express + pg API](#/typescript/typing-express-api).
+
+<Callout kind="remember">Keep that cast in one line per handler. Everything below it is typed, and a missing validate call shows up in review as a `req.body` with no schema above it.</Callout>
+
+## What validation is not
+<StepMeta short="Not validation" kind="idea" />
+
+<Flow
+  label="Validation checks the shape of the request; the service checks stock and ownership and answers 409 or 403"
+  w={24}
+  h={10}
+  nodes={[
+    { id: 'c', label: 'web shop', x: 0.5, y: 7.2, w: 4, h: 2, kind: 'client' },
+    { id: 'v', label: 'validate', sub: 'shape of the request', x: 7.5, y: 2, w: 5, h: 2, kind: 'pattern' },
+    { id: 'svc', label: 'OrdersService', sub: 'rules of the shop', x: 15, y: 2, w: 4.5, h: 2, kind: 'server' },
+    { id: 'pg', label: 'Postgres', x: 20.5, y: 7.4, w: 3.2, h: 2, kind: 'db' },
+  ]}
+  hops={[
+    { from: 'c', to: 'v', label: '1 Tote', note: 'Ana orders { productId: 3, qty: 1 }. It is a perfectly formed line.' },
+    { from: 'v', to: 'svc', label: 'valid body', kind: 'data', note: 'The shape is right: integer id, qty 1 to 10. Validation says nothing about the shelf.', set: { v: 'good' } },
+    { from: 'svc', to: 'pg', label: 'stock >= 1?', kind: 'data', note: 'Only the database knows the stock, and it can change between two requests.' },
+    { from: 'pg', to: 'svc', label: 'stock 0', kind: 'response', note: 'The Tote is out of stock.', tag: { pg: 'stock 0' } },
+    { from: 'svc', to: 'c', label: '409 out-of-stock', kind: 'error', note: 'A rule of the shop, not a problem with the request. The client may retry later, so it is a 409, not a 422.', set: { svc: 'hot' } },
+  ]}
+/>
+
+Should validation also check that the Tote is in stock? No. Validation answers one question: *is this request shaped like
+an order?* It can do that from the request alone. Two other kinds of check need data it does not have:
+
+- **Stock.** Whether the Tote has stock left depends on Postgres at that moment, and the answer changes between two
+  requests. `OrdersService` checks it inside the transaction ([Transactions in Routes](#/frameworks/ex-transactions))
+  and throws `OutOfStockError`, which becomes a **409**.
+- **Ownership.** Whether order 42 belongs to Ana is a question about `orders.user_id`, so it is a **403** (or a 404)
+  from the service ([Authorization: Roles & Ownership](#/frameworks/ex-authorization)).
+
+A rule of thumb: if the request alone decides, it is validation and gives 422. If the answer needs the database or the
+user, it belongs to the service. Do not put a `SELECT` in a schema, because two schemas hitting Postgres is a service in
+disguise, and the check could pass and then be wrong a moment later.
+
+## Recap
+<StepMeta short="Recap" kind="recap" />
+
+<Flow
+  label="validate gates a route: a schema checks the request, all issues go to one 422 problem, and the handler gets typed values"
+  w={24}
+  h={10}
+  nodes={[
+    { id: 'c', label: 'client', x: 0.5, y: 3.9, w: 3.6, h: 2, kind: 'client' },
+    { id: 'v', label: 'validate', sub: 'zod schema', x: 6.9, y: 3.9, w: 4.2, h: 2, kind: 'pattern' },
+    { id: 'h', label: 'handler', sub: 'typed values', x: 13.8, y: 3.9, w: 4.3, h: 2, kind: 'server' },
+    { id: 'svc', label: 'service', sub: '409, 403', x: 20.8, y: 3.9, w: 3, h: 2, kind: 'server' },
+  ]}
+  hops={[
+    { from: 'c', to: 'v', label: 'request', note: 'Every route with input lists validate first.' },
+    { at: 'v', note: 'It checks body, params and query, and keeps all the issues. Bad input ends here as a 422.', tag: { v: 'all issues' } },
+    { from: 'v', to: 'h', label: 'next()', note: 'Good input continues with parsed values: req.body, res.locals.params, res.locals.query.', set: { h: 'good' } },
+    { from: 'h', to: 'svc', label: 'typed call', kind: 'data', note: 'The handler translates and calls. Rules about stock and ownership are the service\'s job.' },
+  ]}
+/>
+
+A schema at the edge keeps bad data out of your code. What to remember:
+
+- `express.json` checks syntax only. A schema checks shape, ranges and unknown keys (`.strict()`).
+- `safeParse` returns issues with a `path` array and a `message`. Join the path with dots for a field name.
+- `validate({ body, params, query })` parses each part, collects every issue and calls `next` with an `HttpError`
+  with status 422, so the shared handler writes the body.
+- Query values are strings: use `z.coerce`, and read the result from `res.locals.query`, because `req.query` is
+  read-only in Express 5.
+- `z.infer` gives the handler its type. Stock, ownership and other rules that need data stay in the service (409, 403).
+
+Next, [Configuration](#/frameworks/ex-configuration) uses the same schema idea for the settings of the app itself.

@@ -1,0 +1,441 @@
+---
+title: "Login with JWT"
+order: 16
+group: "Auth"
+summary: "Sign shoppers in with JSON Web Tokens: a login route that checks the password and signs a 15-minute access token with jose, a middleware that verifies the Bearer header, and rotating refresh tokens."
+minutes: 18
+level: intermediate
+status: ready
+learn:
+  - text: Why an open GET /orders/42 leaks data, and why the shop API picks tokens over sessions
+    step: 1
+  - text: How POST /auth/login checks the password and signs a 15-minute token with jose
+    step: 3
+  - text: Which claims go in the token, and why sub is a string
+    step: 4
+  - text: How requireAuth verifies the Bearer header with a pinned algorithm and sets req.user
+    step: 5
+  - text: How an opaque refresh token in an httpOnly cookie replaces an expired access token
+    step: 6
+  - text: How rotation and reuse detection revoke stolen refresh tokens
+    step: 7
+---
+
+The shop API can place orders, but it does not know who is asking. This lesson adds sign-in with a **JWT**
+(JSON Web Token), a signed note that says who you are and until when. The token's structure and signature
+are in [Sessions vs Tokens](#/backend/sessions-tokens) ("Inside a JWT"), and password hashing is in
+[Password Hashing](#/backend/password-hashing). Neither is repeated here. You learn the Express wiring:
+a login route that signs a token, a middleware that verifies it, and refresh tokens that keep a shopper
+signed in.
+
+The NestJS module builds the same design with guards in
+[Authentication with JWT](#/frameworks/nest-authentication-jwt): the same 15 minutes, the same claim names,
+the same 401. Compare the two.
+
+Every step has a **flow** on the stage. Boxes are parts of the API, the coloured messages are requests,
+tokens and replies, and tags show state such as `exp 15m`. **Pause**, **Step** and **Replay** sit beside the
+note, and the dots under it jump to any hop.
+
+## Anyone can read order 42
+<StepMeta short="Open orders" kind="problem" />
+
+<Flow
+  label="A stranger asks for order 42, nothing asks who is calling, and Ana's order comes back"
+  w={24}
+  h={10}
+  nodes={[
+    { id: 'x', label: 'a stranger', sub: 'no account', x: 0.5, y: 3.5, w: 4.5, h: 2, kind: 'client' },
+    { id: 'h', label: 'GET /orders/:id', sub: 'route handler', x: 9.5, y: 3.5, w: 5.5, h: 2, kind: 'server' },
+    { id: 'db', label: 'Postgres', sub: 'orders', x: 19.5, y: 3.5, w: 4, h: 2, kind: 'db' },
+  ]}
+  hops={[
+    { from: 'x', to: 'h', label: 'GET /orders/42', note: 'The request has no password and no token. Nothing in the app asks who sent it.' },
+    { from: 'h', to: 'db', label: 'SELECT order 42', kind: 'data', note: 'The handler only knows the id, so it runs the query.' },
+    { from: 'db', to: 'h', label: 'Ana, 2800 cents', kind: 'data', note: 'Order 42 is 2 Mugs and 1 Cap: 2 x 800 + 1200 = 2800 cents. It belongs to Ana.', tag: { db: 'order 42' } },
+    { from: 'h', to: 'x', label: '200 order 42', kind: 'response', note: 'A stranger just read Ana\'s order.', set: { h: 'hot' } },
+    { from: 'x', to: 'h', label: 'GET /orders/43', note: 'Ids count up. Trying 43, 44, 45 reads every shopper\'s order.', set: { x: 'hot' } },
+  ]}
+/>
+
+Who is calling? Right now the API does not know. `GET /orders/42` returns Ana's order, 2 Mugs and 1 Cap for
+2800 cents, to anyone who types the URL, and because ids count up, the stranger can walk through every order.
+
+Two questions hide in "may this person read order 42?". **Who is this?** is **authentication**: proving an
+identity, here with an email and a password. **What may they do?** is **authorization**, covered in
+[Authorization: Roles & Ownership](#/frameworks/ex-authorization). You need the first answer before you can
+ask the second. This lesson builds the first.
+
+In plain words: before the API decides what you may do, it has to know who you are.
+
+## Tokens or sessions
+<StepMeta short="Tokens or sessions" kind="idea" />
+
+<Flow
+  label="A session needs a server-side row on every request, while a token is checked with a key and no lookup"
+  w={24}
+  h={11}
+  nodes={[
+    { id: 'c', label: 'web shop', x: 0.5, y: 4.5, w: 4.5, h: 2, kind: 'client' },
+    { id: 'a1', label: 'API instance 1', x: 9.5, y: 0.6, w: 5, h: 2, kind: 'server' },
+    { id: 'a2', label: 'API instance 2', x: 9.5, y: 8.4, w: 5, h: 2, kind: 'server' },
+    { id: 'st', label: 'session table', sub: 'a lookup per request', x: 19, y: 0.6, w: 4.5, h: 2, kind: 'db' },
+    { id: 'key', label: 'JWT_SECRET', sub: 'same on every instance', x: 19, y: 8.4, w: 4.5, h: 2, kind: 'plain' },
+  ]}
+  hops={[
+    { from: 'c', to: 'a1', label: 'random id', note: 'A session sends a random id. It means nothing alone: the server must find the row it points to.' },
+    { from: 'a1', to: 'st', label: 'SELECT session', kind: 'data', note: 'Every request costs one lookup, and revoking is easy: delete the row.', tag: { st: 'user 1' } },
+    { from: 'c', to: 'a2', label: 'signed token', note: 'A token carries the claims itself: user 1, role customer, valid until a time.' },
+    { from: 'a2', to: 'key', label: 'verify', kind: 'data', note: 'The instance checks the signature with the shared secret. No table, no network call.', tag: { key: 'no lookup' } },
+    { at: 'a2', note: 'The cost: the server cannot take a token back before it expires. The shop keeps that window to 15 minutes.', tag: { a2: 'exp 15m' }, set: { a2: 'good' } },
+  ]}
+/>
+
+Which kind of sign-in does the shop API use? There are two common designs, and the full comparison is in
+[Sessions vs Tokens](#/backend/sessions-tokens) ("Choosing"). A **session** is a random id in a cookie plus a
+row on the server. The server looks the row up on every request, and logging someone out deletes it. A **JWT**
+is a signed claim the server checks without any lookup.
+
+The shop API uses tokens, for three reasons:
+
+- The web shop and a mobile app both call the API, and a header works for both.
+- Several API instances run behind a load balancer. With tokens each one needs only the same `JWT_SECRET`, not
+  a shared session store.
+- It is the same design as the NestJS module, so the two lessons compare line by line.
+
+What you give up is **instant revocation**: a signed token stays valid until its `exp` time. The shop answers
+that with a short life (15 minutes) and a refresh token you meet in steps 6 and 7. This is the only step in the
+module about sessions. Everything after it is tokens.
+
+## POST /auth/login
+<StepMeta short="Login route" kind="technique" />
+
+<Flow
+  label="The login route validates the body, checks the password hash, signs a token and answers 200"
+  w={24}
+  h={10}
+  nodes={[
+    { id: 'web', label: 'web shop', x: 0.5, y: 3.5, w: 4.5, h: 2, kind: 'client' },
+    { id: 'h', label: 'POST /auth/login', sub: 'routes/auth.ts', x: 8.5, y: 3.5, w: 5.5, h: 2, kind: 'server' },
+    { id: 'db', label: 'Postgres', sub: 'users', x: 18.5, y: 0.6, w: 5, h: 2, kind: 'db' },
+    { id: 'jose', label: 'signAccessToken', sub: 'jose', x: 18.5, y: 6.8, w: 5, h: 2, kind: 'pattern' },
+  ]}
+  hops={[
+    { from: 'web', to: 'h', label: 'email + password', note: 'Ana sends her credentials once. The validate middleware has already checked the shape of the body.' },
+    { from: 'h', to: 'db', label: 'findByEmail', kind: 'data', note: 'The route loads the user row, which holds password_hash and never the password.' },
+    { from: 'db', to: 'h', label: 'user + hash', kind: 'data', note: 'An unknown email gives no row.', tag: { h: 'row found' } },
+    { at: 'h', note: 'argon2.verify compares the typed password with the hash. A wrong password and an unknown email both end in the same 401.', tag: { h: 'match' }, set: { h: 'good' } },
+    { from: 'h', to: 'jose', label: 'sign(user)', note: 'The route asks for a token. Nothing secret goes in it: anyone can read the payload.' },
+    { from: 'jose', to: 'h', label: 'eyJhbGciOi...', kind: 'data', note: 'jose signs the claims with HS256 and the secret, and returns the compact token.', tag: { jose: 'exp 15m' } },
+    { from: 'h', to: 'web', label: '200 accessToken', kind: 'response', note: 'The body holds the token. The web shop sends it as a Bearer header from now on.' },
+  ]}
+/>
+
+What does the route do, in order? It checks the body, finds the user, verifies the password, and signs. Every
+failure is the same answer:
+
+```ts
+router.post('/login', validate({ body: loginSchema }), async (req, res) => {
+  const { email, password } = req.body as Login;
+  const user = await deps.users.findByEmail(email);
+  const ok = user && (await argon2.verify(user.passwordHash, password));
+  if (!user || !ok) {
+    throw new HttpError(401, 'unauthorized', 'Invalid credentials');
+  }
+  const accessToken = await signAccessToken(user, deps.config.JWT_SECRET);
+  res.json({ accessToken, tokenType: 'Bearer', expiresIn: 900 });
+});
+```
+
+The auth router is mounted at `/auth`, so this is `POST /auth/login` (the Backend lessons wrote `/login`).
+`argon2.verify(hash, password)` hashes the typed password with the salt inside the stored hash and compares,
+as in [Password Hashing](#/backend/password-hashing). An unknown email skips it, so the `if` treats "no user"
+and "wrong password" the same, with one vague 401 problem. The reply says `expiresIn: 900`, which is 15 x 60
+seconds. Signing is one function in `src/auth/tokens.ts`:
+
+```ts
+export function signAccessToken(user: AuthUser, secret: string) {
+  return new SignJWT({ email: user.email, role: user.role })
+    .setProtectedHeader({ alg: 'HS256' })
+    .setSubject(String(user.id))
+    .setIssuer('shop-api')
+    .setAudience('shop-web')
+    .setIssuedAt()
+    .setExpirationTime('15m')
+    .sign(new TextEncoder().encode(secret));
+}
+```
+
+`SignJWT` is from `jose`, an ESM, promise-based library. `.sign` returns a promise of the token string. (The
+NestJS module signs with `@nestjs/jwt`, which wraps the older `jsonwebtoken` package.)
+
+## What goes in the token
+<StepMeta short="Claims" kind="idea" />
+
+<Flow
+  label="The claims in Ana's token: who she is, who issued it, who it is for, and when it ends"
+  w={24}
+  h={10}
+  nodes={[
+    { id: 'jose', label: 'signAccessToken', sub: 'jose', x: 0.5, y: 3.5, w: 5, h: 2, kind: 'pattern' },
+    { id: 'tok', label: 'access token', sub: 'readable by anyone', x: 9.5, y: 3.5, w: 5.5, h: 2, kind: 'interface' },
+    { id: 'rq', label: 'requireAuth', sub: 'reads the claims', x: 19, y: 3.5, w: 4.5, h: 2, kind: 'server' },
+  ]}
+  hops={[
+    { from: 'jose', to: 'tok', label: 'sub, email, role', kind: 'data', note: 'Identity and permission: user 1, ana@shop.test, role customer.', tag: { tok: 'sub "1"' } },
+    { from: 'jose', to: 'tok', label: 'iss, aud', kind: 'data', note: 'Who issued the token (shop-api) and who it is meant for (shop-web). A token for another service is refused.', tag: { tok: 'iss + aud' } },
+    { from: 'jose', to: 'tok', label: 'iat, exp', kind: 'data', note: 'Issued at, and expires 900 seconds later. After exp, verification fails by itself.', tag: { tok: 'exp 15m' }, set: { tok: 'good' } },
+    { from: 'tok', to: 'rq', label: 'Bearer token', note: 'The middleware reads these claims and trusts them only after the signature checks out.' },
+    { at: 'tok', note: 'The payload is encoded, not encrypted. Never put a password, a card number or anything private in it.', tag: { tok: 'not secret' }, set: { tok: 'hot' } },
+  ]}
+/>
+
+What does Ana's token say? Decode the middle part and you get plain JSON:
+
+```json
+{
+  "email": "ana@shop.test",
+  "role": "customer",
+  "sub": "1",
+  "iss": "shop-api",
+  "aud": "shop-web",
+  "iat": 1766053200,
+  "exp": 1766054100
+}
+```
+
+`sub` (subject) is the standard claim for the user id, and in a JWT it is a **string**: `"1"`, not `1`. The
+middleware converts it back with `Number(payload.sub)`. `iss` and `aud` name the issuer and the audience, so a
+token minted for another system does not open this API. `iat` and `exp` are seconds since 1970, and
+`exp - iat = 900`. `email` and `role` are the custom claims: with them the API can answer most requests
+without touching the database.
+
+The lesson from the Backend track still holds: the payload is only encoded, so anyone holding the token can
+read it. It cannot be **changed** without the secret, but it can be read. Keep it to what the API needs.
+
+## requireAuth
+<StepMeta short="requireAuth" kind="technique" />
+
+<Flow
+  label="requireAuth reads the Bearer header, verifies it with a pinned algorithm, sets req.user, and calls next"
+  w={24}
+  h={11}
+  nodes={[
+    { id: 'web', label: 'web shop', x: 0.5, y: 3.5, w: 4.5, h: 2, kind: 'client' },
+    { id: 'rq', label: 'requireAuth', sub: 'middleware', x: 9.5, y: 3.5, w: 5, h: 2, kind: 'pattern' },
+    { id: 'jv', label: 'jwtVerify', sub: 'jose', x: 9.5, y: 8.4, w: 5, h: 2, kind: 'worker' },
+    { id: 'h', label: 'GET /orders/42', sub: 'handler', x: 19, y: 3.5, w: 4.5, h: 2, kind: 'server' },
+  ]}
+  hops={[
+    { from: 'web', to: 'rq', label: 'Bearer eyJhbGciOi...', note: 'Every request to a protected route carries the header Authorization: Bearer plus the token.' },
+    { at: 'rq', note: 'The middleware splits the header into the word Bearer and the token. No header, or another word, means 401 already.', tag: { rq: 'Bearer ok' } },
+    { from: 'rq', to: 'jv', label: 'jwtVerify', note: 'It passes the token and the allow-list: algorithms HS256, issuer shop-api, audience shop-web.' },
+    { from: 'jv', to: 'rq', label: 'payload', kind: 'data', note: 'The signature, algorithm, iss, aud and exp all passed. A single failure throws instead.', set: { rq: 'good' } },
+    { from: 'rq', to: 'h', label: 'req.user + next()', kind: 'data', note: 'req.user is now id 1, ana@shop.test, customer. The handler can trust it.', set: { h: 'good' } },
+    { from: 'web', to: 'rq', label: 'GET, no token', note: 'A second call arrives with no header.', set: { rq: 'normal', h: 'normal' }, tag: { rq: '' } },
+    { from: 'rq', to: 'web', label: '401 unauthorized', kind: 'error', note: 'The handler never runs. The response carries WWW-Authenticate: Bearer so a client knows what to send.', set: { rq: 'hot' } },
+  ]}
+/>
+
+How does a request prove who it is? With a middleware that every protected route passes first. It verifies
+the token and writes the result on `req.user`:
+
+```ts
+export const requireAuth = (deps: AppDeps): RequestHandler =>
+  async (req, res, next) => {
+    const [scheme, token] = (req.get('authorization') ?? '').split(' ');
+    if (scheme !== 'Bearer' || !token) return unauthorized(res);
+    try {
+      const claims = await verifyAccessToken(token, deps.config.JWT_SECRET);
+      const { email, role } = claims;
+      req.user = { id: Number(claims.sub), email, role };
+      next();
+    } catch {
+      unauthorized(res);
+    }
+  };
+```
+
+`verifyAccessToken` in `tokens.ts` wraps one call:
+
+```ts
+const { payload } = await jwtVerify(token, key, {
+  algorithms: ['HS256'], issuer: 'shop-api', audience: 'shop-web',
+});
+```
+
+The important line is `algorithms: ['HS256']`. Without the allow-list, a token could name a weaker algorithm,
+a classic attack described in [Sessions vs Tokens](#/backend/sessions-tokens) ("Verify everything, pin the
+algorithm"). `jwtVerify` throws on a bad signature, a wrong `iss` or `aud`, or an expired `exp`, and the `catch`
+turns every one of them into the same 401. `unauthorized(res)` sets `WWW-Authenticate: Bearer` and throws the
+401 problem. `req.user` is typed by declaration merging, as in
+[req.user](#/typescript/typing-express-api). Mount the middleware per router: `router.use(requireAuth(deps))`.
+
+## Expired after 15 minutes
+<StepMeta short="Expiry and refresh" kind="technique" />
+
+<Flow
+  label="An expired access token gets a 401, and the web shop trades its refresh cookie for a new token"
+  w={24}
+  h={11}
+  nodes={[
+    { id: 'web', label: 'web shop', x: 0.5, y: 4.5, w: 4.5, h: 2, kind: 'client' },
+    { id: 'rq', label: 'requireAuth', x: 9.5, y: 0.6, w: 5, h: 2, kind: 'pattern' },
+    { id: 'rf', label: 'POST /auth/refresh', sub: 'cookie rt', x: 9.5, y: 8.4, w: 5, h: 2, kind: 'server' },
+    { id: 'db', label: 'refresh_tokens', sub: 'SHA-256 hashes', x: 19, y: 8.4, w: 4.5, h: 2, kind: 'db' },
+  ]}
+  hops={[
+    { from: 'web', to: 'rq', label: 'GET /orders/42', note: 'Sixteen minutes after login. The access token is past its exp.', tag: { web: 'exp passed' } },
+    { from: 'rq', to: 'web', label: '401 unauthorized', kind: 'error', note: 'jwtVerify threw errors.JWTExpired. The client treats any 401 as "get a new token and retry once".', set: { rq: 'hot' } },
+    { from: 'web', to: 'rf', label: 'cookie rt', note: 'The browser attaches the rt cookie by itself, but only to paths under /auth.' },
+    { from: 'rf', to: 'db', label: 'hash lookup', kind: 'data', note: 'The server hashes the cookie value with SHA-256 and looks for that hash. The raw token is never stored.', tag: { db: 'live row' } },
+    { from: 'rf', to: 'web', label: 'new accessToken', kind: 'response', note: 'A valid, unrevoked, unexpired row gives a fresh 15-minute token.', set: { rq: 'normal', rf: 'good' } },
+  ]}
+/>
+
+What happens at minute 16? `jwtVerify` throws `errors.JWTExpired` (a class from `jose`), and `requireAuth`
+answers 401. Making shoppers type their password again every 15 minutes would be unbearable, so login also
+hands out a second, longer-lived credential: a **refresh token**. It is not a JWT. It is 32 random bytes,
+base64url-encoded, and the database stores only its SHA-256 hash with an expiry of 7 days. A leaked table then
+holds no usable tokens, the same idea as hashed passwords.
+
+```ts
+export async function issueRefreshToken(db: Pool | PoolClient, userId: number) {
+  const token = randomBytes(32).toString('base64url');
+  const hash = createHash('sha256').update(token).digest('hex');
+  await db.query(
+    `INSERT INTO refresh_tokens (id_hash, user_id, expires_at)
+     VALUES ($1, $2, now() + interval '7 days')`, [hash, userId]);
+  return token;
+}
+```
+
+The login route puts the raw token in a cookie, scoped so it travels almost nowhere:
+
+```ts
+res.cookie('rt', token, {
+  httpOnly: true, secure: true, sameSite: 'strict',
+  path: '/auth', maxAge: 7 * 24 * 60 * 60 * 1000,
+});
+```
+
+`httpOnly` hides it from JavaScript, `secure` allows HTTPS only, `sameSite: 'strict'` keeps it off cross-site
+requests, and `path: '/auth'` means the browser sends it only to `/auth/*`. `maxAge` is in milliseconds. A
+`cookie-parser` middleware reads it back as `req.cookies.rt`. Cookie basics are in
+[Headers & Cookies](#/backend/headers-cookies).
+
+## Rotation and reuse
+<StepMeta short="Rotation" kind="technique" />
+
+<Flow
+  label="Each refresh revokes the old token and issues a new pair, and a reused old token revokes the whole family"
+  w={24}
+  h={11}
+  nodes={[
+    { id: 'web', label: 'web shop', x: 0.5, y: 4.5, w: 4.5, h: 2, kind: 'client' },
+    { id: 'rf', label: 'POST /auth/refresh', sub: 'one transaction', x: 9, y: 4.5, w: 5.5, h: 2, kind: 'server' },
+    { id: 'db', label: 'refresh_tokens', sub: 'old, new', x: 19, y: 4.5, w: 4.5, h: 2, kind: 'db' },
+    { id: 'th', label: 'thief', sub: 'copied the old token', x: 0.5, y: 8.7, w: 4.5, h: 1.8, kind: 'client' },
+  ]}
+  hops={[
+    { from: 'web', to: 'rf', label: 'cookie rt (old)', note: 'The shop refreshes with its current token, call it rt1.' },
+    { from: 'rf', to: 'db', label: 'revoke rt1, add rt2', kind: 'data', note: 'One UPDATE marks rt1 revoked only if it is still live, and an INSERT stores rt2. Both run in one transaction.', tag: { db: 'rt1 revoked' } },
+    { from: 'rf', to: 'web', label: 'accessToken + rt2', kind: 'response', note: 'The browser gets a new 15-minute token and a new cookie. Each refresh token works exactly once.', set: { rf: 'good' } },
+    { from: 'th', to: 'rf', label: 'cookie rt (rt1)', note: 'Later a thief presents the stolen rt1.', set: { th: 'hot' } },
+    { from: 'rf', to: 'db', label: 'revoke all', kind: 'error', note: 'rt1 is known but already revoked, which only happens on reuse. The server revokes every refresh token of user 1.', set: { db: 'hot' }, tag: { db: 'all revoked' } },
+    { from: 'rf', to: 'th', label: '401', kind: 'error', note: 'The thief is out, and so is Ana. She signs in again, which is the safe outcome.' },
+  ]}
+/>
+
+Why not keep one refresh token for 7 days? A stolen cookie would then work for 7 days, unnoticed. **Rotation**
+fixes that: every refresh token is good for **one** use. `POST /auth/refresh` revokes the presented token and
+issues a new one, together with a new access token, in a single transaction (the pattern of
+[Transactions in Routes](#/frameworks/ex-transactions)). The key statement is a conditional update:
+
+```ts
+const { rows } = await client.query(
+  `UPDATE refresh_tokens SET revoked_at = now()
+   WHERE id_hash = $1 AND revoked_at IS NULL AND expires_at > now()
+   RETURNING user_id`, [sha256(token)]);
+if (rows.length === 1) return issueRefreshToken(client, rows[0].user_id);
+```
+
+One row means the token was live. It is now revoked, and a new one is inserted on the same client. Zero rows
+means the token is unknown, expired, or **already used**. If the hash exists with `revoked_at` set, someone is
+replaying an old token: Ana's browser and a thief each hold a copy, and one of them came second. The server
+revokes all of that user's refresh tokens and answers 401. Both parties must sign in again, and the theft is
+over. `POST /auth/logout` revokes the current token, clears the cookie with
+`res.clearCookie('rt', { path: '/auth' })`, and answers 204. The access token still lives until `exp`, at most 15 minutes.
+
+## Where the web shop keeps them
+<StepMeta short="Client storage" kind="case" />
+
+<Flow
+  label="The web shop keeps the access token in memory and the refresh token in a cookie it cannot read"
+  w={24}
+  h={11}
+  nodes={[
+    { id: 'tab', label: 'web shop tab', sub: 'access token in memory', x: 0.5, y: 4.5, w: 5.5, h: 2, kind: 'client' },
+    { id: 'api', label: 'shop API', sub: 'Express', x: 10, y: 4.5, w: 4.5, h: 2, kind: 'server' },
+    { id: 'mob', label: 'mobile app', sub: 'same token', x: 19, y: 0.6, w: 4.5, h: 2, kind: 'client' },
+    { id: 'ev', label: 'injected script', sub: 'XSS', x: 19, y: 8.4, w: 4.5, h: 2, kind: 'external' },
+  ]}
+  hops={[
+    { from: 'tab', to: 'api', label: 'POST /auth/refresh', note: 'On start-up the tab has no token at all: a reload clears memory. It calls refresh with the cookie.' },
+    { from: 'api', to: 'tab', label: 'accessToken', kind: 'response', note: 'The token goes into a JavaScript variable. It never touches localStorage, so a script cannot find it by listing storage.', tag: { tab: 'in memory' }, set: { tab: 'good' } },
+    { from: 'tab', to: 'api', label: 'Bearer token', note: 'Each API call sends it in the Authorization header. On a 401 the tab refreshes once and retries.' },
+    { from: 'mob', to: 'api', label: 'Bearer token', note: 'The mobile app uses the same header and the same token format, which is why the shop picked tokens.' },
+    { from: 'ev', to: 'tab', label: 'steal token?', kind: 'error', note: 'An injected script still runs inside the page, so it could ask for the token while the tab is open. Memory narrows the window, and a CSP closes the door.', set: { ev: 'hot' } },
+    { at: 'tab', note: 'The httpOnly cookie is out of the script\'s reach, and sameSite strict plus path /auth stops other sites from using it.', tag: { tab: 'cookie safe' } },
+  ]}
+/>
+
+Where does the browser keep the two credentials? The **access token** goes in memory, a plain JavaScript
+variable. `localStorage` is readable by any script on the page, so one cross-site scripting bug would hand an
+attacker a token. The cost of memory is that a reload loses it, so on start-up the app calls
+`POST /auth/refresh`, and on any 401 it calls it once more and retries. The **refresh token** stays in the
+`httpOnly` cookie from step 6, which the page cannot read at all. The trade-offs are discussed in
+[Sessions vs Tokens](#/backend/sessions-tokens) ("Where the client keeps it").
+
+The mobile app has no cookie jar to worry about: it keeps both tokens in the system's secure storage and
+sends the same Bearer header. One API serves both clients with one design. The NestJS lesson
+[Authentication with JWT](#/frameworks/nest-authentication-jwt) stops at the 15-minute token and mentions
+refresh tokens, and this lesson is where they are built. Limits on login and refresh attempts come with the
+[Security Hardening](#/frameworks/ex-security) lesson.
+
+## Recap
+<StepMeta short="Recap" kind="recap" />
+
+<Flow
+  label="Login signs a token once, requireAuth verifies it on every request, and refresh keeps the shopper signed in"
+  w={24}
+  h={10}
+  nodes={[
+    { id: 'web', label: 'web shop', x: 0.2, y: 3.5, w: 3.8, h: 2, kind: 'client' },
+    { id: 'lg', label: 'POST /auth/login', sub: 'argon2 + jose', x: 6.7, y: 0.6, w: 3.8, h: 2, kind: 'server' },
+    { id: 'rq', label: 'requireAuth', sub: 'jwtVerify', x: 13.2, y: 3.5, w: 3.8, h: 2, kind: 'pattern' },
+    { id: 'h', label: 'handler', sub: 'req.user', x: 19.8, y: 3.5, w: 3.8, h: 2, kind: 'server' },
+  ]}
+  hops={[
+    { from: 'web', to: 'lg', label: 'email + password', note: 'Login is the only route that takes a password.' },
+    { from: 'lg', to: 'web', label: 'token + rt cookie', kind: 'response', note: 'A 15-minute access token in the body, a 7-day refresh token in the cookie.' },
+    { from: 'web', to: 'rq', label: 'Bearer token', note: 'Every protected route goes through requireAuth first.' },
+    { at: 'rq', note: 'jwtVerify pins HS256, iss and aud, and checks exp. Any failure is a 401.', tag: { rq: 'verify' } },
+    { from: 'rq', to: 'h', label: 'req.user', kind: 'data', note: 'The verified claims are on the request, and the handler reads them.', set: { h: 'good' } },
+  ]}
+/>
+
+Sign-in answers one question, who is calling, and the answer travels with every request.
+
+- Authentication proves identity. A route that never asks leaks data, as `GET /orders/42` did.
+- Tokens beat sessions here: any instance verifies them with the same secret and no lookup. The price is
+  that revocation is not instant.
+- `POST /auth/login` checks the password with `argon2.verify`, gives one vague 401, and signs HS256 claims
+  `sub` (a string), `email`, `role`, `iss`, `aud` and `exp` (15 minutes) with `jose`.
+- `requireAuth` reads the Bearer header, calls `jwtVerify` with `algorithms`, `issuer` and `audience`, and
+  sets `req.user`.
+- A refresh token is 32 random bytes, stored as a SHA-256 hash, and sent in an `httpOnly` cookie scoped to
+  `/auth`. Each use rotates it, and a reused one revokes the family.
+- The web shop keeps the access token in memory and refreshes on start-up and on a 401.
+
+Next, [Authorization: Roles & Ownership](#/frameworks/ex-authorization) uses the `role` claim and `req.user`
+to decide what a signed-in shopper may do: Ana may read order 42, and she may not ship it.
