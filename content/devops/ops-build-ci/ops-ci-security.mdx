@@ -1,0 +1,420 @@
+---
+title: "Securing the Pipeline"
+order: 8
+group: "Continuous Integration"
+summary: "Treat CI as production: least-privilege tokens, secrets that forks cannot read, the pull_request_target trap, OIDC instead of stored cloud keys, actions pinned by commit, and self-hosted runner risks."
+minutes: 16
+level: advanced
+status: ready
+learn:
+  - text: Why a pipeline is a high-value target and what an attacker can reach through it
+    step: 2
+  - text: How permissions and the GITHUB_TOKEN limit what a job can do
+    step: 3
+  - text: Which secrets a forked pull request can and cannot read
+    step: 4
+  - text: Why pull_request_target with a checkout of the pull request is dangerous
+    step: 5
+  - text: How OIDC replaces stored cloud keys, and why actions are pinned by commit
+    step: 6
+  - text: What goes wrong with self-hosted runners and untrusted code
+    step: 8
+---
+
+A pull request from a stranger adds one line to `package.json`: a `postinstall` script. The CI
+pipeline runs `npm ci`, which runs the script, which reads the environment and sends it to a
+server the stranger controls. Nobody was hacked in the usual sense. The pipeline did what it
+was told, with the keys it was given.
+
+Earlier lessons built the pipeline and its gates. This one asks who may change it and what it
+can reach. It covers the pipeline as an attack surface. What goes **into** the artifacts you
+build, such as dependencies and signatures, is the subject of
+[Software Supply Chain](#/devops/ops-supply-chain), and secrets in general are in
+[Secrets](#/devops/ops-secrets).
+
+## The postinstall pull request
+<StepMeta short="postinstall" kind="problem" />
+
+<Flow
+  label="A stranger opens a pull request that adds an install script, CI runs it with the job's environment, and the script sends the secrets to the attacker"
+  w={24}
+  h={11.5}
+  nodes={[
+    { id: 'atk', label: 'attacker', sub: 'opens a pull request', x: 0.5, y: 3.8, w: 4.5, h: 2.4, kind: 'client' },
+    { id: 'ci', label: 'CI job', sub: 'runs npm ci', x: 10, y: 3.8, w: 4.5, h: 2.4, kind: 'worker' },
+    { id: 'sec', label: 'job secrets', sub: 'token, deploy key', x: 10, y: 8.8, w: 5, h: 2.2, kind: 'external' },
+    { id: 'evil', label: 'evil.example.org', sub: 'attacker server', x: 19.2, y: 3.8, w: 4.3, h: 2.4, kind: 'external' },
+  ]}
+  hops={[
+    { from: 'atk', to: 'ci', label: 'pull request', kind: 'event', note: 'The change looks small: a new dev dependency and an install script that runs when anyone installs it.' },
+    { from: 'ci', to: 'sec', label: 'job starts', note: 'The workflow gives this job a deploy key and a write-enabled token, because that was easier than choosing.', set: { sec: 'hot' } },
+    { at: 'ci', note: 'npm ci runs the install script as part of the install. It is the attacker\'s code, now running inside your pipeline.', set: { ci: 'hot' } },
+    { from: 'ci', to: 'evil', label: 'env dump', kind: 'error', note: 'The script posts every environment variable to a server it controls. Nothing in the build fails.', set: { evil: 'active' } },
+    { from: 'evil', to: 'sec', label: 'uses the keys', kind: 'error', note: 'With the deploy key the attacker can push to the registry or reach production, as the pipeline itself would.', set: { sec: 'down' } },
+  ]}
+/>
+
+What made this possible? Not one bug but a chain of defaults: the job ran code from an
+outsider, it held secrets it did not need, and its token could write. Each link has a fix, and
+the steps ahead go through them. The theme is **least privilege**: give each job only what it
+needs, and run untrusted code with nothing worth stealing.
+
+The tools here are GitHub Actions, but the ideas apply to GitLab CI, Jenkins and other systems.
+
+## A pipeline holds the keys to production
+<StepMeta short="Why it matters" kind="idea" />
+
+<Flow
+  label="An attacker who controls a CI job can reach the repository, the registry, the production deploy and the cloud account, so the pipeline is among the highest-value targets"
+  w={24}
+  h={11}
+  nodes={[
+    { id: 'job', label: 'CI job', sub: 'compromised', x: 9.5, y: 4.2, w: 5, h: 2.4, kind: 'worker' },
+    { id: 'repo', label: 'repository', sub: 'push, tags', x: 0.5, y: 0.5, w: 4.5, h: 2.2, kind: 'plain' },
+    { id: 'reg', label: 'registry', sub: 'publish images', x: 0.5, y: 8.3, w: 4.5, h: 2.2, kind: 'db' },
+    { id: 'prod', label: 'production', sub: 'api-1, api-2', x: 19, y: 0.5, w: 4.5, h: 2.2, kind: 'server' },
+    { id: 'cloud', label: 'cloud account', sub: 'infrastructure', x: 19, y: 8.3, w: 4.5, h: 2.2, kind: 'external' },
+  ]}
+  hops={[
+    { at: 'job', note: 'Suppose an attacker runs code in one job. What that job can reach is the measure of the damage.', set: { job: 'hot' }, tag: { job: 'attacker code' } },
+    { from: 'job', to: 'repo', label: 'push code', kind: 'error', note: 'A write token lets the attacker push a change, or move a release tag, as the pipeline.', set: { repo: 'hot' } },
+    { from: 'job', to: 'reg', label: 'publish image', kind: 'error', note: 'Registry credentials allow pushing an image that production will pull and trust.', set: { reg: 'hot' } },
+    { from: 'job', to: 'prod', label: 'deploy', kind: 'error', note: 'The deploy step is a way into production with no further login.', set: { prod: 'hot' } },
+    { from: 'job', to: 'cloud', label: 'cloud keys', kind: 'error', note: 'Long-lived cloud keys in the job give the attacker the infrastructure itself.', set: { cloud: 'down' } },
+  ]}
+/>
+
+Why do attackers go for CI? Because it is **trusted by design**. It can check out private code,
+publish artifacts that other systems accept without question, and deploy. Compromising it
+skips every login that protects people.
+
+Several routes lead in. Code from **pull requests**, especially from forks, runs in the job.
+**Dependencies** run install scripts. **Third-party actions** are code that runs with the job's
+permissions. **Logs** can leak a value that was printed. And a **misconfigured trigger** can give
+outside code privileges it should never have.
+
+Defence has four parts, and each gets a step:
+
+1. Limit what a job may do (`permissions:`).
+2. Keep secrets away from untrusted code (forks and `pull_request_target`).
+3. Replace stored credentials with short-lived ones (OIDC), and trust only pinned actions.
+4. Choose runners that are not a standing foothold.
+
+## permissions and the GITHUB_TOKEN
+<StepMeta short="Token scope" kind="technique" />
+
+<Flow
+  label="Each job receives a GITHUB_TOKEN, the default permissions depend on repository and organisation settings and may include write, and a permissions block narrows it to read-only, with one job granted pull request write"
+  w={24}
+  h={10.5}
+  nodes={[
+    { id: 'wf', label: 'workflow', sub: 'ci.yml', x: 0.5, y: 3.8, w: 4.5, h: 2.4, kind: 'plain' },
+    { id: 'tok', label: 'GITHUB_TOKEN', sub: 'new per job', x: 9.5, y: 3.8, w: 5, h: 2.4, kind: 'pattern' },
+    { id: 'check', label: 'job: check', sub: 'reads code', x: 19, y: 0.5, w: 4.5, h: 2.2, kind: 'worker' },
+    { id: 'cmt', label: 'job: comment', sub: 'posts a note', x: 19, y: 8, w: 4.5, h: 2.2, kind: 'worker' },
+  ]}
+  hops={[
+    { from: 'wf', to: 'tok', label: 'job starts', kind: 'event', note: 'Every job gets a fresh token that expires when the job ends. It is a credential for the GitHub API, not for your cloud.' },
+    { at: 'tok', note: 'Its default scope depends on the repository settings, and can be wider than a test job needs, including write access.', set: { tok: 'hot' }, tag: { tok: 'broad?' } },
+    { from: 'wf', to: 'tok', label: 'permissions', kind: 'request', note: 'A permissions block at the top says: contents read, nothing else. Anything not listed is none.', set: { tok: 'good' }, tag: { tok: 'contents: read' } },
+    { from: 'tok', to: 'check', label: 'read only', kind: 'response', note: 'A hijacked test job can read the repository, which it could already do, and nothing more.', set: { check: 'good' } },
+    { from: 'tok', to: 'cmt', label: 'plus PR write', kind: 'response', note: 'The one job that posts a comment asks for pull-requests write itself, so the extra right exists only there.', set: { cmt: 'active' } },
+  ]}
+/>
+
+Each job gets a **`GITHUB_TOKEN`**, a short-lived credential for the GitHub API that the runner
+creates and that stops working when the job ends. What it may do is controlled by the
+`permissions:` key. Start from nothing and add only what is needed:
+
+```yaml
+permissions:
+  contents: read
+
+jobs:
+  check:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - run: npm ci && npm test
+  comment:
+    needs: check
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      pull-requests: write
+    steps:
+      - run: echo "post the coverage summary here"
+```
+
+The workflow-level block sets `contents: read` for every job. Listing a permission this way
+**removes all the others**: a key that is not named is `none`. The `comment` job overrides it
+with its own block, adding the one right it needs.
+
+Why bother? If one job is compromised, the token is what the attacker holds. A read-only token
+cannot push code, move a tag, open a release or edit a workflow. Setting the repository's
+default to read-only, and then adding rights job by job, makes the safe choice the lazy one.
+
+## Secrets and forked pull requests
+<StepMeta short="Secrets and forks" kind="technique" />
+
+<Flow
+  label="A pull request from the same repository can use secrets, while one from a fork runs with no secrets and a read-only token"
+  w={24}
+  h={12}
+  zones={[
+    { x: 12.2, y: 0.2, w: 11.4, h: 11.6, title: 'workflow triggered by pull_request' },
+  ]}
+  nodes={[
+    { id: 'team', label: 'teammate', sub: 'branch in shop-api', x: 0.5, y: 0.5, w: 4.5, h: 2, kind: 'client' },
+    { id: 'fork', label: 'stranger', sub: 'fork of shop-api', x: 0.5, y: 9.5, w: 4.5, h: 2, kind: 'client' },
+    { id: 'j1', label: 'job', sub: 'secrets available', x: 14.5, y: 0.5, w: 5, h: 2, kind: 'worker' },
+    { id: 'j2', label: 'job', sub: 'no secrets', x: 14.5, y: 9.5, w: 5, h: 2, kind: 'worker' },
+    { id: 'sec', label: 'secret store', sub: 'repository secrets', x: 14.5, y: 5, w: 5, h: 2, kind: 'external' },
+  ]}
+  hops={[
+    { from: 'team', to: 'j1', label: 'pull_request', kind: 'event', note: 'The branch is in the same repository, so the author already has write access and is trusted.' },
+    { from: 'sec', to: 'j1', label: 'secrets', kind: 'data', note: 'The job can read repository secrets, and GitHub masks their values in the logs.', set: { j1: 'good' } },
+    { from: 'fork', to: 'j2', label: 'pull_request', kind: 'event', note: 'The code comes from a copy owned by a stranger, so it is not trusted.' },
+    { at: 'j2', note: 'GitHub passes no secrets to a pull_request run from a fork, and gives the token read-only rights. A stranger\'s script finds nothing to steal.', set: { j2: 'active' }, tag: { j2: 'read-only' } },
+    { from: 'j2', to: 'fork', label: 'tests only', kind: 'response', note: 'Lint and unit tests still run, which is all a fork needs. Anything that needs a secret, such as a deploy, cannot run here.' },
+  ]}
+/>
+
+**Secrets** are values you store in the repository settings and use in a workflow as
+`${{ secrets.NAME }}`. GitHub **masks** them: if the exact value shows up in a log, it is
+replaced by stars. Masking has limits. It matches the exact text, so an encoded or split copy
+can slip through, and it does nothing about a script that sends the value to a server. Treat
+a log as readable by everyone who can see the run.
+
+What matters most is **who can trigger a run that reads them**:
+
+- For a **`pull_request` from the same repository**, secrets are available, because the author
+  has write access.
+- For a **`pull_request` from a fork**, GitHub does not pass secrets and gives the token
+  read-only rights. This is the built-in defence from the first step: the stranger's
+  `postinstall` script runs, and finds nothing.
+
+A few rules follow. Give a job only the secrets it uses, by naming them on the step that needs
+them and not at the top of the workflow. Do not write a secret into a command line (other
+processes can see arguments). Keep jobs that deploy separate from jobs that run pull request
+code. And never print the environment for debugging.
+
+## The pull_request_target trap
+<StepMeta short="The trap" kind="problem" />
+
+<Flow
+  label="A pull_request_target workflow runs with secrets in the base repository, checks out the attacker's fork code and runs its tests, and the attacker script reads the secrets"
+  w={24}
+  h={12}
+  zones={[
+    { x: 11.5, y: 0.2, w: 12.1, h: 11.6, title: 'base repository context: secrets, write token' },
+  ]}
+  nodes={[
+    { id: 'atk', label: 'attacker', sub: 'fork', x: 0.5, y: 5, w: 4.5, h: 2.4, kind: 'client' },
+    { id: 'wf', label: 'workflow', sub: 'pull_request_target', x: 12.5, y: 0.5, w: 5, h: 2, kind: 'plain' },
+    { id: 'job', label: 'job', sub: 'checks out the fork', x: 12.5, y: 5, w: 5, h: 2.4, kind: 'worker' },
+    { id: 'sec', label: 'secrets', sub: 'write token, deploy key', x: 12.5, y: 9.9, w: 5, h: 2, kind: 'external' },
+    { id: 'evil', label: 'attacker', sub: 'server', x: 20.5, y: 5, w: 3, h: 2.4, kind: 'external' },
+  ]}
+  hops={[
+    { from: 'atk', to: 'wf', label: 'pull request', kind: 'event', note: 'The event fires in the base repository, with a context a fork run would never get.' },
+    { from: 'wf', to: 'job', label: 'start', note: 'Unlike pull_request, this trigger runs with secrets and a write-enabled token. It was designed for safe chores like labelling.', set: { job: 'active' } },
+    { at: 'job', note: 'The job does actions/checkout of the pull request head, then npm ci and npm test. That runs the attacker\'s files, in the privileged context.', set: { job: 'hot' }, tag: { job: 'untrusted code' } },
+    { from: 'sec', to: 'job', label: 'secrets', kind: 'data', note: 'The environment now holds secrets and a write token, with attacker code running next to them.', set: { sec: 'hot' } },
+    { from: 'job', to: 'evil', label: 'exfiltrate', kind: 'error', note: 'The script sends them out. The protection that forks have under pull_request was switched off by the choice of trigger.', set: { job: 'down' } },
+  ]}
+/>
+
+Sometimes a workflow must act on a pull request from a fork, for example to add a label or
+post a comment. For that GitHub offers **`pull_request_target`**. It runs in the context of the
+**base** repository, with secrets and a token that can write. That is the point of it, and the
+danger of it.
+
+The trap is a single combination: `pull_request_target` **plus** a checkout of the pull
+request's code **plus** running that code (an install, a build, a test). That runs an
+outsider's files with your privileges, which is exactly the attack in the first step, only
+now the built-in defence is off.
+
+Safe use follows two rules:
+
+- Use `pull_request_target` only for jobs that **never check out or execute** the pull
+  request's code. Labelling and commenting from the event's data (the title, the file list) are
+  fine, but treat even those as untrusted text, and never put them into a shell command.
+- If you need to test a fork's code with more rights, split it in two. An unprivileged
+  `pull_request` job builds and tests with no secrets and saves the results as an artifact. A
+  second, privileged workflow reads that artifact as **data** and acts on it, never running it.
+
+When in doubt, use plain `pull_request`. Its weaker rights are a feature.
+
+## OIDC instead of stored cloud keys
+<StepMeta short="OIDC" kind="solution" />
+
+<Flow
+  label="The deploy job asks GitHub for a signed identity token, the cloud checks it against a trust rule for the repository and environment, and returns credentials that expire in minutes"
+  w={24}
+  h={11}
+  nodes={[
+    { id: 'job', label: 'deploy job', sub: 'environment: production', x: 0.5, y: 4.2, w: 5, h: 2.4, kind: 'worker' },
+    { id: 'gh', label: 'GitHub', sub: 'token issuer', x: 10, y: 0.5, w: 4.5, h: 2.2, kind: 'external' },
+    { id: 'cloud', label: 'cloud provider', sub: 'trust rule', x: 19, y: 4.2, w: 4.5, h: 2.4, kind: 'external' },
+    { id: 'api', label: 'cloud API', sub: 'deploy rights', x: 10, y: 8.3, w: 4.5, h: 2.2, kind: 'external' },
+  ]}
+  hops={[
+    { from: 'job', to: 'gh', label: 'request token', note: 'With id-token: write the job may ask GitHub for an identity token. It is a signed statement: this repository, this branch, this environment.' },
+    { from: 'gh', to: 'job', label: 'signed JWT', kind: 'data', note: 'The token lives for minutes and cannot be reused elsewhere.', set: { gh: 'good' } },
+    { from: 'job', to: 'cloud', label: 'present token', note: 'The job shows the token to the cloud and asks for the deploy role.' },
+    { at: 'cloud', note: 'The cloud was set up once to trust tokens from shop-api, from the production environment only. It verifies the signature and these claims.', set: { cloud: 'active' }, tag: { cloud: 'claims match' } },
+    { from: 'cloud', to: 'job', label: 'temporary credentials', kind: 'response', note: 'The job receives credentials that expire in minutes. No long-lived key was ever stored in GitHub.', set: { job: 'good' } },
+    { from: 'job', to: 'api', label: 'deploy', note: 'The deploy runs with the role\'s rights only, and the credentials die with the job.' },
+  ]}
+/>
+
+A stored cloud key is a **long-lived secret**: if it leaks, it works until someone notices and
+rotates it. **OpenID Connect (OIDC)** removes it. GitHub can issue each job a short-lived,
+signed identity token, and the cloud is configured to trust tokens from your repository and
+exchange them for temporary credentials:
+
+```yaml
+permissions:
+  id-token: write
+  contents: read
+
+jobs:
+  deploy:
+    runs-on: ubuntu-latest
+    environment: production
+    steps:
+      - uses: actions/checkout@v4
+      - uses: example-cloud/login@v1   # illustrative action
+        with:
+          role: shop-api-deploy
+      - run: ./scripts/deploy.sh 3f9c2a1
+```
+
+`id-token: write` lets the job ask for an identity token. The login action is illustrative:
+every cloud provider publishes its own, with its own inputs. The trust rule on the cloud side
+decides which repositories, branches and **environments** may take the `shop-api-deploy` role.
+
+Pair it with `environment: production`. An environment can require **reviewers**, so the job
+waits for an approval before it starts, and the token's claims include the environment name,
+so the cloud can accept production rights only from that gated job. A pull request from a fork
+or a feature branch cannot even ask. Nothing secret is stored: there is nothing to leak.
+
+## Pin actions by commit SHA
+<StepMeta short="Pin actions" kind="technique" />
+
+<Flow
+  label="A tag like v4 can be moved to new code, so a pinned commit SHA keeps the workflow running the code that was reviewed"
+  w={24}
+  h={10.5}
+  nodes={[
+    { id: 'wf', label: 'workflow', sub: 'uses: some/action@v1', x: 0.5, y: 3.8, w: 5, h: 2.4, kind: 'plain' },
+    { id: 'repo', label: 'action repository', sub: 'maintainer account', x: 10, y: 0.5, w: 5.5, h: 2.2, kind: 'external' },
+    { id: 'tag', label: 'tag v1', sub: 'a movable name', x: 19.5, y: 0.5, w: 4, h: 2.2, kind: 'plain' },
+    { id: 'sha', label: 'commit 3f9c2a1', sub: 'immutable content', x: 10, y: 8, w: 5.5, h: 2.2, kind: 'plain' },
+  ]}
+  hops={[
+    { from: 'wf', to: 'repo', label: 'fetch some/action@v1', note: 'A tag is a name for a commit. Whoever controls the action\'s repository can point it somewhere else.' },
+    { from: 'repo', to: 'tag', label: 'tag moved', kind: 'error', note: 'If the maintainer\'s account or the repository is compromised, v1 is moved to a commit with malicious code.', set: { tag: 'hot' } },
+    { from: 'repo', to: 'wf', label: 'new code runs', kind: 'error', note: 'Your next run fetches the moved tag and runs it, with your job\'s token and secrets. Nothing in your repository changed.', set: { wf: 'down' } },
+    { from: 'wf', to: 'sha', label: 'pin the full SHA', note: 'Writing the full 40-character commit hash names exact content. It cannot be moved.', set: { sha: 'good' } },
+    { from: 'sha', to: 'wf', label: 'same code', kind: 'response', note: 'The workflow runs what you reviewed, until you choose to update the pin.', set: { wf: 'good' } },
+  ]}
+/>
+
+Every `uses:` line runs someone else's code inside your pipeline, with the job's token and
+secrets. A version tag such as `@v4` is a **movable** name: a maintainer can repoint it, and so
+can an attacker who takes over the account. A full **commit SHA** names exact content and never
+moves.
+
+```yaml
+      # a placeholder: look up the real SHA on the action's releases page
+      - uses: actions/checkout@0123456789abcdef0123456789abcdef01234567  # v4
+```
+
+Pin with the whole 40-character SHA. A short one is not accepted. Keep the version in a
+comment so a person can see what it is, and let a tool such as Dependabot or Renovate open pull
+requests that update the pins, so they do not go stale. The trade is some effort for a lot of
+protection, and it matters most for actions that are not from GitHub itself.
+
+Other lessons in this track write `actions/checkout@v4` for readability. In a real repository,
+pin them. Before you do, check each action's README for its current major version, and prefer
+fewer actions: a plain `run:` line is code you can read.
+
+## Self-hosted runners and untrusted code
+<StepMeta short="Self-hosted" kind="idea" />
+
+<Flow
+  label="A self-hosted runner keeps its disk and network between jobs, so a pull request job leaves a backdoor that the next job, with secrets, runs beside"
+  w={24}
+  h={12}
+  zones={[
+    { x: 9.2, y: 0.2, w: 14.4, h: 11.6, title: 'self-hosted runner: one long-lived machine on the company network' },
+  ]}
+  nodes={[
+    { id: 'atk', label: 'attacker', sub: 'pull request', x: 0.5, y: 0.5, w: 4.5, h: 2, kind: 'client' },
+    { id: 'j1', label: 'job 1', sub: 'runs PR code', x: 10.5, y: 0.5, w: 4.5, h: 2, kind: 'worker' },
+    { id: 'disk', label: 'runner disk', sub: 'persists', x: 10.5, y: 5, w: 4.5, h: 2, kind: 'plain' },
+    { id: 'j2', label: 'job 2', sub: 'deploy, has secrets', x: 10.5, y: 9.5, w: 4.5, h: 2, kind: 'worker' },
+    { id: 'net', label: 'internal network', sub: 'db-1, 10.0.2.21', x: 19, y: 5, w: 4.5, h: 2, kind: 'db' },
+  ]}
+  hops={[
+    { from: 'atk', to: 'j1', label: 'pull request', kind: 'event', note: 'On a self-hosted runner the PR code runs on a real machine you operate, not on a throwaway VM.' },
+    { from: 'j1', to: 'disk', label: 'plant a script', kind: 'error', note: 'Files written by the job stay after it ends, unless someone cleans them. A hosted runner would be deleted.', set: { disk: 'hot' } },
+    { from: 'disk', to: 'j2', label: 'runs in job 2', kind: 'error', note: 'The next job, a deploy with secrets, starts on the same disk and uses the planted file.', set: { j2: 'hot' } },
+    { from: 'j1', to: 'net', label: 'scan the network', kind: 'error', note: 'The runner sits inside your network. From there it can reach internal hosts such as the database host that the internet never could.', set: { net: 'hot' } },
+    { at: 'j2', note: 'The defence is a runner that lasts for one job (ephemeral), runs only trusted code, and sits in a network segment with little access.', set: { j2: 'good' }, tag: { j2: 'ephemeral' } },
+  ]}
+/>
+
+Hosted runners are clean, one-job virtual machines. A **self-hosted runner** is a machine you
+run, for special hardware, a private network or cost. It trades away the main safety property:
+it **persists**. A job can leave files, a modified tool or a background process behind, and it
+usually sits **inside your network**, with a route to internal services.
+
+Risks and defences:
+
+- **Never run pull request code from untrusted authors on a self-hosted runner.** The usual
+  advice is to use them only for private repositories where every contributor is trusted.
+- Prefer **ephemeral** runners: a fresh machine or container for each job, destroyed after.
+- Put runners in their own **network segment**, with a firewall that allows only what the jobs
+  need, not the database or the production hosts.
+- Give them **no standing credentials**: use OIDC, as in the earlier step, so the machine holds
+  nothing worth taking.
+- Keep the runner software and operating system **patched**, like any server you own.
+
+## Recap
+<StepMeta short="Recap" kind="recap" />
+
+<Flow
+  label="The layers of a safe pipeline: limited token, no secrets for untrusted code, short-lived cloud access, pinned actions and isolated runners"
+  w={24}
+  h={10.5}
+  nodes={[
+    { id: 'pr', label: 'untrusted code', sub: 'forks, dependencies', x: 0.5, y: 0.5, w: 5, h: 2.2, kind: 'client' },
+    { id: 'tok', label: 'read-only token', sub: 'permissions', x: 9.5, y: 0.5, w: 5, h: 2.2, kind: 'pattern' },
+    { id: 'pin', label: 'pinned actions', sub: 'commit SHA', x: 18.5, y: 0.5, w: 5, h: 2.2, kind: 'plain' },
+    { id: 'oidc', label: 'OIDC', sub: 'temporary credentials', x: 18.5, y: 8, w: 5, h: 2.2, kind: 'external' },
+    { id: 'run', label: 'ephemeral runner', sub: 'isolated', x: 9.5, y: 8, w: 5, h: 2.2, kind: 'worker' },
+  ]}
+  hops={[
+    { from: 'pr', to: 'tok', label: 'runs with', note: 'Untrusted code gets the smallest token, and pull_request from a fork gets no secrets at all.' },
+    { from: 'tok', to: 'pin', label: 'uses', note: 'Every action is code in the job, so it is fixed to a reviewed commit.' },
+    { from: 'pin', to: 'oidc', label: 'deploy job', kind: 'event', note: 'Only the gated deploy job can ask for cloud access, and only as a short-lived credential.' },
+    { from: 'oidc', to: 'run', label: 'on a runner', note: 'The runner lasts one job and holds nothing, so there is nothing left to steal.', set: { run: 'good' } },
+    { at: 'run', note: 'Least privilege at every layer: a compromise of one step costs little.', tag: { run: 'least privilege' } },
+  ]}
+/>
+
+- The pipeline holds the keys to production, so treat it as production.
+- Set `permissions:` to `contents: read` and add rights per job.
+- Secrets are not passed to `pull_request` runs from forks. Never combine `pull_request_target`
+  with running the pull request's code.
+- Use **OIDC** and `environment: production` with reviewers, not stored cloud keys.
+- **Pin actions** to a full commit SHA and update them with a tool.
+- Run untrusted code only on ephemeral, isolated runners, never on a long-lived self-hosted
+  one.
+
+That closes the module on building and integrating changes. Next comes delivery: moving one
+tested artifact through environments, starting with
+[Continuous Delivery & Environments](#/devops/ops-cd-environments).

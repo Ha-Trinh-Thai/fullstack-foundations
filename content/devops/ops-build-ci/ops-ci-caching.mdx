@@ -1,0 +1,423 @@
+---
+title: "Fast Pipelines: Caching & Parallelism"
+order: 6
+group: "Continuous Integration"
+summary: "Keep CI under ten minutes: dependency caches keyed by the lockfile, parallel jobs and matrices, path filters, cancelling superseded runs, and caches that go wrong."
+minutes: 14
+level: intermediate
+status: ready
+learn:
+  - text: Why a slow pipeline makes a team merge less often and trust CI less
+    step: 1
+  - text: How to read a pipeline's time and find the part worth fixing
+    step: 2
+  - text: How a cache key built from the lockfile hash works
+    step: 3
+  - text: What restore keys do and why a stale cache costs time, not correctness
+    step: 4
+  - text: How parallel jobs, matrices, path filters and cancel-in-progress save time
+    step: 5
+  - text: When a cache hides a problem and a clean build is needed
+    step: 8
+---
+
+The pipeline from [CI Pipelines](#/devops/ops-ci-pipelines) works, and for the first month it
+takes about six minutes. Then the shop API grows: more routes, more tests, a bigger Postgres
+integration suite. Six minutes becomes fourteen. People stop waiting for it, push several
+changes at once, and open the next task while the old one is still red. A slow pipeline quietly
+undoes the point of CI.
+
+This lesson is about getting time back without removing checks: caching what does not change,
+running independent work at the same time, skipping work a change cannot affect, and
+cancelling work nobody needs. Test sharding is covered in
+[Tests in CI](#/testing/tests-in-ci). Every number here is the shop team's own and
+illustrative.
+
+## The fourteen-minute wall
+<StepMeta short="The wall" kind="problem" />
+
+<Flow
+  label="A developer pushes a fix, waits fourteen minutes for CI, starts other work, pushes again, and two runs of the same branch compete for runners"
+  w={24}
+  h={11.5}
+  nodes={[
+    { id: 'dev', label: 'Priya', x: 0.5, y: 4.2, w: 4, h: 2.4, kind: 'client' },
+    { id: 'run1', label: 'run 1', sub: 'push 3f9c2a1', x: 10, y: 0.5, w: 4.5, h: 2.2, kind: 'worker' },
+    { id: 'run2', label: 'run 2', sub: 'push 8d21b04', x: 10, y: 9, w: 4.5, h: 2.2, kind: 'worker' },
+    { id: 'main', label: 'main', x: 19.5, y: 4.2, w: 4, h: 2.4, kind: 'plain' },
+  ]}
+  hops={[
+    { from: 'dev', to: 'run1', label: 'push', kind: 'event', note: 'The fix is pushed and the pipeline starts. It will take about fourteen minutes.', set: { run1: 'active' } },
+    { at: 'dev', note: 'Priya will not stare at a progress bar for fourteen minutes. She starts the next task, and her attention is elsewhere when the result comes.', tag: { dev: 'moved on' } },
+    { from: 'dev', to: 'run2', label: 'push again', kind: 'event', note: 'A typo is found in the first push, so she pushes again. Run 1 now tests a commit nobody cares about, and still uses a runner.', set: { run2: 'active', run1: 'hot' } },
+    { from: 'run2', to: 'dev', label: 'red, 14 min', kind: 'error', note: 'The second run fails late. By now the context is gone and the fix takes longer than it should.', set: { run2: 'down' } },
+    { from: 'dev', to: 'main', label: 'batch merge', note: 'To avoid waiting again, people bundle several changes into one merge. That is the big batch CI was meant to remove.', tag: { main: 'big batch' } },
+  ]}
+/>
+
+Why does the length of a pipeline matter so much? Because feedback loses value with time.
+After about ten minutes, developers switch tasks, and switching back costs more than the
+minutes themselves. They also push less often and in bigger pieces, so more changes fail
+together and are harder to untangle.
+
+A common goal is **under ten minutes for a pull request**. It is a guideline, not a law: the
+point is that waiting is tolerable. To get there you need to know where the time goes, then
+apply four tools in order of payoff: cache what is repeated, parallelise what is independent,
+skip what is unaffected, and cancel what is obsolete.
+
+## Where pipeline minutes go
+<StepMeta short="Where time goes" kind="technique" />
+
+<Flow
+  label="A fourteen-minute run split into queue, setup, install, lint and unit tests, integration tests and build, with install the repeated part"
+  w={24}
+  h={11}
+  nodes={[
+    { id: 'queue', label: 'queue', sub: '1 min', x: 0.5, y: 0.5, w: 3.8, h: 2.2, kind: 'plain' },
+    { id: 'setup', label: 'checkout + Node', sub: '0.5 min', x: 7, y: 0.5, w: 4.5, h: 2.2, kind: 'worker' },
+    { id: 'install', label: 'npm ci', sub: '3 min', x: 14, y: 0.5, w: 3.4, h: 2.2, kind: 'worker' },
+    { id: 'checks', label: 'lint + unit', sub: '2.5 min', x: 20.4, y: 0.5, w: 3.1, h: 2.2, kind: 'worker' },
+    { id: 'integ', label: 'integration', sub: '6 min', x: 14, y: 7.5, w: 3.8, h: 2.4, kind: 'worker' },
+    { id: 'build', label: 'build', sub: '1 min', x: 20.5, y: 7.5, w: 3, h: 2.4, kind: 'worker' },
+  ]}
+  hops={[
+    { from: 'queue', to: 'setup', label: 'runner free', kind: 'event', note: 'Waiting for a runner counts too. Shared runners and long queues show up here, not in your code.' },
+    { from: 'setup', to: 'install', label: 'start', note: 'Checkout and setup-node take seconds, and are rarely worth tuning.', tag: { setup: 'cheap' } },
+    { at: 'install', note: 'npm ci downloads the same packages as the last run: three minutes of network time that gives the same bytes. This repeats in every job.', set: { install: 'hot' }, tag: { install: 'repeated' } },
+    { from: 'install', to: 'checks', label: 'ready', kind: 'response', note: 'Lint and unit tests need no database and do not depend on each other.' },
+    { from: 'checks', to: 'integ', label: 'green', note: 'Integration tests are the biggest single block, but they are real work, so you split them rather than cache them.', tag: { integ: 'real work' } },
+    { from: 'integ', to: 'build', label: 'green', note: 'tsc runs after the tests only because they were written in that order. Nothing about the build needs the tests first.', tag: { build: 'independent' } },
+  ]}
+/>
+
+Before changing anything, read the log. GitHub shows the time of every step, and a pipeline
+rarely spends it where people guess. For the stage's run the total is 1 + 0.5 + 3 + 2.5 + 6 +
+1 = 14 minutes, and three kinds of time stand out:
+
+- **Waiting**: the queue for a runner. Fixed by more runners, not by YAML.
+- **Repeated work**: `npm ci` downloads the same packages on every run, and in every job.
+  This is what **caching** removes.
+- **Serial work that is independent**: lint, the build and the integration tests do not need
+  each other. This is what **parallel jobs** remove.
+
+The rule is to fix the biggest block you can actually shorten. Tuning a 5-second step to
+3 seconds is invisible. Cutting `npm ci` from 3 minutes to 1 saves 2 in every job.
+
+## Cache keys from hashFiles
+<StepMeta short="Cache keys" kind="technique" />
+
+<Flow
+  label="The runner computes a key from the lockfile hash, finds a matching cache, restores npm packages in seconds, and skips the cache save"
+  w={24}
+  h={10.5}
+  nodes={[
+    { id: 'run', label: 'runner', sub: 'npm job', x: 0.5, y: 3.8, w: 4.5, h: 2.4, kind: 'worker' },
+    { id: 'lock', label: 'package-lock.json', sub: 'hash 4be1c7', x: 9, y: 0.5, w: 6, h: 2.2, kind: 'plain' },
+    { id: 'store', label: 'cache store', sub: 'npm-4be1c7', x: 19, y: 3.8, w: 4.5, h: 2.4, kind: 'db' },
+    { id: 'npm', label: 'npm ci', sub: 'reads ~/.npm', x: 9, y: 8, w: 6, h: 2.2, kind: 'worker' },
+  ]}
+  hops={[
+    { from: 'run', to: 'lock', label: 'hashFiles', note: 'The key is built from the content of the lockfile. Same lockfile, same key. One new dependency, and the key changes.' },
+    { from: 'lock', to: 'run', label: 'hash 4be1c7', kind: 'response', note: 'The hash is the identity of the dependency set, shortened here for the picture.', tag: { run: 'npm-4be1c7' } },
+    { from: 'run', to: 'store', label: 'look up key', note: 'The cache action asks the store for an entry with exactly this key.' },
+    { from: 'store', to: 'run', label: 'hit: 240 MB', kind: 'data', note: 'The npm download cache is restored in seconds. Nothing is fetched from the registry.', set: { store: 'good' } },
+    { from: 'run', to: 'npm', label: 'npm ci', note: 'npm ci still runs, because it builds node_modules from the lockfile, but now it reads packages from local disk.', set: { npm: 'good' }, tag: { npm: '1 min' } },
+  ]}
+/>
+
+The first fix for repeated installs is a **cache**: save a folder at the end of a run, and
+restore it at the start of the next. The folder to save is npm's download cache (`~/.npm`),
+not `node_modules`. `npm ci` always deletes and rebuilds `node_modules`, and the download
+cache is the part that avoids the network.
+
+The simple way is the `cache: npm` option of `actions/setup-node`, which you already used. To
+control the key yourself, use `actions/cache`:
+
+```yaml
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+      - uses: actions/cache@v4
+        with:
+          path: ~/.npm
+          key: npm-${{ runner.os }}-${{ hashFiles('package-lock.json') }}
+      - run: npm ci
+```
+
+The **key** is the whole idea. It is a string, and a cache entry is found only when the string
+matches exactly. Here it joins three parts: a fixed word, the operating system, and
+`hashFiles('package-lock.json')`, a hash of the lockfile's content. While the lockfile stays
+the same, the key stays the same and the cache is a **hit**. When anyone adds or upgrades a
+dependency, the hash changes, the key is new, and the run is a **miss**. A miss is not a
+failure: the step does nothing, `npm ci` downloads as usual, and the action saves a fresh entry
+when the job finishes.
+
+Include everything that changes what the cache holds. A different operating system needs a
+different key, or you restore files built for the wrong one.
+
+## Restore keys and stale caches
+<StepMeta short="Restore keys" kind="technique" />
+
+<Flow
+  label="A lockfile change misses the exact key, a restore key matches an older cache with most packages, npm ci fetches only the difference, and a new entry is saved"
+  w={24}
+  h={11}
+  nodes={[
+    { id: 'run', label: 'runner', sub: 'lockfile changed', x: 0.5, y: 3.8, w: 4.5, h: 2.4, kind: 'worker' },
+    { id: 'store', label: 'cache store', x: 10, y: 0.5, w: 5, h: 2.2, kind: 'db' },
+    { id: 'npm', label: 'npm ci', sub: 'fetches the difference', x: 10, y: 8.3, w: 5, h: 2.2, kind: 'worker' },
+    { id: 'reg', label: 'npm registry', sub: '3 new packages', x: 19, y: 4, w: 4.5, h: 2.2, kind: 'external' },
+  ]}
+  hops={[
+    { from: 'run', to: 'store', label: 'key npm-9d0a2e', note: 'Someone added a package, so the lockfile hash is new. No entry has this exact key.', tag: { store: 'miss' } },
+    { from: 'store', to: 'run', label: 'restore key hit', kind: 'data', note: 'The restore key is a prefix. The newest entry that starts with it is restored: an older cache, close to what is needed.', set: { store: 'good' }, tag: { store: 'prefix hit' } },
+    { from: 'run', to: 'npm', label: 'npm ci', note: 'npm ci checks every package against the lockfile. What the old cache holds is used, what is missing is fetched.' },
+    { from: 'npm', to: 'reg', label: '3 packages', note: 'Only the difference crosses the network. A partial hit is still much faster than none.' },
+    { from: 'reg', to: 'npm', label: 'tarballs', kind: 'data', note: 'The result is the same tree the lockfile describes, whichever cache it started from.', set: { npm: 'good' } },
+    { from: 'run', to: 'store', label: 'save npm-9d0a2e', kind: 'data', note: 'At the end of the job the new state is saved under the exact key, so the next run is a full hit.', tag: { store: 'saved' } },
+  ]}
+/>
+
+What if the lockfile changed by one package? An exact-match key then misses and you download
+everything. A **restore key** is a fallback. If there is no exact hit, the action restores the
+newest entry whose key **starts with** the restore key:
+
+```yaml
+      - uses: actions/cache@v4
+        with:
+          path: ~/.npm
+          key: npm-${{ runner.os }}-${{ hashFiles('package-lock.json') }}
+          restore-keys: |
+            npm-${{ runner.os }}-
+```
+
+Now a changed lockfile restores an older cache that is almost right, and `npm ci` fetches only
+what is missing. At the end the job saves a new entry under the exact key. The cache cannot
+make the install wrong: the lockfile, not the cache, decides what is installed, because
+`npm ci` verifies every package against it. A stale or partial cache costs time and never
+correctness.
+
+Two limits to know. A cache entry is **immutable**: once saved under a key it is never updated,
+which is why the key must change when the content should. And caches are not kept forever.
+GitHub limits the total size per repository and evicts entries that have not been used for a
+while, so a cache can vanish and the next run is just slower. Never rely on one being there.
+
+## Parallel jobs and a matrix
+<StepMeta short="Parallel jobs" kind="technique" />
+
+<Flow
+  label="After the cache makes install fast, lint, unit tests, integration tests and the build run as four jobs at the same time, and the slowest decides the total"
+  w={24}
+  h={11.5}
+  nodes={[
+    { id: 'push', label: 'push', x: 0.5, y: 4.5, w: 3.5, h: 2.4, kind: 'client' },
+    { id: 'lint', label: 'lint', sub: '2 min', x: 10, y: 0.3, w: 4, h: 2, kind: 'worker' },
+    { id: 'unit', label: 'unit', sub: '3.5 min', x: 10, y: 3.2, w: 4, h: 2, kind: 'worker' },
+    { id: 'integ', label: 'integration', sub: '7.5 min', x: 10, y: 6.1, w: 4, h: 2, kind: 'worker' },
+    { id: 'build', label: 'build', sub: '2.5 min', x: 10, y: 9, w: 4, h: 2, kind: 'worker' },
+    { id: 'check', label: 'all green', sub: '8.5 min total', x: 19.5, y: 4.5, w: 4, h: 2.4, kind: 'pattern' },
+  ]}
+  hops={[
+    { from: 'push', to: ['lint', 'unit', 'integ', 'build'], label: 'start', kind: 'event', note: 'Four jobs, none with needs, so four runners start together. Each one does its own 1.5 minutes of setup and cached install.', tag: { push: '1 min queue' } },
+    { from: 'lint', to: 'check', label: 'green, 2 min', kind: 'response', note: 'Short jobs finish and wait. The early ones tell you at once if they fail.', set: { lint: 'good' } },
+    { from: 'build', to: 'check', label: 'green, 2.5 min', kind: 'response', note: 'A type error that lint missed is known long before the tests finish.', set: { build: 'good' } },
+    { from: 'unit', to: 'check', label: 'green, 3.5 min', kind: 'response', note: 'Unit tests and lint no longer sit behind each other.', set: { unit: 'good' } },
+    { from: 'integ', to: 'check', label: 'green, 7.5 min', kind: 'response', note: 'The longest job sets the total: 1 minute of queue plus 7.5 is about 8.5, down from 14.', set: { integ: 'good', check: 'good' }, tag: { check: '8.5 min' } },
+  ]}
+/>
+
+Jobs without `needs` already run in parallel, so the cheapest speed-up is to split one long job
+into independent ones. The total is no longer the sum of the jobs but the **longest** job.
+With a cache, each job needs about 1.5 minutes of setup and install, so the stage's pipeline
+is 1 (queue) + 7.5 (integration, the slowest) = 8.5 minutes, down from 14.
+
+Parallelism has a cost: more runner minutes, because setup repeats in each job. It pays when a
+job is long. For two 20-second checks, one job is cheaper and no slower. Remember the
+fast-feedback order from the last lesson: jobs that run in parallel all start at once, so a
+lint error no longer saves you the cost of the others. Split by time, and keep the cheap checks
+in jobs that finish early.
+
+A **matrix** runs the same job for several values. The shop API runs on Node 22 in production,
+and the team wants to know early whether Node 24 works:
+
+```yaml
+  test:
+    runs-on: ubuntu-latest
+    strategy:
+      matrix:
+        node: [22, 24]
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: ${{ matrix.node }}
+          cache: npm
+      - run: npm ci
+      - run: npm test
+```
+
+This creates two jobs, one per Node version, that run at the same time. Keep a matrix small:
+each added value doubles the minutes, and every combination needs a reason.
+
+## Path filters
+<StepMeta short="Path filters" kind="technique" />
+
+<Flow
+  label="A change to the README starts no API pipeline, while a change under src starts it, and a required check that never ran leaves the pull request waiting"
+  w={24}
+  h={10.5}
+  nodes={[
+    { id: 'docs', label: 'docs change', sub: 'README.md', x: 0.5, y: 0.5, w: 4.5, h: 2.2, kind: 'client' },
+    { id: 'src', label: 'code change', sub: 'src/routes/orders.ts', x: 0.5, y: 8, w: 5, h: 2.2, kind: 'client' },
+    { id: 'filter', label: 'paths filter', sub: 'src, package files', x: 10, y: 4.2, w: 5, h: 2.2, kind: 'pattern' },
+    { id: 'ci', label: 'API pipeline', x: 19.5, y: 4.2, w: 4, h: 2.2, kind: 'worker' },
+  ]}
+  hops={[
+    { from: 'docs', to: 'filter', label: 'push', kind: 'event', note: 'The trigger fires, but GitHub compares the changed files with the paths list first.' },
+    { at: 'filter', note: 'README.md matches none of the listed paths, so the workflow does not start. No runner, no minutes, no waiting.', tag: { filter: 'no match' } },
+    { from: 'src', to: 'filter', label: 'push', kind: 'event', note: 'A file under src/ matches.', set: { filter: 'active' } },
+    { from: 'filter', to: 'ci', label: 'start', kind: 'event', note: 'The pipeline runs for the change that can break the API.', set: { ci: 'active' } },
+    { at: 'ci', note: 'A caution: if a path-filtered workflow is a required check and never ran, the pull request waits for a result that will not come.', set: { ci: 'good' } },
+  ]}
+/>
+
+Not every change can break every check. A change to `README.md` cannot fail the API tests.
+**Path filters** let a workflow skip itself:
+
+```yaml
+on:
+  pull_request:
+    paths:
+      - 'src/**'
+      - 'package.json'
+      - 'package-lock.json'
+      - '.github/workflows/ci.yml'
+```
+
+The list names what the pipeline depends on. Include the workflow file itself, and the files
+that decide the dependencies, or a change to them will not be tested. A matching `paths-ignore`
+list is the opposite form: run unless only these files changed.
+
+The trap is **required checks** (the next lesson covers them). If a workflow is skipped
+by a path filter and a rule demands its check, GitHub shows the check as waiting, and the pull
+request cannot merge. Two ways out: make the check run always but exit early, or keep one cheap
+always-on job that is the required one. Use filters mostly for slow, optional workflows. In a
+monorepo (several services in one repository), path filters are what keep each service's
+pipeline quick.
+
+## concurrency and cancel-in-progress
+<StepMeta short="Cancel old runs" kind="technique" />
+
+<Flow
+  label="A second push to the same pull request cancels the first run, which frees a runner and leaves one result for the latest commit"
+  w={24}
+  h={10.5}
+  nodes={[
+    { id: 'dev', label: 'Priya', x: 0.5, y: 3.8, w: 4, h: 2.4, kind: 'client' },
+    { id: 'grp', label: 'concurrency group', sub: 'ci-refs/pull/42', x: 9.5, y: 3.8, w: 5.5, h: 2.4, kind: 'pattern' },
+    { id: 'run1', label: 'run 1', sub: 'commit 3f9c2a1', x: 19.5, y: 0.5, w: 4, h: 2.2, kind: 'worker' },
+    { id: 'run2', label: 'run 2', sub: 'commit 8d21b04', x: 19.5, y: 8, w: 4, h: 2.2, kind: 'worker' },
+  ]}
+  hops={[
+    { from: 'dev', to: 'grp', label: 'push 3f9c2a1', kind: 'event', note: 'Each run joins a group named after the branch or pull request.' },
+    { from: 'grp', to: 'run1', label: 'start', note: 'Nothing is running in the group yet, so run 1 starts.', set: { run1: 'active' } },
+    { from: 'dev', to: 'grp', label: 'push 8d21b04', kind: 'event', note: 'Two minutes later a new commit arrives for the same pull request.' },
+    { from: 'grp', to: 'run1', label: 'cancel', kind: 'error', note: 'cancel-in-progress stops run 1. It was testing a commit that is already out of date.', set: { run1: 'down' }, tag: { run1: 'cancelled' } },
+    { from: 'grp', to: 'run2', label: 'start', note: 'Only the latest commit is tested, and the freed runner serves someone else.', set: { run2: 'active' } },
+    { from: 'run2', to: 'dev', label: 'green', kind: 'response', note: 'One result, for the code that will actually merge.', set: { run2: 'good' } },
+  ]}
+/>
+
+When a developer pushes twice in a row, the first run tests code nobody will merge. A
+`concurrency` group lets only one run per group exist at a time:
+
+```yaml
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
+```
+
+`github.ref` is the branch or pull request, so each gets its own group. A new push to the same
+one cancels the old run and starts a new one. Runs for other branches are not touched.
+
+Use `cancel-in-progress: true` for checks, where only the latest commit matters. Do **not** use
+it for deploys. Cancelling a job halfway through a migration or a release can leave things in a
+state nobody planned. For a deploy workflow, keep the group but leave cancelling off, so runs
+queue and finish in order. Cancelling checks also shortens everyone else's queue.
+
+## When caching hides a problem
+<StepMeta short="Cache risks" kind="idea" />
+
+<Flow
+  label="A cached build directory lets a deleted source file keep passing in CI until a nightly clean build with no cache finds the failure"
+  w={24}
+  h={10.5}
+  nodes={[
+    { id: 'ci', label: 'pull request run', sub: 'restores build cache', x: 0.5, y: 3.8, w: 5.5, h: 2.4, kind: 'worker' },
+    { id: 'cache', label: 'cache', sub: 'dist, tsbuildinfo', x: 10, y: 0.5, w: 5, h: 2.2, kind: 'db' },
+    { id: 'night', label: 'nightly clean build', sub: 'no cache', x: 10, y: 8, w: 5.5, h: 2.2, kind: 'worker' },
+    { id: 'team', label: 'team', x: 19.5, y: 3.8, w: 4, h: 2.4, kind: 'client' },
+  ]}
+  hops={[
+    { from: 'cache', to: 'ci', label: 'restore dist/', kind: 'data', note: 'An old build output is restored to save compile time. Files from commits that no longer exist are inside it.' },
+    { at: 'ci', note: 'A source file was deleted, but the old compiled copy is still in dist/, and a test imports it. The test passes.', set: { ci: 'good' }, tag: { ci: 'green, wrong' } },
+    { from: 'ci', to: 'team', label: 'merge', note: 'Everyone trusts the green check and merges.', tag: { team: 'trusts it' } },
+    { at: 'night', note: 'Every night a run starts from nothing: no restored cache, a full install and build.', set: { night: 'active' } },
+    { from: 'night', to: 'team', label: 'red', kind: 'error', note: 'A clean build cannot find the deleted file. The cache was masking a real failure, and it is found within a day.', set: { night: 'down' } },
+  ]}
+/>
+
+A cache is a promise that the saved files are as good as new ones. Keep that promise, or the
+pipeline starts to lie. Three habits keep it:
+
+- **Cache inputs that something else verifies.** The npm download cache is safe because
+  `npm ci` checks every package against the lockfile. Caching `node_modules` itself, or `dist/`,
+  skips that check, and old or deleted files can leak into a new result.
+- **Run a clean build on a schedule.** A nightly job that restores nothing and builds from
+  scratch proves the cache is not hiding a problem. It is the same `ci.yml` with a
+  `schedule` trigger and no cache step.
+- **Key every cache on what it depends on** (lockfile hash, OS, Node major). The simpler the
+  key, the more likely a wrong entry gets restored.
+
+Caches also share a surface with security. A cache written by one run can be restored by
+another, so a poisoned entry would be trusted by later runs. [Securing the
+Pipeline](#/devops/ops-ci-security) returns to who may write what.
+
+The deeper question, whether the same source always gives the same output, is the subject of
+[Reproducible Builds & Dependencies](#/devops/ops-reproducible-builds). A cache must make a
+build faster, never different.
+
+## Recap
+<StepMeta short="Recap" kind="recap" />
+
+<Flow
+  label="The four speed tools applied to the shop pipeline: skip unaffected work, cancel obsolete runs, cache the install, run jobs in parallel"
+  w={24}
+  h={10}
+  nodes={[
+    { id: 'push', label: 'push', x: 0.5, y: 0.5, w: 3.5, h: 2.2, kind: 'client' },
+    { id: 'skip', label: 'paths filter', sub: 'skip unaffected', x: 7, y: 0.5, w: 5, h: 2.2, kind: 'pattern' },
+    { id: 'conc', label: 'concurrency', sub: 'cancel old runs', x: 15.5, y: 0.5, w: 5, h: 2.2, kind: 'pattern' },
+    { id: 'cache', label: 'cache', sub: 'lockfile key', x: 15.5, y: 7.2, w: 5, h: 2.2, kind: 'db' },
+    { id: 'jobs', label: 'parallel jobs', sub: '8.5 min', x: 7, y: 7.2, w: 5, h: 2.2, kind: 'worker' },
+  ]}
+  hops={[
+    { from: 'push', to: 'skip', label: 'changed files', kind: 'event', note: 'Skip the pipeline when a change cannot affect it.' },
+    { from: 'skip', to: 'conc', label: 'starts', kind: 'event', note: 'A newer push to the same branch cancels the older run.' },
+    { from: 'conc', to: 'cache', label: 'restore', note: 'The key from the lockfile hash restores npm downloads, and restore keys cover small changes.' },
+    { from: 'cache', to: 'jobs', label: 'fast install', kind: 'data', note: 'Each job installs in about a minute.' },
+    { at: 'jobs', note: 'Independent jobs run at once, so the total is the longest job, not the sum. 14 minutes became about 8.5.', set: { jobs: 'good' }, tag: { jobs: '8.5 min' } },
+  ]}
+/>
+
+- Measure first: queue, setup, install and test time, then fix the biggest block you can shorten.
+- A **cache key** from `hashFiles` on the lockfile means a new dependency set always gets a new
+  cache. **Restore keys** reuse an older one. A stale cache costs time, not correctness.
+- Parallel jobs make the total the longest job. A matrix multiplies minutes, so keep it small.
+- **Path filters** skip unaffected work, but beware required checks that never run.
+- `concurrency` with `cancel-in-progress` for checks, never for deploys.
+- Cache only what something else verifies, and run a clean build every night.
+
+Speed gets people to trust the pipeline. What it must decide, and who may override it, is next:
+[Quality Gates & Required Checks](#/devops/ops-quality-gates).

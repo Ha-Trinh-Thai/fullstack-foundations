@@ -1,0 +1,357 @@
+---
+title: "Processes, Signals & Exit Codes"
+order: 3
+group: "Linux & the Shell"
+summary: "What runs on a server: processes and PIDs, parents and PID 1, signals such as SIGTERM and SIGKILL, exit codes that tell you why a process died, and the tools to inspect them."
+minutes: 14
+level: beginner
+status: ready
+learn:
+  - text: What a process is, and what its PID and parent PID tell you
+    step: 2
+  - text: How stdout, stderr and the exit status report what a process did
+    step: 3
+  - text: Which signals stop a process, and which one cannot be caught
+    step: 4
+  - text: How to stop a process politely, then forcefully
+    step: 5
+  - text: What exit codes 137 and 143 mean
+    step: 6
+  - text: Why an app running as PID 1 in a container needs signal handling
+    step: 7
+---
+
+A server runs your code as **processes**, and almost every operations task is about one: find it, stop it,
+restart it, work out why it died. This lesson uses the shop API as it runs on the VM `api-1`, started as
+`node dist/server.js`. It builds on [Processes & Threads](#/backend/processes-threads) from Backend and the
+`SIGTERM` handler of [Production-Ready Express](#/frameworks/ex-production). Here is the operator's view: the
+commands, the signals and the numbers.
+
+## A stop that loses orders
+<StepMeta short="Lost orders" kind="problem" />
+
+<Flow
+  label="Priya connects to api-1 and force-kills the shop API process with signal 9 in the middle of an order; the process leaves no clean-up and the parent sees status 137"
+  w={24}
+  h={10}
+  nodes={[
+    { id: 'pr', label: 'Priya', sub: 'on-call', x: 0.5, y: 4, w: 4.5, h: 2, kind: 'client' },
+    { id: 'sh', label: 'shell', sub: 'on api-1', x: 8, y: 4, w: 4.5, h: 2, kind: 'worker' },
+    { id: 'api', label: 'shop API', sub: 'PID 2417', x: 15.5, y: 0.8, w: 4.5, h: 2, kind: 'server' },
+    { id: 'pg', label: 'Postgres', sub: 'db-1', x: 15.5, y: 7.2, w: 4.5, h: 2, kind: 'db' },
+  ]}
+  hops={[
+    { from: 'pr', to: 'sh', label: 'ssh api-1', kind: 'request', note: 'The app is slow after a deploy and Priya wants it restarted. She logs in to the server.' },
+    { from: 'sh', to: 'api', label: 'kill -9 2417', kind: 'event', note: 'She types the first kill she remembers. The number 9 means SIGKILL, the signal that cannot be caught.', tag: { api: 'SIGKILL' } },
+    { at: 'api', note: 'The process is gone at once, with no chance to run code. An order being written is cut off.', set: { api: 'down' } },
+    { from: 'api', to: 'pg', label: 'BEGIN, INSERT', kind: 'error', note: 'Its Postgres transaction never commits. The database rolls it back when the connection drops, and Ana\'s order 42 is lost.', set: { pg: 'hot' } },
+    { from: 'api', to: 'sh', label: 'status 137', kind: 'response', note: 'The parent is told how the child ended: 137 means "killed by signal 9". Nothing here was a clean exit.', tag: { sh: '137' } },
+  ]}
+/>
+
+What is the difference between asking a process to stop and forcing it? Say the shop API is slow after a
+deploy. Priya logs in to `api-1`, runs `kill -9 2417`, and starts it again. It is fast, but at that moment Ana was
+paying for order 42 (a Mug and a Cap, 2,000 cents). The order vanished with the process.
+
+A process that is **asked** to stop can finish its requests and close its database connections. One that is
+**forced** to stop gets no chance. Knowing which signal to send, and what the exit status says afterwards, is
+the core of this lesson. We start with what a process is.
+
+## A process, its PID and its parent
+<StepMeta short="Process, PID" kind="idea" />
+
+<Flow
+  label="systemd, PID 1, starts the shop API as PID 2417 and the SSH daemon as PID 912, which starts Priya's shell; every process has a parent"
+  w={24}
+  h={10}
+  nodes={[
+    { id: 'init', label: 'systemd', sub: 'PID 1', x: 0.5, y: 4, w: 4.5, h: 2, kind: 'worker' },
+    { id: 'api', label: 'shop API', sub: 'PID 2417, parent 1', x: 9.5, y: 0.8, w: 5.5, h: 2, kind: 'server' },
+    { id: 'ssh', label: 'sshd', sub: 'PID 912, parent 1', x: 9.5, y: 7.2, w: 5.5, h: 2, kind: 'worker' },
+    { id: 'sh', label: 'bash', sub: 'PID 3101, parent 912', x: 18.5, y: 7.2, w: 5, h: 2, kind: 'client' },
+  ]}
+  hops={[
+    { at: 'init', note: 'The kernel starts one process at boot, PID 1. On most current distributions it is systemd. Every other process descends from it.', tag: { init: 'PID 1' }, set: { init: 'active' } },
+    { from: 'init', to: 'api', label: 'starts', kind: 'event', note: 'systemd starts the shop API with node dist/server.js. It gets a fresh process id and records its parent.', tag: { api: '2417' }, set: { api: 'good' } },
+    { from: 'init', to: 'ssh', label: 'starts', kind: 'event', note: 'It also starts the SSH daemon, which waits for logins.', tag: { ssh: '912' } },
+    { from: 'ssh', to: 'sh', label: 'forks a shell', kind: 'event', note: 'When Priya logs in, sshd starts a shell for her. The shell is a child of sshd, so its parent is 912.', tag: { sh: '3101' } },
+    { at: 'api', note: 'If a parent dies first, its children are adopted by PID 1. So 2417 shows parent 1 because systemd started it directly.' },
+  ]}
+/>
+
+A **process** is a running program: its code, its memory and its open files. The kernel gives each one a number,
+the **PID** (process id), and records its **parent**, the **PPID**. The first process, **PID 1**, is the **init
+system**, `systemd` on most current distributions, and everything else descends from it. In a container, PID 1
+is the container's main process (step 7).
+
+How do you find the shop API? Look it up by name, then ask about the PID:
+
+```bash
+pgrep -f 'node dist/server.js'
+ps -o pid,ppid,user,etime,args -p 2417
+```
+
+```text
+2417
+    PID    PPID USER      ELAPSED COMMAND
+   2417       1 shop     02:14:09 node dist/server.js
+```
+
+`pgrep -f` matches the full command line and prints PIDs. `ps -o` chooses its columns: the PID is **2417**, the
+parent is **1** (systemd started it), the owner is the `shop` user, and it has run for 2 h 14 min. `ps -ef` and
+`ps aux` list everything. Use `pgrep` in scripts, because `ps | grep` also matches the `grep` itself.
+
+## stdout, stderr and exit status
+<StepMeta short="Output, status" kind="idea" />
+
+<Flow
+  label="The shop API writes its normal log lines to stdout and its crashes to stderr, systemd collects both in the journal, and when the process ends its exit status goes to the parent"
+  w={24}
+  h={10}
+  nodes={[
+    { id: 'api', label: 'shop API', sub: 'PID 2417', x: 0.5, y: 4, w: 4.5, h: 2, kind: 'server' },
+    { id: 'jr', label: 'journal', sub: 'systemd collects', x: 10, y: 0.8, w: 4.5, h: 2, kind: 'db' },
+    { id: 'init', label: 'systemd', sub: 'parent', x: 10, y: 7.2, w: 4.5, h: 2, kind: 'worker' },
+    { id: 'pr', label: 'Priya', sub: 'reads logs', x: 19, y: 0.8, w: 4.5, h: 2, kind: 'client' },
+  ]}
+  hops={[
+    { from: 'api', to: 'jr', label: 'stdout (1)', kind: 'data', note: 'Stream 1 is standard output: the request log, one JSON line per request. The app does not need to know where it goes.', tag: { jr: 'JSON lines' } },
+    { from: 'api', to: 'jr', label: 'stderr (2)', kind: 'error', note: 'Stream 2 is standard error: warnings and crashes. Keeping it separate means a pipe of stdout stays clean.', set: { jr: 'hot' } },
+    { from: 'jr', to: 'pr', label: 'journalctl', kind: 'response', note: 'Priya reads both streams afterwards. The systemd lesson shows the command.' },
+    { from: 'api', to: 'init', label: 'exit status 1', kind: 'response', note: 'When the process ends, it hands the parent a number. 0 means success and anything else means failure. The app exited 1 after an unhandled error.', tag: { init: 'status 1' }, set: { api: 'down' } },
+    { at: 'init', note: 'The parent decides what to do with it: restart on failure, stay quiet on 0. This number is how scripts and CI know a command worked.' },
+  ]}
+/>
+
+Every process has three standard streams: **stdin** (0, input), **stdout** (1, normal output) and **stderr**
+(2, errors). The shop API writes one JSON line per request to stdout and uncaught errors to stderr. The platform
+decides where those go, to a file, a terminal or the journal, which is why twelve-factor apps never open log files
+themselves.
+
+When a process ends, it returns an **exit status**, a number from 0 to 255. **0 means success**, and anything
+else is a failure. Shells put the last status in `$?`:
+
+- `0`: it did its job.
+- `1` and other small numbers: a failure the program chose to report.
+- `128 + n`: killed by signal number n (step 6).
+
+CI, deploy scripts and service managers all read this one number, so a program that prints "error" and exits 0
+tells them everything worked. Exit non-zero on failure.
+
+## Signals
+<StepMeta short="Signals" kind="idea" />
+
+<Flow
+  label="Priya sends signals to the shop API: SIGTERM asks it to stop and its handler runs, SIGINT does the same from the keyboard, SIGHUP is a hangup, and SIGKILL cannot be caught"
+  w={24}
+  h={10}
+  nodes={[
+    { id: 'pr', label: 'sender', sub: 'Priya or kernel', x: 0.5, y: 7.2, w: 4.5, h: 2, kind: 'client' },
+    { id: 'api', label: 'shop API', sub: 'PID 2417', x: 9.5, y: 4, w: 4.5, h: 2, kind: 'server' },
+    { id: 'hd', label: 'handler', sub: 'drain, close, exit', x: 18.5, y: 0.8, w: 5, h: 2, kind: 'pattern' },
+    { id: 'kn', label: 'kernel', sub: 'ends it', x: 18.5, y: 7.2, w: 5, h: 2, kind: 'external' },
+  ]}
+  hops={[
+    { from: 'pr', to: 'api', label: 'SIGTERM (15)', kind: 'event', note: 'The default of kill. It means "please stop". The process may catch it and clean up.', tag: { api: 'asked to stop' } },
+    { from: 'api', to: 'hd', label: 'runs handler', kind: 'event', note: 'The shop API registered a handler: stop taking requests, finish the open ones, close the pool, exit 0.', set: { hd: 'good' } },
+    { from: 'pr', to: 'api', label: 'SIGINT (2)', kind: 'event', note: 'The same request from the keyboard: Ctrl-C in a terminal. A handler may treat it like SIGTERM.' },
+    { from: 'pr', to: 'api', label: 'SIGHUP (1)', kind: 'event', note: 'Originally "the terminal hung up". Many daemons re-read their config on it. Without a handler it ends the process.' },
+    { from: 'pr', to: 'kn', label: 'SIGKILL (9)', kind: 'error', note: 'Aimed at the kernel, not the app. The process gets no say and no cleanup.', tag: { kn: 'cannot catch' } },
+    { from: 'kn', to: 'api', label: 'ends it', kind: 'error', note: 'The kernel removes the process on the spot. Open transactions roll back and in-flight requests are lost.', set: { api: 'down' } },
+  ]}
+/>
+
+A **signal** is a small message the kernel delivers to a process. A process can usually choose how to react: run
+its own handler, ignore it, or take the default action. The ones operators use:
+
+- `SIGTERM` (15): "please stop". The default of `kill <pid>`. Catchable.
+- `SIGINT` (2): Ctrl-C. Catchable.
+- `SIGHUP` (1): terminal hangup; many daemons reload config on it.
+- `SIGKILL` (9): stop immediately. **Cannot be caught or ignored.**
+- `SIGSTOP` and `SIGCONT`: pause and resume a process.
+
+Every catchable signal gives the app a chance to clean up, which is the whole reason the shop API has a handler
+that drains. `SIGKILL` skips it. A handler only helps if the code registers one, so
+[Production-Ready Express](#/frameworks/ex-production) adds it.
+
+## Stop politely, then kill
+<StepMeta short="Polite then kill" kind="technique" />
+
+<Flow
+  label="Priya sends SIGTERM to the shop API, which finishes the open request and exits 0; if it were still alive after the wait, only then would she send SIGKILL"
+  w={24}
+  h={10}
+  nodes={[
+    { id: 'pr', label: 'Priya', sub: 'kill -TERM 2417', x: 0.5, y: 7.2, w: 5, h: 2, kind: 'client' },
+    { id: 'api', label: 'shop API', sub: 'PID 2417', x: 9.5, y: 4, w: 4.5, h: 2, kind: 'server' },
+    { id: 'pg', label: 'Postgres', sub: 'db-1', x: 18.5, y: 0.8, w: 4.5, h: 2, kind: 'db' },
+    { id: 'kn', label: 'SIGKILL', sub: 'last resort', x: 18.5, y: 7.2, w: 4.5, h: 2, kind: 'pattern' },
+  ]}
+  hops={[
+    { from: 'pr', to: 'api', label: 'SIGTERM', kind: 'event', note: 'Step one of two: ask. The process still has time to act.', tag: { api: 'draining' }, set: { api: 'hot' } },
+    { from: 'api', to: 'pg', label: 'COMMIT order 42', kind: 'data', note: 'It finishes the order that is in flight, then closes its connections. Ana\'s order is saved.', set: { pg: 'good' } },
+    { from: 'api', to: 'pr', label: 'exit 0', kind: 'response', note: 'The process ends by itself, in about a second, with a clean status.', tag: { api: 'exited' }, set: { api: 'down' } },
+    { at: 'pr', note: 'Priya checks it is gone with kill -0, which sends nothing and only reports whether the process exists.' },
+    { from: 'pr', to: 'kn', label: 'only if stuck', kind: 'error', note: 'Step two, only if the process is still alive after the wait: SIGKILL. It is the last resort because it loses work.', set: { kn: 'normal' } },
+  ]}
+/>
+
+The rule: **ask first, force last**. Send `SIGTERM`, give the process time to finish, then use `SIGKILL` only if
+it is still alive. As a script:
+
+```bash
+pid=2417
+kill -TERM "$pid"
+for i in 1 2 3 4 5 6 7 8 9 10; do
+  kill -0 "$pid" 2>/dev/null || exit 0
+  sleep 1
+done
+kill -KILL "$pid"
+```
+
+`kill -TERM` asks, and the loop waits up to 10 seconds. `kill -0` sends no signal, it only tests whether the
+process exists, and its status is 0 while it does. When the process is gone the loop exits the script at once. If
+it survives all 10 checks, the last line forces it. The `2>/dev/null` hides the "No such process" message on the
+last, successful check.
+
+You rarely write this by hand: a service manager does it for you with a timeout
+([Services with systemd](#/devops/ops-systemd-services)). But the pattern is the same everywhere, in `systemctl
+stop`, in an orchestrator, and in a deploy script.
+
+## Exit codes 137 and 143
+<StepMeta short="Exit 137, 143" kind="technique" />
+
+<Flow
+  label="The kernel ends the shop API with SIGKILL because it ran out of memory, and the parent reports status 137, which is 128 plus 9; a SIGTERM with no handler gives 143, 128 plus 15"
+  w={24}
+  h={10}
+  nodes={[
+    { id: 'kn', label: 'kernel', sub: 'out of memory', x: 0.5, y: 0.8, w: 4.5, h: 2, kind: 'external' },
+    { id: 'api', label: 'shop API', sub: 'PID 2417', x: 9.5, y: 4, w: 4.5, h: 2, kind: 'server' },
+    { id: 'pa', label: 'parent', sub: 'systemd', x: 19, y: 4, w: 4.5, h: 2, kind: 'worker' },
+    { id: 'pr', label: 'Priya', sub: 'deploy script', x: 0.5, y: 7.2, w: 4.5, h: 2, kind: 'client' },
+  ]}
+  hops={[
+    { from: 'kn', to: 'api', label: 'SIGKILL (OOM)', kind: 'error', note: 'At night the process grows past its memory limit. The kernel\'s out-of-memory killer ends it with signal 9. The app logs nothing, because it never ran again.', tag: { api: 'OOM killed' }, set: { api: 'down' } },
+    { from: 'api', to: 'pa', label: 'status 137', kind: 'response', note: 'A shell reports a death by signal n as 128 + n. Here 128 + 9 = 137, "killed by SIGKILL", often the OOM killer.', tag: { pa: '137' } },
+    { at: 'pa', note: 'So 137 in a log or a pipeline means "someone or something killed it" and you should look at memory first.' },
+    { from: 'pr', to: 'api', label: 'SIGTERM', kind: 'event', note: 'Now the same process, restarted, gets a polite stop from the deploy script.' },
+    { from: 'api', to: 'pa', label: 'status 143', kind: 'response', note: 'With no handler, SIGTERM ends it with 128 + 15 = 143. A handler that exits 0 would report 0 instead.', tag: { pa: '143' }, set: { api: 'down' } },
+  ]}
+/>
+
+A process killed by a signal has no exit code of its own, so shells report **128 plus the signal number**:
+
+- **137** = 128 + 9: killed by `SIGKILL`. In practice often the **OOM killer**, the part of the kernel that ends a
+  process when the machine runs out of memory.
+- **143** = 128 + 15: ended by `SIGTERM` with no handler that exited cleanly.
+- **130** = 128 + 2: Ctrl-C.
+
+Try it: `sleep 60 & kill -TERM $!; wait $!; echo $?` prints `143`. The code is the first clue in any "why did it
+die?" question. 143 usually means a normal stop (a deploy, a scale-down). 137 usually means trouble: memory,
+or a `kill -9` after the polite stop timed out. A shop API that handles `SIGTERM` and exits 0 during a normal
+deploy shows 0, and if you see 143 on every deploy, the handler is missing.
+
+## PID 1 and containers
+<StepMeta short="PID 1" kind="technique" />
+
+<Flow
+  label="A container runtime sends SIGTERM to the shop API running as PID 1 without a handler; PID 1 gets no default action, so the signal is ignored until the runtime sends SIGKILL after a grace period"
+  w={24}
+  h={10}
+  zones={[{ x: 10.5, y: 0.5, w: 13.5, h: 9, title: 'container' }]}
+  nodes={[
+    { id: 'rt', label: 'runtime', sub: 'stops the container', x: 0.5, y: 4, w: 4.8, h: 2, kind: 'worker' },
+    { id: 'api', label: 'shop API', sub: 'PID 1', x: 12, y: 1.2, w: 4.5, h: 2, kind: 'server' },
+    { id: 'init', label: 'tiny init', sub: 'optional PID 1', x: 12, y: 6.8, w: 4.5, h: 2, kind: 'worker' },
+    { id: 'hd', label: 'handler', sub: 'drain, exit 0', x: 19, y: 4, w: 4.5, h: 2, kind: 'pattern' },
+  ]}
+  hops={[
+    { from: 'rt', to: 'api', label: 'SIGTERM', kind: 'event', note: 'On every deploy the runtime asks the container\'s main process to stop.', tag: { api: 'PID 1' } },
+    { at: 'api', note: 'For PID 1 the kernel applies no default action to signals the process has not handled. With no handler, the SIGTERM is ignored.', tag: { api: 'ignored' }, set: { api: 'hot' } },
+    { from: 'rt', to: 'api', label: 'SIGKILL, later', kind: 'error', note: 'After a grace period the runtime gives up and force-kills it. Every deploy now loses in-flight orders and takes longer.', set: { api: 'down' } },
+    { from: 'rt', to: 'init', label: 'SIGTERM', kind: 'event', note: 'Fix one: run a tiny init as PID 1 that forwards signals to the app.' },
+    { from: 'init', to: 'hd', label: 'forwards', kind: 'event', note: 'Fix two: the app handles SIGTERM itself. Either way the handler drains, closes the pool and exits.', set: { hd: 'good' } },
+  ]}
+/>
+
+Outside containers, PID 1 is systemd, and it handles signals well. **Inside a container**, the first process you
+start is PID 1 of the container's own process namespace. That PID is special: the kernel does not apply the
+default action for a signal that the process has not handled. A plain `node dist/server.js` as PID 1 with no
+`SIGTERM` handler **ignores `docker stop`**, and only the final `SIGKILL` ends it, after the grace period.
+
+There are two cures. Handle the signal in the app, as [Production-Ready Express](#/frameworks/ex-production)
+does, or run a tiny init (a few kilobytes) as PID 1 that forwards signals and reaps child processes. Check by
+sending `SIGTERM` to a test container and timing how long it takes to stop. If it hangs until the grace period
+ends, the signal is not reaching the app.
+
+## Inspecting a process
+<StepMeta short="Inspect" kind="technique" />
+
+<Flow
+  label="Priya inspects the running shop API three ways: top shows live CPU and memory, lsof lists its open files and sockets, and the /proc directory for PID 2417 exposes the kernel's own view"
+  w={24}
+  h={10}
+  nodes={[
+    { id: 'pr', label: 'Priya', x: 0.5, y: 4, w: 4, h: 2, kind: 'client' },
+    { id: 'tp', label: 'top', sub: 'live view', x: 9, y: 0.8, w: 4.5, h: 2, kind: 'worker' },
+    { id: 'lo', label: 'lsof -p 2417', sub: 'open files', x: 9, y: 7.2, w: 4.5, h: 2, kind: 'worker' },
+    { id: 'pf', label: '/proc/2417', sub: 'kernel view', x: 18.5, y: 4, w: 5, h: 2, kind: 'plain' },
+  ]}
+  hops={[
+    { from: 'pr', to: 'tp', label: 'top', kind: 'request', note: 'Is it busy? top shows CPU and memory per process, refreshed every few seconds.' },
+    { from: 'tp', to: 'pr', label: 'CPU, RSS', kind: 'response', note: 'The shop API sits at a few percent CPU. Its resident memory (RSS) grows each hour, which is the clue to the night kills.', set: { tp: 'good' } },
+    { from: 'pr', to: 'lo', label: 'lsof -p 2417', kind: 'request', note: 'What does it hold open? Everything is a file on Linux: log files, sockets and pipes.' },
+    { from: 'lo', to: 'pr', label: 'port 3000, 5432', kind: 'response', note: 'It lists the listening socket on port 3000 and the connections to Postgres on port 5432.' },
+    { from: 'pr', to: 'pf', label: 'cat status', kind: 'request', note: 'The kernel exposes each process as a directory of files: command line, status, open file descriptors, memory.' },
+    { from: 'pf', to: 'pr', label: 'VmRSS, fd', kind: 'data', note: 'No tool is needed. The other tools read these same files.', set: { pf: 'active' } },
+  ]}
+/>
+
+When something looks wrong, three tools answer most questions.
+
+- `top` (or `htop`, if installed) shows live CPU and memory per process. Look at the **RSS**, the memory held in
+  RAM, and watch whether it keeps growing.
+- `lsof -p 2417` lists a process's open files, which on Linux includes sockets. It shows the shop API listening on
+  port 3000 and connected to Postgres on port 5432. If connections pile up there, the pool has a leak.
+- `/proc/2417/` is the kernel's live view of the process: `cmdline`, `status`, `environ`, and `fd/` with one entry
+  per open file. `cat /proc/2417/status` prints the name, state and memory use with no extra tool.
+
+Be careful with `/proc/<pid>/environ`: it shows the process's environment, including secrets such as
+`JWT_SECRET`, to anyone who can read it as the same user. Root can read it for any process.
+
+## Recap
+<StepMeta short="Recap" kind="recap" />
+
+<Flow
+  label="The clean stop of the shop API: SIGTERM, the handler drains, the process exits 0 and the parent sees status 0; a force kill would give 137"
+  w={24}
+  h={10}
+  nodes={[
+    { id: 'pr', label: 'Priya', x: 0.5, y: 4, w: 4, h: 2, kind: 'client' },
+    { id: 'api', label: 'shop API', sub: 'PID 2417', x: 9, y: 4, w: 4.5, h: 2, kind: 'server' },
+    { id: 'pg', label: 'Postgres', x: 19, y: 0.8, w: 4.5, h: 2, kind: 'db' },
+    { id: 'pa', label: 'parent', sub: 'systemd', x: 19, y: 7.2, w: 4.5, h: 2, kind: 'worker' },
+  ]}
+  hops={[
+    { from: 'pr', to: 'api', label: 'SIGTERM', kind: 'event', note: 'Ask first. This is the default of kill.', tag: { api: 'draining' }, set: { api: 'hot' } },
+    { from: 'api', to: 'pg', label: 'COMMIT', kind: 'data', note: 'The handler finishes open requests and closes the pool.' },
+    { from: 'api', to: 'pa', label: 'exit 0', kind: 'response', note: 'The exit status is the process\'s report card. 0 is success, 137 means killed by signal 9 and 143 means SIGTERM with no handler.', tag: { pa: '0' }, set: { api: 'down', pa: 'good' } },
+    { at: 'pr', note: 'Only if the process outlives the wait does Priya send SIGKILL, and she then expects to see 137.' },
+  ]}
+/>
+
+A process is a program with a PID and a parent, started by PID 1 or one of its descendants. Follow the stop.
+
+- **Streams and status**: stdout and stderr carry output, and the exit status (0 or not) carries the result.
+- **Signals**: `SIGTERM` asks, `SIGINT` is Ctrl-C, `SIGHUP` hangs up, `SIGKILL` cannot be caught.
+- **Stop in order**: `SIGTERM`, wait, then `SIGKILL`.
+- **Codes**: 137 is `SIGKILL` (often the OOM killer), 143 is `SIGTERM` with no handler.
+- **PID 1** in a container ignores unhandled signals: handle them or run a tiny init.
+
+<Callout kind="remember">
+  Ask first, force last. And read the exit code: it already says how the process died.
+</Callout>
+
+Next: where the shop API's files live and who may touch them, in
+[Files, Users & Permissions](#/devops/ops-files-permissions).

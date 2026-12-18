@@ -1,0 +1,369 @@
+---
+title: "Canary Releases & Progressive Delivery"
+order: 3
+group: "Release Strategies"
+summary: "Expose a new version to a few users first: traffic splitting, comparing the canary's errors and latency with the baseline, automatic promotion and rollback, sticky users, and shadow traffic."
+minutes: 16
+level: advanced
+status: ready
+learn:
+  - text: Why tests and staging cannot catch every bug, and what a canary adds
+    step: 2
+  - text: How a router splits traffic by weight, and what 5% costs when the canary is bad
+    step: 3
+  - text: How to judge a canary by comparing it with the baseline, not with a fixed number
+    step: 4
+  - text: How promotion steps and automatic rollback make the rollout hands-free
+    step: 6
+  - text: How sticky sessions and cohorts keep one user on one version
+    step: 7
+  - text: When a canary does not fit, and how shadow traffic helps
+    step: 8
+---
+
+A rolling update or a blue/green switch asks a lot of faith: once the new version is healthy, everyone gets it. But
+healthy is not the same as correct. This lesson covers the **canary release**: send a small share of real traffic to
+`v1.5.0`, watch it, and widen the share only while it behaves. The wider practice, called **progressive delivery**,
+treats a release as a slow, measured process and not a single event.
+
+It builds on [Rolling & Blue/Green Deployments](#/devops/ops-rolling-blue-green) and uses metrics from
+[Observability](#/system-design/observability) and [Metrics & Tracing](#/backend/metrics-tracing). The overview is in
+[CI/CD & Deployments](#/system-design/cicd); this lesson goes into the mechanics. The numbers are the shop team's own
+and illustrative.
+
+Every step has a **flow** on the stage. Boxes are users, the router, the two versions and the metrics. **Pause**,
+**Step** and **Replay** sit next to the note.
+
+## A bug the tests missed
+<StepMeta short="The miss" kind="problem" />
+
+<Flow
+  label="v1.5.0 passes every test, a rolling update puts it on both hosts, and a price bug fails orders for every customer until someone notices"
+  w={24}
+  h={11}
+  nodes={[
+    { id: 'c', label: 'customers', sub: '40 orders a minute', x: 0.5, y: 4.5, w: 5.4, h: 2, kind: 'client' },
+    { id: 'lb', label: 'load balancer', x: 9, y: 4.5, w: 5, h: 2, kind: 'external' },
+    { id: 'a1', label: 'api-1', sub: 'v1.5.0', x: 18.5, y: 0.6, w: 5, h: 2, kind: 'server' },
+    { id: 'a2', label: 'api-2', sub: 'v1.5.0', x: 18.5, y: 8.4, w: 5, h: 2, kind: 'server' },
+  ]}
+  hops={[
+    { from: 'c', to: 'lb', label: 'POST /orders', note: 'Friday 16:00. The release finished a rolling update 5 minutes ago, and every readiness check was green.' },
+    { from: 'lb', to: ['a1', 'a2'], label: 'to both hosts', note: 'Both hosts run v1.5.0 now. Every order goes to the new code.' },
+    { from: 'a1', to: 'c', label: '500, price', kind: 'error', note: 'A rounding change breaks orders that contain a Tote. Roughly one order in four has one.', set: { a1: 'hot', a2: 'hot' } },
+    { at: 'lb', note: 'Nothing notices for 20 minutes, because no alert watches orders per minute. At 40 a minute and 25% failures, about 200 orders fail.', tag: { lb: '200 failed' }, set: { lb: 'hot' } },
+  ]}
+/>
+
+What is the weak spot of "deploy to everyone, then watch"? The blast radius is 100% from the first minute. In this example every customer has the bug for 20 minutes, and the numbers are the shop team's: 40 orders a minute, a quarter of them with a Tote.
+
+The tests could not have caught this, and step 2 says why. A canary changes the bet: the bug still ships, but it reaches
+a few users, for a few minutes, and a machine ends it.
+
+## Why tests cannot catch everything
+<StepMeta short="Test limits" kind="idea" />
+
+<Flow
+  label="Unit tests, integration tests and staging each cover part of reality, and production has traffic, data and clients the other three lack"
+  w={24}
+  h={11}
+  nodes={[
+    { id: 'ut', label: 'unit tests', sub: 'your cases', x: 0.4, y: 0.6, w: 4.8, h: 2, kind: 'worker' },
+    { id: 'it', label: 'integration', sub: 'real Postgres', x: 0.4, y: 4.5, w: 4.8, h: 2, kind: 'worker' },
+    { id: 'st', label: 'staging', sub: 'fake data', x: 0.4, y: 8.4, w: 4.8, h: 2, kind: 'server' },
+    { id: 'gap', label: 'the gap', sub: 'what you did not think of', x: 9.5, y: 4.5, w: 6, h: 2, kind: 'pattern' },
+    { id: 'pr', label: 'production', sub: 'real users', x: 19, y: 4.5, w: 4.8, h: 2, kind: 'server' },
+  ]}
+  hops={[
+    { from: 'ut', to: 'gap', label: 'passes', kind: 'response', note: 'Unit tests check the cases the author imagined. A bug nobody imagined is not in them.' },
+    { from: 'it', to: 'gap', label: 'passes', kind: 'response', note: 'Integration tests run real queries on small data, so a slow query on a 5-million-row table passes too.' },
+    { from: 'st', to: 'gap', label: 'passes', kind: 'response', note: 'Staging has generated data and no real clients, so odd inputs and real load never show up.', tag: { gap: 'unknown' } },
+    { from: 'gap', to: 'pr', label: 'ships', kind: 'event', note: 'Whatever is left reaches production. The question is not whether, but how many people meet it first.', set: { gap: 'hot' } },
+    { at: 'pr', note: 'Only production has the real mix of data, traffic and clients. Testing there, carefully, is a canary.', tag: { pr: 'the real test' }, set: { pr: 'active' } },
+  ]}
+/>
+
+Could better tests close the gap? They shrink it, but they cannot close it, for a plain reason: tests encode what you
+already know. [Test Levels & Test Types](#/testing/test-levels-types) each cover a slice. Production adds what you cannot copy:
+
+- **Real data**: odd names, old rows, a `NULL` in a column that nobody thought could be empty.
+- **Real traffic shape**: bursts, retries, slow mobile clients, bots.
+- **Real neighbours**: a slow third-party API, a database at 70% load.
+
+So production is also a test environment, whether you plan for it or not. A **canary release** plans for it. The name is
+from the coal mine bird: it is the first to suffer, and its trouble warns everyone else. The new version is the
+canary, and a small share of users are the cage.
+
+## Split traffic: 5%
+<StepMeta short="Split" kind="technique" />
+
+<Flow
+  label="The router sends 95 percent of requests to the stable hosts and 5 percent to a single canary host running v1.5.0"
+  w={24}
+  h={11}
+  zones={[{ x: 15.3, y: 0.2, w: 8.6, h: 10.6, title: 'production' }]}
+  nodes={[
+    { id: 'c', label: 'customers', sub: '100 req/s', x: 0.5, y: 4.5, w: 4.8, h: 2, kind: 'client' },
+    { id: 'lb', label: 'router', sub: 'weighted split', x: 8, y: 4.5, w: 4.8, h: 2, kind: 'external' },
+    { id: 'st', label: 'stable pair', sub: 'v1.4.0', x: 17.8, y: 0.8, w: 5.4, h: 2, kind: 'server' },
+    { id: 'cn', label: 'canary', sub: 'v1.5.0, one host', x: 17.8, y: 8.2, w: 5.4, h: 2, kind: 'pattern' },
+  ]}
+  hops={[
+    { from: 'c', to: 'lb', label: 'requests', note: 'The shop sees about 100 requests a second at the busy hour, all kinds together.' },
+    { from: 'lb', to: 'st', label: '95 req/s', note: 'Weight 95. Most users stay on the version everyone trusts.', tag: { st: '95%' } },
+    { from: 'lb', to: 'cn', label: '5 req/s', note: 'Weight 5. The canary is a single extra host with the new image, started and checked first like any deploy.', tag: { cn: '5%' }, set: { cn: 'active' } },
+    { at: 'cn', note: 'If v1.5.0 fails every request, 5 requests per second fail, 300 a minute, instead of 6,000 a minute. The blast radius is 5% of the load.', tag: { cn: 'bad: 5% hit' }, set: { cn: 'hot' } },
+  ]}
+/>
+
+How do you give only some users the new version? Put a **weighted split** in the router. Most load balancers, proxies
+and cloud routers can send 95 of every 100 requests one way and 5 the other. The canary is one extra host or a few
+containers, running the new image; the stable fleet is untouched. The hosts are started as in
+[Rolling & Blue/Green Deployments](#/devops/ops-rolling-blue-green), but not yet in the pool for everyone.
+
+The arithmetic of the **blast radius** is simple: share of traffic on the new version times how badly it fails. In
+the failure from step 1, 25% of orders fail:
+
+- At **5%**, about 1 order in 80 fails (0.05 × 0.25).
+- At **25%**, about 1 in 16.
+- At **100%**, 1 in 4, which is what the team had.
+
+Five percent for 5 minutes means 10 orders reach the canary and 2 or 3 fail, against 50 failures in the same time at 100%, and each failed customer can retry. The cost
+is time: the rollout is no longer instant. In return a bug costs a tenth of what it did. Any extra host also has
+a price, but it is small next to a full second environment.
+
+## Baseline vs canary
+<StepMeta short="Compare" kind="technique" />
+
+<Flow
+  label="An analysis job queries the same metrics for the canary and the stable fleet and compares them, not against a fixed number"
+  w={24}
+  h={11}
+  nodes={[
+    { id: 'cn', label: 'canary', sub: 'v1.5.0', x: 0.5, y: 0.8, w: 4.8, h: 2, kind: 'pattern' },
+    { id: 'st', label: 'baseline', sub: 'v1.4.0', x: 0.5, y: 8.2, w: 4.8, h: 2, kind: 'server' },
+    { id: 'ms', label: 'metrics store', sub: 'per-version labels', x: 9.5, y: 4.5, w: 5.6, h: 2, kind: 'db' },
+    { id: 'an', label: 'analysis job', sub: 'runs every minute', x: 18.5, y: 4.5, w: 5, h: 2, kind: 'worker' },
+  ]}
+  hops={[
+    { from: 'cn', to: 'ms', label: 'errors, latency', kind: 'data', note: 'Each version reports its metrics labelled with its version: the 5xx ratio and the 95th percentile of POST /orders.', tag: { cn: '1.8% errors' } },
+    { from: 'st', to: 'ms', label: 'errors, latency', kind: 'data', note: 'The baseline reports the same metrics at the same moment, to the same store.', tag: { st: '0.2% errors' } },
+    { from: 'an', to: 'ms', label: 'query both', note: 'The job asks for the last 5 minutes of each version.' },
+    { from: 'ms', to: 'an', label: 'two series', kind: 'response', note: 'One answer for the canary and one for the baseline, side by side.' },
+    { at: 'an', note: 'The canary is 1.6 points worse than the baseline on errors: a regression. The comparison removes noise that hits both, like a slow Postgres minute.', tag: { an: 'canary worse' }, set: { an: 'hot' } },
+  ]}
+/>
+
+How do you know the canary is bad? Compare it with its sibling. A fixed rule such as "errors must stay under 1%"
+misleads you: on a day when a third-party service is down, both versions exceed it, and you blame the canary. The
+**baseline** is the stable version running at the same time on the same kind of traffic. If both degrade together, it
+is the world; if only the canary does, it is the release.
+
+Watch what users feel, the signals from [Observability](#/system-design/observability) and [Metrics &
+Tracing](#/backend/metrics-tracing):
+
+- the **error ratio** of 5xx responses, overall and for `POST /orders`;
+- the **latency** at the 95th percentile, not the average;
+- business signals, such as orders per minute per host, which catch a bug that returns a happy 200 with a wrong result.
+
+Metrics must be **labelled by version** (for example a `version` label) or you cannot separate the two. Wait long
+enough for the numbers to mean something: with 5 requests a second you have 300 samples a minute, plenty for
+`GET /products` and not many for orders (step 8).
+
+## Promotion steps
+<StepMeta short="Steps" kind="technique" />
+
+<Flow
+  label="The rollout controller moves the weight from 5 to 25 to 100 percent, pausing between steps to let the analysis run"
+  w={24}
+  h={11}
+  nodes={[
+    { id: 'ctl', label: 'rollout controller', sub: 'reads the plan', x: 0.5, y: 4.5, w: 6, h: 2, kind: 'worker' },
+    { id: 'rt', label: 'router', x: 10, y: 4.5, w: 4.2, h: 2, kind: 'external' },
+    { id: 'an', label: 'analysis', sub: 'baseline compare', x: 10, y: 8.8, w: 5, h: 2, kind: 'worker' },
+    { id: 'cn', label: 'canary', sub: 'v1.5.0', x: 19, y: 4.5, w: 4.8, h: 2, kind: 'pattern' },
+  ]}
+  hops={[
+    { from: 'ctl', to: 'rt', label: 'weight 5', kind: 'request', note: 'Step one of the plan: 5% to the canary for 10 minutes.', tag: { cn: '5%' } },
+    { from: 'rt', to: 'cn', label: 'traffic', note: 'The canary starts to receive its share.', set: { cn: 'active' } },
+    { from: 'an', to: 'ctl', label: 'healthy', kind: 'response', note: 'After the pause the analysis says the canary is no worse than the baseline.', set: { an: 'good' } },
+    { from: 'ctl', to: 'rt', label: 'weight 25', kind: 'request', note: 'More traffic means more samples and more risk: 25% for 15 minutes.', tag: { cn: '25%' } },
+    { from: 'an', to: 'ctl', label: 'healthy', kind: 'response', note: 'Still fine at a larger share.' },
+    { from: 'ctl', to: 'rt', label: 'weight 100', kind: 'request', note: 'The last step makes the canary the new stable version. The old hosts are retired.', tag: { cn: '100%' }, set: { cn: 'good' } },
+  ]}
+/>
+
+How is the rollout defined? As data: steps and pauses, in a file in the repository. Tools such as Argo Rollouts and
+Flagger do this for container platforms, and some load balancers have it built in. This block is **illustrative**: it
+shows the shape of such a plan and is not the syntax of one tool:
+
+```yaml
+# illustrative, not the syntax of any one tool
+rollout:
+  service: shop-api
+  version: v1.5.0
+  steps:
+    - weight: 5
+      pause: 10m
+    - weight: 25
+      pause: 15m
+    - weight: 100
+```
+
+The first step is small and short to catch loud failures, and the second larger and longer to catch what needs volume
+or time: a memory leak, a slow query, a cache that fills. A total of 25 minutes to full traffic is the shop team's pick;
+other services need hours, and a nightly job needs a full day. Choose the pause to cover **one full cycle** of what you
+want to see.
+
+## Automatic rollback
+<StepMeta short="Auto rollback" kind="technique" />
+
+<Flow
+  label="Three failed comparisons in a row make the controller reset the weight to zero and page the team, with no human in the loop"
+  w={24}
+  h={11}
+  nodes={[
+    { id: 'an', label: 'analysis', sub: 'every minute', x: 0.5, y: 4.5, w: 5, h: 2, kind: 'worker' },
+    { id: 'ctl', label: 'rollout controller', x: 9, y: 4.5, w: 6, h: 2, kind: 'worker' },
+    { id: 'rt', label: 'router', x: 19, y: 0.6, w: 4.6, h: 2, kind: 'external' },
+    { id: 'oc', label: 'on-call engineer', x: 19, y: 8.4, w: 4.6, h: 2, kind: 'client' },
+  ]}
+  hops={[
+    { from: 'an', to: 'ctl', label: 'worse, 1 of 3', kind: 'error', note: 'One bad minute can be noise, so a single failure does not abort.', tag: { ctl: '1 of 3' } },
+    { from: 'an', to: 'ctl', label: 'worse, 3 of 3', kind: 'error', note: 'Three in a row on the 5xx ratio of POST /orders. This is a trend, not a blip.', tag: { ctl: '3 of 3' }, set: { ctl: 'hot' } },
+    { from: 'ctl', to: 'rt', label: 'weight 0', kind: 'request', note: 'The controller sets the canary weight to zero. Traffic leaves the new version within seconds.', set: { rt: 'active' } },
+    { from: 'ctl', to: 'oc', label: 'page: canary failed', kind: 'event', note: 'A human is told what happened and why, with the two series. The fix is theirs; the damage is already contained.', set: { oc: 'hot' } },
+    { at: 'rt', note: 'Only the 5% that hit the canary saw errors, for about 5 minutes. The other users never knew.', tag: { rt: 'v1.4.0 only' }, set: { rt: 'good' } },
+  ]}
+/>
+
+When does the system decide? By a rule written in advance. The abort condition is as important as the plan, and it is
+data too (still illustrative):
+
+```yaml
+analysis:
+  every: 1m
+  abort_when:
+    - metric: orders_5xx_ratio
+      over_baseline_by: 0.01
+    - metric: p95_latency_ms
+      over_baseline_by: 200
+  consecutive_failures: 3
+```
+
+This reads: every minute, compare the canary with the baseline; if the order error ratio is more than 1 point
+worse, or the 95th percentile is more than 200 ms worse, count a failure; after 3 in a row, abort. The count guards
+against a single noisy minute, and a threshold in **points over baseline** survives a bad day for both.
+
+An automatic rollback helps in two ways. It is **fast**: a computer acts at 3 AM in under 5 minutes. And it is
+**calm**: nobody is deciding under stress. Pair it with a clear alert, as in [Metrics, Dashboards & Alerts](#/devops/ops-metrics-alerting),
+so the team still learns what happened. Rolling back code is easy, but data is not: see [Rollbacks & Database
+Migrations](#/devops/ops-rollbacks-migrations).
+
+## Sticky sessions and user cohorts
+<StepMeta short="Stickiness" kind="case" />
+
+<Flow
+  label="With a random split Ana bounces between versions on every request, and a cohort rule that hashes her id keeps her on one"
+  w={24}
+  h={12}
+  nodes={[
+    { id: 'c', label: 'Ana', sub: 'user 1', x: 0.5, y: 4.9, w: 4.4, h: 2, kind: 'client' },
+    { id: 'rt', label: 'router', sub: 'weight 5%', x: 8.5, y: 4.9, w: 4.8, h: 2, kind: 'external' },
+    { id: 'st', label: 'stable', sub: 'v1.4.0', x: 18, y: 0.6, w: 5, h: 2, kind: 'server' },
+    { id: 'cn', label: 'canary', sub: 'v1.5.0', x: 18, y: 9.2, w: 5, h: 2, kind: 'pattern' },
+  ]}
+  hops={[
+    { from: 'c', to: 'rt', label: 'GET /cart', note: 'With a random 5% split, each request is its own coin flip.' },
+    { from: 'rt', to: 'st', label: 'stable', note: 'This one goes to v1.4.0. The cart page looks as before.', tag: { st: 'v1.4.0' } },
+    { from: 'c', to: 'rt', label: 'POST /orders', note: 'The next request is a new flip.' },
+    { from: 'rt', to: 'cn', label: 'canary', kind: 'error', note: 'Now the page differs between two clicks. A feature that moves a button or changes a response confuses the user and the bug report.', set: { cn: 'hot' } },
+    { at: 'rt', note: 'The fix: pick the version per user, by hashing a stable key (the user id or a cookie) into a bucket. Ana is bucket 25, so she is stable until the weight passes 25%.', tag: { rt: 'sticky' }, set: { rt: 'good' } },
+    { from: 'rt', to: 'st', label: 'always stable', note: 'Every request of hers now takes the same path while the rollout runs.', set: { st: 'good' } },
+  ]}
+/>
+
+Why not just let the dice fall? Because users make a **sequence** of requests, and two versions can disagree. A page
+loaded from `v1.5.0` calls an endpoint that `v1.4.0` does not have, or a cart changes shape between clicks. The cure is
+**stickiness**: once a user is on a version, they stay for the length of the rollout.
+
+Two common ways:
+
+- **Cookie or session affinity**: the router sets a cookie on the first request and honours it afterwards. It is
+  simple, but it works per browser, not per person, and a fresh browser re-rolls.
+- **Cohorts**: hash a stable id (the user id, or a device id for guests) into a bucket from 0 to 99, and send buckets
+  below the weight to the canary. Raising the weight from 5 to 25 only adds users, and no one flips back. The same
+  trick drives percentage flags in [Feature Flags](#/devops/ops-feature-flags).
+
+A cohort can also be chosen by **who**, not by dice: staff first, then a region, then 5% of the rest. An internal
+cohort is a gentle first step, since staff understand a bug and report it kindly.
+
+## Shadow traffic and when canaries do not fit
+<StepMeta short="Shadow, limits" kind="idea" />
+
+<Flow
+  label="The router copies live requests to the new version and drops its replies, so it is tested with real traffic and no user ever sees it"
+  w={24}
+  h={11}
+  nodes={[
+    { id: 'c', label: 'customers', x: 0.5, y: 4.5, w: 4.4, h: 2, kind: 'client' },
+    { id: 'rt', label: 'router', sub: 'mirrors requests', x: 8.5, y: 4.5, w: 5, h: 2, kind: 'external' },
+    { id: 'st', label: 'stable', sub: 'v1.4.0, answers', x: 18, y: 0.6, w: 5.2, h: 2, kind: 'server' },
+    { id: 'sh', label: 'shadow', sub: 'v1.5.0, ignored', x: 18, y: 8.4, w: 5.2, h: 2, kind: 'pattern' },
+  ]}
+  hops={[
+    { from: 'c', to: 'rt', label: 'GET /products', note: 'A normal request arrives from a customer.' },
+    { from: 'rt', to: 'st', label: 'real request', note: 'The stable version answers, and the customer gets that answer.' },
+    { from: 'rt', to: 'sh', label: 'mirrored copy', kind: 'data', note: 'A copy goes to the new version in the background, with its answer thrown away.', tag: { sh: 'sees 100%' } },
+    { from: 'st', to: 'c', label: '200', kind: 'response', note: 'The customer is unaffected, whatever the shadow does.', set: { st: 'good' } },
+    { at: 'sh', note: 'You compare its errors and timings with the stable copy. It is safe only for reads, because a mirrored POST would charge twice.', tag: { sh: 'reads only' }, set: { sh: 'active' } },
+  ]}
+/>
+
+When does a canary not fit? Think of three cases.
+
+- **Too little traffic.** The shop gets about 40 orders a minute, so a 5% canary sees 2 orders a minute. In 10 minutes
+  that is 20 orders, and one failure is a 5% error ratio: pure noise. Judge on the request types with volume
+  (`GET /products`), widen the weight, or lengthen the pause, or fall back to a rolling update plus a
+  [feature flag](#/devops/ops-feature-flags).
+- **One-way changes.** A database migration affects every version at once and cannot be tested on 5% of rows. Handle
+  it by compatibility, as in [Rolling & Blue/Green Deployments](#/devops/ops-rolling-blue-green).
+- **Side effects.** A canary that sends emails or charges cards does so for real.
+
+**Shadow traffic**, also called mirroring, sends a copy of live requests to the new version and ignores its replies.
+No user is hit, and you still see real inputs and real timing. It suits read paths and pure computations, and is
+dangerous for writes unless the shadow talks to fake downstream services. Compare it with a canary: shadow tests
+without risk and without real answers; a canary tests the whole round trip on few users.
+
+## Recap
+<StepMeta short="Recap" kind="recap" />
+
+<Flow
+  label="A canary releases to a few, compares with the baseline, promotes in steps, rolls back on its own, and keeps each user on one version"
+  w={24}
+  h={11}
+  nodes={[
+    { id: 'sp', label: 'split', sub: '5%', x: 0.2, y: 3.9, w: 3.6, h: 2, kind: 'external' },
+    { id: 'cm', label: 'compare', sub: 'vs baseline', x: 6.3, y: 3.9, w: 3.8, h: 2, kind: 'pattern' },
+    { id: 'pm', label: 'promote', sub: '25%, 100%', x: 12.6, y: 3.9, w: 3.8, h: 2, kind: 'worker' },
+    { id: 'rb', label: 'rollback', sub: '3 in a row', x: 19, y: 8.5, w: 4.8, h: 2, kind: 'server' },
+  ]}
+  hops={[
+    { from: 'sp', to: 'cm', label: 'metrics', kind: 'data', note: 'A small share of users makes the new version visible, labelled by version.' },
+    { from: 'cm', to: 'pm', label: 'healthy', kind: 'response', note: 'No worse than the baseline, so widen the share.' },
+    { from: 'cm', to: 'rb', label: 'worse', kind: 'error', note: 'Worse for three checks in a row, so go back to zero.', set: { rb: 'good' } },
+    { at: 'pm', note: 'Sticky cohorts keep each user on one version for the whole rollout.', tag: { pm: 'sticky' } },
+  ]}
+/>
+
+How does a release stay small when it goes wrong?
+
+- Tests and staging cannot hold real data, real traffic and real neighbours; a **canary** adds a controlled test in production.
+- A **weighted split** (5%, then 25%, then 100%) limits the blast radius to share times failure rate.
+- Judge the canary against the **baseline** running at the same time, on 5xx ratio, p95 latency and a business metric.
+- **Promotion steps** and **abort rules** are data in the repository; an abort after three bad checks in a row is fast and calm.
+- **Cohorts** keep a user on one version; **shadow traffic** tests reads with no user exposed.
+- With little traffic, one-way changes or side effects, use compatibility, flags or a longer, staged rollout instead.
+
+Next, [Feature Flags](#/devops/ops-feature-flags) release a feature with no deploy at all, and
+[Rollbacks & Database Migrations](#/devops/ops-rollbacks-migrations) cover what rolling back cannot undo.

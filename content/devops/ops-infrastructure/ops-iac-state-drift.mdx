@@ -1,0 +1,329 @@
+---
+title: "State, Drift & Blast Radius"
+order: 7
+group: "Infrastructure as Code"
+summary: "How an IaC tool knows what it manages: the state file, remote state and locking, drift from manual changes, importing existing resources, modules, and splitting state to limit the blast radius."
+minutes: 16
+level: advanced
+status: ready
+learn:
+  - text: Why two applies at the same time can corrupt infrastructure
+    step: 2
+  - text: How state maps each declaration to a real resource id
+    step: 3
+  - text: Why state belongs in a remote, locked, private store
+    step: 4
+  - text: How drift shows up in a plan and what to do about it
+    step: 5
+  - text: How to bring an existing database under management
+    step: 6
+  - text: How modules and split state limit the blast radius
+    step: 8
+---
+
+The shop's infrastructure is in files and the pipeline applies them, as [Infrastructure as Code](#/devops/ops-iac-basics)
+taught. This lesson asks harder questions. How does the tool know which real database belongs to `example_database.orders`?
+What if two people apply at once? What if someone changed the database by hand? And how do you keep one mistake from
+taking everything down?
+
+The resources are the made-up `example_server` and `example_database` again; real providers differ, the ideas do not.
+
+Every step has a **flow** on the stage. Boxes are people, files, tools and the cloud.
+
+## A change nobody wrote down
+<StepMeta short="A hand edit" kind="problem" />
+
+<Flow
+  label='During an incident an engineer raises the database storage by hand, and the next pipeline apply tries to set it back'
+  w={24}
+  h={10.5}
+  nodes={[
+    { id: 'eng', label: 'on-call engineer', sub: 'at 02:00', x: 0.4, y: 4.2, w: 3.8, h: 2, kind: 'client' },
+    { id: 'con', label: 'cloud console', sub: 'a quick fix', x: 6.8, y: 4.2, w: 3.8, h: 2, kind: 'external' },
+    { id: 'db', label: 'db-1', sub: 'storage 50 GB', x: 13.2, y: 4.2, w: 3.8, h: 2, kind: 'db' },
+    { id: 'tool', label: 'pipeline apply', sub: 'file says 20', x: 19.6, y: 4.2, w: 3.8, h: 2, kind: 'worker' },
+  ]}
+  hops={[
+    { from: 'eng', to: 'con', label: 'raise storage', note: 'The disk is nearly full and orders are failing. A console edit is the fastest fix.' },
+    { from: 'con', to: 'db', label: '20 to 50 GB', kind: 'event', note: 'It works. Customers can pay again. Nobody edits the file.', tag: { db: '50 GB' }, set: { db: 'good' } },
+    { at: 'db', note: 'Reality and the file now disagree, and nothing tells anyone.', tag: { db: 'drift' }, set: { db: 'hot' } },
+    { from: 'tool', to: 'db', label: 'apply: 20 GB', kind: 'error', note: 'A week later an unrelated change is applied. The tool sees 50 where the file says 20 and tries to fix it.', set: { tool: 'hot' } },
+    { at: 'tool', note: 'Best case the provider refuses to shrink a disk and the run fails. Worst case it does something drastic.', set: { tool: 'down' } },
+  ]}
+/>
+
+What happened? The infrastructure and its description drifted apart. A tool that treats the file as truth will "correct" the hand edit. Understanding why needs the piece the last lesson skipped: **state**. The steps ahead: the danger of simultaneous runs (step 2), what state holds (step 3), where it should live (step 4), drift (step 5), taking in what already exists (step 6), reuse (step 7) and limiting damage (step 8).
+
+## Two applies at once
+<StepMeta short="Concurrent runs" kind="problem" />
+
+<Flow
+  label='Two engineers apply at the same time, both read the same state, both write back, and one change is lost'
+  w={24}
+  h={11}
+  nodes={[
+    { id: 'a', label: 'Sam', sub: 'adds a server', x: 0.5, y: 0.8, w: 4.4, h: 2, kind: 'client' },
+    { id: 'b', label: 'Priya', sub: 'resizes the db', x: 0.5, y: 8.2, w: 4.4, h: 2, kind: 'client' },
+    { id: 'st', label: 'state file', sub: 'a shared copy', x: 9.5, y: 4.5, w: 5, h: 2, kind: 'plain' },
+    { id: 'cl', label: 'cloud API', sub: 'real resources', x: 18.5, y: 4.5, w: 5, h: 2, kind: 'external' },
+  ]}
+  hops={[
+    { from: 'a', to: 'st', label: 'read state', note: 'Sam\'s apply starts by reading what the tool believes exists.', tag: { st: 'version 7' } },
+    { from: 'b', to: 'st', label: 'read state', note: 'Priya starts a minute later. She reads the same version 7, because Sam has not written yet.' },
+    { from: 'a', to: 'cl', label: 'create server', kind: 'event', note: 'Sam\'s run changes the cloud and records a new server in its copy of the state.' },
+    { from: 'b', to: 'cl', label: 'resize db', kind: 'event', note: 'Priya\'s run changes the database at the same moment. The two plans were each right alone.', set: { cl: 'hot' } },
+    { from: 'b', to: 'st', label: 'write state', kind: 'data', note: 'Priya writes last. Her state knows nothing about Sam\'s server.', tag: { st: 'version 8 (Priya)' } },
+    { at: 'st', note: 'The new server exists in the cloud but not in state. The tool no longer manages it, and a later plan may try to create it again.', set: { st: 'down' } },
+  ]}
+/>
+
+Why can't two people just apply? The plan each engineer saw assumed it was the only change. If two runs interleave, they each write a version of the state that omits the other's work. The result is a real resource the tool has forgotten, or a half-finished change nobody planned. The fix, in step 4, is a **lock**: only one apply at a time.
+
+## State maps names to real ids
+<StepMeta short="State" kind="idea" />
+
+<Flow
+  label='The tool reads the file, looks up each address in state to find the real resource id, and asks the cloud only for what changed'
+  w={24}
+  h={11.5}
+  nodes={[
+    { id: 'f', label: 'main.tf', sub: 'declarations', x: 0.5, y: 4.5, w: 4.4, h: 2, kind: 'plain' },
+    { id: 'tool', label: 'IaC tool', sub: 'plan', x: 8.5, y: 4.5, w: 4.4, h: 2, kind: 'worker' },
+    { id: 'st', label: 'state', sub: 'address to id', x: 8.5, y: 9.0, w: 4.4, h: 2, kind: 'plain' },
+    { id: 'cl', label: 'cloud API', sub: 'real resources', x: 18, y: 4.5, w: 5, h: 2, kind: 'external' },
+  ]}
+  hops={[
+    { from: 'f', to: 'tool', label: 'orders: 50 GB', note: 'The file says there should be a database called orders with 50 GB.' },
+    { from: 'tool', to: 'st', label: 'which one?', note: 'The file has no provider ids. A resource named orders in the file means nothing to the cloud.' },
+    { from: 'st', to: 'tool', label: 'id db-8c41', kind: 'response', note: 'State holds the link: example_database.orders is the real database db-8c41 (an illustrative id).', tag: { tool: 'db-8c41' } },
+    { from: 'tool', to: 'cl', label: 'read db-8c41', note: 'Now the tool asks the cloud about exactly that resource and compares attributes.' },
+    { from: 'cl', to: 'tool', label: 'storage 20 GB', kind: 'response', note: 'Reality is 20, the file says 50: a change to plan.', set: { tool: 'active' } },
+  ]}
+/>
+
+What is **state**? A record, kept by the tool, of which real resource each declaration manages. It stores the provider's id and a copy of the attributes from the last apply. Without it the tool could not tell "make this database" from "this database already exists".
+
+Two consequences follow:
+
+- **If state is lost,** the tool thinks nothing exists and plans to create everything again, duplicating resources.
+- **State can hold secrets,** since it records attributes such as generated passwords. Treat it as sensitive and never commit it to git. The state file format belongs to each tool; read, do not edit it by hand.
+
+## Remote state and locks
+<StepMeta short="Remote + lock" kind="solution" />
+
+<Flow
+  label='State lives in a remote store with locking, so the second apply waits until the first finishes and then reads the updated state'
+  w={24}
+  h={11}
+  nodes={[
+    { id: 'a', label: 'Sam\'s apply', sub: 'first', x: 0.5, y: 0.8, w: 4.4, h: 2, kind: 'worker' },
+    { id: 'b', label: 'Priya\'s apply', sub: 'second', x: 0.5, y: 8.2, w: 4.4, h: 2, kind: 'worker' },
+    { id: 'st', label: 'remote state', sub: 'encrypted, locked', x: 9.5, y: 8.2, w: 5.6, h: 2, kind: 'db' },
+    { id: 'cl', label: 'cloud API', sub: 'real resources', x: 19, y: 4.5, w: 4.6, h: 2, kind: 'external' },
+  ]}
+  hops={[
+    { from: 'a', to: 'st', label: 'take lock', note: 'Before planning, the tool asks the store for a lock. Sam gets it.', tag: { st: 'locked by Sam' }, set: { st: 'active' } },
+    { from: 'b', to: 'st', label: 'take lock', kind: 'error', note: 'Priya asks while the lock is held and is refused. The tool tells her who holds it.', set: { b: 'hot' } },
+    { from: 'a', to: 'cl', label: 'apply', kind: 'event', note: 'Only one run touches the cloud at a time.' },
+    { from: 'a', to: 'st', label: 'write, unlock', kind: 'data', note: 'The new state is saved, then the lock is released.', tag: { st: 'version 8' }, set: { st: 'good' } },
+    { from: 'b', to: 'st', label: 'retry, read', kind: 'response', note: 'Priya retries, gets the lock and reads version 8, which includes Sam\'s server. Her plan is now correct.', set: { b: 'good' } },
+  ]}
+/>
+
+Where should state live? Not on a laptop. Keep it **remote** (in an object store or a managed service the tool supports), with three properties:
+
+- **Shared**, so the pipeline and every engineer see one truth.
+- **Locked** during an apply, so runs cannot interleave. A stuck lock is released with the tool's own command, after you check no run is live.
+- **Private and encrypted**, with access limited to the pipeline and a few people, because it can contain secrets (see [Secrets](#/devops/ops-secrets)). Turn on versioning so a bad write can be rolled back.
+
+In the pipeline from [Infrastructure as Code](#/devops/ops-iac-basics), the apply job is the one identity that writes state.
+
+## Drift
+<StepMeta short="Drift" kind="technique" />
+
+<Flow
+  label='A plan refreshes from the cloud, notices that the database differs from state and the file, and reports the drift before proposing a change'
+  w={24}
+  h={11}
+  nodes={[
+    { id: 'tool', label: 'plan job', sub: 'nightly schedule', x: 0.5, y: 4.5, w: 4.6, h: 2, kind: 'worker' },
+    { id: 'cl', label: 'cloud API', sub: 'db is 50 GB', x: 9.5, y: 0.8, w: 5, h: 2, kind: 'external' },
+    { id: 'st', label: 'state', sub: 'says 20 GB', x: 9.5, y: 8.5, w: 5, h: 2, kind: 'plain' },
+    { id: 'ch', label: 'team chat', sub: 'alert channel', x: 19, y: 4.5, w: 4.6, h: 2, kind: 'external' },
+  ]}
+  hops={[
+    { from: 'tool', to: 'cl', label: 'refresh', note: 'A plan first reads the real resources, not just the saved state.' },
+    { from: 'cl', to: 'tool', label: 'storage 50', kind: 'response', note: 'The database is 50 GB, from the 02:00 console edit.', tag: { tool: 'found 50' } },
+    { from: 'tool', to: 'st', label: 'compare', note: 'State remembers 20 GB from the last apply, and the file says 20.' },
+    { at: 'tool', note: 'Reality differs from both. That gap is drift, and the plan lists it explicitly.', tag: { tool: 'drift' }, set: { tool: 'hot' } },
+    { from: 'tool', to: 'ch', label: 'drift alert', kind: 'error', note: 'A scheduled plan with no pending change should report nothing. Any output is worth a look.', set: { ch: 'hot' } },
+  ]}
+/>
+
+**Drift** is any difference between what the files say and what really exists, caused by changes made outside the tool: a console edit, a script, an automatic provider change. A plan shows it (output is illustrative):
+
+```text
+Note: objects have changed outside the tool
+
+  # example_database.orders has changed
+  ~ storage_gb = 20 -> 50
+
+The file still says 20, so the plan would change it back:
+  ~ storage_gb = 50 -> 20
+
+Plan: 0 to add, 1 to change, 0 to destroy.
+```
+
+Two ways to resolve it, and you must choose on purpose:
+
+1. **Keep the edit.** Change the file to `storage_gb = 50` and commit it. The next plan shows no change. This is right here: the disk was full.
+2. **Revert the edit.** Apply the file as is, if the hand change was a mistake and the provider allows it.
+
+A **scheduled plan** that alerts on any diff finds drift in a day, not at the worst moment. Prevention is better: make console access read-only for production and send changes through the pipeline.
+
+## Import an existing database
+<StepMeta short="Import" kind="technique" />
+
+<Flow
+  label='Importing writes an existing database into state under a declared address, then plan shows what must change in the file to match it'
+  w={24}
+  h={11}
+  nodes={[
+    { id: 'f', label: 'main.tf', sub: 'empty block', x: 0.5, y: 4.5, w: 4.4, h: 2, kind: 'plain' },
+    { id: 'tool', label: 'IaC tool', sub: 'import', x: 8.5, y: 4.5, w: 4.4, h: 2, kind: 'worker' },
+    { id: 'cl', label: 'cloud API', sub: 'db-1 exists', x: 18, y: 0.8, w: 5, h: 2, kind: 'external' },
+    { id: 'st', label: 'state', sub: 'gets the link', x: 18, y: 8, w: 5, h: 2, kind: 'plain' },
+  ]}
+  hops={[
+    { from: 'f', to: 'tool', label: 'declare address', note: 'First write a resource block for the database, even a minimal one. It gives the real resource a name.' },
+    { from: 'tool', to: 'cl', label: 'read db-8c41', note: 'The import command takes the address and the provider\'s id for the existing database.' },
+    { from: 'cl', to: 'tool', label: 'attributes', kind: 'response', note: 'The tool learns what the resource looks like today.', set: { tool: 'active' } },
+    { from: 'tool', to: 'st', label: 'record link', kind: 'data', note: 'State now maps the address to the real id. Nothing in the cloud changed.', set: { st: 'good' } },
+    { at: 'tool', note: 'Run plan next. Edit the file until it reports no changes; only then is the file truly the description.', tag: { tool: 'plan: clean' }, set: { tool: 'good' } },
+  ]}
+/>
+
+What about infrastructure that already exists, like the hand-built `db-1`? Do not recreate it. **Import** it: write the declaration, then tell the tool "this address is that real id". The tool records the link in state and touches nothing. The procedure:
+
+- Write the block with your best guess of its arguments.
+- Run the tool's import with the address and the id.
+- Run plan. Every difference it shows is a place where the file disagrees with reality. Fix the file until the plan is clean.
+
+Never apply before the plan is clean: a wrong guess would change a production database. Import is read-only for the cloud, but the plan after it decides what happens next.
+
+## Modules
+<StepMeta short="Modules" kind="technique" />
+
+<Flow
+  label='A module wraps the server and database pattern once, and staging and production each call it with their own values'
+  w={24}
+  h={11}
+  nodes={[
+    { id: 'm', label: 'module shop-api', sub: 'db + servers', x: 9.5, y: 4.5, w: 5.2, h: 2, kind: 'pattern' },
+    { id: 'st', label: 'staging', sub: '1 server', x: 0.5, y: 0.8, w: 4.4, h: 2, kind: 'plain' },
+    { id: 'pr', label: 'production', sub: '2 servers', x: 0.5, y: 8.2, w: 4.4, h: 2, kind: 'plain' },
+    { id: 'cl', label: 'cloud', sub: 'both built alike', x: 19, y: 4.5, w: 4.6, h: 2, kind: 'external' },
+  ]}
+  hops={[
+    { from: 'st', to: 'm', label: 'call: staging', note: 'The staging configuration passes its own few values into the module.', tag: { m: 'staging' } },
+    { from: 'pr', to: 'm', label: 'call: production', note: 'Production calls the same module with different values. Nothing is copy-pasted.', tag: { m: 'production' } },
+    { at: 'm', note: 'A fix to the pattern is one change in one place, and every caller can adopt it by choosing when.', set: { m: 'active' } },
+    { from: 'm', to: 'cl', label: 'resources', kind: 'event', note: 'The module expands into the same kinds of resources in each environment.', set: { cl: 'good' } },
+  ]}
+/>
+
+How do you avoid repeating the same pattern for every environment? With a **module**: a folder of declarations with inputs and outputs, called like a function. The caller:
+
+```hcl
+module "shop_api" {
+  source        = "./modules/shop-api"
+  environment   = "production"
+  server_count  = 2
+}
+```
+
+Inside `modules/shop-api`, a few lines declare the inputs and use them:
+
+```hcl
+variable "environment" {
+  type = string
+}
+
+variable "server_count" {
+  type    = number
+  default = 1
+}
+
+resource "example_database" "orders" {
+  name   = "shop-${var.environment}"
+  engine = "postgres"
+}
+```
+
+Real tools also let you publish and version modules. Pin versions, as you pin dependencies, so a module change does not reach production unannounced.
+
+## Splitting state
+<StepMeta short="Blast radius" kind="idea" />
+
+<Flow
+  label='Separate state per environment and layer keeps a mistake in the app layer from touching the network or the database'
+  w={24}
+  h={11.5}
+  zones={[
+    { x: 6.2, y: 0.4, w: 17.6, h: 4.6, title: 'production' },
+    { x: 6.2, y: 5.6, w: 17.6, h: 4.6, title: 'staging' },
+  ]}
+  nodes={[
+    { id: 'tool', label: 'apply', sub: 'one stack', x: 0.4, y: 4.8, w: 3.8, h: 2, kind: 'worker' },
+    { id: 'net', label: 'network state', sub: 'rarely changes', x: 18.8, y: 1.6, w: 4.2, h: 2, kind: 'plain' },
+    { id: 'data', label: 'data state', sub: 'database', x: 13, y: 1.6, w: 4, h: 2, kind: 'db' },
+    { id: 'app', label: 'app state', sub: 'servers', x: 7.2, y: 1.6, w: 4, h: 2, kind: 'server' },
+    { id: 'sapp', label: 'staging app', sub: 'its own state', x: 18.8, y: 6.8, w: 4, h: 2, kind: 'server' },
+  ]}
+  hops={[
+    { from: 'tool', to: 'app', label: 'apply app', kind: 'event', note: 'A change to the servers runs against the app state alone.', set: { app: 'active' } },
+    { at: 'app', note: 'A bad plan here can destroy servers. It cannot touch the database, whose state is not even loaded.', tag: { app: 'blast radius' }, set: { app: 'hot' } },
+    { from: 'tool', to: 'sapp', label: 'apply staging', kind: 'event', note: 'Staging has separate state. Trying a change there cannot break production.', set: { sapp: 'good' } },
+    { at: 'data', note: 'The database changes rarely and gets extra review, with a higher bar than the stateless servers.', set: { data: 'good' } },
+  ]}
+/>
+
+What if one bad apply could destroy everything? That is the **blast radius**: how much a single mistake can reach. One giant configuration means one giant radius, and a slow plan too. Split it:
+
+- **By environment.** Staging and production have separate state, ideally separate credentials. A staging experiment cannot touch production.
+- **By layer.** Network, data and app layers have their own state and change at different speeds. Servers are replaceable; the database is not. A destroy in the app layer cannot delete the data layer.
+- **By team,** when several teams own different parts.
+
+The trade-off is wiring: layers read each other's outputs, and you apply in order. It is worth it for the data layer, and probably not for a three-resource demo.
+
+## Recap
+<StepMeta short="Recap" kind="recap" />
+
+<Flow
+  label='State links files to real resources, remote state with a lock keeps runs safe, drift is caught by plan, and splitting state limits damage'
+  w={24}
+  h={10}
+  nodes={[
+    { id: 's', label: 'state', sub: 'name to id', x: 0.1, y: 3.9, w: 4, h: 2, kind: 'plain' },
+    { id: 'l', label: 'lock', sub: 'one apply', x: 6.7, y: 3.9, w: 4, h: 2, kind: 'pattern' },
+    { id: 'd', label: 'drift', sub: 'plan finds it', x: 13.3, y: 3.9, w: 4, h: 2, kind: 'worker' },
+    { id: 'b', label: 'small state', sub: 'small blast', x: 19.9, y: 3.9, w: 4, h: 2, kind: 'server' },
+  ]}
+  hops={[
+    { from: 's', to: 'l', label: 'shared safely', note: 'State must be shared and locked or two runs corrupt it.' },
+    { from: 'l', to: 'd', label: 'then trusted', note: 'With one truth, a plan can tell where reality moved.' },
+    { from: 'd', to: 'b', label: 'then contained', note: 'Splitting state bounds what any mistake can touch.' },
+    { at: 'b', note: 'Reviewable, repeatable and contained.', set: { b: 'good' } },
+  ]}
+/>
+
+What matters most?
+
+- **State** maps each declaration to a real resource id. Lose it and the tool forgets what it owns.
+- Keep state **remote, locked and private**; it can hold secrets.
+- **Drift** is reality changed outside the tool. A plan shows it; fix the file or revert the change, on purpose.
+- **Import** adopts an existing resource without changing it; iterate until the plan is clean.
+- **Modules** reuse one pattern; pin their versions.
+- **Split state** by environment and layer to limit the blast radius.
+
+Next, [Immutable Infrastructure](#/devops/ops-immutable-infra) removes a whole class of drift by never changing servers at all.

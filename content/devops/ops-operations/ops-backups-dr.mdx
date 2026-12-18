@@ -1,0 +1,361 @@
+---
+title: "Backups & Disaster Recovery"
+order: 6
+group: "Reliability & Incidents"
+summary: "Prepare for losing data or a region: RPO and RTO targets, the 3-2-1 rule, logical and physical Postgres backups with point-in-time recovery, restore tests, DR strategies, and game days."
+minutes: 16
+level: advanced
+status: ready
+learn:
+  - text: Why replication is not a backup, and what a bad DELETE does to both
+    step: 1
+  - text: How to set RPO and RTO for the shop and what each costs
+    step: 2
+  - text: What the 3-2-1 rule and an immutable copy protect against
+    step: 3
+  - text: How pg_dump differs from a base backup plus archived WAL, and what point-in-time recovery adds
+    step: 4
+  - text: Why a backup you have not restored, and timed, is only a hope
+    step: 5
+  - text: How DR strategies from backup-restore to active/active trade cost for recovery time
+    step: 6
+---
+
+At 10:41 an engineer opens `psql` on `db-1` to fix one bad row, runs `DELETE FROM orders;` and forgets the
+`WHERE`. The statement is correct SQL. It deletes every order the shop has ever taken. The standby copies the delete
+a second later. Redundancy did exactly its job and made the damage twice.
+
+This lesson is about the other half of reliability: getting data and service **back** after something redundancy
+cannot fix, such as a human mistake, a bad migration, ransomware, or the loss of a whole region. For failover of
+machines and zones, read [Redundancy & Failover](#/system-design/redundancy) first; for how replicas lag, see
+[Replication](#/system-design/replication). The numbers below are the shop team's own and illustrative.
+
+## The DELETE without a WHERE
+<StepMeta short="The DELETE" kind="problem" />
+
+<Flow
+  label="A DELETE without a WHERE runs on the primary database db-1, replicates to the standby within a second, and the shop has no orders on either copy"
+  w={24}
+  h={11}
+  nodes={[
+    { id: 'en', label: 'engineer', sub: 'psql on db-1', x: 0.5, y: 4.5, w: 4.6, h: 2, kind: 'client' },
+    { id: 'db', label: 'db-1', sub: 'orders: 48,210 rows', x: 9, y: 4.5, w: 5.4, h: 2, kind: 'db' },
+    { id: 'sb', label: 'standby', sub: 'replica', x: 18.5, y: 0.6, w: 5, h: 2, kind: 'db' },
+    { id: 'api', label: 'shop API', sub: 'api-1, api-2', x: 18.5, y: 8.4, w: 5, h: 2, kind: 'server' },
+  ]}
+  hops={[
+    { from: 'en', to: 'db', label: 'DELETE FROM orders', kind: 'data', note: 'No WHERE clause: every row matches. Postgres commits it, because the engineer is allowed to.', tag: { db: '0 rows' }, set: { db: 'down' } },
+    { from: 'db', to: 'sb', label: 'replicate', kind: 'data', note: 'Replication sends every change, including this one. The standby is a faithful copy of the mistake.', tag: { sb: '0 rows' }, set: { sb: 'down' } },
+    { from: 'api', to: 'db', label: 'SELECT orders', kind: 'error', note: 'The shop now shows every customer an empty order history, and Ana asks where her Mug went.', set: { api: 'hot' } },
+    { at: 'db', note: 'High availability protects against a machine dying. It does not protect against a correct command that you did not mean.' },
+    { at: 'sb', note: 'You need a copy that does not follow the primary: a backup, kept as it was at some past time.', tag: { sb: 'needs backup' } },
+  ]}
+/>
+
+Why did two copies not help? A **replica** copies what the primary does, mistakes included. A **backup** is a copy
+frozen at a point in time, kept apart from the live system. They answer different questions:
+
+- Replica: "what if this machine dies?" Fast, current, and no help against deletes, corruption or ransomware.
+- Backup: "what if the data itself is wrong or gone?" Older, slower to bring back, and the last line of defence.
+
+**Disaster recovery (DR)** is the plan and the machinery to restore the service after a major loss: the data
+(backups) and the infrastructure (the code in [Infrastructure as Code](#/devops/ops-iac-basics) rebuilds the
+servers). The questions are always the same two: how much data can you lose, and how long can you be down?
+
+## RPO and RTO for the shop
+<StepMeta short="RPO & RTO" kind="idea" />
+
+<Flow
+  label="On a timeline, the last good backup is at 10:30, the disaster at 10:41 and service is back at 11:41: the gap before is the RPO, the gap after is the RTO"
+  w={24}
+  h={11}
+  nodes={[
+    { id: 'bk', label: 'last backup', sub: '10:30', x: 0.5, y: 4.5, w: 4.6, h: 2, kind: 'db' },
+    { id: 'ds', label: 'disaster', sub: '10:41', x: 9, y: 4.5, w: 4.6, h: 2, kind: 'external' },
+    { id: 'rs', label: 'service back', sub: '11:41', x: 18.5, y: 4.5, w: 5, h: 2, kind: 'server' },
+  ]}
+  hops={[
+    { from: 'bk', to: 'ds', label: 'RPO: 11 min of orders', kind: 'data', note: 'Orders placed after the last backup are lost. The distance in time is the recovery point actually achieved.', tag: { bk: 'last good' }, set: { bk: 'good' } },
+    { at: 'ds', note: 'Disaster strikes. The clock for downtime starts here.', tag: { ds: 'outage starts' }, set: { ds: 'hot' } },
+    { from: 'ds', to: 'rs', label: 'RTO: 60 min', kind: 'event', note: 'Everything between the disaster and working checkout counts: notice, decide, restore, verify.', tag: { rs: '60 min' }, set: { rs: 'good' } },
+    { at: 'rs', note: 'The shop team sets targets of RPO 5 min and RTO 1 hour for orders. The 11-minute gap shows a backup every 30 minutes would miss the target.' },
+  ]}
+/>
+
+How much protection is enough? Two numbers decide, as in [Redundancy & Failover](#/system-design/redundancy):
+**RPO** (recovery point objective) is how much recent data you may lose, measured in time, and **RTO** (recovery
+time objective) is how long you may be down. They are business decisions with prices. The shop's illustrative
+targets, per data set:
+
+- **Orders and payments table**: RPO 5 minutes, RTO 1 hour. Lost orders are lost money and lost trust.
+- **Product catalogue**: RPO 24 hours, RTO 4 hours. It can be rebuilt from the source of truth.
+- **Logs and metrics**: RPO a day, RTO best effort. Useful, not critical.
+
+The RPO sets how often you must copy. A nightly dump gives an RPO of up to 24 hours, far from 5 minutes. To reach
+5 minutes you must ship changes continuously (step 4). The RTO sets how you restore: a 60 GB dump that takes 45
+minutes to load plus 15 minutes for the rest uses the whole hour. Tight targets cost more, so write them down per
+data set, and ask what an hour of downtime really costs.
+
+<Callout kind="insight">
+  RPO and RTO are targets. The achieved numbers come from the restore test in step 5. Until you have
+  measured, you do not know yours.
+</Callout>
+
+## The 3-2-1 rule and an immutable copy
+<StepMeta short="3-2-1" kind="technique" />
+
+<Flow
+  label="The database is copied to a second disk on another host and to object storage in another region, where a lock stops anyone from deleting it"
+  w={24}
+  h={12}
+  zones={[
+    { x: 0.2, y: 0.2, w: 15, h: 11.4, title: 'region one' },
+    { x: 16, y: 0.2, w: 7.8, h: 11.4, title: 'another region' },
+  ]}
+  nodes={[
+    { id: 'db', label: 'db-1', sub: 'live data', x: 0.8, y: 4.9, w: 4.4, h: 2, kind: 'db' },
+    { id: 'bk', label: 'backup host', sub: 'copy 2', x: 9.2, y: 1.2, w: 5, h: 2, kind: 'db' },
+    { id: 'ar', label: 'WAL archive', sub: 'continuous', x: 9.2, y: 8.6, w: 5, h: 2, kind: 'db' },
+    { id: 'ob', label: 'object storage', sub: 'locked, copy 3', x: 17.2, y: 4.9, w: 5.4, h: 2, kind: 'external' },
+  ]}
+  hops={[
+    { at: 'db', note: 'Copy 1 is the live database itself. The rule: 3 copies of the data, on 2 kinds of storage, with 1 copy somewhere else.', tag: { db: 'copy 1' } },
+    { from: 'db', to: 'bk', label: 'nightly backup', kind: 'data', note: 'Copy 2 on a different host and disk, in the same region. It restores fast.', set: { bk: 'good' } },
+    { from: 'db', to: 'ar', label: 'WAL, every minute', kind: 'data', note: 'Continuous change logs close the gap between nightly backups, for the 5-minute RPO.', set: { ar: 'good' } },
+    { from: 'bk', to: 'ob', label: 'upload', kind: 'data', note: 'Copy 3 leaves the region, so a fire, a region outage or a stolen cloud account in one place does not take it.', set: { ob: 'active' } },
+    { at: 'ob', note: 'Object lock (write once, read many) refuses deletes and overwrites for 30 days, even from an admin. Ransomware or a rogue script cannot erase it.', tag: { ob: 'immutable 30 d' }, set: { ob: 'good' } },
+  ]}
+/>
+
+Where do backups themselves fail? In the same places as the data. **3-2-1** is a rule of thumb: keep **3** copies of the
+data, on **2** different kinds of storage or systems, with **1** copy off-site. The shop's version has the live
+database, a backup on another host, and an upload to object storage in another region.
+
+The newer lesson is the **immutable** copy. Attackers and mistakes now go after backups first: a stolen admin
+credential that can delete the live database can often delete the backups too. Object storage with an **object lock**
+or **write-once** retention policy refuses deletion for a set period. Pair it with separate credentials: the
+service that writes backups can add objects but not remove them, and the people who can delete are different people.
+
+Some practical points:
+
+- **Encrypt** backups and keep the key outside the backup store. See [Encryption](#/system-design/encryption) for
+  keys at rest. A backup holds customer data, so it is as sensitive as the database.
+- **Retention**: for example daily for 14 days, weekly for 8 weeks, monthly for a year. Longer keeps cost money; the
+  oldest ones help when a corruption goes unnoticed.
+- **Same-account risk**: if one cloud account holds everything, one compromised login reaches everything. A
+  separate account for backups is a cheap, strong boundary.
+
+## pg_dump versus base backup plus WAL
+<StepMeta short="Postgres backups" kind="technique" />
+
+<Flow
+  label="A logical dump reads tables through SQL and restores to any point in the past nightly, while a base backup plus archived WAL files restores to any minute"
+  w={24}
+  h={11}
+  nodes={[
+    { id: 'db', label: 'db-1', sub: 'Postgres', x: 0.5, y: 4.5, w: 4.4, h: 2, kind: 'db' },
+    { id: 'lg', label: 'logical dump', sub: 'one file, nightly', x: 10, y: 0.6, w: 5.6, h: 2, kind: 'external' },
+    { id: 'ph', label: 'base backup', sub: 'files, weekly', x: 18.2, y: 4.5, w: 5.6, h: 2, kind: 'external' },
+    { id: 'wal', label: 'WAL archive', sub: 'every few seconds', x: 10, y: 8.4, w: 5.6, h: 2, kind: 'db' },
+  ]}
+  hops={[
+    { from: 'db', to: 'lg', label: 'pg_dump', kind: 'data', note: 'A logical backup reads the data through SQL and writes CREATE and INSERT-like content. It is portable across versions and can restore one table.', set: { lg: 'good' } },
+    { from: 'db', to: 'ph', label: 'copy data files', kind: 'data', note: 'A physical base backup copies the data directory itself. Larger and faster to restore, but tied to the same Postgres major version.', set: { ph: 'good' } },
+    { from: 'db', to: 'wal', label: 'ship WAL', kind: 'data', note: 'Postgres writes every change to the write-ahead log first. Archiving those segments keeps the full history since the base backup.', set: { wal: 'active' } },
+    { at: 'wal', note: 'Base backup plus WAL replayed up to a chosen time is point-in-time recovery (PITR): "restore to 10:40, one minute before the DELETE".', tag: { wal: 'PITR to 10:40' }, set: { wal: 'good' } },
+  ]}
+/>
+
+Which kind do you need? Usually both, for different jobs. A **logical** backup with `pg_dump` is simple and portable:
+
+```bash
+pg_dump --format=custom --file=shop-2026-12-18.dump "$DATABASE_URL"
+pg_restore --dbname=shop_restore --no-owner shop-2026-12-18.dump
+```
+
+The custom format is compressed (the shop's dump is about 61 MB, illustrative), and `pg_restore` can pick single tables, so a bad `UPDATE` to one table does not
+force you to roll back the whole database. The limit is the RPO: a dump is a snapshot from one moment, so a nightly
+dump loses up to a day. It also takes longer to load as the data grows.
+
+For tight RPO you add **continuous archiving**. A **base backup** copies the files of the cluster (the
+`pg_basebackup` tool does this while the database runs). From then on Postgres hands every finished
+**write-ahead log (WAL)** segment to a command you configure. The settings, in outline:
+
+```ini
+# postgresql.conf on db-1: keep every change
+wal_level = replica
+archive_mode = on
+archive_command = '/opt/shop-ops/archive-wal.sh %p %f'
+```
+
+`archive_command` runs your own script (here `archive-wal.sh`, which copies the file to the backup store and exits
+non-zero on failure). To recover you restore the base backup, set a `restore_command` that fetches WAL back, and a
+`recovery_target_time` such as 10:40; Postgres replays up to that moment and stops. That is how the shop undoes the
+`DELETE`: restore to one minute before it. Managed databases offer the same as a setting called PITR.
+Check the Postgres documentation for the exact recovery steps of your version.
+
+<Callout kind="watch-out">
+  A failing `archive_command` fills the disk with unarchived WAL, and silently ruins the RPO. Alert on archive
+  errors and on the age of the newest archived segment.
+</Callout>
+
+## Restore tests, timed
+<StepMeta short="Restore tests" kind="technique" />
+
+<Flow
+  label="A weekly job restores last night's backup into a scratch database, checks row counts, times the whole thing and reports the restore time"
+  w={24}
+  h={11}
+  nodes={[
+    { id: 'jb', label: 'restore job', sub: 'weekly, scheduled', x: 0.5, y: 4.5, w: 5, h: 2, kind: 'worker' },
+    { id: 'st', label: 'backup store', sub: 'latest dump', x: 9.5, y: 0.6, w: 5, h: 2, kind: 'external' },
+    { id: 'sc', label: 'scratch DB', sub: 'shop_restore', x: 9.5, y: 8.4, w: 5, h: 2, kind: 'db' },
+    { id: 'rp', label: 'report', sub: 'row counts, time', x: 18.5, y: 4.5, w: 5, h: 2, kind: 'plain' },
+  ]}
+  hops={[
+    { from: 'jb', to: 'st', label: 'fetch latest', note: 'The job uses the same credentials and path a real recovery would use, so a missing permission shows up now.' },
+    { from: 'st', to: 'sc', label: 'restore', kind: 'data', note: 'The dump loads into a throwaway database on a separate host. Never into production.', tag: { sc: '38 min' }, set: { sc: 'active' } },
+    { from: 'sc', to: 'jb', label: 'SELECT count(*)', kind: 'response', note: 'Check what matters: the orders table has about as many rows as production, and the newest order is recent.', set: { sc: 'good' } },
+    { from: 'jb', to: 'rp', label: 'restore 52 min', kind: 'event', note: 'The report records the total time. Detection and decision must fit in the 8 minutes left of the 60-minute RTO. Restoring took 38 min, fetching 9 and the checks 5, so 52 minutes (illustrative).', tag: { rp: 'target met' }, set: { rp: 'good' } },
+    { at: 'rp', note: 'If the job fails or the time creeps past 60 minutes, an alert fires. A backup nobody has restored is a hope.', set: { jb: 'good' } },
+  ]}
+/>
+
+How do you know the backup works? You restore it. Schrödinger's backup is the one in the store that may or may not
+restore: a wrong permission, a truncated file or a missing WAL segment shows up only when you try. The check can run
+by itself:
+
+```bash
+#!/usr/bin/env bash
+set -euo pipefail
+start=$(date +%s)
+curl -fsS -o latest.dump https://backups.example.internal/shop/latest.dump
+dropdb --if-exists shop_restore
+createdb shop_restore
+pg_restore --dbname=shop_restore --no-owner latest.dump
+psql shop_restore -tAc "SELECT count(*), max(created_at) FROM orders"
+echo "restore took $(( $(date +%s) - start )) s"
+```
+
+```text
+48210|2026-12-18 01:59:41
+restore took 3120 s
+```
+
+The script is one idea: fetch, restore into a scratch database, check something only true data would show, print the
+time. The row count and the newest `created_at` prove the data is real and fresh. 3,120 seconds is 52 minutes: the
+**restore time** for the dump path. The RTO also covers detecting the disaster and deciding to restore, and those must fit in the remaining eight minutes of the 60. That is a real risk. A growing
+database will break that promise in a few months, and the weekly job tells you before a disaster does.
+
+Test the people as well as the machines. Is the runbook current? Can anyone but the author do the restore? Who holds
+the key to decrypt? Run the human version once or twice a year, as in step 7.
+
+## DR strategies, from cheap to instant
+<StepMeta short="DR strategies" kind="idea" />
+
+<Flow
+  label="Four disaster recovery strategies, each starting more of a second region in advance: backup and restore, pilot light, warm standby, active/active"
+  w={24}
+  h={12}
+  zones={[
+    { x: 11.5, y: 0.2, w: 12.3, h: 11.6, title: 'recovery region' },
+  ]}
+  nodes={[
+    { id: 'pr', label: 'primary region', sub: 'live shop', x: 0.5, y: 4.9, w: 5.6, h: 2, kind: 'server' },
+    { id: 'bs', label: 'backup + restore', sub: 'hours, cheapest', x: 13.2, y: 0.8, w: 6, h: 2, kind: 'db' },
+    { id: 'pl', label: 'pilot light', sub: 'data only, tens of min', x: 13.2, y: 3.8, w: 6, h: 2, kind: 'db' },
+    { id: 'ws', label: 'warm standby', sub: 'small copy, minutes', x: 13.2, y: 6.8, w: 6, h: 2, kind: 'server' },
+    { id: 'aa', label: 'active/active', sub: 'full, near zero', x: 13.2, y: 9.3, w: 6, h: 2, kind: 'server' },
+  ]}
+  hops={[
+    { from: 'pr', to: 'bs', label: 'backups only', kind: 'data', note: 'Backup and restore: only backups are copied. After a disaster you rebuild servers from code and restore data. RTO hours, cost lowest.' },
+    { from: 'pr', to: 'pl', label: 'data replicated', kind: 'data', note: 'Pilot light: the database is replicated and always on, the servers are off. You start them from images when needed.', set: { pl: 'good' } },
+    { from: 'pr', to: 'ws', label: 'scaled-down copy', kind: 'data', note: 'Warm standby: a small but running copy of the whole stack. On disaster you scale it up and switch DNS.', set: { ws: 'good' } },
+    { from: 'pr', to: 'aa', label: 'both serve', kind: 'data', note: 'Active/active: two regions serve users at once. RTO and RPO near zero, at the highest cost and the hardest data design.', set: { aa: 'good' } },
+    { at: 'aa', note: 'Pick per workload from the RTO and RPO. The shop starts at pilot light for orders and backup-restore for the rest.', tag: { aa: 'most cost' } },
+  ]}
+/>
+
+What does a whole region loss need? A second place to run. DR strategies are points on one line from cheap and slow to
+costly and fast. Each moves more work to before the disaster:
+
+- **Backup and restore**: copies only. Recover in hours. The right answer for the catalogue and anything with a loose RTO.
+- **Pilot light**: the data is always replicated into the second region and the servers are defined but not
+  running. Start them, point DNS, minutes to tens of minutes.
+- **Warm standby**: a scaled-down but running copy of the whole stack, always taking test traffic. Scale up on demand.
+- **Active/active**: both regions serve real users. No switchover, but data written in two places must be
+  reconciled, which is a hard design problem; see [Replication](#/system-design/replication).
+
+Two things decide the choice. One is the target from step 2: if the RTO is one hour, backup and restore at 52 minutes
+barely meets it, and pilot light is a real upgrade. The other is **what is in the plan beyond data**: DNS and
+certificates for the second region, secrets and configuration (`DATABASE_URL`, `JWT_SECRET`) in a store reachable
+from there, the container images in a registry in both regions, and infrastructure code that can create the
+network. Part of a DR plan is simply "can we recreate this from a repository?"
+
+## Game days
+<StepMeta short="Game days" kind="case" />
+
+<Flow
+  label="A planned drill restores production-like data in the second region while the team follows the runbook, then a retro fixes what broke"
+  w={24}
+  h={11}
+  nodes={[
+    { id: 'tm', label: 'team', sub: 'Sam, Priya', x: 0.5, y: 4.5, w: 4.6, h: 2, kind: 'client' },
+    { id: 'rb', label: 'DR runbook', sub: 'the plan', x: 9, y: 0.6, w: 5, h: 2, kind: 'plain' },
+    { id: 'dr', label: 'recovery region', sub: 'drill', x: 9, y: 8.4, w: 5.4, h: 2, kind: 'server' },
+    { id: 'rt', label: 'retro', sub: 'fix list', x: 18.5, y: 4.5, w: 5, h: 2, kind: 'worker' },
+  ]}
+  hops={[
+    { from: 'tm', to: 'rb', label: 'start the drill', kind: 'event', note: 'The scenario is announced: "db-1 and its region are gone at 10:00". The clock starts.' },
+    { from: 'rb', to: 'dr', label: 'follow steps', kind: 'event', note: 'The team follows the written plan, no shortcuts and no tribal knowledge.', tag: { dr: 'restoring' }, set: { dr: 'active' } },
+    { from: 'dr', to: 'tm', label: 'DNS TTL still 1 h', kind: 'error', note: 'Surprise: the API record has a 3,600-second TTL, so the switch would take an hour to reach users. Found in a drill, not a disaster.', set: { dr: 'hot' } },
+    { from: 'tm', to: 'rt', label: '3 findings', kind: 'event', note: 'The retro lists what broke: the TTL, one expired access key, a missing step for secrets. Each gets an owner and a date.', tag: { rt: '3 items' }, set: { rt: 'active' } },
+    { at: 'dr', note: 'Repeat after fixes, every six months. A DR plan that is never run decays as the system changes.', tag: { dr: 'RTO 74 min' }, set: { dr: 'good' } },
+  ]}
+/>
+
+A plan on paper is a theory. A **game day** is a scheduled exercise where the team simulates a disaster and follows the
+plan for real: restoring into the recovery region, switching traffic, and measuring. The shop's first drill took 74
+minutes against a 60-minute target and found three problems that no review had spotted. That is the purpose.
+
+Run them like experiments: announce the scenario, set a time box, name an observer to take notes, keep an abort button,
+and start small (restore one table, then the whole database, then fail over a region). Some teams also inject real
+faults in production to prove resilience, known as **chaos engineering**; the first step, and still the most valuable,
+is the quiet drill in daylight. [Redundancy & Failover](#/system-design/redundancy) describes the same practice for a lost server.
+
+After each drill, update the runbook, fix the findings and note the achieved RTO and RPO. When the numbers meet the
+targets and the process needs no heroes, the plan is real. If they do not, you have also learned the price of the gap,
+which is what the business needs to decide whether to buy a faster strategy.
+
+## Recap
+<StepMeta short="Recap" kind="recap" />
+
+<Flow
+  label="Backups protect against deleted or corrupted data, tested restores prove them, and a DR strategy sized by RPO and RTO covers losing a region"
+  w={24}
+  h={10}
+  nodes={[
+    { id: 'tg', label: 'RPO and RTO', sub: 'targets', x: 0.1, y: 3.9, w: 4, h: 2, kind: 'interface' },
+    { id: 'bk', label: 'backups', sub: '3-2-1, immutable', x: 6.7, y: 3.9, w: 4, h: 2, kind: 'db' },
+    { id: 'rs', label: 'restore test', sub: 'timed', x: 13.3, y: 3.9, w: 4, h: 2, kind: 'worker' },
+    { id: 'dr', label: 'DR drill', sub: 'game day', x: 19.9, y: 3.9, w: 4, h: 2, kind: 'server' },
+  ]}
+  hops={[
+    { from: 'tg', to: 'bk', label: 'sets frequency', note: 'The targets decide how often to copy and how much to spend.' },
+    { from: 'bk', to: 'rs', label: 'prove it', note: 'A backup counts only after it has been restored.' },
+    { from: 'rs', to: 'dr', label: 'then practise', note: 'Time the restore, then rehearse the whole recovery with the team.' },
+    { at: 'dr', note: 'Measured numbers beat promised ones.', tag: { dr: 'measured' }, set: { dr: 'good' } },
+  ]}
+/>
+
+How should the shop be ready for the next `DELETE` or the next lost region?
+
+- **Replicas are not backups.** They copy mistakes too; keep point-in-time copies.
+- Set **RPO and RTO** per data set. They are business numbers with prices.
+- Follow **3-2-1**: three copies, two kinds of storage, one off-site, and make one copy **immutable**.
+- Use `pg_dump` for portable, per-table recovery, and a **base backup plus archived WAL** for point-in-time
+  recovery within minutes.
+- **Restore on a schedule, and time it.** The achieved RTO is the only RTO.
+- Choose a **DR strategy** from backup-restore to active/active by cost, and run **game days** twice a year.
+
+After a bad night, the team writes it up; that is [Incidents, On-Call & Postmortems](#/devops/ops-incidents-postmortems).

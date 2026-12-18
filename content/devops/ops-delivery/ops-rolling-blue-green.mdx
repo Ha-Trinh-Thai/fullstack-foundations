@@ -1,0 +1,386 @@
+---
+title: "Rolling & Blue/Green Deployments"
+order: 2
+group: "Continuous Delivery"
+summary: "Replace a running version without downtime: recreate, rolling updates gated by readiness, blue/green switches, connection draining, and the compatibility rule that both versions must follow."
+minutes: 15
+level: intermediate
+status: ready
+learn:
+  - text: Why stopping everything and starting everything means downtime
+    step: 2
+  - text: How a rolling update replaces hosts in batches
+    step: 3
+  - text: How a readiness check decides when the next batch may start
+    step: 4
+  - text: How draining lets in-flight requests finish before a host stops
+    step: 5
+  - text: How blue/green switches all traffic at once, and back again
+    step: 6
+  - text: Why two versions live at once must work on one database
+    step: 8
+---
+
+The new build passed CI and sits in the registry as `registry.example.com/shop/shop-api:3f9c2a1`. Now it has to
+replace `v1.4.0` on the hosts while customers keep shopping. This lesson compares the ways to swap a running
+version: recreate, rolling and blue/green. They all answer one question: **what do users see while the swap
+happens?**
+
+It builds on [Continuous Delivery & Environments](#/devops/ops-cd-environments), which gets a build to production, and
+on [Production-Ready Express](#/frameworks/ex-production), which gave the API its `/readyz` probe and its `SIGTERM`
+handler. [CI/CD & Deployments](#/system-design/cicd) gives the overview; this lesson is the operator's side, on the
+shop's two VMs `api-1` and `api-2`. The next lesson, [Canary Releases](#/devops/ops-canary), shrinks the blast radius
+further.
+
+Every step has a **flow** on the stage. Boxes are the deploy job, the balancer and the hosts; messages are commands,
+probes and requests. **Pause**, **Step** and **Replay** sit next to the note.
+
+## Swapping a running version
+<StepMeta short="The swap" kind="problem" />
+
+<Flow
+  label="A deploy replaces the process on api-1 while Ana is paying, and the balancer keeps sending requests to a host that is gone"
+  w={24}
+  h={11}
+  nodes={[
+    { id: 'c', label: 'web shop', sub: 'Ana checks out', x: 0.5, y: 4.9, w: 4.4, h: 2, kind: 'client' },
+    { id: 'lb', label: 'load balancer', sub: 'api.shop.example.com', x: 8.5, y: 0.6, w: 6, h: 2, kind: 'external' },
+    { id: 'a1', label: 'api-1', sub: 'v1.4.0', x: 9, y: 5.4, w: 5, h: 2, kind: 'server' },
+    { id: 'dep', label: 'deploy job', sub: 'wants v1.5.0', x: 18.5, y: 5.4, w: 5, h: 2, kind: 'worker' },
+  ]}
+  hops={[
+    { from: 'c', to: 'lb', label: 'POST /orders', note: 'Ana pays for 2 Mugs and a Cap at 14:00. The balancer sends the request to api-1.' },
+    { from: 'lb', to: 'a1', label: 'to api-1', note: 'The host is serving v1.4.0 and takes the request.', set: { a1: 'active' } },
+    { from: 'dep', to: 'a1', label: 'replace v1.4.0', kind: 'event', note: 'The job stops the old process and starts the new one. For a moment no process is listening on port 3000.', tag: { a1: 'stopped' }, set: { a1: 'down' } },
+    { from: 'lb', to: 'a1', label: 'next request', kind: 'error', note: 'The balancer does not know. It still lists api-1 as a good host, so the request fails.', set: { lb: 'hot' } },
+    { from: 'lb', to: 'c', label: '502 bad gateway', kind: 'error', note: 'Ana sees an error page for something she did nothing wrong in.', set: { c: 'hot' } },
+  ]}
+/>
+
+What does a deploy do to the people using the app? The build is ready, but a host cannot run two versions of the
+same process on port 3000. Something has to stop `v1.4.0` and start `v1.5.0`, and during that swap the host cannot
+answer. If the balancer keeps sending traffic there, customers get 502s.
+
+A **deployment strategy** is the plan for that swap. Three common ones, each with a step below:
+
+- **Recreate**: stop all, start all (step 2).
+- **Rolling**: replace hosts a few at a time (steps 3 to 5).
+- **Blue/green**: build a second full environment and switch the router (steps 6 and 7).
+
+Whatever you pick, two things must hold: users never reach a host that cannot serve, and the old and new versions
+can run side by side on one database (step 8).
+
+## Recreate means downtime
+<StepMeta short="Recreate" kind="idea" />
+
+<Flow
+  label="Recreate stops both hosts, starts the new version on both, and every request in between fails"
+  w={24}
+  h={11}
+  nodes={[
+    { id: 'dep', label: 'deploy job', x: 0.5, y: 4.5, w: 4.4, h: 2, kind: 'worker' },
+    { id: 'lb', label: 'load balancer', x: 9.5, y: 4.5, w: 5, h: 2, kind: 'external' },
+    { id: 'a1', label: 'api-1', sub: 'v1.4.0', x: 18.5, y: 0.6, w: 5, h: 2, kind: 'server' },
+    { id: 'a2', label: 'api-2', sub: 'v1.4.0', x: 18.5, y: 8.4, w: 5, h: 2, kind: 'server' },
+  ]}
+  hops={[
+    { from: 'dep', to: ['a1', 'a2'], label: 'stop v1.4.0', kind: 'event', note: 'Recreate stops every copy first. There is no host left to answer, so this is the start of the outage.', tag: { a1: 'stopped', a2: 'stopped' }, set: { a1: 'down', a2: 'down' } },
+    { from: 'lb', to: 'a1', label: 'GET /products', kind: 'error', note: 'Requests keep arriving. The balancer has nowhere healthy to send them.', set: { lb: 'hot' } },
+    { at: 'a1', note: 'Starting v1.5.0 takes time: pull the image, boot Node, open the pool. The shop team measures about 10 s here.', tag: { a1: 'v1.5.0 starting' }, set: { a1: 'active' } },
+    { at: 'a2', note: 'api-2 does the same. Both hosts are down together, so the gap is the whole start time, not a part of it.', tag: { a2: 'v1.5.0 starting' }, set: { a2: 'active' } },
+    { from: 'a1', to: 'lb', label: '200 ready', kind: 'response', note: 'The first host answers its probe and traffic resumes.', set: { a1: 'good', a2: 'good', lb: 'normal' } },
+  ]}
+/>
+
+Why not simply stop everything and start the new version? That is **recreate**, and it is the simplest strategy. It
+has one big advantage: only one version runs at a time, so you never think about compatibility. For a one-off
+batch job or a tool used inside the company at night, that is fine.
+
+For the shop it is not. If stopping takes 2 s and starting takes 10 s (the shop team's own numbers), each deploy is
+about 12 s of failed requests. The team deploys about 10 times a week, so a recreate deploy would cost two minutes of
+outage a week, and always at some customer's expense. The next strategies keep part of the fleet serving at all
+times.
+
+In plain words: recreate trades uptime for simplicity.
+
+## Rolling: one host at a time
+<StepMeta short="Rolling" kind="technique" />
+
+<Flow
+  label="A rolling update replaces api-1 first while api-2 keeps serving, then replaces api-2 while api-1 serves"
+  w={24}
+  h={11}
+  nodes={[
+    { id: 'dep', label: 'deploy job', x: 0.5, y: 4.5, w: 4.4, h: 2, kind: 'worker' },
+    { id: 'lb', label: 'load balancer', x: 9.5, y: 4.5, w: 5, h: 2, kind: 'external' },
+    { id: 'a1', label: 'api-1', sub: 'v1.4.0', x: 18.5, y: 0.6, w: 5, h: 2, kind: 'server' },
+    { id: 'a2', label: 'api-2', sub: 'v1.4.0', x: 18.5, y: 8.4, w: 5, h: 2, kind: 'server' },
+  ]}
+  hops={[
+    { from: 'dep', to: 'a1', label: 'replace api-1', kind: 'event', note: 'Batch one is api-1 alone. The other host is untouched.', tag: { a1: 'v1.5.0' }, set: { a1: 'active' } },
+    { from: 'lb', to: 'a2', label: 'all traffic', note: 'While api-1 swaps, api-2 takes every request. Nobody sees a gap, but capacity is cut in half.', tag: { a2: '100% of load' }, set: { a2: 'hot' } },
+    { from: 'a1', to: 'lb', label: 'back in rotation', kind: 'response', note: 'api-1 now runs v1.5.0 and rejoins the pool. For a while the shop serves two versions.', set: { a1: 'good', a2: 'normal' } },
+    { from: 'dep', to: 'a2', label: 'replace api-2', kind: 'event', note: 'Batch two is api-2. Now api-1, on the new version, carries the load.', tag: { a2: 'v1.5.0' }, set: { a2: 'active' } },
+    { from: 'a2', to: 'lb', label: 'back in rotation', kind: 'response', note: 'Both hosts run v1.5.0. The deploy ends with no moment where the pool was empty.', set: { a2: 'good' } },
+  ]}
+/>
+
+What if only part of the fleet is down at any moment? A **rolling update** replaces hosts in batches. The shop has
+two hosts, so a batch is one host: swap `api-1`, then `api-2`. The balancer always has at least one host to use.
+
+Container platforms expose the batch size as settings. **Max unavailable** says how many copies may be down at once
+and **max surge** says how many extra copies may start above the target count. On the shop's two VMs the same
+idea is a loop in the deploy script: one host per turn.
+
+Two things to remember about rolling:
+
+- **Capacity dips.** With 2 hosts and a batch of 1, the shop runs at 50% while one is swapping. If the peak needs 2
+  hosts, the dip hurts. More hosts mean smaller dips: with 10 hosts, a batch of 1 costs 10%.
+- **Both versions serve at once.** For some minutes api-1 runs `v1.5.0` and api-2 runs `v1.4.0`. Step 8 is about that.
+
+A rollout is also slow to undo: going back is another rolling update, in reverse.
+
+## Readiness gates the next batch
+<StepMeta short="Readiness gate" kind="technique" />
+
+<Flow
+  label="The deploy job starts v1.5.0 on api-1, polls /readyz until it says 200, adds the host back, and only then moves on to api-2"
+  w={24}
+  h={11}
+  nodes={[
+    { id: 'dep', label: 'deploy job', sub: 'one host per turn', x: 0.5, y: 4.5, w: 5.2, h: 2, kind: 'worker' },
+    { id: 'a1', label: 'api-1', sub: 'v1.5.0 starting', x: 10, y: 4.5, w: 5, h: 2, kind: 'server' },
+    { id: 'lb', label: 'load balancer', x: 18.5, y: 0.6, w: 5, h: 2, kind: 'external' },
+    { id: 'a2', label: 'api-2', sub: 'v1.4.0', x: 18.5, y: 8.4, w: 5, h: 2, kind: 'server' },
+  ]}
+  hops={[
+    { from: 'dep', to: 'a1', label: 'GET /readyz', note: 'The job does not trust a started process. It asks the same probe the balancer uses.' },
+    { from: 'a1', to: 'dep', label: '503 not ready', kind: 'error', note: 'The pool is still opening its connections to db-1. A 503 means wait and ask again.', set: { a1: 'hot' } },
+    { from: 'dep', to: 'a1', label: 'GET /readyz', note: 'A few seconds later the job asks again.' },
+    { from: 'a1', to: 'dep', label: '200 ready', kind: 'response', note: 'SELECT 1 worked. The new copy can take work.', set: { a1: 'good' } },
+    { from: 'dep', to: 'lb', label: 'add api-1', kind: 'event', note: 'Only a host that passed the check joins the pool. Real traffic now reaches v1.5.0.', tag: { lb: 'api-1 in' } },
+    { from: 'dep', to: 'a2', label: 'next batch', kind: 'event', note: 'Now, and only now, api-2 may be replaced. If api-1 never became ready, the job would stop here and api-2 would still serve v1.4.0.', tag: { a2: 'next' } },
+  ]}
+/>
+
+How does the job know a new host is safe to count on? It asks. A **readiness gate** blocks the next batch until the
+new copy reports ready. This is the `/readyz` probe from [Production-Ready Express](#/frameworks/ex-production):
+`SELECT 1` against Postgres, and 503 until it works. A host that boots but cannot reach `db-1` stays out of the pool.
+
+The log of a healthy rollout reads like this:
+
+```text
+api-1  drain   v1.4.0  5.1 s
+api-1  start   v1.5.0  3f9c2a1
+api-1  readyz  503 503 200  (6 s)
+api-1  in rotation
+api-2  drain   v1.4.0  5.0 s
+api-2  start   v1.5.0  3f9c2a1
+api-2  readyz  200  (3 s)
+api-2  in rotation
+```
+
+The gate also gives you a free **brake**. If `v1.5.0` crashes at startup, say because `JWT_SECRET` is missing, api-1
+never turns ready, the job fails after its time limit, and api-2 keeps serving `v1.4.0`. A bad build costs half the
+capacity, not all of it. Give the job a timeout (the shop uses 2 minutes per host) so a stuck host fails the deploy
+and does not hang it.
+
+<Callout kind="watch-out">A readiness check only protects you from what it checks. If `/readyz` only returns 200, a build with a broken checkout still passes the gate. It catches crashes, missing config and a dead database; the bugs it cannot see are the job of tests and of [canary releases](#/devops/ops-canary).</Callout>
+
+## Draining in-flight requests
+<StepMeta short="Draining" kind="technique" />
+
+<Flow
+  label="The balancer stops new requests to api-1, the SIGTERM handler lets Ana's order finish, and the host exits clean"
+  w={24}
+  h={11}
+  nodes={[
+    { id: 'dep', label: 'deploy job', x: 0.5, y: 0.6, w: 4.4, h: 2, kind: 'worker' },
+    { id: 'lb', label: 'load balancer', x: 9, y: 0.6, w: 5, h: 2, kind: 'external' },
+    { id: 'a1', label: 'api-1', sub: 'v1.4.0, 1 in flight', x: 9, y: 5.5, w: 5.5, h: 2, kind: 'server' },
+    { id: 'c', label: 'web shop', sub: 'Ana, order 42', x: 18.5, y: 5.5, w: 5, h: 2, kind: 'client' },
+  ]}
+  hops={[
+    { from: 'dep', to: 'lb', label: 'remove api-1', kind: 'event', note: 'First take the host out of the pool, so no new request is sent to it.', tag: { lb: 'api-1 draining' } },
+    { from: 'dep', to: 'a1', label: 'SIGTERM', kind: 'event', note: 'Then ask the process to stop. The handler flips /readyz to 503 and waits 5 s for the balancer to see it.', tag: { a1: 'draining' }, set: { a1: 'active' } },
+    { at: 'a1', note: 'Ana\'s order is still running its transaction. server.close() stops accepting new connections and waits for it.' },
+    { from: 'a1', to: 'c', label: '201 created', kind: 'response', note: 'The in-flight request finishes with a normal answer. Ana never knew a deploy was happening.', set: { c: 'good' } },
+    { at: 'a1', note: 'The pool closes, the process exits with code 0, and the job may start v1.5.0.', tag: { a1: 'exit 0' }, set: { a1: 'down' } },
+  ]}
+/>
+
+What happens to a request that is already running when the swap starts? **Draining** lets it finish. The balancer stops
+sending new work to the host, and the host waits for the work it has. Without it, every deploy would cut a few orders
+in half.
+
+Draining needs two sides to cooperate:
+
+1. **The balancer** stops choosing the host. Either the job removes it from the pool (as the flow shows), or the
+   host's `/readyz` turns 503 and the balancer notices on its next probe. Many balancers also keep a **connection
+   draining** window, a delay in which existing connections may finish.
+2. **The process** handles `SIGTERM`: set the shutting-down flag, wait, `server.close()`, `pool.end()`, exit. That is
+   the handler from [Production-Ready Express](#/frameworks/ex-production).
+
+Pick the times so they nest: the app's hard timer of 10 s is under the platform's kill delay, which is under the
+deploy job's timeout. If a request takes longer than the window, it is cut off, so long exports and uploads need
+a longer window or their own queue. Timeouts and retries on the client side help here too; see
+[Timeouts & Retries](#/system-design/timeouts-retries).
+
+## Blue/green: switch the router
+<StepMeta short="Blue/green" kind="technique" />
+
+<Flow
+  label="The deploy job builds a full green environment next to blue, smoke-tests it, and the load balancer switches all traffic to it"
+  w={24}
+  h={12}
+  zones={[
+    { x: 13.5, y: 0.2, w: 10.3, h: 4.6, title: 'blue (live)' },
+    { x: 13.5, y: 7.2, w: 10.3, h: 4.6, title: 'green (new)' },
+  ]}
+  nodes={[
+    { id: 'dep', label: 'deploy job', x: 0.5, y: 8.5, w: 4.4, h: 2, kind: 'worker' },
+    { id: 'lb', label: 'load balancer', sub: 'blue now', x: 0.5, y: 2.2, w: 5, h: 2, kind: 'external' },
+    { id: 'bl', label: 'blue pair', sub: 'v1.4.0', x: 16.5, y: 1.7, w: 5, h: 2, kind: 'server' },
+    { id: 'gr', label: 'green pair', sub: 'v1.5.0', x: 16.5, y: 8.7, w: 5, h: 2, kind: 'server' },
+  ]}
+  hops={[
+    { from: 'dep', to: 'gr', label: 'deploy v1.5.0', kind: 'event', note: 'Green is a second, full set of hosts. It is built and started while blue serves every customer.', tag: { gr: 'v1.5.0' }, set: { gr: 'active' } },
+    { from: 'dep', to: 'gr', label: 'smoke test', note: 'Test green through a private address before anyone is sent there: the real database, the real config, no real users.' },
+    { from: 'gr', to: 'dep', label: '200, orders ok', kind: 'response', note: 'The checks pass. Green is ready.', set: { gr: 'good' } },
+    { from: 'dep', to: 'lb', label: 'switch to green', kind: 'event', note: 'One change in the router moves all traffic at once. This is the whole release.', tag: { lb: 'green now' }, set: { lb: 'active' } },
+    { from: 'lb', to: 'gr', label: 'all traffic', note: 'Every new request lands on v1.5.0. Requests already running on blue finish there, which is draining again.', tag: { gr: '100%' } },
+    { at: 'bl', note: 'Blue is untouched and idle. Keep it for a while: it is your way back.', tag: { bl: 'idle, warm' } },
+  ]}
+/>
+
+What if you never mix versions on one host pool? **Blue/green** keeps two complete environments. Blue is live. Green is
+the new one, built beside it and tested, and a router change moves users from one to the other. The names are only
+labels; at the next release, green is the old one and blue is the new.
+
+The strengths are plain:
+
+- **No mixed pool.** At any moment all users are on one version.
+- **Test the real thing first.** Green runs on production hardware and config before it gets a single user.
+- **Instant switch.** The cutover is one router change, taking seconds, instead of the minutes a rolling update needs.
+
+The price is also plain. You need **double the capacity** during the switch: for the shop, four VMs instead of two. And
+the database is **shared**: blue and green point at the same Postgres on `db-1`, because copying live data between
+two databases is a different, much harder problem. So the schema must suit both versions, which is step 8. Container
+platforms and cloud balancers make green cheap, since you pay for the extra copies only while they exist.
+
+## Switching back
+<StepMeta short="Switch back" kind="case" />
+
+<Flow
+  label="After the switch, orders on v1.5.0 start failing, and the on-call engineer points the router back at blue in seconds"
+  w={24}
+  h={12}
+  nodes={[
+    { id: 'c', label: 'web shop', x: 0.5, y: 7.6, w: 4.4, h: 2, kind: 'client' },
+    { id: 'lb', label: 'load balancer', x: 9, y: 7.6, w: 5, h: 2, kind: 'external' },
+    { id: 'gr', label: 'green pair', sub: 'v1.5.0', x: 18.5, y: 3.2, w: 5, h: 2, kind: 'server' },
+    { id: 'bl', label: 'blue pair', sub: 'v1.4.0, idle', x: 18.5, y: 9.4, w: 5, h: 2, kind: 'server' },
+    { id: 'oc', label: 'on-call engineer', x: 0.5, y: 0.6, w: 5.4, h: 2, kind: 'client' },
+  ]}
+  hops={[
+    { from: 'c', to: 'lb', label: 'POST /orders', note: 'Ten minutes after the switch, customers keep ordering.' },
+    { from: 'lb', to: 'gr', label: 'to green', note: 'All traffic goes to v1.5.0.' },
+    { from: 'gr', to: 'c', label: '500 on checkout', kind: 'error', note: 'A bug in the new price code, which no test or smoke check caught, fails every order.', set: { gr: 'hot' } },
+    { from: 'oc', to: 'lb', label: 'switch to blue', kind: 'event', note: 'The alert pages the engineer, who changes the router back. Blue never stopped, so no deploy is needed.', tag: { lb: 'blue now' }, set: { lb: 'active' } },
+    { from: 'lb', to: 'bl', label: 'all traffic', note: 'Customers are on v1.4.0 again within seconds.', set: { bl: 'good', gr: 'down' }, tag: { gr: 'idle' } },
+    { from: 'lb', to: 'c', label: '201 created', kind: 'response', note: 'Orders work. Now the team can debug green with no one waiting.', set: { c: 'good' } },
+  ]}
+/>
+
+What does the fast switch buy you when a release is bad? A **rollback** in seconds. The old environment is still
+running and warm, so going back is the same router change in the other direction. A rolling update has no such step:
+undoing it means another full rollout, which takes as long as the first one.
+
+Keep blue alive for a while after the switch. The shop keeps it for an hour, then turns it into the target of the next
+release. That window is the price of the safety, in money, and it is much shorter than the cost of a long outage.
+
+Two limits stay:
+
+- **Data does not switch back.** Orders that green wrote to Postgres in those 10 minutes are still there. The old
+  code must be able to read them, which is why step 8's rule matters. [Rollbacks & Database
+  Migrations](#/devops/ops-rollbacks-migrations) takes this further.
+- **In-flight work crosses the switch.** Anything held in memory on green (a cache, a rate-limit counter) is gone
+  from the user's point of view. Because the API is [stateless](#/system-design/stateless), little is lost.
+
+## Two versions live at once
+<StepMeta short="Compatibility" kind="idea" />
+
+<Flow
+  label="During a rolling update api-1 runs v1.4.0 and api-2 runs v1.5.0 on one Postgres, so every schema change must work for both"
+  w={24}
+  h={11}
+  nodes={[
+    { id: 'lb', label: 'load balancer', x: 0.5, y: 4.5, w: 5, h: 2, kind: 'external' },
+    { id: 'a1', label: 'api-1', sub: 'v1.4.0', x: 9.5, y: 0.6, w: 5, h: 2, kind: 'server' },
+    { id: 'a2', label: 'api-2', sub: 'v1.5.0', x: 9.5, y: 8.4, w: 5, h: 2, kind: 'server' },
+    { id: 'pg', label: 'Postgres', sub: 'one shared database', x: 18.5, y: 4.5, w: 5.2, h: 2, kind: 'db' },
+  ]}
+  hops={[
+    { from: 'lb', to: 'a1', label: 'POST /orders', note: 'A write lands on the old version, which knows nothing about the new column.' },
+    { from: 'a1', to: 'pg', label: 'INSERT order', kind: 'data', note: 'The insert names only the columns v1.4.0 knows. It works because the new column is optional.', set: { pg: 'good' } },
+    { from: 'lb', to: 'a2', label: 'GET /orders/42', note: 'A read lands on the new version.' },
+    { from: 'a2', to: 'pg', label: 'SELECT shipped_at', kind: 'data', note: 'v1.5.0 reads the column the migration added. For rows written by v1.4.0 it is NULL, and the code must treat that as normal.' },
+    { from: 'a1', to: 'pg', label: 'SELECT total_cents', kind: 'error', note: 'Now imagine the migration had renamed total_cents. The old version still asks for the old name and fails, for as long as it runs.', set: { a1: 'down' } },
+  ]}
+/>
+
+What can go wrong when two versions share one database? Both rolling and blue/green put `v1.4.0` and `v1.5.0` next to
+each other, and a switch back puts old code in front of data new code wrote. So one rule holds for every strategy
+here: **each release must work with the schema and the data of the release before it, and the one after.**
+
+In practice:
+
+- **Add, do not rename or drop.** A new nullable column, such as `shipped_at`, works for both. Renaming
+  `total_cents` breaks the old version at once. The safe way is in several releases, called expand and contract, in
+  [Rollbacks & Database Migrations](#/devops/ops-rollbacks-migrations).
+- **Migrate before the code.** The schema change ships first, as its own pipeline step, and the new code follows. The
+  migration must not lock the `orders` table long enough to stall the old hosts; see
+  [Schema & Migrations](#/backend/migrations).
+- **Keep the API contract.** If `v1.5.0` adds a field to a response, clients must ignore unknown fields. If it removes
+  one, the web shop's old bundle may still ask for it.
+- **Share the secrets.** Both versions need the same `JWT_SECRET`, or a token signed by one host fails on the other.
+  See [Production-Ready Express](#/frameworks/ex-production).
+
+If a change cannot be made compatible, you are back to recreate, with a planned maintenance window. That is rare.
+Most breaking changes can be split into compatible steps.
+
+## Recap
+<StepMeta short="Recap" kind="recap" />
+
+<Flow
+  label="Recreate is simple but has a gap, rolling swaps in batches behind a readiness gate, and blue/green swaps everything with a fast way back"
+  w={24}
+  h={10}
+  nodes={[
+    { id: 'rc', label: 'recreate', sub: 'a gap', x: 0.1, y: 3.9, w: 4, h: 2, kind: 'plain' },
+    { id: 'ro', label: 'rolling', sub: 'gated batches', x: 6.7, y: 3.9, w: 4, h: 2, kind: 'server' },
+    { id: 'bg', label: 'blue/green', sub: 'a switch', x: 13.3, y: 3.9, w: 4, h: 2, kind: 'external' },
+    { id: 'cp', label: 'compatible', sub: 'both ok', x: 19.9, y: 3.9, w: 4, h: 2, kind: 'interface' },
+  ]}
+  hops={[
+    { from: 'rc', to: 'ro', label: 'no gap', note: 'Rolling keeps part of the fleet serving, so users see no outage. A readiness check and a drain make each batch safe.' },
+    { from: 'ro', to: 'bg', label: 'or switch', note: 'Blue/green skips the mix: all users move at once, and can move back.' },
+    { from: 'bg', to: 'cp', label: 'one database', note: 'Both strategies run two versions against one schema, so changes must be compatible.' },
+    { at: 'cp', note: 'Add columns, do not rename them, and migrate before the code.', tag: { cp: 'add only' }, set: { cp: 'good' } },
+  ]}
+/>
+
+How should the shop swap `v1.4.0` for `v1.5.0`?
+
+- **Recreate** stops everything first. About 12 s of failed requests per deploy; use it only where that is fine.
+- **Rolling** replaces one host at a time, here `api-1` then `api-2`. Capacity dips by one batch, and two versions
+  serve together for a while.
+- A **readiness gate** (`/readyz` returns 200) must pass before the next batch starts, and a timeout fails a stuck
+  deploy before it takes the second host.
+- **Draining** takes the host out of the pool, then `SIGTERM` lets in-flight requests finish before exit.
+- **Blue/green** builds a full second environment, tests it and switches the router. The switch back is just as fast,
+  at the cost of double capacity for a while.
+- Every strategy needs **compatible versions**: add columns, do not rename them, and migrate before the code.
+
+Next, [Canary Releases](#/devops/ops-canary) sends a small share of users to the new version first, and [Feature
+Flags](#/devops/ops-feature-flags) separate shipping code from turning it on.

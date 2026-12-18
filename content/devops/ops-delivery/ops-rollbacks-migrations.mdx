@@ -1,0 +1,368 @@
+---
+title: "Rollbacks & Database Migrations"
+order: 5
+group: "Release Strategies"
+summary: "Undo a bad release safely: rolling back versus rolling forward, why data does not roll back, expand-and-contract migrations across releases, and running migrations as their own pipeline step."
+minutes: 16
+level: advanced
+status: ready
+learn:
+  - text: What a rollback is, and when rolling forward is the better answer
+    step: 3
+  - text: Why code rolls back but data does not
+    step: 4
+  - text: How the expand step adds a new column that old and new code can both live with
+    step: 5
+  - text: How a batched backfill moves old rows over without locking the table
+    step: 6
+  - text: Why the contract step comes releases later, and what makes it safe to run
+    step: 7
+  - text: Why migrations run as their own pipeline step, before the code that needs them
+    step: 8
+---
+
+`v1.5.0` has been live for ten minutes, and `POST /orders` is failing. The on-call engineer does the obvious thing:
+deploy `v1.4.0` again. This lesson is about the day that does **not** work, because the release also changed the
+database, and a database has no undo button.
+
+It builds on [Rolling & Blue/Green Deployments](#/devops/ops-rolling-blue-green), which ended on the rule that two
+versions must share one schema. Here that rule becomes a method. The code that writes migration files, locks and
+batches is in [Schema & Migrations](#/backend/migrations); the overview of safe migrations from the pipeline's side is
+in [CI/CD & Deployments](#/system-design/cicd). This lesson covers the operator's side: the order of releases.
+
+Every step has a **flow** on the stage. Boxes are people, the pipeline, the registry, the hosts and Postgres; messages
+are deploys, queries and errors. **Pause**, **Step** and **Replay** sit next to the note.
+
+## The release goes wrong
+<StepMeta short="Bad release" kind="problem" />
+
+<Flow
+  label="After v1.5.0 goes live, the error alert fires, and the on-call engineer has to choose how to undo it"
+  w={24}
+  h={11}
+  nodes={[
+    { id: 'c', label: 'web shop', sub: 'Ana checks out', x: 0.5, y: 4.5, w: 4.4, h: 2, kind: 'client' },
+    { id: 'api', label: 'api-1, api-2', sub: 'v1.5.0', x: 9.5, y: 4.5, w: 5, h: 2, kind: 'server' },
+    { id: 'mon', label: 'alert rule', sub: 'error rate over 2%', x: 18.5, y: 0.6, w: 5.2, h: 2, kind: 'external' },
+    { id: 'oc', label: 'on-call engineer', x: 18.5, y: 8.4, w: 5.2, h: 2, kind: 'client' },
+  ]}
+  hops={[
+    { from: 'c', to: 'api', label: 'POST /orders', note: 'Ten minutes after the release, a customer pays for a Mug and a Tote.' },
+    { from: 'api', to: 'c', label: '500', kind: 'error', note: 'A bug in the new price code fails the order. Tests passed, because no test used this mix of products.', set: { api: 'hot', c: 'hot' } },
+    { from: 'api', to: 'mon', label: 'errors rising', kind: 'event', note: 'Every checkout fails the same way, so the error rate climbs past its limit within minutes.', tag: { mon: 'firing' } },
+    { from: 'mon', to: 'oc', label: 'page', kind: 'error', note: 'The alert wakes the engineer. The first goal is to stop the damage. Finding the bug can wait.', set: { oc: 'active' } },
+    { at: 'oc', note: 'There are two ways out: put back the old version, or ship a fix. Which one depends on what the release changed.', tag: { oc: 'choose' } },
+  ]}
+/>
+
+What does it mean to undo a release? A release is more than one thing. It is a **build** (the image
+`registry.example.com/shop/shop-api:3f9c2a1`), some **config**, and sometimes a **schema change**. The first two can be
+swapped for older ones in minutes. The third has already happened to real rows.
+
+**Mitigate first, diagnose later.** While orders fail, the only goal is to make them stop failing. The strategies of
+the last lesson decide how fast you can swap a version; this lesson decides what you may swap back to.
+
+## When going back fails
+<StepMeta short="Failed rollback" kind="case" />
+
+<Flow
+  label="The release renamed price_cents, so redeploying v1.4.0 makes every order line query fail on a column that no longer exists"
+  w={24}
+  h={11}
+  nodes={[
+    { id: 'dep', label: 'deploy job', sub: 'v1.5.0 then v1.4.0', x: 0.5, y: 0.6, w: 5.2, h: 2, kind: 'worker' },
+    { id: 'pg', label: 'Postgres', sub: 'db-1', x: 18.5, y: 0.6, w: 5, h: 2, kind: 'db' },
+    { id: 'api', label: 'api-1, api-2', sub: 'v1.4.0', x: 9.5, y: 5.5, w: 5, h: 2, kind: 'server' },
+    { id: 'c', label: 'web shop', sub: 'Ana', x: 0.5, y: 8.4, w: 4.4, h: 2, kind: 'client' },
+  ]}
+  hops={[
+    { from: 'dep', to: 'pg', label: 'RENAME COLUMN', kind: 'data', note: 'The v1.5.0 release ran one migration first: order_items.price_cents became unit_price_cents. It took a moment and it is committed.', tag: { pg: 'unit_price_cents' } },
+    { from: 'dep', to: 'api', label: 'deploy v1.5.0', kind: 'event', note: 'The new code reads and writes the new name. All is well until the price bug shows up.', tag: { api: 'v1.5.0' } },
+    { from: 'dep', to: 'api', label: 'roll back to v1.4.0', kind: 'event', note: 'The engineer redeploys the old image, which is still in the registry. The pipeline goes green.', tag: { api: 'v1.4.0' }, set: { api: 'active' } },
+    { from: 'c', to: 'api', label: 'POST /orders', note: 'The old code builds its INSERT with the old column name.' },
+    { from: 'api', to: 'pg', label: 'INSERT price_cents', kind: 'data', note: 'The statement names a column that no longer exists.' },
+    { from: 'pg', to: 'api', label: 'column does not exist', kind: 'error', note: 'Postgres rejects every order line. The rollback made things worse: before it, only some orders failed, and now all of them do.', set: { api: 'down', pg: 'hot' } },
+  ]}
+/>
+
+Why does a rollback that "worked" leave checkout broken? Because the deploy job swapped the **code** and left the
+**schema** where it was. `v1.4.0` still asks for `price_cents`. The migration had renamed it in one step, and the
+rename was only safe for the new code.
+
+The check mark on the pipeline said "deployed", and nothing said "works". That is why the smoke test from
+[Continuous Delivery & Environments](#/devops/ops-cd-environments) runs after a rollback too.
+
+Look at the real mistake. It was made earlier, when the rename and the code shipped together as one all-or-nothing
+change. The rest of the lesson shows how to split it so that going back stays possible.
+
+## Roll back or roll forward
+<StepMeta short="Back or forward" kind="idea" />
+
+<Flow
+  label="The on-call engineer picks a rollback when the old build is safe on the current schema, and a roll forward when it is not"
+  w={24}
+  h={11}
+  nodes={[
+    { id: 'oc', label: 'on-call engineer', x: 0.5, y: 4.5, w: 5.4, h: 2, kind: 'client' },
+    { id: 'reg', label: 'image registry', sub: 'every build kept', x: 9.5, y: 0.6, w: 5.6, h: 2, kind: 'db' },
+    { id: 'dep', label: 'deploy job', x: 9.5, y: 8.4, w: 5, h: 2, kind: 'worker' },
+    { id: 'api', label: 'api-1, api-2', x: 18.5, y: 4.5, w: 5, h: 2, kind: 'server' },
+  ]}
+  hops={[
+    { at: 'oc', note: 'Two questions decide it. Did the release change the schema in a way the old code cannot read? Is the fix tiny and certain?', tag: { oc: 'which way?' } },
+    { from: 'oc', to: 'reg', label: 'find v1.4.0', note: 'Rollback path: the previous image is still there, because the registry keeps old builds and tags never get rewritten.' },
+    { from: 'reg', to: 'dep', label: 'sha256:9b1e…', kind: 'data', note: 'Deploy by digest, the content address of the build that ran yesterday. It is the same bytes, so it behaves as it did.', tag: { dep: 'v1.4.0' } },
+    { from: 'dep', to: 'api', label: 'rolling update', kind: 'event', note: 'Rolling or blue/green swaps it in. Minutes, and no one has to write code under stress.', set: { api: 'good' } },
+    { from: 'oc', to: 'dep', label: 'fix, then ship', kind: 'event', note: 'Roll-forward path: commit the fix, run the pipeline and deploy a new version, v1.5.1. It is the choice when going back is unsafe, or when the fix is a one-line change.', tag: { dep: 'v1.5.1' } },
+  ]}
+/>
+
+How do you choose? Both are valid, and you should know them by name.
+
+- **Roll back** means deploying the previous artifact. It is fast and needs no new code, so it is the default when
+  the release changed code and config only. It needs **immutable artifacts** (see
+  [Artifacts & Registries](#/devops/ops-artifacts)) and a registry that keeps the last few builds, or there is nothing
+  to go back to.
+- **Roll forward** means shipping a new release that fixes the problem. It is the choice when the old version cannot
+  run on the current data (step 2), or when the fix is a single obvious line and a rollback would only trade one risk
+  for another.
+
+A good habit is to decide in advance. Write "rollback is safe when the release has no migration" in the runbook, so
+that at 3 a.m. the engineer is following a rule, not guessing.
+
+In plain words: a rollback is cheap when what you undo is only code.
+
+## Code rolls back, data does not
+<StepMeta short="Data stays" kind="idea" />
+
+<Flow
+  label="Between the deploy and the rollback, v1.5.0 wrote new rows and a new column; v1.4.0 returns to the old code but meets the new data"
+  w={24}
+  h={11}
+  nodes={[
+    { id: 'new', label: 'v1.5.0', sub: 'ran 10 minutes', x: 0.5, y: 0.6, w: 4.4, h: 2, kind: 'server' },
+    { id: 'pg', label: 'Postgres', sub: 'one shared database', x: 9.5, y: 4.5, w: 5.6, h: 2, kind: 'db' },
+    { id: 'old', label: 'v1.4.0', sub: 'redeployed', x: 0.5, y: 8.4, w: 4.4, h: 2, kind: 'server' },
+    { id: 'row', label: 'new rows', sub: 'status paid, new shape', x: 18.5, y: 4.5, w: 5.2, h: 2, kind: 'plain' },
+  ]}
+  hops={[
+    { from: 'new', to: 'pg', label: 'INSERT orders', kind: 'data', note: 'For ten minutes v1.5.0 wrote real orders, with the new column filled in. Customers paid for them.', tag: { pg: '212 new orders' } },
+    { from: 'pg', to: 'row', label: 'rows stay', kind: 'data', note: 'Rolling back the code touches none of this. The rows, and the money behind them, are facts now.', set: { row: 'good' } },
+    { at: 'pg', note: 'Restoring a backup would erase them, and would erase every order placed after the backup too. That is data loss, so it is the last resort, not a rollback.', set: { pg: 'hot' } },
+    { from: 'old', to: 'pg', label: 'SELECT orders', note: 'The old code comes back and reads data it was never written for.' },
+    { from: 'pg', to: 'old', label: 'new shape', kind: 'error', note: 'Whether it copes depends on one thing: was the change compatible with the old version?', set: { old: 'hot' } },
+  ]}
+/>
+
+Why not just undo the migration as well? Most migration tools support a **down** migration, but treat it with caution.
+The code is a set of files, and swapping files loses nothing. The database holds state that **grew** while the new code
+ran. A down migration that drops a column deletes whatever customers put in it. One that renames it back also strands
+anything the new code stored in other tables.
+
+The rule that follows:
+
+- **Code rolls back.** Redeploy the old artifact.
+- **Data rolls forward only.** Fix it with a new migration, never by pretending the last one did not happen.
+- Make every migration **safe for the version before it**, so that rolling back code is always possible. That is what
+  the next three steps do.
+
+[Schema & Migrations](#/backend/migrations) covers "Up, down, and rolling forward" from the developer's side. The
+operator's version is shorter: if you cannot roll back safely, your release was not safe to ship, and the migration
+needs splitting.
+
+## Expand: add, do not change
+<StepMeta short="Expand" kind="technique" />
+
+<Flow
+  label="Release 1 adds unit_price_cents as an optional column, old code ignores it, and v1.5.0 writes to both columns"
+  w={24}
+  h={11}
+  nodes={[
+    { id: 'mig', label: 'migration', sub: '012_unit_price.sql', x: 0.5, y: 4.5, w: 5.4, h: 2, kind: 'plain' },
+    { id: 'pg', label: 'order_items', sub: 'price_cents + unit_price_cents', x: 9, y: 4.5, w: 6.5, h: 2, kind: 'db' },
+    { id: 'old', label: 'v1.4.0', sub: 'reads price_cents', x: 19, y: 0.6, w: 4.6, h: 2, kind: 'server' },
+    { id: 'new', label: 'v1.5.0', sub: 'writes both', x: 19, y: 8.4, w: 4.6, h: 2, kind: 'server' },
+  ]}
+  hops={[
+    { from: 'mig', to: 'pg', label: 'ADD COLUMN', kind: 'data', note: 'The column is nullable, so no existing row has to change and no old query breaks.', tag: { pg: 'expanded' }, set: { pg: 'active' } },
+    { from: 'old', to: 'pg', label: 'INSERT price_cents', kind: 'data', note: 'v1.4.0 never heard of the new column. Its inserts still work, and unit_price_cents stays NULL on its rows.', set: { old: 'good' } },
+    { from: 'new', to: 'pg', label: 'INSERT both', kind: 'data', note: 'v1.5.0 writes the price into both columns. If it is rolled back, the old column is complete.', tag: { new: 'v1.5.0' }, set: { new: 'good' } },
+    { at: 'pg', note: 'The table now has two ways to say the same thing. That is on purpose, and temporary: both versions find the column they need.', tag: { pg: 'both columns' } },
+  ]}
+/>
+
+How do you rename a column without breaking the version before? You do not rename it. You **expand**: add the new
+shape next to the old one. This is the first of three phases of **expand and contract**, also called a parallel change.
+
+The shop wants `order_items.price_cents` renamed to `unit_price_cents`, since it is easy to mix up with
+`products.price_cents`. The expand migration is one line:
+
+```sql
+-- 012_order_items_unit_price.sql: expand
+ALTER TABLE order_items ADD COLUMN unit_price_cents integer;
+```
+
+A nullable column with no default only touches the catalog, so it is instant even on a big table. Then `v1.5.0`
+ships. Its code **writes both columns** and still **reads the old one**. Check what that buys:
+
+- If `v1.5.0` is rolled back, `v1.4.0` finds every row, new ones included, complete in `price_cents`.
+- Rows that `v1.4.0` writes during a rolling update have `unit_price_cents` empty. That is the gap the next step fills.
+
+Every state the database passes through works for the release before and the release after. That is the whole trick.
+
+## Migrate and backfill
+<StepMeta short="Backfill" kind="technique" />
+
+<Flow
+  label="A backfill script copies price_cents into unit_price_cents in batches of 1,000 while the shop keeps serving orders"
+  w={24}
+  h={11}
+  nodes={[
+    { id: 'job', label: 'backfill job', sub: 'a one-off script', x: 0.5, y: 4.5, w: 5.2, h: 2, kind: 'worker' },
+    { id: 'pg', label: 'order_items', sub: '4,000,000 rows (illustrative)', x: 9.5, y: 4.5, w: 7, h: 2, kind: 'db' },
+    { id: 'api', label: 'api-1, api-2', sub: 'v1.5.0', x: 19.5, y: 0.6, w: 4.2, h: 2, kind: 'server' },
+    { id: 'mon', label: 'progress', sub: 'rows left', x: 19.5, y: 8.4, w: 4.2, h: 2, kind: 'plain' },
+  ]}
+  hops={[
+    { from: 'job', to: 'pg', label: 'UPDATE 1,000 rows', kind: 'data', note: 'Each pass fills one small batch of rows whose new column is still NULL, in its own short transaction.', tag: { pg: 'filling' } },
+    { from: 'api', to: 'pg', label: 'INSERT order', kind: 'data', note: 'Checkouts carry on. Each batch holds its row locks for a moment, so orders barely wait.', set: { api: 'good' } },
+    { at: 'job', note: 'A short pause between batches gives live traffic room and keeps replicas from lagging.' },
+    { from: 'job', to: 'mon', label: '3,140,000 left', kind: 'data', note: 'The script logs how many rows remain. With 4,000,000 rows, about 4,000 batches and roughly 17 minutes (illustrative).', tag: { mon: '78% left' } },
+    { from: 'pg', to: 'job', label: '0 rows updated', kind: 'response', note: 'When a pass finds nothing left, the job stops. It can be killed and restarted at any time, because it only touches NULL rows.', set: { pg: 'good', mon: 'good' }, tag: { mon: 'done' } },
+  ]}
+/>
+
+What about the old rows? They have `unit_price_cents` empty, so the next release cannot rely on the column yet. The
+**backfill** copies the old values into the new column. Run it as a separate script or job, **not** as a migration
+file: a migration runs in one transaction, and one `UPDATE` over 4 million rows would lock them all until it ends.
+
+The batches themselves are in [Schema & Migrations](#/backend/migrations), with the loop and the lock arithmetic. Three
+operator rules matter here:
+
+- **Idempotent**: running it twice must do no harm. Picking only rows where the new column is `NULL` makes that true.
+- **Observable**: log rows left, so someone can tell "slow" from "stuck".
+- **Verified**: before the next step, count the rows still `NULL`. The answer must be 0.
+
+Then `v1.6.0` ships: it **reads** `unit_price_cents` and **still writes both** columns. It keeps writing the old
+one for exactly one reason: if `v1.6.0` has to be rolled back to `v1.5.0`, that version reads the old column.
+
+## Contract: drop it later
+<StepMeta short="Contract" kind="technique" />
+
+<Flow
+  label="Only after v1.7.0 has run for a week with nobody reading price_cents does the contract migration drop it"
+  w={24}
+  h={11}
+  nodes={[
+    { id: 'rel', label: 'v1.7.0', sub: 'stops writing the old column', x: 0.5, y: 0.6, w: 6.4, h: 2, kind: 'server' },
+    { id: 'chk', label: 'check', sub: 'no reads, no writes', x: 9.5, y: 4.5, w: 5, h: 2, kind: 'worker' },
+    { id: 'mig', label: 'migration', sub: '014_drop_price.sql', x: 0.5, y: 8.4, w: 5.8, h: 2, kind: 'plain' },
+    { id: 'pg', label: 'order_items', sub: 'unit_price_cents only', x: 18.5, y: 4.5, w: 5.4, h: 2, kind: 'db' },
+  ]}
+  hops={[
+    { from: 'rel', to: 'chk', label: 'one week of v1.7.0', kind: 'event', note: 'The release with no use of the old column has to be live, and past the point where anyone would roll back beyond it.', tag: { rel: 'stable' } },
+    { from: 'chk', to: 'pg', label: 'query stats', note: 'Look at the facts: grep the code for price_cents and ask the database whether anything still touches it.' },
+    { from: 'pg', to: 'chk', label: 'no use found', kind: 'response', note: 'Nothing reads or writes the old column. The version that did is now too old to come back.', set: { chk: 'good' } },
+    { from: 'mig', to: 'pg', label: 'DROP COLUMN', kind: 'data', note: 'The contract step. This is the only step in the whole change that cannot be undone.', tag: { pg: 'contracted' }, set: { pg: 'active' } },
+    { at: 'pg', note: 'A rollback past this point would fail again, which is why the drop waits for the old versions to leave your rollback window.', set: { pg: 'good' } },
+  ]}
+/>
+
+When is it safe to delete the old column? Releases later. The **contract** phase removes the old shape, and it runs
+only after no deployed or rollback-able version needs it. The shop's order of events:
+
+| Release | Migration | Code reads | Code writes |
+|---|---|---|---|
+| `v1.5.0` | add `unit_price_cents` | `price_cents` | both |
+| `v1.6.0` | (backfill ran) | `unit_price_cents` | both |
+| `v1.7.0` | `price_cents` drops `NOT NULL` | `unit_price_cents` | new only |
+| later | drop `price_cents` | `unit_price_cents` | new only |
+
+Two small migrations bracket the last row:
+
+```sql
+-- 013_order_items_price_optional.sql: before v1.7.0 stops writing it
+ALTER TABLE order_items ALTER COLUMN price_cents DROP NOT NULL;
+
+-- 014_order_items_drop_price.sql: contract, after v1.7.0 has settled
+ALTER TABLE order_items DROP COLUMN price_cents;
+```
+
+A rename is one command and one risk. Expand and contract turns it into four small ones, each deployed, watched and
+stopped on its own. Only the last one throws anything away. If the team is unsure, it keeps the old column a little
+longer: an unused column costs bytes, an early drop costs an outage.
+
+## Migrations as a pipeline step
+<StepMeta short="Pipeline step" kind="technique" />
+
+<Flow
+  label="The pipeline runs the migration as its own step, waits for it to finish, and only then starts the rolling update"
+  w={24}
+  h={12}
+  zones={[
+    { x: 7.5, y: 0.2, w: 16.3, h: 11.6, title: 'production' },
+  ]}
+  nodes={[
+    { id: 'pipe', label: 'pipeline', sub: 'deploy v1.5.0', x: 0.5, y: 4.9, w: 5, h: 2, kind: 'worker' },
+    { id: 'mig', label: 'migration job', sub: 'runs once', x: 10, y: 1.4, w: 5, h: 2, kind: 'worker' },
+    { id: 'pg', label: 'Postgres', sub: 'db-1', x: 18.5, y: 1.4, w: 4.6, h: 2, kind: 'db' },
+    { id: 'api', label: 'api-1, api-2', sub: 'v1.4.0 to v1.5.0', x: 13, y: 8.4, w: 6, h: 2, kind: 'server' },
+  ]}
+  hops={[
+    { from: 'pipe', to: 'mig', label: 'run migrations', kind: 'event', note: 'One job runs them, from one place. If every host ran them at start, two hosts would race each other.', set: { mig: 'active' } },
+    { from: 'mig', to: 'pg', label: 'apply 012', kind: 'data', note: 'It takes a short lock timeout, so a slow migration gives up instead of freezing the orders table.', tag: { pg: 'schema 012' } },
+    { from: 'pg', to: 'mig', label: 'done, exit 0', kind: 'response', note: 'Failure here fails the pipeline, and no new code is deployed yet. The old version keeps serving on the old schema, which still suits it.', set: { mig: 'good' } },
+    { from: 'mig', to: 'pipe', label: 'step green', kind: 'response', note: 'Only a green migration step lets the deploy step start.' },
+    { from: 'pipe', to: 'api', label: 'rolling update', kind: 'event', note: 'The new code finds the schema it needs, and the old code on the other host still works with it.', tag: { api: 'v1.5.0' }, set: { api: 'good' } },
+  ]}
+/>
+
+Who runs the migration, and when? A **separate pipeline step**, before the deploy of the code that needs it. Four
+reasons:
+
+- **Order.** The schema must exist before the first new host starts, or the new code fails its readiness check.
+- **Once.** Two hosts both migrating at boot is a race. One job does it, and a lock in the migration table backs it up.
+- **Visible.** A failed migration is a red step with its own log, not a mystery crash loop on a new host.
+- **Reversible stopping.** If it fails, nothing new is live. You fix the migration and run the pipeline again.
+
+Write each migration so a second run does nothing harmful: `ADD COLUMN IF NOT EXISTS`, and a migration table that
+records which files ran. Set a `lock_timeout` so a migration that cannot get its lock fails fast and does not queue
+every order behind it.
+
+Two cases deserve care. A **destructive** migration (a drop) should not ship in the same release as the code that stops
+using the object. And a very slow one, like a type change that rewrites a table, needs a maintenance window or a
+different design. [Schema & Migrations](#/backend/migrations) lists which changes are cheap.
+
+## Recap
+<StepMeta short="Recap" kind="recap" />
+
+<Flow
+  label="Roll back code when the schema allows it, otherwise roll forward, and make each migration safe in expand, backfill and contract phases"
+  w={24}
+  h={10}
+  nodes={[
+    { id: 'rb', label: 'roll back', sub: 'old artifact', x: 0.1, y: 3.9, w: 4.4, h: 2, kind: 'server' },
+    { id: 'rf', label: 'roll forward', sub: 'a fix', x: 6.5, y: 3.9, w: 4.4, h: 2, kind: 'worker' },
+    { id: 'ex', label: 'expand', sub: 'then contract', x: 12.9, y: 3.9, w: 4.4, h: 2, kind: 'pattern' },
+    { id: 'ps', label: 'pipeline step', sub: 'migrate first', x: 19.3, y: 3.9, w: 4.4, h: 2, kind: 'worker' },
+  ]}
+  hops={[
+    { from: 'rb', to: 'rf', label: 'if data blocks it', note: 'A rollback is the default for code, and a roll forward is the answer when the data cannot go back.' },
+    { from: 'rf', to: 'ex', label: 'so split changes', note: 'If going back must stay possible, no migration may be all-or-nothing. Add, copy, then drop.' },
+    { from: 'ex', to: 'ps', label: 'ship in order', note: 'Each phase is one migration run by the pipeline before the code that needs it.' },
+    { at: 'ps', note: 'Every release then works with the schema before it and the one after it.', tag: { ps: 'both ways' }, set: { ps: 'good' } },
+  ]}
+/>
+
+How does the shop undo a release safely?
+
+- **Mitigate first.** Stop the damage, then find the cause.
+- **Roll back** by deploying the previous immutable artifact. It works when the schema still suits the old code.
+- **Roll forward** when it does not, or when the fix is tiny. Never restore a backup to "undo" a release.
+- **Code rolls back, data does not.** Fix data forward with a new migration.
+- **Expand and contract** splits a rename into add, write both, backfill, read new, stop writing old, then drop. Each
+  step suits the version before and after it.
+- Run migrations as **their own pipeline step**, once, before the code, with a lock timeout.
+
+Next, [The Twelve-Factor App](#/devops/ops-twelve-factor) starts the configuration half of this module: how an app
+should be built so that one artifact runs anywhere.

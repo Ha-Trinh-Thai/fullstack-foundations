@@ -1,0 +1,299 @@
+---
+title: "DNS, IPs & Ports for Ops"
+order: 7
+group: "Networking for Ops"
+summary: "Debug the path to a server: how a name resolves, records and TTLs, private and public addresses, CIDR blocks, ports and listening sockets, and the 0.0.0.0 versus 127.0.0.1 trap."
+minutes: 15
+level: beginner
+status: ready
+learn:
+  - text: How a name resolves through a resolver, its caches and the TTL
+    step: 2
+  - text: What A, AAAA, CNAME and TXT records hold and how dig shows them
+    step: 3
+  - text: Why you lower a TTL before a planned move
+    step: 4
+  - text: How private ranges and CIDR blocks like 10.0.1.0/24 split a network
+    step: 5
+  - text: How to list listening sockets with ss and read the bound address
+    step: 6
+  - text: How to walk the ladder from DNS to TCP to HTTP when a service is unreachable
+    step: 8
+---
+
+"The API is down" can mean five different things: the name does not resolve, the address is wrong, a firewall blocks the port, nothing listens on it, or the app answers with an error. Each one has a different cure, and a good operator finds the right one in minutes by testing one layer at a time. This lesson gives you those layers for the shop API at `api.shop.example.com`.
+
+[How a Request Travels](#/system-design/request-lifecycle) follows a request in general. Here you take the operator's view, with commands to run. Press **Replay**, **Pause** or **Step** under each Flow to follow it hop by hop.
+
+## The API is unreachable
+<StepMeta short="Unreachable" kind="problem" />
+
+<Flow
+  label='A customer browser cannot reach the shop API, and the layers to check are the name, the address, the port and the app'
+  w={24}
+  h={10.5}
+  nodes={[
+    { id: 'ana', label: 'Ana\'s browser', sub: 'shop.example.com', x: 0.5, y: 4, w: 5, h: 2, kind: 'client' },
+    { id: 'dns', label: 'DNS', sub: 'name to address', x: 9, y: 0.8, w: 4, h: 2, kind: 'external' },
+    { id: 'lb', label: 'load balancer', sub: '203.0.113.10:443', x: 9, y: 7.2, w: 5, h: 2, kind: 'external' },
+    { id: 'api', label: 'shop API', sub: 'api-1, port 3000', x: 18.5, y: 4, w: 4.5, h: 2, kind: 'server' },
+  ]}
+  hops={[
+    { from: 'ana', to: 'dns', label: 'api.shop...?', note: 'First the browser needs an address for the name. If this layer fails, nothing below it matters.' },
+    { from: 'dns', to: 'ana', label: '203.0.113.10', kind: 'response', note: 'The answer is the balancer\'s public address.' },
+    { from: 'ana', to: 'lb', label: 'connect :443', note: 'Next a TCP connection to the address and port. A firewall or a stopped balancer shows up here as a timeout or a refusal.' },
+    { from: 'lb', to: 'api', label: 'forward :3000', note: 'Then the balancer talks to a server on its private address. Nothing listening on the port also looks like a failure here.' },
+    { from: 'api', to: 'ana', label: '502', kind: 'error', note: 'The visible symptom is the same for several causes. The ladder at the end separates them.', set: { api: 'down' } },
+  ]}
+/>
+
+Say Ana opens the shop at 14:05 and the page shows an error. The symptom is one message, and the causes live in different layers. The fastest debugging is to go from the bottom up: does the name resolve, does the address accept a connection on the port, does HTTP answer?
+
+This lesson names each layer, gives you the command for it and ends with the three-command ladder. First, the layer every request meets before anything else: the name.
+
+## From name to address
+<StepMeta short="Resolution" kind="idea" />
+
+<Flow
+  label='A browser asks its resolver for api.shop.example.com, the resolver asks the root, the TLD and the authoritative server, caches the answer for its TTL and replies'
+  w={24}
+  h={11}
+  nodes={[
+    { id: 'cl', label: 'client', sub: 'asks once', x: 0.5, y: 4.5, w: 4, h: 2, kind: 'client' },
+    { id: 'rs', label: 'resolver', sub: 'recursive, caches', x: 8.5, y: 4.5, w: 5, h: 2, kind: 'worker' },
+    { id: 'root', label: 'root', sub: 'knows .com', x: 18, y: 0.5, w: 4, h: 2, kind: 'external' },
+    { id: 'tld', label: '.com servers', sub: 'know example.com', x: 18, y: 4.5, w: 5, h: 2, kind: 'external' },
+    { id: 'auth', label: 'authoritative', sub: 'owns the zone', x: 18, y: 8.5, w: 5, h: 2, kind: 'external' },
+  ]}
+  hops={[
+    { from: 'cl', to: 'rs', label: 'api.shop...?', note: 'Your machine asks one resolver, usually run by your network or provider. This is a recursive resolver: it does the legwork for you.' },
+    { from: 'rs', to: 'root', label: 'who has .com?', note: 'On a cache miss the resolver starts at the top. The root servers only point onward.' },
+    { from: 'rs', to: 'tld', label: 'who has example?', note: 'The servers for the top-level domain point to the zone\'s own servers.' },
+    { from: 'rs', to: 'auth', label: 'A record?', note: 'The authoritative server holds the real records. This is the one place the answer is created.' },
+    { from: 'auth', to: 'rs', label: '203.0.113.10, 300', kind: 'response', note: 'The answer carries a TTL, here 300 seconds: how long caches may reuse it.', tag: { rs: 'cached 300 s' } },
+    { from: 'rs', to: 'cl', label: '203.0.113.10', kind: 'response', note: 'The client gets the address. The next lookup of this name within 300 s never leaves the resolver.' },
+  ]}
+/>
+
+How does `api.shop.example.com` become `203.0.113.10`? Through the **Domain Name System**, DNS. Your machine first checks its own file, `/etc/hosts`, on most systems, and then asks a **recursive resolver**. If the resolver has no fresh answer, it asks the **root servers**, then the servers for `.com`, then the **authoritative servers** for `example.com`, which hold the real records.
+
+Every answer has a **TTL** (time to live), a number of seconds that says how long a cache may reuse it. The resolver stores the answer for that time. This is why people say a DNS change "propagates": nothing is pushed. Caches around the world simply expire at different moments. With a TTL of 300, the last stale copy is gone within 5 minutes of the change.
+
+## Records
+<StepMeta short="Records" kind="technique" />
+
+<Flow
+  label='dig asks the resolver for A, CNAME and TXT records of the shop names and prints each record with its TTL'
+  w={24}
+  h={10.5}
+  nodes={[
+    { id: 'you', label: 'you', sub: 'the terminal', x: 0.5, y: 4, w: 4, h: 2, kind: 'client' },
+    { id: 'dig', label: 'dig', sub: 'asks the resolver', x: 9, y: 4, w: 4, h: 2, kind: 'worker' },
+    { id: 'zone', label: 'zone', sub: 'example.com records', x: 17.5, y: 4, w: 5.5, h: 2, kind: 'db' },
+  ]}
+  hops={[
+    { from: 'you', to: 'dig', label: 'dig api... A', note: 'You name the record type you want. A is the IPv4 address.' },
+    { from: 'dig', to: 'zone', label: 'query', note: 'dig sends the question to the resolver, which answers from cache or asks the authoritative servers.' },
+    { from: 'zone', to: 'dig', label: 'A 203.0.113.10', kind: 'response', note: 'An A record maps a name to an IPv4 address. AAAA does the same for IPv6.', set: { zone: 'good' } },
+    { from: 'you', to: 'dig', label: 'dig www... CNAME', note: 'A CNAME is an alias: this name is another name.' },
+    { from: 'zone', to: 'dig', label: 'CNAME shop...', kind: 'response', note: 'The resolver follows the alias and looks up the target. A CNAME cannot sit at the zone apex, because the apex also needs NS and SOA records.' },
+    { from: 'dig', to: 'you', label: 'record, TTL', kind: 'response', note: 'Each line ends with the answer, and the number in the middle is the TTL left in the cache.' },
+  ]}
+/>
+
+What can a name point to? A few **record types** cover almost everything an operator meets. `A` maps a name to an IPv4 address and `AAAA` to an IPv6 one. `CNAME` makes one name an alias of another. `MX` names the mail servers, `NS` the authoritative servers, and `TXT` holds free text, used to prove you own a domain and for email rules such as SPF. `dig` (the standard lookup tool, with `nslookup` as an older alternative) shows them:
+
+```bash
+dig api.shop.example.com +short
+dig api.shop.example.com A +noall +answer
+dig www.shop.example.com +noall +answer
+```
+
+The first line prints only the address. The second and third print the full record lines, which look like this:
+
+```text
+203.0.113.10
+
+api.shop.example.com.   300  IN  A      203.0.113.10
+www.shop.example.com.   300  IN  CNAME  shop.example.com.
+shop.example.com.       300  IN  A      203.0.113.10
+```
+
+Columns are name, TTL, class (`IN`, for the internet), type and value. The trailing dot marks a fully qualified name. `dig ... +trace` walks root to authoritative itself, which is handy when a resolver returns an old answer.
+
+## Lower the TTL first
+<StepMeta short="TTL before a move" kind="technique" />
+
+<Flow
+  label='The team lowers the TTL from 3600 to 60 a day early, then moves api.shop.example.com to a new balancer, and caches expire within a minute instead of an hour'
+  w={24}
+  h={10.5}
+  nodes={[
+    { id: 'team', label: 'platform team', sub: 'plans the move', x: 0.5, y: 4, w: 5, h: 2, kind: 'client' },
+    { id: 'zone', label: 'DNS zone', sub: 'api.shop.example.com', x: 9.5, y: 4, w: 5.5, h: 2, kind: 'db' },
+    { id: 'cache', label: 'resolver caches', sub: 'all over the world', x: 18, y: 4, w: 5.5, h: 2, kind: 'worker' },
+  ]}
+  hops={[
+    { from: 'team', to: 'zone', label: 'TTL 3600 to 60', note: 'One day before the move, lower the TTL. The old value is still cached, so this change needs one old TTL to spread.', tag: { zone: 'TTL 60' } },
+    { from: 'zone', to: 'cache', label: 'old TTL expires', kind: 'event', note: 'Within an hour every cache has re-fetched the record and now holds it for only 60 seconds.', set: { cache: 'active' } },
+    { from: 'team', to: 'zone', label: 'new address', note: 'On the day, change the A record to the new balancer. Only now does the target change.', tag: { zone: 'new IP' } },
+    { from: 'zone', to: 'cache', label: 'expires in 60 s', kind: 'event', note: 'Caches pick up the new address within a minute. A rollback has the same 1-minute reach.', set: { cache: 'good' } },
+    { at: 'zone', note: 'Afterwards raise the TTL again. A short TTL means more lookups and a less forgiving outage if the DNS provider fails.' },
+  ]}
+/>
+
+When does the TTL bite? When you change an address. Suppose `api.shop.example.com` moves to a new balancer and its TTL is 3600. Resolvers that just cached the old address keep it for up to an hour, and some of Ana's requests keep going to the old balancer. If the old one is already switched off, those requests fail.
+
+The fix is a schedule, not a tool. **Lower the TTL at least one old TTL ahead**: with 3600 seconds, a day before is plenty. On the day, change the record, and the world follows within the short TTL. After the move is stable, raise it again. A TTL of 300 to 3600 is typical for a stable record, and 60 is a good number for a move, but the right value depends on how long you can tolerate stale answers.
+
+## Private ranges and CIDR
+<StepMeta short="CIDR" kind="idea" />
+
+<Flow
+  label='The VPC 10.0.0.0/16 holds the subnet 10.0.1.0/24 for api-1 and api-2 and the subnet 10.0.2.0/24 for db-1, and only the balancer has a public address'
+  w={24}
+  h={11}
+  zones={[
+    { x: 7, y: 0.4, w: 8.5, h: 6, title: '10.0.1.0/24 app subnet' },
+    { x: 7, y: 6.8, w: 8.5, h: 3.9, title: '10.0.2.0/24 data subnet' },
+  ]}
+  nodes={[
+    { id: 'lb', label: 'balancer', sub: '203.0.113.10', x: 0.5, y: 3.5, w: 4.5, h: 2, kind: 'external' },
+    { id: 'a1', label: 'api-1', sub: '10.0.1.11', x: 8.5, y: 1.4, w: 4, h: 2, kind: 'server' },
+    { id: 'a2', label: 'api-2', sub: '10.0.1.12', x: 8.5, y: 3.7, w: 4, h: 2, kind: 'server' },
+    { id: 'db', label: 'db-1', sub: '10.0.2.21:5432', x: 8.2, y: 8.3, w: 5, h: 2, kind: 'db' },
+    { id: 'nat', label: 'NAT', sub: 'outbound only', x: 18.5, y: 1.4, w: 4, h: 2, kind: 'worker' },
+  ]}
+  hops={[
+    { from: 'lb', to: ['a1', 'a2'], label: ':3000', note: 'The balancer reaches the servers by private address. The internet cannot, because these ranges are not routed publicly.' },
+    { from: 'a2', to: 'db', label: ':5432', note: 'Both servers reach Postgres on db-1 inside the same private network. api-2 is shown, api-1 does the same.', set: { db: 'good' } },
+    { from: 'a1', to: 'nat', label: 'outbound', note: 'To call out, for example to download a release, a private host goes through NAT, which translates its private address to a public one.' },
+    { at: 'nat', note: 'NAT lets private hosts start connections to the world. Nothing outside can start one back to them.', set: { nat: 'active' } },
+  ]}
+/>
+
+Which addresses are yours to use? Three blocks are **private** (RFC 1918) and never routed on the public internet: `10.0.0.0/8`, `172.16.0.0/12` and `192.168.0.0/16`. Inside them you choose the numbers. The shop uses `10.0.1.11` and `10.0.1.12` for the API servers and `10.0.2.21` for Postgres on `db-1`.
+
+The slash notation is **CIDR**. `10.0.1.0/24` means: the first 24 of the 32 address bits are fixed, and the last 8 vary. So `/24` covers 2 to the 8th power, 256 addresses, from `10.0.1.0` to `10.0.1.255`. `/16` fixes 16 bits and covers 65,536 addresses. A smaller number after the slash is a bigger block. `10.0.0.0/16` therefore contains both `10.0.1.0/24` and `10.0.2.0/24`. Clouds reserve a few addresses in each subnet, so a `/24` holds slightly fewer than 256 usable ones.
+
+## Ports and listening sockets
+<StepMeta short="Ports, ss" kind="technique" />
+
+<Flow
+  label='The kernel keeps a table of listening sockets, ss -ltnp reads it, and one line shows node listening on 0.0.0.0:3000 next to sshd on port 22'
+  w={24}
+  h={10.5}
+  nodes={[
+    { id: 'you', label: 'you', sub: 'on api-1', x: 0.5, y: 4, w: 4, h: 2, kind: 'client' },
+    { id: 'ss', label: 'ss -ltnp', sub: 'lists sockets', x: 9, y: 4, w: 4.5, h: 2, kind: 'worker' },
+    { id: 'k', label: 'kernel', sub: 'socket table', x: 18, y: 4, w: 4, h: 2, kind: 'plain' },
+  ]}
+  hops={[
+    { from: 'you', to: 'ss', label: 'sudo ss -ltnp', note: 'The flags mean: l listening, t TCP, n numbers not names, p the process. sudo lets you see processes owned by others.' },
+    { from: 'ss', to: 'k', label: 'read table', note: 'The kernel knows every socket and which process holds it.' },
+    { from: 'k', to: 'ss', label: 'sockets', kind: 'data', note: 'Each socket has an address, a port and an owner.', set: { k: 'good' } },
+    { from: 'ss', to: 'you', label: 'one line each', kind: 'response', note: 'Read the Local Address column. 0.0.0.0:3000 means every interface of this host, port 3000.' },
+  ]}
+/>
+
+What is a port? A **port** is a number from 0 to 65535 that picks one program on a host, the way a room number picks one office in a building. The well-known ones are 22 for SSH, 53 for DNS, 80 for HTTP, 443 for HTTPS and 5432 for Postgres. A program that waits for connections **listens** on one. The shop API listens on 3000, which needs no special privilege, because ports below 1024 do.
+
+`ss -ltnp` lists the listeners. On `api-1`:
+
+```text
+$ sudo ss -ltnp
+State   Recv-Q  Send-Q  Local Address:Port  Peer Address:Port  Process
+LISTEN  0       511     0.0.0.0:3000        0.0.0.0:*          users:(("node",pid=2841,fd=19))
+LISTEN  0       128     0.0.0.0:22          0.0.0.0:*          users:(("sshd",pid=801,fd=3))
+```
+
+The first line is the shop API: `node`, PID 2841, accepting connections on port 3000 on `0.0.0.0`. The second is SSH on 22. If your service is not in this list, nobody can reach it, whatever the firewall says. If it is listed, the next column to read is the address.
+
+## Bound to localhost
+<StepMeta short="0.0.0.0 vs 127.0.0.1" kind="idea" />
+
+<Flow
+  label='A shop API bound to 127.0.0.1 answers curl on its own host but refuses the connection from the balancer from outside, and binding 0.0.0.0 fixes it'
+  w={24}
+  h={10.5}
+  nodes={[
+    { id: 'lb', label: 'load balancer', sub: '10.0.0.5', x: 0.5, y: 4, w: 5, h: 2, kind: 'external' },
+    { id: 'api', label: 'shop API', sub: 'api-1 10.0.1.11', x: 9.5, y: 4, w: 5, h: 2, kind: 'server' },
+    { id: 'loc', label: 'curl on api-1', sub: '127.0.0.1', x: 18, y: 4, w: 5, h: 2, kind: 'client' },
+  ]}
+  hops={[
+    { at: 'api', note: 'The app calls listen on port 3000 with the address 127.0.0.1. That means: only this host may connect.', tag: { api: 'bound 127.0.0.1' } },
+    { from: 'loc', to: 'api', label: 'curl :3000', note: 'A test on the server itself uses the loopback address, so it passes.', set: { api: 'good' } },
+    { from: 'api', to: 'loc', label: '200', kind: 'response', note: 'It looks healthy from inside. This is the trap.' },
+    { from: 'lb', to: 'api', label: '10.0.1.11:3000', note: 'The balancer connects to the private address, which belongs to another interface.' },
+    { from: 'api', to: 'lb', label: 'refused', kind: 'error', note: 'The socket is not bound to that interface, so the kernel refuses. The balancer marks the server down.', set: { api: 'down' } },
+    { at: 'api', note: 'Binding 0.0.0.0 accepts connections on every interface. Whether outsiders can then reach it is a firewall question.', tag: { api: 'bound 0.0.0.0' }, set: { api: 'good' } },
+  ]}
+/>
+
+Why does it work on the server and fail from outside? Every host has several network **interfaces**, each with its own address: the loopback `127.0.0.1`, which only the host itself can reach, and the real one, `10.0.1.11`. A listener **binds** to one address or to all of them. `127.0.0.1` accepts only local connections. `0.0.0.0` means every interface.
+
+This is the classic "works on my machine, unreachable in a container or behind a balancer" bug. In `ss` output, `127.0.0.1:3000` in the Local Address column is the tell. The cure is to listen on `0.0.0.0`, the usual choice for a service behind a balancer, and to let the firewall decide who may connect. The opposite choice has a use too: Postgres on a small setup may bind only to `127.0.0.1` to stay out of reach.
+
+## The debugging ladder
+<StepMeta short="Debug ladder" kind="technique" />
+
+<Flow
+  label='Three commands test one layer each: dig tests the name, nc tests the TCP port, curl tests HTTP, and the first one that fails shows which layer is broken'
+  w={24}
+  h={10.5}
+  nodes={[
+    { id: 'you', label: 'on-call', sub: 'engineer', x: 0.5, y: 4, w: 4, h: 2, kind: 'client' },
+    { id: 'dns', label: 'DNS', sub: 'dig', x: 9, y: 0.8, w: 4, h: 2, kind: 'external' },
+    { id: 'tcp', label: 'port 443', sub: 'nc -zv', x: 9, y: 4, w: 4, h: 2, kind: 'plain' },
+    { id: 'http', label: 'shop API', sub: 'curl -v', x: 18, y: 7.5, w: 4.5, h: 2, kind: 'server' },
+  ]}
+  hops={[
+    { from: 'you', to: 'dns', label: 'dig +short', note: 'Step 1: does the name give an address, and is it the right one? No answer means a DNS problem. Stop here.' },
+    { from: 'dns', to: 'you', label: '203.0.113.10', kind: 'response', note: 'The address is the balancer\'s, so DNS is fine.', set: { dns: 'good' } },
+    { from: 'you', to: 'tcp', label: 'nc -zv :443', note: 'Step 2: can a TCP connection open? A timeout points to a firewall or a dead host, a refusal to nothing listening.' },
+    { from: 'tcp', to: 'you', label: 'succeeded', kind: 'response', note: 'The port is open, so the network path works.', set: { tcp: 'good' } },
+    { from: 'you', to: 'http', label: 'curl -v', note: 'Step 3: does HTTP answer correctly? Now you see the TLS handshake, the status line and the headers.' },
+    { from: 'http', to: 'you', label: '502 Bad Gateway', kind: 'error', note: 'The balancer is up but its backend failed, so the next look is api-1 with ss and the logs.', set: { http: 'hot' } },
+  ]}
+/>
+
+How do you find the broken layer fast? Climb a ladder from the bottom and stop at the first failure:
+
+```bash
+dig api.shop.example.com +short
+nc -zv 203.0.113.10 443
+curl -v https://api.shop.example.com/healthz
+```
+
+Rung 1, `dig`, checks that the name resolves to the address you expect. No output, or the old address after a move, is a DNS or TTL problem. Rung 2, `nc -zv host port` (netcat in scan mode), opens a TCP connection and reports `succeeded` or fails. A hang means a firewall or an unreachable host. An instant "refused" means the host is up and nothing listens on that port. Rung 3, `curl -v`, prints the connection, TLS and HTTP exchange, so a 502 or a certificate error is visible.
+
+The layer that fails first names the owner of the fix: the DNS zone, the firewall rules, the process on the server, or the app code. From the server, `ss -ltnp` and `journalctl -u shop-api` finish the job.
+
+## DNS, IPs and ports in short
+<StepMeta short="Recap" kind="recap" />
+
+<Flow
+  label='A name resolves to an address, the address and port accept a connection, and the app answers, each layer with its own command'
+  w={24}
+  h={10.5}
+  nodes={[
+    { id: 'name', label: 'name', sub: 'dig', x: 0.5, y: 4, w: 4, h: 2, kind: 'external' },
+    { id: 'addr', label: 'address:port', sub: 'nc, ss', x: 9.5, y: 4, w: 5, h: 2, kind: 'plain' },
+    { id: 'app', label: 'shop API', sub: 'curl', x: 18.5, y: 4, w: 4.5, h: 2, kind: 'server' },
+  ]}
+  hops={[
+    { from: 'name', to: 'addr', label: 'A record', kind: 'data', note: 'The name resolves through resolvers and caches, held for the TTL.' },
+    { from: 'addr', to: 'app', label: 'TCP :3000', note: 'The connection works only if something listens on the right interface and the firewall allows it.', set: { addr: 'good' } },
+    { at: 'app', note: 'The app answers over HTTP. A failure at any rung tells you which layer to fix.', set: { app: 'good' } },
+  ]}
+/>
+
+- A name resolves through a recursive resolver, which caches each answer for its TTL. "Propagation" is caches expiring.
+- `A` and `AAAA` give addresses, `CNAME` is an alias, `TXT` carries text, and `dig` shows them with their TTLs.
+- Lower the TTL one old TTL before a planned move, and raise it afterwards.
+- Private ranges are `10.0.0.0/8`, `172.16.0.0/12` and `192.168.0.0/16`. A `/24` holds 256 addresses and a `/16` holds 65,536.
+- `ss -ltnp` lists listeners. `127.0.0.1` accepts local connections only, and `0.0.0.0` accepts every interface.
+- Debug in order: `dig` for the name, `nc -zv` for the port, `curl -v` for HTTP.
+
+Next, [Reverse Proxies, Load Balancers & TLS](#/devops/ops-proxies-tls) covers the machine that sits at `203.0.113.10`.

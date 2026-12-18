@@ -1,0 +1,348 @@
+---
+title: "How Containers Work: Namespaces & cgroups"
+order: 5
+group: "Virtualisation & Containers"
+summary: "Build a container from kernel features: namespaces for processes, network and mounts, cgroups for memory and CPU limits, the OOM kill behind exit code 137, capabilities, and rootless containers."
+minutes: 16
+level: advanced
+status: ready
+learn:
+  - text: Why the kernel has no object called a container, only features a runtime combines
+    step: 2
+  - text: What a namespace changes about what a process can see
+    step: 3
+  - text: How to read a process's namespaces from /proc
+    step: 4
+  - text: How cgroups v2 cap memory, CPU and process count
+    step: 5
+  - text: Why too much memory ends in exit 137 but too much CPU only slows the process
+    step: 6
+  - text: How capabilities, seccomp and the user namespace shrink what root can do
+    step: 7
+---
+
+The shop API runs in a container on `api-1`, and one night it stops with exit code `137`. To read that code you need
+to know what a container really is. This lesson takes one apart: no tool, only the kernel features a container is
+built from.
+
+It is concepts only. The previous lessons, [VMs vs Containers](#/devops/ops-vms-containers) and
+[Images, Layers & Registries](#/devops/ops-images-layers), say what a container is for and what an image holds. Here we
+look at the isolation underneath. The commands need Linux; on macOS and Windows they run inside the Linux VM that
+hosts your containers. A later module on Docker covers the tooling itself.
+
+Every step has a **flow** on the stage. Boxes are people, tools and the kernel; messages are commands and signals.
+
+## The container that stopped at night
+<StepMeta short="Exit 137" kind="problem" />
+
+<Flow
+  label='The shop API container grows past its memory limit, the kernel kills it, and the on-call engineer sees exit code 137'
+  w={24}
+  h={10.5}
+  nodes={[
+    { id: 'eng', label: 'on-call engineer', sub: 'reads the alert', x: 0.4, y: 4.2, w: 3.8, h: 2, kind: 'client' },
+    { id: 'rt', label: 'runtime', sub: 'started the container', x: 6.8, y: 4.2, w: 3.8, h: 2, kind: 'worker' },
+    { id: 'api', label: 'shop API', sub: 'in a container', x: 13.2, y: 4.2, w: 3.8, h: 2, kind: 'server' },
+    { id: 'k', label: 'kernel', sub: 'enforces the limit', x: 19.6, y: 4.2, w: 3.8, h: 2, kind: 'external' },
+  ]}
+  hops={[
+    { from: 'api', to: 'k', label: 'allocate memory', note: 'A big report query makes the Node process ask for more and more memory.', tag: { api: '510 MiB' }, set: { api: 'hot' } },
+    { at: 'k', note: 'The container has a limit of 512 MiB (the shop team\'s own setting). One more allocation crosses it.', tag: { k: 'limit 512 MiB' }, set: { k: 'active' } },
+    { from: 'k', to: 'api', label: 'SIGKILL', kind: 'error', note: 'The kernel\'s out-of-memory killer ends a process in that group. SIGKILL cannot be caught, so no graceful shutdown runs.', tag: { api: 'killed' }, set: { api: 'down' } },
+    { from: 'rt', to: 'eng', label: 'exit 137', kind: 'error', note: 'The runtime reports how the process ended. 137 is 128 plus 9, the number of SIGKILL.', set: { eng: 'hot' } },
+    { at: 'eng', note: 'Without knowing how limits work, "137" is a riddle. With it, the cause is clear in one line.' },
+  ]}
+/>
+
+Why did the container die with no error in the log? The process never saw an error. The kernel enforced a memory limit
+and killed it with `SIGKILL`, the signal no program can handle. Shells report a process killed by signal n as
+`128 + n`, so 137 means `SIGKILL`, and in a container that very often means the out-of-memory killer.
+
+To understand that, we need to know where a limit lives and what else a container is made of. The steps below build up
+the picture: what a container is (step 2), how it gets its own view (steps 3 and 4), how it gets limits (steps 5 and
+6) and how its powers are trimmed (steps 7 and 8).
+
+## There is no container in the kernel
+<StepMeta short="No such object" kind="idea" />
+
+<Flow
+  label='A container runtime asks the kernel for namespaces, a cgroup and a mounted file system, then starts an ordinary process inside them'
+  w={24}
+  h={10.5}
+  nodes={[
+    { id: 'rt', label: 'runtime', sub: 'runc, containerd', x: 0.5, y: 4.2, w: 5, h: 2, kind: 'worker' },
+    { id: 'k', label: 'kernel features', sub: 'namespaces, cgroups, mounts', x: 9, y: 4.2, w: 6, h: 2, kind: 'pattern' },
+    { id: 'api', label: 'shop API', sub: 'one process', x: 18.5, y: 4.2, w: 5, h: 2, kind: 'server' },
+  ]}
+  hops={[
+    { from: 'rt', to: 'k', label: 'set up isolation', note: 'The runtime is a program. It calls the kernel to build the box before anything runs inside it.' },
+    { at: 'k', note: 'Namespaces change what the process can see: its own process list, network and mounts.', tag: { k: 'view' } },
+    { at: 'k', note: 'A cgroup changes how much it may use: memory, CPU time, number of processes.', tag: { k: 'view + limits' } },
+    { at: 'k', note: 'A mounted file system, made of image layers, becomes its root directory.', tag: { k: 'view, limits, root' }, set: { k: 'active' } },
+    { from: 'k', to: 'api', label: 'start process', kind: 'event', note: 'Then the runtime starts the app with a normal fork and exec. The kernel never creates a thing named container.', set: { api: 'good' } },
+    { at: 'api', note: 'From the host, ps shows an ordinary process with an ordinary PID. Only its view and limits are special.' },
+  ]}
+/>
+
+What is a container, in kernel terms? Nothing. Linux has no `container` system call and no container object. A **container** is a normal process started with three things applied to it:
+
+- **Namespaces** give it its own view of some resource.
+- **cgroups** (control groups) cap and count what it uses.
+- A **mounted file system**, stacked from image layers, is its root directory.
+
+A **container runtime** such as `runc`, which follows the OCI runtime specification, sets these up, usually driven by `containerd`. Both are named here only; the point is that all the magic is kernel features any program can use. The next step proves it with one command.
+
+## Namespaces
+<StepMeta short="Namespaces" kind="technique" />
+
+<Flow
+  label='The unshare command starts bash in new pid and uts namespaces, where bash is PID 1 and has its own hostname, while the host still sees api-1'
+  w={24}
+  h={10.5}
+  zones={[{ x: 12.2, y: 3.4, w: 5.6, h: 4.2, title: 'new pid + uts' }]}
+  nodes={[
+    { id: 'you', label: 'you', sub: 'root shell on api-1', x: 0.4, y: 4.2, w: 3.8, h: 2, kind: 'client' },
+    { id: 'un', label: 'unshare', sub: 'the command', x: 6.8, y: 4.2, w: 3.8, h: 2, kind: 'worker' },
+    { id: 'sh', label: 'bash', sub: 'inside', x: 13.2, y: 4.2, w: 3.8, h: 2, kind: 'server' },
+    { id: 'host', label: 'host', sub: 'api-1', x: 19.6, y: 4.2, w: 3.8, h: 2, kind: 'server' },
+  ]}
+  hops={[
+    { from: 'you', to: 'un', label: 'unshare …', note: 'One command asks the kernel for new namespaces, then runs a program inside them.' },
+    { from: 'un', to: 'sh', label: 'fork bash', kind: 'event', note: 'A pid namespace applies to the children of the process that makes it, so unshare forks first. The new bash is PID 1 in there.', tag: { sh: 'PID 1' }, set: { sh: 'active' } },
+    { at: 'sh', note: 'Setting the hostname here changes it only inside the uts namespace. That is what uts isolates.', tag: { sh: 'shop-sandbox' } },
+    { at: 'sh', note: 'ps aux lists two processes: bash and ps itself. The mount of /proc is fresh, so it shows only this pid namespace.' },
+    { at: 'host', note: 'On the host, the same bash is an ordinary process with a big PID. Same process, two views.', tag: { host: 'PID 4127' }, set: { host: 'good' } },
+  ]}
+/>
+
+What does a namespace change? Each kind wraps one global resource, so a process inside sees a private copy. The kinds the facts sheet lists:
+
+- `pid`: process IDs. The first process inside is PID 1.
+- `net`: network devices, addresses, routes and ports. Two containers can both listen on port 3000.
+- `mnt`: the mount table, so the process can have a different root directory.
+- `uts`: hostname and domain name.
+- `ipc`: shared memory and message queues.
+- `user`: user and group IDs (step 8).
+- `cgroup` and `time`: the view of the cgroup tree and of the clocks.
+
+Try two of them. On a Linux VM, as root:
+
+```bash
+unshare --pid --uts --fork --mount-proc bash
+hostname shop-sandbox
+hostname
+ps aux
+```
+
+The output is short, and it is the whole idea (the `ps aux` columns are trimmed, and `--mount-proc` also gives the shell a new mnt namespace):
+
+```text
+shop-sandbox
+USER   PID %CPU %MEM COMMAND
+root     1  0.0  0.1 bash
+root     4  0.0  0.0 ps aux
+```
+
+Leave with `exit`; the namespaces disappear with their last process. The host's hostname was never touched.
+
+## Seeing them in /proc
+<StepMeta short="/proc/pid/ns" kind="technique" />
+
+<Flow
+  label='Reading the ns directory of two processes shows the same namespace id when they share a view and a different id when they do not'
+  w={24}
+  h={10.5}
+  nodes={[
+    { id: 'you', label: 'you', sub: 'on api-1', x: 0.5, y: 4.2, w: 4.4, h: 2, kind: 'client' },
+    { id: 'p', label: '/proc', sub: 'the kernel\'s view', x: 9.5, y: 4.2, w: 5, h: 2, kind: 'plain' },
+    { id: 'c', label: 'shop API', sub: 'in a container', x: 19, y: 0.8, w: 4.6, h: 2, kind: 'server' },
+    { id: 'h', label: 'sshd', sub: 'on the host', x: 19, y: 7.6, w: 4.6, h: 2, kind: 'server' },
+  ]}
+  hops={[
+    { from: 'you', to: 'p', label: 'ls the ns dir', note: 'Each process has a directory under /proc. Its ns folder lists one link per namespace.' },
+    { from: 'p', to: 'c', label: 'read links', kind: 'data', note: 'The link names the namespace by its inode number. Equal number, same namespace.', tag: { c: 'pid 4026532201' } },
+    { from: 'p', to: 'h', label: 'read links', kind: 'data', note: 'The host process shows the host\'s original namespace numbers.', tag: { h: 'pid 4026531836' } },
+    { at: 'p', note: 'The numbers differ for pid, uts and mnt, so the two processes do not share those views. A tool like lsns just lists these numbers for you.', set: { p: 'active' } },
+    { from: 'p', to: 'you', label: 'different ids', kind: 'response', note: 'You can prove from outside that the process is isolated, no container tool required.', set: { you: 'good' } },
+  ]}
+/>
+
+How do you check which namespaces a process is in? Look in `/proc/<pid>/ns`, where each entry is a link whose target contains the namespace's ID.
+
+```bash
+ls -l /proc/4127/ns
+```
+
+```text
+lrwxrwxrwx 1 root root 0 cgroup -> 'cgroup:[4026531835]'
+lrwxrwxrwx 1 root root 0 ipc -> 'ipc:[4026531839]'
+lrwxrwxrwx 1 root root 0 mnt -> 'mnt:[4026532198]'
+lrwxrwxrwx 1 root root 0 net -> 'net:[4026531840]'
+lrwxrwxrwx 1 root root 0 pid -> 'pid:[4026532201]'
+lrwxrwxrwx 1 root root 0 uts -> 'uts:[4026532199]'
+```
+
+The numbers are illustrative. Compare them with the same listing for PID 1 on the host. The `pid`, `uts` and `mnt` IDs differ here, while the others (including `net`) match, because this process lives in new `pid`, `uts` and `mnt` namespaces only. `lsns` lists the same information for the whole machine, and `nsenter` runs a command inside another process's namespaces: the usual way to debug a running container from the host.
+
+## cgroups v2: limits and accounting
+<StepMeta short="cgroups" kind="technique" />
+
+<Flow
+  label='The runtime writes limits into files under the cgroup file system, and the kernel enforces them for every process in that group'
+  w={24}
+  h={10.5}
+  nodes={[
+    { id: 'rt', label: 'runtime', sub: 'sets the limits', x: 0.5, y: 4.2, w: 4.6, h: 2, kind: 'worker' },
+    { id: 'fs', label: '/sys/fs/cgroup', sub: 'one tree of files', x: 9.2, y: 4.2, w: 5.6, h: 2, kind: 'plain' },
+    { id: 'k', label: 'kernel', sub: 'counts and enforces', x: 19, y: 4.2, w: 4.6, h: 2, kind: 'external' },
+  ]}
+  hops={[
+    { from: 'rt', to: 'fs', label: 'write memory.max', note: 'There is no special API. A limit is a number written into a file in the group\'s directory.', tag: { fs: 'memory.max' } },
+    { from: 'rt', to: 'fs', label: 'write cpu.max', note: 'CPU is a quota per period, written the same way.', tag: { fs: 'memory.max, cpu.max' } },
+    { from: 'rt', to: 'fs', label: 'write pids.max', note: 'A cap on process count stops a fork bomb inside one container from filling the host.', tag: { fs: '3 limits' }, set: { fs: 'active' } },
+    { from: 'fs', to: 'k', label: 'limits apply', kind: 'event', note: 'cgroups v2 has one unified tree. The kernel checks every allocation and every scheduling slice against the group\'s numbers.', set: { k: 'active' } },
+    { at: 'k', note: 'It also counts usage per group, which is where container memory and CPU graphs come from.', set: { k: 'good' } },
+  ]}
+/>
+
+How does the kernel limit a container? With **cgroups**, short for control groups. In **v2**, one tree of directories under `/sys/fs/cgroup` holds every group, and each directory has files you read and write. A process joins a group, and every limit applies to it and its children.
+
+The three files the shop API cares about:
+
+- `memory.max`: the most memory in bytes the group may use.
+- `cpu.max`: a CPU quota, as two numbers: microseconds allowed per period, then the period.
+- `pids.max`: the most processes and threads the group may hold.
+
+Inside a container with a 512 MiB and half-core limit, they read:
+
+```bash
+cat /sys/fs/cgroup/memory.max
+cat /sys/fs/cgroup/cpu.max
+cat /sys/fs/cgroup/pids.max
+```
+
+```text
+536870912
+50000 100000
+512
+```
+
+`536870912` is 512 × 1024 × 1024. `50000 100000` says the group may run 50,000 microseconds in each 100,000-microsecond period: half a core. Inside a container the cgroup namespace makes this group look like the root of the tree, which is why the path is short.
+
+## OOM kill, and CPU throttling
+<StepMeta short="Two limits" kind="idea" />
+
+<Flow
+  label='Going over memory.max gets the process killed with exit 137, while going over cpu.max only pauses it until the next period'
+  w={24}
+  h={11.5}
+  nodes={[
+    { id: 'api', label: 'shop API', sub: 'in its cgroup', x: 0.5, y: 4.8, w: 4.8, h: 2, kind: 'server' },
+    { id: 'k', label: 'kernel', sub: 'checks limits', x: 9.5, y: 4.8, w: 5, h: 2, kind: 'external' },
+    { id: 'oom', label: 'OOM killer', sub: 'memory.max', x: 19, y: 0.8, w: 4.6, h: 2, kind: 'worker' },
+    { id: 'thr', label: 'scheduler', sub: 'cpu.max', x: 19, y: 8.8, w: 4.6, h: 2, kind: 'worker' },
+  ]}
+  hops={[
+    { from: 'api', to: 'k', label: 'needs CPU', note: 'A burst of requests keeps both Node threads busy.', set: { api: 'hot' } },
+    { from: 'k', to: 'thr', label: 'quota used up', kind: 'event', note: 'After 50 ms of CPU in a 100 ms period, the group has spent its quota.', tag: { thr: 'throttle' } },
+    { from: 'thr', to: 'api', label: 'wait', kind: 'error', note: 'The process is paused until the next period. It is slower, not dead: requests queue up and latency rises.', tag: { api: 'throttled' } },
+    { from: 'api', to: 'k', label: 'needs memory', note: 'A different night: a large report query loads 600 MiB of rows.', tag: { api: '512 MiB used' } },
+    { from: 'k', to: 'oom', label: 'over memory.max', kind: 'event', note: 'Memory cannot be paused. If the kernel cannot reclaim enough, it must end something.', set: { oom: 'active' } },
+    { from: 'oom', to: 'api', label: 'SIGKILL', kind: 'error', note: 'The process is gone with no chance to drain. The exit code is 137.', tag: { api: 'exit 137' }, set: { api: 'down' } },
+  ]}
+/>
+
+What happens when a container goes over? It depends on the resource.
+
+- **Memory is not compressible.** At `memory.max` the kernel first tries to reclaim cache. If it still cannot, its **OOM (out-of-memory) killer** ends a process in the group with `SIGKILL`: exit `137`. The log has no message because the app never got to write one.
+- **CPU is.** `cpu.max` is a quota. Spend it early in the period and the process is **throttled**, paused until the next period. Nothing is killed, but response times go up, and a service that looks idle on a CPU graph can still be throttled.
+
+This tells you where to look. A restart loop with 137 means raise the memory limit or fix the leak or the query. Slow responses with a calm CPU graph mean check for throttling and raise `cpu.max`. For the app side of a clean stop on `SIGTERM`, see [Production-Ready Express](#/frameworks/ex-production); `SIGKILL` skips all of that.
+
+## Capabilities and seccomp
+<StepMeta short="Trimming root" kind="technique" />
+
+<Flow
+  label='A container starts with a short list of capabilities and a syscall filter, so even a root process inside cannot use most root powers'
+  w={24}
+  h={10.5}
+  nodes={[
+    { id: 'rt', label: 'runtime', sub: 'drops powers', x: 0.5, y: 4.2, w: 4.6, h: 2, kind: 'worker' },
+    { id: 'api', label: 'shop API', sub: 'container process', x: 9.5, y: 4.2, w: 5, h: 2, kind: 'server' },
+    { id: 'k', label: 'kernel', sub: 'checks each call', x: 19, y: 4.2, w: 4.6, h: 2, kind: 'external' },
+  ]}
+  hops={[
+    { from: 'rt', to: 'api', label: 'drop capabilities', kind: 'event', note: 'Root\'s powers are split into capabilities. The runtime keeps only a short list for the container.', tag: { api: 'few caps' }, set: { api: 'active' } },
+    { from: 'api', to: 'k', label: 'mount a disk', kind: 'error', note: 'Mounting needs a capability the container does not have. The kernel refuses, even though the process runs as root inside.', set: { k: 'hot' } },
+    { from: 'k', to: 'api', label: 'EPERM', kind: 'error', note: 'Operation not permitted. The same root in a plain host shell would succeed.', tag: { api: 'denied' } },
+    { from: 'api', to: 'k', label: 'odd syscall', kind: 'error', note: 'Seccomp is a filter on system calls. A profile can block ones an app never needs, which shrinks the kernel surface an attacker can reach.', set: { k: 'down' } },
+    { at: 'api', note: 'The shop API needs neither. It listens on 3000, which needs no capability at all.', set: { api: 'good', k: 'normal' } },
+  ]}
+/>
+
+Is root inside a container the same as root on the host? Not quite. Linux splits root's power into **capabilities**, each a small slice such as `CAP_NET_BIND_SERVICE`, which is the right to bind ports below 1024. A runtime drops most capabilities, so a process running as UID 0 in a container still cannot, say, mount disks or load kernel modules.
+
+**Seccomp** adds a second layer: a filter that decides which system calls a process may make. A default profile blocks the rarely needed, risky ones.
+
+Neither is a boundary as strong as a hypervisor. All containers on a host share one kernel, so a kernel bug can cross them. That is the trade-off from [VMs vs Containers](#/devops/ops-vms-containers). The practical rule for the shop: run the app as the unprivileged `shop` user, as [Files, Users & Permissions](#/devops/ops-files-permissions) taught, and add capabilities only when a need is proven.
+
+## Rootless containers and the user namespace
+<StepMeta short="Rootless" kind="technique" />
+
+<Flow
+  label='In a rootless container the user namespace maps UID 0 inside to an unprivileged user on the host, so a breakout lands with few rights'
+  w={24}
+  h={10.5}
+  zones={[{ x: 12.2, y: 3.4, w: 5.6, h: 4.2, title: 'user namespace' }]}
+  nodes={[
+    { id: 'u', label: 'user sam-ops', sub: 'UID 1000 on the host', x: 0.4, y: 4.2, w: 3.8, h: 2, kind: 'client' },
+    { id: 'rt', label: 'rootless runtime', sub: 'no root needed', x: 6.8, y: 4.2, w: 3.8, h: 2, kind: 'worker' },
+    { id: 'c', label: 'container', sub: 'sees UID 0', x: 13.2, y: 4.2, w: 3.8, h: 2, kind: 'server' },
+    { id: 'h', label: 'host files', sub: 'owned by 1000', x: 19.6, y: 4.2, w: 3.8, h: 2, kind: 'plain' },
+  ]}
+  hops={[
+    { from: 'u', to: 'rt', label: 'start container', note: 'An ordinary user starts the container. No sudo and no daemon running as root.' },
+    { from: 'rt', to: 'c', label: 'user namespace', kind: 'event', note: 'The runtime creates a user namespace and maps UID 0 inside to UID 1000 outside.', tag: { c: 'UID 0 inside' }, set: { c: 'active' } },
+    { at: 'c', note: 'id inside prints uid=0, so the app can own its files and run its install steps as if it were root.' },
+    { from: 'c', to: 'h', label: 'write a file', kind: 'data', note: 'Outside, that write is performed by UID 1000. The mapping decides what the kernel checks.', tag: { h: 'owner 1000' } },
+    { at: 'h', note: 'If the process escapes the container, it holds the rights of a plain user, not of host root.', set: { h: 'good', c: 'good' } },
+  ]}
+/>
+
+Can a container run without root on the host at all? Yes, with a **user namespace**, the one kind that changes who you are. It maps IDs: UID 0 inside the container is a normal, unprivileged UID such as 1000 outside. **Rootless** containers use this so that even the runtime needs no special rights.
+
+What you gain is containment: a breakout lands as an unprivileged user instead of root. What you give up are a few features that need real root, such as binding low ports on the host, and some storage and networking set-ups run slower or need extra helpers.
+
+For the shop, the shop API's own user should already be unprivileged inside the image, and rootless is a good default for developer machines and CI runners. Check your runtime's docs for the exact set-up.
+
+## Recap
+<StepMeta short="Recap" kind="recap" />
+
+<Flow
+  label='A container is a process with namespaces for its view, cgroups for its limits, a trimmed set of powers and a mapped user'
+  w={24}
+  h={10}
+  nodes={[
+    { id: 'ns', label: 'namespaces', sub: 'what it sees', x: 0.1, y: 3.9, w: 4, h: 2, kind: 'pattern' },
+    { id: 'cg', label: 'cgroups', sub: 'what it may use', x: 6.7, y: 3.9, w: 4, h: 2, kind: 'pattern' },
+    { id: 'cap', label: 'caps + seccomp', sub: 'what it may do', x: 13.3, y: 3.9, w: 4, h: 2, kind: 'pattern' },
+    { id: 'usr', label: 'user ns', sub: 'who it is', x: 19.9, y: 3.9, w: 4, h: 2, kind: 'pattern' },
+  ]}
+  hops={[
+    { from: 'ns', to: 'cg', label: 'plus limits', note: 'A view alone does not stop a runaway. Limits do.' },
+    { from: 'cg', to: 'cap', label: 'plus less power', note: 'Limits do not stop a process from calling things it should never call.' },
+    { from: 'cap', to: 'usr', label: 'plus mapped ids', note: 'Even so, root inside should not be root outside.' },
+    { at: 'usr', note: 'Four kernel features, one ordinary process. That is a container.', set: { usr: 'good' } },
+  ]}
+/>
+
+What is a container?
+
+- **An ordinary process** with isolation applied by the kernel. The kernel has no container object.
+- **Namespaces** (`pid`, `net`, `mnt`, `uts`, `ipc`, `user`, `cgroup`, `time`) give it a private view. `/proc/<pid>/ns` shows which.
+- **cgroups v2** cap and count resources through files such as `memory.max`, `cpu.max` and `pids.max`.
+- **Over memory** means an OOM kill and exit `137`. **Over CPU** means throttling, which is slow but alive.
+- **Capabilities and seccomp** trim what root may do; the **user namespace** makes root inside an unprivileged user outside.
+- Containers **share the host kernel**, so they isolate less than a VM does.
+
+Next, [Infrastructure as Code](#/devops/ops-iac-basics) turns the servers and networks these containers run on into files you can review.

@@ -1,0 +1,371 @@
+---
+title: "Distributed Tracing & OpenTelemetry"
+order: 3
+group: "Observability"
+summary: "Follow one request across services: spans and traces, the traceparent header, head and tail sampling, the OpenTelemetry SDK and collector, and linking traces to logs and metrics."
+minutes: 16
+level: advanced
+status: ready
+learn:
+  - text: Why a slow request needs a view across every service it touched
+    step: 2
+  - text: How spans form a trace, and what a span records
+    step: 3
+  - text: How the traceparent header carries the trace id from one service to the next
+    step: 4
+  - text: How the OpenTelemetry SDK instruments the shop API, and what the collector does
+    step: 6
+  - text: What head and tail sampling keep, and what each costs
+    step: 7
+  - text: How trace ids tie traces to logs and metrics
+    step: 8
+---
+
+A metric says that 5% of `POST /orders` take more than two seconds. A log says what one request did inside
+one process. Neither says **where the time went** when a request crosses several systems. In the shop, one
+order passes the web shop, the API, Postgres on `db-1` and a payment provider. **Distributed tracing**
+records the path of one request through all of them, with the time each part took.
+
+[Metrics & Tracing](#/backend/metrics-tracing) shows the idea in code, and
+[Observability](#/system-design/observability) gives the overview. This lesson is the operator's side: the
+header that carries the trace, the standard (OpenTelemetry) that most tools share, the collector that
+you run, sampling that keeps the bill sane, and the ids that join traces to
+[logs](#/devops/ops-logs) and [metrics](#/devops/ops-metrics-alerting).
+
+Every step has a **flow** on the stage. Boxes are the web shop, the API, its dependencies and the tracing
+pipeline; messages are requests, headers and spans. **Pause**, **Step** and **Replay** sit next to the note.
+
+## One order, four systems
+<StepMeta short="One order" kind="problem" />
+
+<Flow
+  label="Ana\'s order touches the web shop, the API, Postgres and a payment provider, and each one keeps its own record of its own slice"
+  w={24}
+  h={10.5}
+  nodes={[
+    { id: 'web', label: 'web shop', sub: 'shop.example.com', x: 0.5, y: 4, w: 4.8, h: 2, kind: 'client' },
+    { id: 'api', label: 'shop API', sub: 'api-1 or api-2', x: 9.5, y: 4, w: 5, h: 2, kind: 'server' },
+    { id: 'pg', label: 'Postgres', sub: 'db-1', x: 18.5, y: 0.8, w: 5, h: 2, kind: 'db' },
+    { id: 'pay', label: 'payment provider', sub: 'payments.example.org', x: 18.2, y: 7.2, w: 5.6, h: 2, kind: 'external' },
+  ]}
+  hops={[
+    { from: 'web', to: 'api', label: 'POST /orders', note: 'One click in the browser starts the request. The web shop logs a click, and nothing more.' },
+    { from: 'api', to: 'pg', label: 'SELECT, INSERT', kind: 'data', note: 'The API reads prices and writes the order. Postgres logs slow statements, with no idea which customer sent them.' },
+    { from: 'api', to: 'pay', label: 'charge', kind: 'data', note: 'The provider has its own logs and its own dashboard, and shows the shop only a status page.' },
+    { at: 'api', note: 'Each system keeps a record that makes sense inside its own walls. The request itself, as one thing, is recorded nowhere.', tag: { api: 'no whole view' } },
+  ]}
+/>
+
+[Logs](#/devops/ops-logs) and [metrics](#/devops/ops-metrics-alerting) work well inside one system. The
+trouble starts when one customer action crosses several: the shop is no longer a single program but a chain.
+Tracing is the third signal, and it exists for chains. Step 2 shows the problem it solves.
+
+## Slow, but where?
+<StepMeta short="The question" kind="problem" />
+
+<Flow
+  label="The p95 of POST /orders is 2.1 seconds, the API logs show only the total, and each dependency blames the other"
+  w={24}
+  h={10.5}
+  nodes={[
+    { id: 'web', label: 'web shop', sub: 'Ana waits', x: 0.5, y: 4, w: 4.4, h: 2, kind: 'client' },
+    { id: 'api', label: 'shop API', sub: 'total: 2.1 s', x: 9, y: 4, w: 5, h: 2, kind: 'server' },
+    { id: 'pg', label: 'Postgres', sub: 'db-1', x: 18.5, y: 0.8, w: 5, h: 2, kind: 'db' },
+    { id: 'pay', label: 'payment provider', sub: 'payments.example.org', x: 18.2, y: 7.2, w: 5.6, h: 2, kind: 'external' },
+  ]}
+  hops={[
+    { from: 'web', to: 'api', label: 'POST /orders', note: 'Ana presses Pay. The browser starts a timer in her head, and the support queue starts another.' },
+    { from: 'api', to: 'pg', label: 'queries', kind: 'data', note: 'The API reads the products and inserts the order. The database team says its dashboard looks normal.' },
+    { from: 'api', to: 'pay', label: 'charge', kind: 'data', note: 'The API calls the payment provider. Its status page says all is well.' },
+    { from: 'api', to: 'web', label: '201 after 2.1 s', kind: 'response', note: 'Everything answered, and the request still took two seconds. The API log has one line with the total and nothing about the parts.', set: { api: 'hot' } },
+    { at: 'api', note: 'Each system sees only its own slice. Nobody has the whole picture of one request, which is what a trace is.', tag: { api: 'who is slow?' } },
+  ]}
+/>
+
+Why is this hard? In one process you could time every function. Across several, each system has its own clock,
+its own log and its own dashboard, and a request can only be followed if every hop agrees on **one id**.
+
+A **trace** is the record of one request through the system. It answers questions that metrics and logs
+cannot: which dependency is slow for *this* request, how many database calls one order makes, and what
+happened before the error. The cost is in work: every service must pass the id on, and the data is large, so
+step 7 is about keeping only some of it.
+
+## Traces and spans
+<StepMeta short="Traces, spans" kind="idea" />
+
+<Flow
+  label="One trace for POST /orders is a tree of spans: the API span is the parent, and the query, insert and payment call are its children"
+  w={24}
+  h={11}
+  nodes={[
+    { id: 'root', label: 'POST /orders', sub: 'span, 2,100 ms', x: 0.5, y: 4.5, w: 5.4, h: 2, kind: 'server' },
+    { id: 'val', label: 'validate cart', sub: '3 ms', x: 10, y: 0.5, w: 5, h: 2, kind: 'worker' },
+    { id: 'sel', label: 'SELECT products', sub: '8 ms', x: 10, y: 4.5, w: 5, h: 2, kind: 'db' },
+    { id: 'ins', label: 'INSERT order', sub: '31 ms', x: 10, y: 8.5, w: 5, h: 2, kind: 'db' },
+    { id: 'pay', label: 'POST /charges', sub: '2,050 ms', x: 18.5, y: 8.5, w: 5.2, h: 2, kind: 'external' },
+  ]}
+  hops={[
+    { at: 'root', note: 'The first span is the root. It has a name, a start time, a duration, and attributes such as the HTTP method and the route. Its parent is nothing.', tag: { root: 'trace 4bf9…' }, set: { root: 'active' } },
+    { from: 'root', to: 'val', label: 'child span', kind: 'event', note: 'Each unit of work becomes a span whose parent is the span that called it. Validation takes 3 ms.', set: { val: 'good' } },
+    { from: 'root', to: 'sel', label: 'child span', kind: 'event', note: 'A database call is also a span, with the statement name as an attribute. 8 ms.', set: { sel: 'good' } },
+    { from: 'root', to: 'ins', label: 'child span', kind: 'event', note: 'The insert takes 31 ms. Together the local work is under 50 ms.', set: { ins: 'good' } },
+    { from: 'ins', to: 'pay', label: 'then child span', kind: 'event', note: 'The call to the payment provider is a span too, and here it takes 2,050 ms. The tree makes the answer plain.', set: { pay: 'hot' } },
+  ]}
+/>
+
+What is in a trace? A **span** is one timed operation: a **name**, a **start**, a **duration**, key-value
+**attributes**, and a link to its **parent** span. A **trace** is the tree of all spans that share one
+**trace id**. The root span is the entry point, and its children are the calls it made.
+
+Read the trace in the flow like a Gantt chart of the request. The root takes 2,100 ms. The children add up to
+about 2,100 ms as well, and the payment span alone is 2,050 ms. The lesson is not that the shop's code is slow;
+it is that **one call to an outside provider** is, and the metrics from the API alone could never say so.
+
+Useful attributes (use the standard names that OpenTelemetry defines, so tools can recognise them): the
+method and route, the status code, the database statement type, the host called. As with metric labels, keep
+secrets and personal data out. A trace is another store that many people can read.
+
+## traceparent across a hop
+<StepMeta short="traceparent" kind="technique" />
+
+<Flow
+  label="The API puts its trace id into a traceparent header on the call to the payment provider, so the provider's spans join the same trace"
+  w={24}
+  h={10.5}
+  nodes={[
+    { id: 'web', label: 'web shop', x: 0.5, y: 4, w: 4.4, h: 2, kind: 'client' },
+    { id: 'api', label: 'shop API', x: 9, y: 4, w: 5, h: 2, kind: 'server' },
+    { id: 'pay', label: 'payment provider', sub: 'payments.example.org', x: 18.2, y: 4, w: 5.6, h: 2, kind: 'external' },
+    { id: 'tr', label: 'trace store', x: 9, y: 8.5, w: 5, h: 1.8, kind: 'db' },
+  ]}
+  hops={[
+    { from: 'web', to: 'api', label: 'POST /orders', note: 'No traceparent comes in from this browser call, so the API starts a new trace and makes a trace id.', tag: { api: 'new trace' } },
+    { at: 'api', note: 'It makes a span id for its own span. From now on every outgoing call carries trace id + the current span id as the parent.', tag: { api: 'span 00f0…' } },
+    { from: 'api', to: 'pay', label: 'traceparent', kind: 'data', note: 'The header goes on the outgoing request. This is context propagation: the receiver learns which trace it belongs to and which span called it.', tag: { pay: 'same trace' } },
+    { at: 'pay', note: 'A provider that supports the standard starts its own span as a child of the one in the header. If it does not, the trace has a gap at this hop.', set: { pay: 'active' } },
+    { from: 'api', to: 'tr', label: 'spans, in batches', kind: 'data', note: 'Each service sends its spans to the trace store on its own. The store joins them by trace id.', set: { tr: 'good' } },
+  ]}
+/>
+
+How does the second service know it belongs to the same trace? The first one sends the id in a header. The W3C
+**Trace Context** standard names it `traceparent`, and every major tracing tool understands it:
+
+```http
+POST /v1/charges HTTP/1.1
+Host: payments.example.org
+traceparent: 00-4bf92f3577b34da6a3ce929d0e0e4736-00f067aa0ba902b7-01
+Content-Type: application/json
+```
+
+The value has four parts joined by dashes:
+
+- `00` is the version of the format.
+- `4bf92f3577b34da6a3ce929d0e0e4736` is the **trace id**: 32 hex digits, the same in every span of the trace.
+- `00f067aa0ba902b7` is the **parent span id**: 16 hex digits, the span that made this call.
+- `01` is the flags. Bit one means "sampled": the caller decided to record this trace (see step 7).
+
+The same header must pass through the load balancer and any proxy on the way, the same as `x-request-id`
+did in [Logging & Request Ids](#/frameworks/ex-logging). A hop that drops it splits one trace into two. This
+is the main reason a trace has gaps in practice.
+
+## Instrumenting the shop API
+<StepMeta short="Instrumenting" kind="technique" />
+
+<Flow
+  label="The OpenTelemetry SDK loads before the app, wraps http, express and pg, and exports spans without touching the order handler"
+  w={24}
+  h={11}
+  nodes={[
+    { id: 'node', label: 'node process', sub: 'dist/server.js', x: 0.5, y: 4.5, w: 5, h: 2, kind: 'server' },
+    { id: 'sdk', label: 'OTel SDK', sub: 'tracing.js, loaded first', x: 9.5, y: 4.5, w: 5.6, h: 2, kind: 'pattern' },
+    { id: 'lib', label: 'http, express, pg', sub: 'wrapped by the SDK', x: 9.5, y: 8.6, w: 5.6, h: 2, kind: 'plain' },
+    { id: 'col', label: 'collector', sub: 'localhost:4318', x: 19, y: 4.5, w: 4.8, h: 2, kind: 'worker' },
+  ]}
+  hops={[
+    { from: 'node', to: 'sdk', label: 'preload', kind: 'event', note: 'The SDK file runs before the server starts, with node --require. It has to patch libraries before the app imports them.' },
+    { from: 'sdk', to: 'lib', label: 'auto-instrument', kind: 'event', note: 'The auto-instrumentation package wraps the common libraries. Each incoming request and each query becomes a span with no change to the handlers.', tag: { lib: 'wrapped' }, set: { lib: 'good' } },
+    { at: 'sdk', note: 'The SDK also reads the incoming traceparent and sets it again on every outgoing call. Propagation comes with it.', tag: { sdk: 'service shop-api' } },
+    { from: 'sdk', to: 'col', label: 'OTLP over HTTP', kind: 'data', note: 'Spans leave in batches to a collector on the same host. If it is slow, the app keeps serving.', set: { col: 'good' } },
+  ]}
+/>
+
+What does it take to get spans out of the shop API? With OpenTelemetry (**OTel**), a CNCF project with
+vendor-neutral APIs, SDKs and a wire protocol (**OTLP**), the minimum is one file that loads first. A sketch
+for Node (illustrative; check the package names and options against the OTel docs for your version):
+
+```ts
+import { NodeSDK } from '@opentelemetry/sdk-node';
+import { OTLPTraceExporter } from
+  '@opentelemetry/exporter-trace-otlp-http';
+import { getNodeAutoInstrumentations } from
+  '@opentelemetry/auto-instrumentations-node';
+
+new NodeSDK({
+  serviceName: 'shop-api',
+  traceExporter: new OTLPTraceExporter({
+    url: 'http://localhost:4318/v1/traces',
+  }),
+  instrumentations: [getNodeAutoInstrumentations()],
+}).start();
+```
+
+The unit file from [systemd & Services](#/devops/ops-systemd-services) then starts the app with
+`node --require ./dist/tracing.js dist/server.js`, so the SDK is ready first. **Auto-instrumentation** gives
+spans for HTTP, Express and `pg` without code changes. For business steps you add **manual spans** around
+your own work, such as "apply discount". Port 4318 is the default for OTLP over HTTP, and the SDK also reads
+standard `OTEL_` environment variables for the service name and the exporter address, so these can live in
+`/etc/shop-api/env` like any other setting.
+
+Tracing adds some overhead to every request: a little CPU for the spans, a little memory for the batch. It is
+usually small, but measure it, as step 7 depends on how many spans you record.
+
+## The collector: receive, process, export
+<StepMeta short="Collector" kind="technique" />
+
+<Flow
+  label="The OpenTelemetry Collector receives OTLP from the API, processes it by batching and dropping attributes, and exports to a trace store"
+  w={24}
+  h={12}
+  zones={[
+    { x: 8.2, y: 0.1, w: 7.8, h: 11.6, title: 'collector' },
+  ]}
+  nodes={[
+    { id: 'api', label: 'shop API', sub: 'api-1, api-2', x: 0.4, y: 5, w: 5.4, h: 2, kind: 'server' },
+    { id: 'rx', label: 'receiver', sub: 'otlp', x: 9.2, y: 0.6, w: 5.4, h: 1.8, kind: 'worker' },
+    { id: 'px', label: 'processors', sub: 'batch, filter', x: 9.2, y: 5, w: 5.4, h: 1.8, kind: 'worker' },
+    { id: 'ex', label: 'exporter', sub: 'otlp out', x: 9.2, y: 9.4, w: 5.4, h: 1.8, kind: 'worker' },
+    { id: 'tr', label: 'trace store', sub: 'Tempo, Jaeger', x: 18.6, y: 9.4, w: 5, h: 1.8, kind: 'db' },
+  ]}
+  hops={[
+    { from: 'api', to: 'rx', label: 'OTLP spans', kind: 'data', note: 'The app speaks one protocol to one nearby address. It does not know what store sits behind it.' },
+    { from: 'rx', to: 'px', label: 'spans', kind: 'data', note: 'The receiver decodes them and hands them to a chain of processors.' },
+    { at: 'px', note: 'Processors do the work the app should not: batch spans for efficiency, add the host and environment, drop attributes that hold personal data, and sample.', tag: { px: 'batch + redact' }, set: { px: 'active' } },
+    { from: 'px', to: 'ex', label: 'batches', kind: 'data', note: 'What remains goes to the exporters. You can send the same spans to two places, for example a trace store and a debug file.' },
+    { from: 'ex', to: 'tr', label: 'export', kind: 'data', note: 'Swapping the store means editing the collector config, not redeploying the API.', set: { tr: 'good' } },
+  ]}
+/>
+
+Why run a collector at all? The SDK can export straight to a store, but a **Collector** between them moves
+decisions out of the app. It has three stages, each configured in YAML: **receivers** take data in (OTLP,
+and others), **processors** change it, **exporters** send it out. The same pipeline can carry traces, metrics
+and logs.
+
+Reasons to put one in front of the store:
+
+- **One place for policy:** batching, retries, redaction and sampling are set once, not in every service.
+- **Less coupling:** the API speaks OTLP to `localhost`. Changing from Jaeger to Tempo, or to a hosted
+  vendor, touches the collector only.
+- **Resilience:** it buffers when the store is slow, the same job as the buffer in
+  [Logs in Production](#/devops/ops-logs).
+
+A common layout is an **agent** collector on every host plus a **gateway** collector for the cluster. That
+gateway is where tail sampling (the next step) runs, because it must see all spans of a trace together.
+
+## Head vs tail sampling
+<StepMeta short="Sampling" kind="idea" />
+
+<Flow
+  label="Head sampling keeps a random 10% decided at the start and misses a rare error, while tail sampling waits for the trace to end and keeps every error and slow one"
+  w={24}
+  h={11.5}
+  nodes={[
+    { id: 'api', label: 'shop API', sub: '1 order/s', x: 0.5, y: 4.8, w: 4.6, h: 2, kind: 'server' },
+    { id: 'head', label: 'head sampler', sub: 'decides at the start', x: 9, y: 1, w: 5.6, h: 2, kind: 'worker' },
+    { id: 'tail', label: 'tail sampler', sub: 'decides at the end', x: 9, y: 8.5, w: 5.6, h: 2, kind: 'worker' },
+    { id: 'st', label: 'trace store', sub: 'what is kept', x: 18.6, y: 4.8, w: 5, h: 2, kind: 'db' },
+  ]}
+  hops={[
+    { from: 'api', to: 'head', label: 'every trace', note: 'Head sampling decides when the root span starts, with no knowledge of how it ends. A simple rule: keep 1 trace in 10.', tag: { head: '10%' } },
+    { from: 'head', to: 'st', label: '1 in 10', kind: 'data', note: 'Cheap, since dropped traces make no spans. The sampled flag in traceparent tells every service the same decision.', set: { st: 'active' } },
+    { at: 'head', note: 'But an error that happens once in 500 requests is kept 1 time in 10. Most rare failures are not in the store when you look for them.', tag: { head: 'misses errors' }, set: { head: 'hot' } },
+    { from: 'api', to: 'tail', label: 'all spans', kind: 'data', note: 'Tail sampling holds every span in memory until the trace is complete, usually for some seconds.' },
+    { from: 'tail', to: 'st', label: 'errors + slow', kind: 'data', note: 'Now it can keep every trace with an error or over 1 second, plus 5% of the rest. The interesting ones survive.', tag: { st: 'errors kept' }, set: { st: 'good', tail: 'good' } },
+  ]}
+/>
+
+At 1 order per second, a full day is 86,400 traces for `POST /orders`, and each has many spans. Keeping all
+of them gets expensive quickly, so tracing systems **sample**: keep some, drop the rest. There are two
+places to decide.
+
+- **Head sampling** decides at the start of the trace. It is cheap and simple, and in the SDK it is a setting
+  (for example the `OTEL_TRACES_SAMPLER` variable). Its weakness: it cannot know the trace will fail or be
+  slow, so rare problems are thrown away at the same rate as everything else.
+- **Tail sampling** decides after the trace ends. A collector buffers whole traces and applies rules: keep
+  all errors, all above a duration, and a small share of the rest. It keeps what you will look for. The costs
+  are memory in the collector and the need that **all spans of a trace reach the same collector instance**.
+
+Many teams combine them: a modest head rate to protect the pipeline, a tail policy at the gateway that keeps
+all errors and slow traces. Whatever you choose, state it on the team page, because a trace that is missing
+from the store is easy to mistake for a request that never happened.
+
+## Logs, metrics, traces joined by ids
+<StepMeta short="Joining signals" kind="solution" />
+
+<Flow
+  label="An alert shows a latency spike, the metric points at a slow trace by exemplar, the trace shows the payment span, and its trace id finds the log lines"
+  w={24}
+  h={11.5}
+  nodes={[
+    { id: 'oc', label: 'on-call engineer', x: 0.5, y: 4.8, w: 5.4, h: 2, kind: 'client' },
+    { id: 'me', label: 'metrics', sub: 'p95 spike', x: 9.5, y: 0.8, w: 5, h: 2, kind: 'db' },
+    { id: 'tr', label: 'traces', sub: 'trace 4bf9…', x: 9.5, y: 4.8, w: 5, h: 2, kind: 'db' },
+    { id: 'lg', label: 'logs', sub: 'traceId in each line', x: 9.5, y: 8.8, w: 5.4, h: 2, kind: 'db' },
+    { id: 'pay', label: 'payment span', sub: '2,050 ms', x: 18.8, y: 4.8, w: 5, h: 2, kind: 'external' },
+  ]}
+  hops={[
+    { from: 'oc', to: 'me', label: 'p95 alert', kind: 'event', note: 'The metric says that something is slow and since when. It cannot say why.', set: { me: 'hot' } },
+    { from: 'me', to: 'tr', label: 'example trace id', kind: 'data', note: 'Some stores keep a trace id with a slow sample, called an exemplar. One click goes from the graph to a real slow request.' },
+    { from: 'tr', to: 'pay', label: 'longest span', note: 'The trace shows where the time went: the call to the payment provider.', set: { pay: 'hot' } },
+    { from: 'tr', to: 'lg', label: 'traceId=4bf9…', kind: 'data', note: 'Every log line carries the same trace id, put there by the logger from the active span. One search returns the lines of this request.', set: { lg: 'good' } },
+    { from: 'lg', to: 'oc', label: 'timeout retry x3', kind: 'response', note: 'The log says the API retried the charge three times after timeouts. That explains the 2,050 ms and the fix: a shorter timeout and fewer retries.', set: { oc: 'good' } },
+  ]}
+/>
+
+The three signals are strongest together, and ids are the glue. **Metrics** say that something is wrong and
+how widely. **Traces** say where in the request. **Logs** say what the code was doing and why. Moving between
+them is quick when they share keys:
+
+- **Trace id in every log line.** The logger reads the active span and adds `traceId` (and `spanId`) next to
+  `reqId`. The log lesson's search by request id then also works by trace id.
+- **Exemplars** on histograms link a bucket to a trace id.
+- **The same resource attributes**, `service.name=shop-api`, `deployment.environment=production` and the
+  version, on all three, so you can compare `v1.4.0` with `v1.5.0` in all three views.
+
+OpenTelemetry defines the three signals and the correlation between them in one set of conventions, which is
+the main reason to prefer it over a separate tool per signal. Tracing is a diagnostic tool; the next lesson
+uses the numbers from metrics to set [SLOs and error budgets](#/devops/ops-slos-error-budgets).
+
+## Recap
+<StepMeta short="Recap" kind="recap" />
+
+<Flow
+  label="A trace id travels in traceparent through every call, the SDK and collector turn it into spans in a store, sampling keeps the useful ones, and ids join the signals"
+  w={24}
+  h={10}
+  nodes={[
+    { id: 'hdr', label: 'traceparent', sub: 'trace id', x: 0.1, y: 3.9, w: 4, h: 2, kind: 'interface' },
+    { id: 'sdk', label: 'SDK', sub: 'spans', x: 6.7, y: 3.9, w: 4, h: 2, kind: 'server' },
+    { id: 'col', label: 'collector', sub: 'sample', x: 13.3, y: 3.9, w: 4, h: 2, kind: 'worker' },
+    { id: 'st', label: 'store', sub: 'joined by id', x: 19.9, y: 3.9, w: 4, h: 2, kind: 'db' },
+  ]}
+  hops={[
+    { from: 'hdr', to: 'sdk', label: 'propagate', note: 'Every service reads the header and passes it on, so all its spans share one trace id.' },
+    { from: 'sdk', to: 'col', label: 'OTLP', kind: 'data', note: 'The app exports to a nearby collector and stays out of the store details.' },
+    { from: 'col', to: 'st', label: 'sampled', kind: 'data', note: 'Head and tail sampling decide what is worth storing: keep the errors and the slow.' },
+    { at: 'st', note: 'With the trace id in logs and exemplars on metrics, one id moves you from a graph to a request to a line of text.', tag: { st: 'one id' }, set: { st: 'good' } },
+  ]}
+/>
+
+What should the shop do about tracing?
+
+- A **trace** is a tree of **spans** for one request; a span has a name, timing, attributes and a parent.
+- The W3C `traceparent` header carries the trace id and parent span id across every hop. A dropped header
+  splits a trace.
+- **OpenTelemetry** gives the SDK, auto-instrumentation, the OTLP protocol and the **Collector** (receive,
+  process, export). The app talks to a collector, not to a store.
+- **Head sampling** is cheap and misses rare errors. **Tail sampling** keeps errors and slow traces but needs
+  buffering and one collector per trace.
+- Put the **trace id into every log line**, and use exemplars, to move from a metric to a trace to the logs.
+
+Next, [SLOs, Error Budgets & Burn Rates](#/devops/ops-slos-error-budgets) turns the numbers into a decision:
+how reliable the shop needs to be, and how fast to react when it is not.

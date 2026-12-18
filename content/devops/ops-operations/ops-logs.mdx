@@ -1,0 +1,379 @@
+---
+title: "Logs in Production"
+order: 1
+group: "Observability"
+summary: "Collect and use logs across servers: structured JSON lines, levels, request and trace ids, shipping logs from stdout to a central store, retention and cost, and keeping secrets and personal data out."
+minutes: 15
+level: intermediate
+status: ready
+learn:
+  - text: Why grepping one server at a time stops working with two or more
+    step: 2
+  - text: What a structured log line holds, and why a request id is the key field
+    step: 3
+  - text: How a line travels from stdout through journald and an agent to a store
+    step: 4
+  - text: Why a buffer sits in the shipping pipeline
+    step: 5
+  - text: How one request id finds a whole request across hosts
+    step: 6
+  - text: How volume drives cost, and what retention, levels and sampling do about it
+    step: 7
+---
+
+Ana pays for 2 Mugs and a Cap at 14:00 and sees an error page. She writes to support. Sam, who is on call,
+has one clue: the time. The only record of what the API did is the logs it wrote. **Logs** are the
+timestamped lines a process writes about what it did, and in production they are often the first and the
+last thing you have.
+
+This lesson is the operator's side: where the lines go once they leave the process, and how you search
+them across hosts. [Logging](#/backend/logging) covers what to write, and [Logging & Request
+Ids](#/frameworks/ex-logging) adds pino and the `req_8f2a91` request id to the shop API. System Design has
+the overview in [Observability](#/system-design/observability). The next lessons add
+[metrics](#/devops/ops-metrics-alerting) and [traces](#/devops/ops-tracing).
+
+Every step has a **flow** on the stage. Boxes are people, hosts and tools; messages are log lines,
+queries and signals. **Pause**, **Step** and **Replay** sit next to the note.
+
+## Where did Ana's order go?
+<StepMeta short="The question" kind="problem" />
+
+<Flow
+  label="Ana's checkout fails, support passes the time to the on-call engineer, and the only evidence is whatever the API wrote down"
+  w={24}
+  h={10.5}
+  nodes={[
+    { id: 'ana', label: 'Ana', sub: 'checkout fails', x: 0.5, y: 4, w: 4.4, h: 2, kind: 'client' },
+    { id: 'sup', label: 'support', sub: 'ticket 2041', x: 9.5, y: 0.8, w: 5, h: 2, kind: 'client' },
+    { id: 'oc', label: 'on-call engineer', sub: 'Sam', x: 9.5, y: 7.2, w: 5.4, h: 2, kind: 'client' },
+    { id: 'api', label: 'shop API', sub: 'api-1 or api-2', x: 18.5, y: 7.2, w: 5, h: 2, kind: 'server' },
+  ]}
+  hops={[
+    { from: 'ana', to: 'sup', label: 'my order failed', kind: 'error', note: 'Ana does not know about hosts or status codes. She knows the time and what she clicked.', set: { ana: 'hot' } },
+    { from: 'sup', to: 'oc', label: 'around 14:00', kind: 'event', note: 'The ticket says one thing: about 14:00 today, an order with a Mug and a Cap.' },
+    { from: 'oc', to: 'api', label: 'what happened?', note: 'Sam cannot ask the process. It has no memory of the request and may have served ten thousand since.' },
+    { at: 'api', note: 'What the process wrote while it ran is all that is left. Every log line is a small answer to a question asked later.', tag: { api: 'only the log' } },
+    { from: 'api', to: 'oc', label: 'log lines', kind: 'data', note: 'If the lines say which request, which route and which status, Sam finds the failure in a minute. If they do not, Sam is guessing.', set: { oc: 'active' } },
+  ]}
+/>
+
+What does Sam need from the log? Three things. The line must exist, it must say what happened, and it must be
+findable among all the others. A busy API writes millions of lines a day, so a line is only useful if you can
+get to it by something you know: a time, a route, a user's request.
+
+The tools below move lines from the process to a place where you can search them. Steps 2 and 3 show why the
+first, simple approach breaks and what a better line looks like. Steps 4 and 5 follow the line to a central
+store. Steps 6 to 8 are about using it: searching, paying for it and keeping it clean.
+
+## ssh into each box to grep
+<StepMeta short="ssh and grep" kind="problem" />
+
+<Flow
+  label="Sam logs in to api-1, finds nothing, logs in to api-2, and the file for the hour has already rotated away"
+  w={24}
+  h={10.5}
+  nodes={[
+    { id: 'oc', label: 'Sam', sub: 'a laptop', x: 0.5, y: 4, w: 4.4, h: 2, kind: 'client' },
+    { id: 'a1', label: 'api-1', sub: '/var/log, journal', x: 9.5, y: 0.8, w: 5.4, h: 2, kind: 'server' },
+    { id: 'a2', label: 'api-2', sub: '/var/log, journal', x: 9.5, y: 7.2, w: 5.4, h: 2, kind: 'server' },
+    { id: 'lb', label: 'load balancer', sub: 'picks a host per request', x: 18.5, y: 4, w: 5.2, h: 2, kind: 'external' },
+  ]}
+  hops={[
+    { from: 'oc', to: 'a1', label: 'ssh, then grep', note: 'The first guess is api-1. Sam opens a shell and greps for POST /orders around 14:00.' },
+    { from: 'a1', to: 'oc', label: '0 matches', kind: 'error', note: 'Nothing. But that does not mean no failure: the balancer may have sent Ana to the other host.', set: { a1: 'normal' } },
+    { from: 'oc', to: 'a2', label: 'ssh, then grep', note: 'Same search on api-2. With 2 hosts this is annoying. With 20 it is a long afternoon.' },
+    { from: 'a2', to: 'oc', label: 'file rotated', kind: 'error', note: 'The log of the hour was compressed and moved. A host that is replaced in a deploy takes its disk with it.', set: { a2: 'hot' } },
+    { at: 'lb', note: 'Requests are spread over the hosts, so the lines for one customer are scattered. The balancer does not write the host into the order.', tag: { lb: 'spread' } },
+  ]}
+/>
+
+What is wrong with logging in to the server? Four things at once:
+
+- **One host at a time.** Each request lives on whichever host served it. You search every host and merge by hand.
+- **Short lives.** Hosts get replaced in deploys and logs on a local disk go with them. Rotation deletes old
+  files to save space, usually after a few days.
+- **Access.** Every engineer who debugs needs a shell on production. That is a security cost, see
+  [Files, Permissions & Users](#/devops/ops-files-permissions).
+- **Plain text.** A line such as `order 42 failed for ana` is easy to read and hard to query. Which field is
+  the order? Which is the status?
+
+The fix has two halves: make the lines structured (step 3) and keep them in one place, away from the hosts
+(steps 4 and 5).
+
+## One JSON line per event
+<StepMeta short="JSON lines" kind="technique" />
+
+<Flow
+  label="The order handler writes one JSON line when POST /orders finishes, and every field is a name a search can use"
+  w={24}
+  h={10.5}
+  nodes={[
+    { id: 'web', label: 'web shop', sub: 'Ana', x: 0.5, y: 4, w: 4.4, h: 2, kind: 'client' },
+    { id: 'api', label: 'shop API', sub: 'api-2, v1.4.0', x: 9.5, y: 4, w: 5, h: 2, kind: 'server' },
+    { id: 'out', label: 'stdout', sub: 'one line per event', x: 18.5, y: 0.8, w: 5, h: 2, kind: 'plain' },
+    { id: 'pg', label: 'Postgres', sub: 'db-1', x: 18.5, y: 7.2, w: 5, h: 2, kind: 'db' },
+  ]}
+  hops={[
+    { from: 'web', to: 'api', label: 'POST /orders', note: 'The request carries or gets an id, here req_8f2a91, that follows it through the code.', tag: { api: 'req_8f2a91' } },
+    { from: 'api', to: 'pg', label: 'INSERT order', kind: 'data', note: 'The handler writes the order. The transaction fails on a connection error.', set: { pg: 'down' } },
+    { from: 'pg', to: 'api', label: 'connection reset', kind: 'error', note: 'The pool lost a connection to db-1. The handler returns 500.', set: { api: 'hot' } },
+    { at: 'api', note: 'Now the request is over, and the middleware writes one line with everything known about it: route, status, time, id.' },
+    { from: 'api', to: 'out', label: 'JSON line', kind: 'data', note: 'One line, one event, one JSON object. Every field has a name, so a tool can filter on status or route with no pattern matching.', tag: { out: 'level error' } },
+  ]}
+/>
+
+What does a line that is easy to search look like? A **structured log** is one JSON object per line. The fields
+are the same for every request, so a store can index them. This is the failed order from Ana's checkout (the
+values are illustrative):
+
+```json
+{"time":"2026-12-18T14:00:07.412Z","level":"error","host":"api-2",
+"version":"v1.4.0","reqId":"req_8f2a91","method":"POST","route":"/orders",
+"status":500,"durationMs":31,"msg":"order insert failed",
+"err":"connection terminated unexpectedly"}
+```
+
+The line above is broken only for display; the real one has no line breaks. The pino fields in
+[Logging & Request Ids](#/frameworks/ex-logging) are named a little differently, but the idea is the same.
+
+Fields worth having in every line:
+
+- **time** in UTC, with milliseconds, so lines from two hosts sort correctly.
+- **level**: `debug`, `info`, `warn` or `error`. A level is how serious the event is, and it lets you keep
+  `error` for months and `debug` for hours.
+- **host** and **version**, so a bad release shows up as a pattern.
+- **reqId**: the id that ties every line of one request together. It is the key field of this lesson.
+- **route**, **status** and **durationMs**, the same facts a metric would count.
+
+Log the route pattern (`/orders/:id`), not the raw URL, if you ever want to count by route. Step 8 covers what
+must never go in.
+
+## From stdout to journald to an agent
+<StepMeta short="stdout to agent" kind="technique" />
+
+<Flow
+  label="The API writes to stdout, systemd captures it in the journal, and an agent on the host reads the journal and ships each line onward"
+  w={24}
+  h={10.5}
+  zones={[
+    { x: 0.2, y: 0.2, w: 17.6, h: 10, title: 'api-1' },
+  ]}
+  nodes={[
+    { id: 'api', label: 'shop API', sub: 'node dist/server.js', x: 0.8, y: 3.4, w: 5, h: 2.2, kind: 'server' },
+    { id: 'jd', label: 'journald', sub: 'shop-api.service', x: 6.8, y: 6.6, w: 4.8, h: 2.2, kind: 'plain' },
+    { id: 'ag', label: 'log agent', sub: 'reads the journal', x: 12.4, y: 3.4, w: 4.8, h: 2.2, kind: 'worker' },
+    { id: 'st', label: 'central store', sub: 'searchable', x: 19.2, y: 3.4, w: 4.4, h: 2.2, kind: 'db' },
+  ]}
+  hops={[
+    { from: 'api', to: 'jd', label: 'stdout', kind: 'data', note: 'The app does no file handling. It prints the line and moves on. That is the twelve-factor rule: logs are a stream, not a file.' },
+    { at: 'jd', note: 'systemd connected stdout and stderr of the unit to the journal. It adds the unit name and a timestamp, and rotates by size.', tag: { jd: 'buffered' } },
+    { from: 'jd', to: 'ag', label: 'new entries', kind: 'data', note: 'The agent follows the journal like journalctl -f does and remembers how far it has read.' },
+    { at: 'ag', note: 'It adds labels that the app does not know, such as host, environment and service, and parses the JSON into fields.', tag: { ag: 'host=api-1' } },
+    { from: 'ag', to: 'st', label: 'batch of lines', kind: 'data', note: 'Lines travel in batches over the network, so one slow request does not become one slow write.', set: { st: 'good' } },
+  ]}
+/>
+
+How does a line get off the host? The app writes to **stdout** and stops there. The platform takes over:
+systemd's **journald** on a VM (see [systemd & Services](#/devops/ops-systemd-services), where
+`journalctl -u shop-api -f` reads the same stream), a container runtime's log driver in a container.
+
+An **agent** runs next to the app on every host. It reads what the platform captured, adds labels, and
+sends it on. Fluent Bit and Vector are two common agents, and the same idea works in a cloud platform's own
+collector. There are two reasons to keep this outside the app:
+
+- **The app stays simple.** It has no network call to a log server that could slow a request down or fail.
+- **One place to change.** Moving to another store means changing the agent's config on each host, not the code.
+
+In plain words: the app says it, the platform hears it, the agent carries it.
+
+## The shipping pipeline and its buffer
+<StepMeta short="Pipeline" kind="technique" />
+
+<Flow
+  label="Agents on api-1 and api-2 send lines to a buffer, the buffer absorbs a burst and a store outage, and the store indexes the lines for search"
+  w={24}
+  h={11}
+  nodes={[
+    { id: 'a1', label: 'agent api-1', x: 0.5, y: 1, w: 4.8, h: 2, kind: 'worker' },
+    { id: 'a2', label: 'agent api-2', x: 0.5, y: 8, w: 4.8, h: 2, kind: 'worker' },
+    { id: 'q', label: 'buffer', sub: 'a queue on disk', x: 10, y: 4.5, w: 4.8, h: 2, kind: 'queue' },
+    { id: 'st', label: 'log store', sub: 'index + search', x: 19, y: 4.5, w: 4.8, h: 2, kind: 'db' },
+  ]}
+  hops={[
+    { from: 'a1', to: 'q', label: 'lines', kind: 'data', note: 'Each host pushes into the same buffer. During an incident the rate rises just when you need the logs most.', tag: { q: '3,000 lines/s' }, set: { q: 'hot' } },
+    { from: 'a2', to: 'q', label: 'lines', kind: 'data', note: 'api-2 does the same, so the buffer sees both hosts at once.' },
+    { from: 'q', to: 'st', label: 'bulk write', kind: 'data', note: 'The store takes bulk writes. It indexes each line so a search can find a reqId in seconds.', set: { st: 'active' } },
+    { from: 'q', to: 'st', label: 'write refused', kind: 'error', note: 'The store is overloaded after the burst and refuses writes for a minute.', set: { st: 'down' } },
+    { at: 'q', note: 'The buffer keeps the lines on disk and retries. Without it the agent must either block the host or drop lines.', tag: { q: 'holding 40k' } },
+    { from: 'q', to: 'st', label: 'retry, in order', kind: 'data', note: 'The store is back. The buffer drains, so the gap in your logs is a delay, not a hole.', tag: { q: 'empty' }, set: { st: 'good', q: 'good' } },
+  ]}
+/>
+
+What if the store is down or slow? The pipeline has four stages: **agent, buffer, store, search**. The buffer is
+the one people skip and then miss. A disk queue or a message queue between agents and store takes up bursts
+and outages, so the shop never has to choose between a stuck host and lost lines.
+
+Things to decide about the pipeline:
+
+- **Delivery.** Most pipelines give *at least once*, so a line can arrive twice. Search results then show a
+  duplicate, and that is a better failure than a missing line.
+- **Order.** Lines from two hosts arrive out of order. That is why every line carries its own timestamp.
+- **Who may read.** The store holds everything the app logged. Give it the same care as the database.
+
+Loki and Elasticsearch or OpenSearch are two common stores, with different trade-offs between indexing
+everything and indexing only labels. The shape in this lesson holds for both. A managed logging service from a
+cloud provider is the third route, and it hides the stages but does not remove them.
+
+## Searching by request id
+<StepMeta short="Search by id" kind="case" />
+
+<Flow
+  label="Sam asks the store for one request id and gets lines from the load balancer, api-2 and the database in time order"
+  w={24}
+  h={10.5}
+  nodes={[
+    { id: 'oc', label: 'Sam', sub: 'a search box', x: 0.5, y: 4, w: 4.4, h: 2, kind: 'client' },
+    { id: 'st', label: 'log store', x: 9.5, y: 4, w: 5, h: 2, kind: 'db' },
+    { id: 'lb', label: 'load balancer line', sub: 'status 500', x: 18.5, y: 0.8, w: 5.2, h: 2, kind: 'plain' },
+    { id: 'a2', label: 'api-2 lines', sub: '3 lines', x: 18.5, y: 7.2, w: 5, h: 2, kind: 'plain' },
+  ]}
+  hops={[
+    { from: 'oc', to: 'st', label: 'time and route', note: 'First a wide search: errors on POST /orders between 13:58 and 14:03. It returns eleven lines, and Sam picks the one with Ana\'s cart total.' },
+    { at: 'st', note: 'Each result carries a reqId. Sam copies req_8f2a91 and searches again for that id alone.', tag: { st: 'req_8f2a91' } },
+    { from: 'st', to: 'lb', label: 'edge line', kind: 'data', note: 'The balancer logged the same id, because it passes x-request-id on. This line says the API answered 500 after 31 ms.' },
+    { from: 'st', to: 'a2', label: 'app lines', kind: 'data', note: 'The same id shows api-2 as the host and a pool error just before the response. The cause is on screen.', set: { a2: 'hot' } },
+    { from: 'st', to: 'oc', label: 'one timeline', kind: 'response', note: 'The lines of one request are one timeline, whichever host wrote them. It took two searches and no shell.', set: { oc: 'good' } },
+  ]}
+/>
+
+What does the search look like? The request id from [Logging & Request Ids](#/frameworks/ex-logging) is the
+join key. A result for `req_8f2a91` reads like this (illustrative; the query syntax depends on the store):
+
+```text
+14:00:07.381  lb     edge    POST /orders  upstream=api-2  reqId=req_8f2a91
+14:00:07.395  api-2  info    order validated  total=2800  reqId=req_8f2a91
+14:00:07.412  api-2  error   order insert failed  err=connection terminated
+                              unexpectedly  reqId=req_8f2a91
+14:00:07.413  api-2  info    request completed  status=500  durationMs=31
+14:00:07.413  lb     edge    status=500  reqId=req_8f2a91
+```
+
+The cart total is 2,800 cents: 2 Mugs at 800 plus a Cap at 1,200. The cause is a lost database connection, and
+there is more to learn from the other lines: are other orders failing the same way, and since when? That is
+what [metrics](#/devops/ops-metrics-alerting) answer, and the trace id in step 8 of
+[tracing](#/devops/ops-tracing) is the same idea one level up.
+
+Two habits make this work: log the id at the edge too, and show the id to users. An error page that says
+`Reference req_8f2a91` turns Ana's report into a search that takes seconds.
+
+## Volume, retention, sampling
+<StepMeta short="Cost" kind="idea" />
+
+<Flow
+  label="Debug lines quadruple the daily volume, the store bill follows, and levels, sampling and retention bring it back down"
+  w={24}
+  h={10.5}
+  nodes={[
+    { id: 'api', label: 'shop API', sub: 'LOG_LEVEL=debug', x: 0.5, y: 4, w: 4.8, h: 2, kind: 'server' },
+    { id: 'ag', label: 'agent', sub: 'filter + sample', x: 9.5, y: 4, w: 4.8, h: 2, kind: 'worker' },
+    { id: 'hot', label: 'hot store', sub: '14 days, fast', x: 18.5, y: 0.8, w: 5, h: 2, kind: 'db' },
+    { id: 'cold', label: 'archive', sub: '1 year, cheap', x: 18.5, y: 7.2, w: 5, h: 2, kind: 'db' },
+  ]}
+  hops={[
+    { from: 'api', to: 'ag', label: '40 GB a day', kind: 'data', note: 'A rollout left LOG_LEVEL=debug on. The same traffic now writes about four times the lines (illustrative numbers).', set: { api: 'hot' }, tag: { api: 'debug on' } },
+    { at: 'ag', note: 'The agent drops debug lines in production, and keeps one in ten of the successful GET /products lines. Errors and orders are never sampled.', tag: { ag: '10 GB/day' }, set: { ag: 'active' } },
+    { from: 'ag', to: 'hot', label: 'recent lines', kind: 'data', note: 'The recent two weeks sit in a fast, costly index, because that is where incidents are searched.', set: { hot: 'good' } },
+    { from: 'hot', to: 'cold', label: 'after 14 days', kind: 'event', note: 'Older lines move to cheap storage. They are slow to search but still there for a late audit or a slow-burning bug.', tag: { cold: 'cheap' } },
+    { at: 'cold', note: 'After a year they are deleted. Retention is a decision about what you need, what the law asks for, and what you can afford.', set: { cold: 'normal' } },
+  ]}
+/>
+
+Why not keep everything forever? Because logs are the cheapest thing to write and the most expensive thing to
+keep. The bill grows with **volume** (lines per second times line size), with **retention** (how long they
+stay searchable) and with the number of fields you index.
+
+The levers, in the order most teams use them:
+
+- **Levels.** Production runs at `info`. Raise a single host to `debug` for an hour while you chase a bug, then
+  put it back. The setting is `LOG_LEVEL` from [Production-Ready Express](#/frameworks/ex-production).
+- **Sampling.** Keep every error and every order, and one in ten of the boring, successful reads.
+- **Retention tiers.** Two weeks fast, a year cheap, then gone. Metrics are far smaller than logs (see
+  [Metrics, Dashboards & Alerts](#/devops/ops-metrics-alerting)), so keep the numbers for a long time and the
+  raw lines for a short one.
+- **Fewer, better lines.** One line per request, not ten. Do not log inside loops.
+
+<Callout kind="watch-out">Sampling is for lines you can afford to lose. If an incident turns out to involve the lines you dropped, you cannot get them back. Sample the successful, repetitive traffic and keep every warning and error.</Callout>
+
+## Redaction and personal data
+<StepMeta short="Redaction" kind="technique" />
+
+<Flow
+  label="A handler logs the whole request body, a card token and an email reach the store, and redaction at the source and at the agent removes them"
+  w={24}
+  h={11}
+  nodes={[
+    { id: 'api', label: 'shop API', sub: 'logs req.body', x: 0.5, y: 4.5, w: 4.8, h: 2, kind: 'server' },
+    { id: 'ag', label: 'agent', sub: 'redaction rules', x: 9.5, y: 4.5, w: 4.8, h: 2, kind: 'worker' },
+    { id: 'st', label: 'log store', sub: 'many readers', x: 18.5, y: 0.8, w: 5, h: 2, kind: 'db' },
+    { id: 'aud', label: 'audit finding', sub: 'ana@example.com in logs', x: 18.5, y: 8.2, w: 5.4, h: 2, kind: 'pattern' },
+  ]}
+  hops={[
+    { from: 'api', to: 'ag', label: 'body in the line', kind: 'error', note: 'A debug statement printed the request body. It holds Ana\'s email, her address and a payment token.', set: { api: 'hot' } },
+    { from: 'ag', to: 'st', label: 'stored as is', kind: 'data', note: 'Without a rule, the store keeps what it is given. Now the data lives for a year, in a system that many people can search.', set: { st: 'hot' } },
+    { from: 'st', to: 'aud', label: 'found later', kind: 'error', note: 'A review finds an email address and a token in the logs. Deleting single lines from an archive is slow and sometimes impossible.', set: { aud: 'down' } },
+    { at: 'api', note: 'Fix one: stop it at the source. The logger is set to redact paths such as the Authorization header and password fields before a line is written.', tag: { api: 'redact at source' }, set: { api: 'good' } },
+    { at: 'ag', note: 'Fix two: a second net. The agent masks patterns such as an email address or a JWT in any message, in case a new field leaks.', tag: { ag: 'masks emails' }, set: { ag: 'good' } },
+  ]}
+/>
+
+What must never be in a log? **Secrets**: `JWT_SECRET`, the `DATABASE_URL` with its password, API keys, tokens,
+session cookies, the `Authorization` header. Anyone who can search the logs can then act as the service or the
+user. **Personal data**: emails, addresses, phone numbers, payment details. Rules such as the GDPR (a European
+privacy law) treat these as data you must protect, limit and be able to delete, and a log is a copy.
+
+Defences, in layers:
+
+1. **Do not log the body.** Log ids and sizes. `orderId=42` is enough; the cart can be looked up in Postgres.
+2. **Redact at the source.** pino can censor listed paths before it writes the line, see
+   [Logging & Request Ids](#/frameworks/ex-logging).
+3. **Redact in the agent** as a safety net for anything new.
+4. **Limit access and retention.** Fewer readers, shorter life.
+5. **Test it.** A unit test that sends a request with a fake password and checks the log output is a cheap
+   guard.
+
+If a secret did reach the logs, treat it as leaked: rotate it first, then clean up. See
+[Secrets](#/devops/ops-secrets).
+
+## Recap
+<StepMeta short="Recap" kind="recap" />
+
+<Flow
+  label="Structured lines leave the app on stdout, travel through an agent and a buffer to a store, are found by request id, and are kept clean and affordable"
+  w={24}
+  h={10}
+  nodes={[
+    { id: 'ln', label: 'JSON line', sub: 'reqId', x: 0.1, y: 3.9, w: 4, h: 2, kind: 'plain' },
+    { id: 'pp', label: 'pipeline', sub: 'agent, buffer', x: 6.7, y: 3.9, w: 4, h: 2, kind: 'worker' },
+    { id: 'st', label: 'store', sub: 'search', x: 13.3, y: 3.9, w: 4, h: 2, kind: 'db' },
+    { id: 'rule', label: 'rules', sub: 'cost, redaction', x: 19.9, y: 3.9, w: 4, h: 2, kind: 'pattern' },
+  ]}
+  hops={[
+    { from: 'ln', to: 'pp', label: 'stdout', kind: 'data', note: 'The app writes one structured line per event and nothing more. The platform and the agent carry it.' },
+    { from: 'pp', to: 'st', label: 'buffered', kind: 'data', note: 'A buffer between agent and store turns an outage into a delay, not a hole.' },
+    { from: 'st', to: 'rule', label: 'kept in check', note: 'Levels, sampling and retention cap the bill. Redaction keeps secrets and personal data out.' },
+    { at: 'rule', note: 'A log nobody can search or afford, or one that leaks, is worse than a small clean one.', tag: { rule: 'useful' }, set: { rule: 'good' } },
+  ]}
+/>
+
+How do you run logs for the shop API?
+
+- Searching host by host breaks with two hosts and a deploy: logs must be **central**.
+- Write **one JSON line per event** with time, level, host, version, `reqId`, route, status and duration.
+- The app writes to **stdout**; journald (or a container log driver) captures it, and an **agent** ships it.
+- A **buffer** between agent and store makes an outage a delay instead of lost lines.
+- Search by **request id** to get one timeline across hosts, and show the id on error pages.
+- Volume, retention and sampling set the cost. Keep every error and order, sample the rest.
+- **Redact** secrets and personal data at the source and again in the agent.
+
+Next, [Metrics, Dashboards & Alerts](#/devops/ops-metrics-alerting) turns the same traffic into numbers you can
+watch without reading a single line.

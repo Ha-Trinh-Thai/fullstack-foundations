@@ -1,0 +1,300 @@
+---
+title: "Reverse Proxies, Load Balancers & TLS"
+order: 8
+group: "Networking for Ops"
+summary: "Put the shop API behind a reverse proxy: layer 4 versus layer 7, TLS termination, certificates that expire and their automatic renewal, forwarded headers, health checks and firewall rules."
+minutes: 15
+level: intermediate
+status: ready
+learn:
+  - text: Why the app sits behind a proxy instead of facing the internet
+    step: 2
+  - text: How a layer 4 balancer differs from a layer 7 reverse proxy
+    step: 3
+  - text: How TLS termination works and how to read a certificate chain
+    step: 4
+  - text: Why certificates expire and how ACME renews them automatically
+    step: 5
+  - text: How X-Forwarded-For reaches the app and why it must trust the proxy
+    step: 6
+  - text: How health checks, draining and firewall rules protect the shop API
+    step: 8
+---
+
+The shop API listens on port 3000 and speaks plain HTTP. The customers' browsers speak HTTPS to `api.shop.example.com`, and two servers, `api-1` and `api-2`, share the traffic. Something has to sit between them: it holds the certificate, picks a server, removes a broken one and passes on the facts the app needs. That something is a **reverse proxy** or a **load balancer**, and operating it is a large part of running a web service.
+
+[HTTPS & TLS](#/backend/https-tls) explains the protocol and [Load Balancing](#/system-design/load-balancing) explains the algorithms. This lesson is about running the front door. Press **Replay**, **Pause** or **Step** under each Flow to follow it hop by hop.
+
+## An expired certificate
+<StepMeta short="Expired certificate" kind="problem" />
+
+<Flow
+  label='A certificate on the front door expires at midnight, browsers refuse the connection, and the shop API behind it is healthy but unreachable'
+  w={24}
+  h={10.5}
+  nodes={[
+    { id: 'ana', label: 'Ana\'s browser', sub: 'HTTPS', x: 0.5, y: 4, w: 5, h: 2, kind: 'client' },
+    { id: 'lb', label: 'load balancer', sub: 'certificate expired', x: 9.5, y: 4, w: 5.5, h: 2, kind: 'external' },
+    { id: 'api', label: 'shop API', sub: 'api-1, healthy', x: 18.5, y: 4, w: 4.5, h: 2, kind: 'server' },
+  ]}
+  hops={[
+    { from: 'ana', to: 'lb', label: 'ClientHello', note: 'The browser starts the TLS handshake and asks the server to prove its identity.' },
+    { from: 'lb', to: 'ana', label: 'certificate', kind: 'data', note: 'The server presents its certificate, valid until yesterday at 00:00.', set: { lb: 'down' } },
+    { at: 'ana', note: 'The browser checks the dates, finds that the certificate expired, and stops. Ana sees a full-page warning and no way to continue.', set: { ana: 'hot' } },
+    { from: 'ana', to: 'lb', label: 'abort', kind: 'error', note: 'No request ever reaches the API. Every customer sees the same warning at once.' },
+    { at: 'api', note: 'The app is healthy and logs nothing unusual. An expired certificate is a full outage that no app metric shows.', set: { api: 'good' } },
+  ]}
+/>
+
+What can take the whole shop down while every server is healthy? A certificate that nobody renewed. Browsers refuse to talk to a server whose certificate has expired, and no setting lets the customer click through safely. An expired certificate is one of the most common and most avoidable outages.
+
+To prevent it you need to understand what sits at the front door and what it does. The next steps cover why the app is hidden behind it, how it works, what it adds to each request and how to keep it healthy.
+
+## Why the app hides
+<StepMeta short="Why a proxy" kind="idea" />
+
+<Flow
+  label='The reverse proxy terminates TLS, picks a healthy server and forwards plain HTTP, so the shop API never talks to the internet directly'
+  w={24}
+  h={11}
+  zones={[
+    { x: 8, y: 0.5, w: 15.5, h: 10, title: 'private network' },
+  ]}
+  nodes={[
+    { id: 'ana', label: 'Ana', sub: 'on the internet', x: 0.5, y: 4.5, w: 4, h: 2, kind: 'client' },
+    { id: 'rp', label: 'reverse proxy', sub: ':443, certificate', x: 8.8, y: 4.5, w: 5, h: 2, kind: 'external' },
+    { id: 'a1', label: 'api-1', sub: ':3000', x: 18.8, y: 1.5, w: 4, h: 2, kind: 'server' },
+    { id: 'a2', label: 'api-2', sub: ':3000', x: 18.8, y: 7.5, w: 4, h: 2, kind: 'server' },
+  ]}
+  hops={[
+    { from: 'ana', to: 'rp', label: 'HTTPS :443', note: 'The proxy is the only part with a public address. It is the one machine the internet talks to.' },
+    { at: 'rp', note: 'It decrypts the request here. Certificates and TLS settings live in one place instead of in each app.', tag: { rp: 'TLS ends' }, set: { rp: 'active' } },
+    { from: 'rp', to: 'a1', label: 'HTTP :3000', note: 'It forwards to a healthy server over the private network. api-2 can take the next request.' },
+    { from: 'a1', to: 'rp', label: '201', kind: 'response', note: 'The app answers in plain HTTP and knows nothing of certificates.' },
+    { from: 'rp', to: 'ana', label: '201', kind: 'response', note: 'The proxy encrypts the answer and sends it back.', set: { a2: 'good' } },
+  ]}
+/>
+
+Why not let Node face the internet? A **reverse proxy** is a server that receives requests on behalf of other servers and passes them on. In front of the shop API it does jobs the app should not do:
+
+- **TLS termination**: it holds the certificate and does the encryption, so the app speaks plain HTTP.
+- **Routing**: by host name or path, one front door can serve `api.shop.example.com` and `shop.example.com`.
+- **Compression, buffering and static files**: it absorbs slow clients so Node's event loop is not tied up.
+- **Rate limits** and a place to block abuse.
+- **Spreading load** over `api-1` and `api-2`, and skipping a broken one.
+
+It also shrinks the attack surface: the app's port is never open to the internet. nginx, HAProxy, Envoy and Caddy are common proxies, and cloud providers sell the same thing as a managed load balancer. The flows here do not depend on which one you pick.
+
+## Layer 4 and layer 7
+<StepMeta short="L4 vs L7" kind="idea" />
+
+<Flow
+  label='A layer 4 balancer forwards a TCP connection without reading it, while a layer 7 proxy reads the HTTP path and sends orders and static files to different pools'
+  w={24}
+  h={11.5}
+  nodes={[
+    { id: 'c', label: 'client', sub: 'a browser', x: 0.5, y: 4.8, w: 4, h: 2, kind: 'client' },
+    { id: 'l4', label: 'layer 4', sub: 'TCP only', x: 9, y: 1, w: 4, h: 2, kind: 'external' },
+    { id: 'l7', label: 'layer 7', sub: 'reads HTTP', x: 9, y: 8.5, w: 4, h: 2, kind: 'external' },
+    { id: 'api', label: 'api pool', sub: 'api-1, api-2', x: 18, y: 1, w: 4.5, h: 2, kind: 'server' },
+    { id: 'web', label: 'web pool', sub: 'static files', x: 18, y: 8.5, w: 4.5, h: 2, kind: 'server' },
+  ]}
+  hops={[
+    { from: 'c', to: 'l4', label: 'TCP :443', note: 'A layer 4 balancer sees addresses, ports and bytes. It cannot tell a GET from a POST.' },
+    { from: 'l4', to: 'api', label: 'same bytes', kind: 'data', note: 'It forwards the connection as it is, which is fast and works for any protocol, Postgres included.', set: { api: 'good' } },
+    { from: 'c', to: 'l7', label: 'GET /orders/42', note: 'A layer 7 proxy terminates TLS and reads the whole HTTP request, so it can decide by path, header or cookie.' },
+    { from: 'l7', to: 'api', label: '/orders', note: 'Paths under /orders go to the API pool.' },
+    { from: 'l7', to: 'web', label: '/assets', note: 'Paths under /assets go to servers that hold static files. One address, several back ends.', set: { web: 'good' } },
+  ]}
+/>
+
+What is the difference between the two kinds of balancer? The numbers refer to layers of the network model. **Layer 4** is the transport layer: TCP connections. A layer 4 balancer forwards connections and never reads the request, which makes it fast and protocol-agnostic. **Layer 7** is the application layer: HTTP. A layer 7 proxy parses each request, so it can route by host or path, add headers, set cookies, retry a failed request on another server and rewrite URLs.
+
+For the shop, the public front door is layer 7 because it needs certificates and path routing. A layer 4 balancer is a good fit in front of something that is not HTTP, or in front of the layer 7 tier itself. The balancing algorithms, such as round robin and least connections, belong to [Load Balancing](#/system-design/load-balancing).
+
+## TLS termination and the chain
+<StepMeta short="TLS and chains" kind="technique" />
+
+<Flow
+  label='The browser connects to the proxy, receives the leaf certificate and its intermediate, checks each signature up to a root it already trusts, and checks the name and the dates'
+  w={24}
+  h={11}
+  nodes={[
+    { id: 'br', label: 'browser', sub: 'has trusted roots', x: 0.5, y: 4.5, w: 4.5, h: 2, kind: 'client' },
+    { id: 'rp', label: 'proxy', sub: 'api.shop.example.com', x: 9, y: 4.5, w: 5.5, h: 2, kind: 'external' },
+    { id: 'leaf', label: 'leaf cert', sub: 'subject: the API name', x: 18, y: 0.8, w: 5.5, h: 2, kind: 'plain' },
+    { id: 'ca', label: 'intermediate CA', sub: 'signed the leaf', x: 18, y: 8.2, w: 5.5, h: 2, kind: 'plain' },
+  ]}
+  hops={[
+    { from: 'br', to: 'rp', label: 'ClientHello', note: 'The browser names the host it wants with SNI (server name indication), so one proxy can hold many certificates.' },
+    { from: 'rp', to: 'leaf', label: 'pick certificate', note: 'The proxy picks the certificate whose name matches the host.' },
+    { from: 'rp', to: 'br', label: 'leaf + chain', kind: 'data', note: 'It sends the leaf certificate and the intermediates. Leaving an intermediate out is a common misconfiguration that breaks some clients.', set: { rp: 'active' } },
+    { from: 'ca', to: 'leaf', label: 'signed by', kind: 'data', note: 'Each certificate is signed by the one above it. The top is a root that the browser already trusts.', set: { ca: 'good' } },
+    { at: 'br', note: 'The browser checks that the name is in the certificate\'s subject alternative names (SANs), that today is between the two dates, and that every signature verifies.', set: { br: 'good' }, tag: { br: 'trusted' } },
+  ]}
+/>
+
+What does the proxy present, and how can you look at it? A **certificate** says "this public key belongs to this name", and a **certificate authority** (CA) vouches for it with a signature. The certificate has a **subject**, a list of names it covers called **SANs**, an **issuer** and an **expiry date**. Browsers trust a short list of root CAs and follow the chain of signatures from your certificate up to one of them.
+
+You can read the chain from the command line:
+
+```bash
+openssl s_client -connect api.shop.example.com:443 \
+  -servername api.shop.example.com </dev/null 2>/dev/null |
+  openssl x509 -noout -subject -issuer -dates
+```
+
+The command connects, takes the certificate the server presents and prints its fields. The `-servername` option sets the SNI name, and without it a proxy with many certificates may answer with the wrong one. Output, trimmed:
+
+```text
+subject=CN = api.shop.example.com
+issuer=C = US, O = Example CA, CN = Example CA R1
+notBefore=Dec 12 00:00:00 2026 GMT
+notAfter=Mar 12 00:00:00 2027 GMT
+```
+
+`curl -vI https://api.shop.example.com` shows the same handshake with the status line. The dates are this example's, and the `notAfter` line is the one to watch.
+
+## Expiry and ACME
+<StepMeta short="Expiry, ACME" kind="technique" />
+
+<Flow
+  label='An ACME client on the proxy asks the CA for a certificate, proves it controls the domain, installs the new certificate and reloads the proxy before the old one expires'
+  w={24}
+  h={11}
+  nodes={[
+    { id: 'cl', label: 'ACME client', sub: 'a cron or agent', x: 0.5, y: 4.5, w: 4.5, h: 2, kind: 'worker' },
+    { id: 'ca', label: 'CA', sub: 'Let\'s Encrypt, say', x: 9, y: 0.8, w: 5, h: 2, kind: 'external' },
+    { id: 'dns', label: 'DNS or :80', sub: 'proof of control', x: 9, y: 8.2, w: 5, h: 2, kind: 'external' },
+    { id: 'rp', label: 'proxy', sub: 'serves the cert', x: 18, y: 4.5, w: 4.5, h: 2, kind: 'server' },
+  ]}
+  hops={[
+    { at: 'cl', note: 'A timer wakes the client well before the expiry date. Renewal is a routine job, never a calendar reminder for a human.', set: { cl: 'active' } },
+    { from: 'cl', to: 'ca', label: 'order cert', note: 'The client asks for a certificate for api.shop.example.com. The protocol is ACME, the standard for automated issuance.' },
+    { from: 'ca', to: 'cl', label: 'challenge', kind: 'event', note: 'The CA sends a token to publish, to prove that whoever asks controls the name.' },
+    { from: 'cl', to: 'dns', label: 'publish token', kind: 'data', note: 'The client puts the token in a DNS TXT record, or serves it on port 80. The CA checks it.', set: { dns: 'good' } },
+    { from: 'ca', to: 'cl', label: 'new certificate', kind: 'data', note: 'The CA signs and returns the certificate and its chain.' },
+    { from: 'cl', to: 'rp', label: 'install, reload', kind: 'event', note: 'The client writes the files and tells the proxy to reload. Running connections finish on the old one.', set: { rp: 'good' }, tag: { rp: 'new cert' } },
+  ]}
+/>
+
+Why do certificates expire at all? A short life limits the damage of a stolen key and forces everyone to practice renewal. Certificate lifetimes have been getting shorter, so a manual renewal that works once a year will not work for long. The answer is **ACME**, a protocol that lets software get and renew certificates with no human. Let's Encrypt is the best-known CA that offers it for free, and cloud providers run their own.
+
+An ACME client proves control of the name with a **challenge**: publish a token over HTTP on port 80, or in a DNS `TXT` record. The `TXT` route also works for a wildcard name. The client then installs the certificate and reloads the proxy. Run it on a schedule, make it alert if renewal fails, and monitor the expiry date from outside with the `openssl` command above. Two independent checks catch the case where renewal quietly broke.
+
+## Forwarded headers
+<StepMeta short="X-Forwarded-For" kind="technique" />
+
+<Flow
+  label='The proxy adds X-Forwarded-For and X-Forwarded-Proto, and the shop API reads the real client address only when trust proxy tells it to believe the header'
+  w={24}
+  h={10.5}
+  nodes={[
+    { id: 'ana', label: 'Ana', sub: '198.51.100.7', x: 0.5, y: 4, w: 4, h: 2, kind: 'client' },
+    { id: 'rp', label: 'proxy', sub: '10.0.0.5', x: 9, y: 4, w: 4, h: 2, kind: 'external' },
+    { id: 'api', label: 'shop API', sub: 'trust proxy: 1', x: 18, y: 4, w: 5, h: 2, kind: 'server' },
+  ]}
+  hops={[
+    { from: 'ana', to: 'rp', label: 'HTTPS', note: 'The proxy sees Ana\'s real address, 198.51.100.7, on the TCP connection.' },
+    { at: 'rp', note: 'It adds X-Forwarded-For with Ana\'s address and X-Forwarded-Proto with https. The app\'s own socket will show the proxy instead.', tag: { rp: 'adds headers' }, set: { rp: 'active' } },
+    { from: 'rp', to: 'api', label: 'HTTP + headers', note: 'The request arrives from 10.0.0.5 as plain HTTP, with the two headers carrying what was lost.' },
+    { at: 'api', note: 'With trust proxy set to 1, Express believes the last hop\'s header: req.ip is 198.51.100.7 and req.protocol is https.', tag: { api: 'req.ip = Ana' }, set: { api: 'good' } },
+    { from: 'api', to: 'rp', label: '201', kind: 'response', note: 'Rate limits and logs now use the real address, not the proxy\'s.' },
+  ]}
+/>
+
+What does the app lose when a proxy sits in front? Two facts. The TCP connection comes from the proxy, so `req.ip` shows `10.0.0.5` for every customer. And the connection is plain HTTP, so `req.protocol` says `http` even though Ana used HTTPS. Proxies pass the facts on in headers: **`X-Forwarded-For`** lists the client addresses and **`X-Forwarded-Proto`** the original scheme.
+
+Headers are text that anyone can send, so the app must not believe them from everybody. Express ignores them until you set `trust proxy`, and the right value is the number of proxies you run, here 1, as [App Settings, Locals & Proxies](#/frameworks/ex-settings-proxies) explains. Trusting too much lets a client write `X-Forwarded-For: 10.0.0.1` and fake its address. Set the number and make the proxy overwrite the header it receives rather than append to it.
+
+## Health checks and draining
+<StepMeta short="Health, draining" kind="idea" />
+
+<Flow
+  label='The proxy checks readyz on both servers, api-2 fails and leaves rotation, and during a deploy api-1 goes unready and drains before it stops'
+  w={24}
+  h={11}
+  nodes={[
+    { id: 'rp', label: 'proxy', sub: 'health checks', x: 0.5, y: 4.5, w: 4.5, h: 2, kind: 'external' },
+    { id: 'a1', label: 'api-1', sub: 'v1.5.0', x: 10, y: 1, w: 4.5, h: 2, kind: 'server' },
+    { id: 'a2', label: 'api-2', sub: 'v1.5.0', x: 10, y: 8, w: 4.5, h: 2, kind: 'server' },
+    { id: 'db', label: 'Postgres', sub: 'db-1', x: 18.5, y: 4.5, w: 4, h: 2, kind: 'db' },
+  ]}
+  hops={[
+    { from: 'rp', to: ['a1', 'a2'], label: 'GET /readyz', note: 'The proxy asks every server on a timer. The check is cheap, and every few seconds is common.' },
+    { from: 'a1', to: 'rp', label: '200', kind: 'response', note: 'api-1 answers ready, so it stays in rotation.', set: { a1: 'good' } },
+    { from: 'a2', to: 'rp', label: '503', kind: 'error', note: 'api-2 cannot reach Postgres, so its /readyz says 503. After a few failed checks in a row the proxy stops sending it requests.', set: { a2: 'down' }, tag: { a2: 'out' } },
+    { at: 'a1', note: 'On a deploy, api-1 gets SIGTERM and reports 503 on /readyz first. The proxy stops new requests but lets the ones in flight finish. That is draining.', tag: { a1: 'draining' }, set: { a1: 'hot' } },
+    { from: 'rp', to: 'a1', label: 'no new requests', kind: 'event', note: 'Because the proxy removed api-1 before it stopped, no customer sees a refused connection.' },
+  ]}
+/>
+
+How does the proxy know a server is broken? It asks. A **health check** is a request sent on a timer to every back end, usually `GET /readyz`, the route from [Production-Ready Express](#/frameworks/ex-production) that runs `SELECT 1`. A server that fails a few checks in a row leaves rotation, and a server that passes again comes back. Tune three numbers: how often to check, how many failures remove a server, and how many passes bring it back.
+
+**Draining** (also called connection draining) uses the same signal on purpose. During a deploy the app turns `/readyz` to 503 first, the proxy stops sending new requests, and the app finishes the ones in flight before it exits. Idle and keep-alive timeouts must also agree between proxy and app, which [Production-Ready Express](#/frameworks/ex-production) sets at 65 seconds against the balancer's 60.
+
+## Firewall rules
+<StepMeta short="Firewall" kind="technique" />
+
+<Flow
+  label='Firewall rules allow 443 from the internet to the balancer, 3000 only from the balancer to the API servers, and 5432 only from the API servers to the database'
+  w={24}
+  h={11}
+  zones={[
+    { x: 7.5, y: 0.5, w: 16, h: 10, title: 'production network' },
+  ]}
+  nodes={[
+    { id: 'net', label: 'internet', sub: 'any address', x: 0.5, y: 4.5, w: 4, h: 2, kind: 'client' },
+    { id: 'lb', label: 'balancer', sub: 'allow 443', x: 8.2, y: 1.2, w: 4, h: 2, kind: 'external' },
+    { id: 'api', label: 'api-1, api-2', sub: 'from lb :3000', x: 15.2, y: 4.5, w: 4, h: 2, kind: 'server' },
+    { id: 'db', label: 'db-1', sub: 'from api', x: 20.3, y: 8, w: 3.1, h: 2, kind: 'db' },
+  ]}
+  hops={[
+    { from: 'net', to: 'lb', label: ':443', note: 'The only port open to everyone is HTTPS on the balancer.', set: { lb: 'good' } },
+    { from: 'lb', to: 'api', label: ':3000', note: 'The API servers accept port 3000 only from the balancer\'s address.', set: { api: 'good' } },
+    { from: 'api', to: 'db', label: ':5432', note: 'Postgres accepts connections only from the two API servers.', set: { db: 'good' } },
+    { from: 'net', to: 'api', label: ':3000', kind: 'error', note: 'A direct request from the internet is dropped. It would skip TLS, rate limits and the proxy\'s protections.', set: { api: 'hot' } },
+    { at: 'db', note: 'Deny by default, allow by exception. Each rule names a source, a destination and a port.', set: { db: 'active' } },
+  ]}
+/>
+
+Which doors should be open? Only the ones traffic needs. A **firewall** is a list of allow rules, and anything not listed is dropped. For the shop it reads like a table:
+
+```text
+Source              Destination     Port   Why
+internet            balancer        443    customers use HTTPS
+balancer            api-1, api-2    3000   proxied requests
+api-1, api-2        db-1            5432   Postgres queries
+operators (VPN)     api-1, api-2    22     SSH for maintenance
+anything else       anything        -      denied
+```
+
+If the balancer also redirects plain HTTP to HTTPS, port 80 is open to it as well, and an ACME challenge on port 80 needs the same door. The tight rule for the API servers, "3000 only from the balancer", is what makes the proxy mandatory: without it a client could talk to Node directly and skip every protection. The database rule matters most, since Postgres on the open internet is found and attacked within hours.
+
+## The front door in short
+<StepMeta short="Recap" kind="recap" />
+
+<Flow
+  label='The proxy terminates TLS with a renewed certificate, adds forwarded headers, removes failing servers and the firewall lets only the balancer reach the API'
+  w={24}
+  h={10.5}
+  nodes={[
+    { id: 'net', label: 'internet', sub: ':443', x: 0.5, y: 4, w: 4, h: 2, kind: 'client' },
+    { id: 'rp', label: 'proxy', sub: 'TLS, checks', x: 9.5, y: 4, w: 4.5, h: 2, kind: 'external' },
+    { id: 'api', label: 'shop API', sub: ':3000', x: 18.5, y: 4, w: 4.5, h: 2, kind: 'server' },
+  ]}
+  hops={[
+    { from: 'net', to: 'rp', label: 'HTTPS', note: 'One public door, with a certificate that renews itself.' },
+    { at: 'rp', note: 'It ends TLS, adds the forwarded headers and skips servers that fail their health check.', set: { rp: 'active' } },
+    { from: 'rp', to: 'api', label: 'HTTP :3000', note: 'The app sits on a private address, behind a firewall rule that names only the proxy.', set: { api: 'good' } },
+  ]}
+/>
+
+- A reverse proxy holds the certificate, routes requests and hides the app, so the app's port is never public.
+- Layer 4 forwards TCP connections. Layer 7 reads HTTP and can route by path or host.
+- A certificate has a subject, SANs, a chain and an expiry date. Read it with `openssl s_client`.
+- ACME renews certificates automatically. Monitor the expiry date as a second check.
+- The proxy adds `X-Forwarded-For` and `X-Forwarded-Proto`, and Express believes them only with `trust proxy` set.
+- Health checks remove failing servers, draining lets in-flight requests finish, and firewall rules open 443, then 3000 from the balancer, then 5432 from the app.
+
+This closes the Foundations module. Next, [Branching Strategies for Delivery](#/devops/ops-git-workflows) opens the Source, Builds & CI module with how a change reaches `main`.

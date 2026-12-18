@@ -1,0 +1,373 @@
+---
+title: "Images, Layers & Registries"
+order: 4
+group: "Virtualisation & Containers"
+summary: "What a container image is: an OCI manifest and stacked layers addressed by digest, how instruction order decides cache hits, small base images, tags versus digests, and pushing to a registry."
+minutes: 15
+level: intermediate
+status: ready
+learn:
+  - text: Why copying files to each VM drifts, and what an image fixes
+    step: 1
+  - text: What a manifest, a config and a layer are, and how digests address them
+    step: 3
+  - text: How a Dockerfile for the shop API turns into layers
+    step: 4
+  - text: How instruction order decides which layers the build cache reuses
+    step: 5
+  - text: How a running container uses read-only layers plus a thin writable one
+    step: 6
+  - text: Why you deploy by digest, not by a tag that can move
+    step: 8
+---
+
+[VMs vs Containers](#/devops/ops-vms-containers) ended with the idea of an **image**: the app
+bundled with its userland. This lesson opens one. You will see what is inside, why it is built
+from layers, how to write the build so it is quick, and how an image travels from CI to the
+servers through a **registry**.
+
+The Dockerfile syntax here is the most widely used way to describe an image. Image building
+tools such as Docker, Podman and Buildah read it, and the format of the result is an open
+standard (OCI). The tools themselves get their own module later. The multi-stage build of the
+shop is in [Production-Ready Express](#/frameworks/ex-production), and what a registry is as an
+artifact store is in [Artifacts & Registries](#/devops/ops-artifacts). Each step has a flow on
+the stage; **Pause**, **Step** and **Replay** sit next to the note.
+
+## Two VMs, two Node versions
+<StepMeta short="Drift" kind="problem" />
+
+<Flow
+  label="A deploy script copies files and runs npm ci on each VM, api-1 gets a newer library than api-2, and the same release behaves differently on each"
+  w={24}
+  h={11}
+  nodes={[
+    { id: 'dep', label: 'deploy script', sub: 'copy, npm ci', x: 0.5, y: 4.2, w: 4.8, h: 2.4, kind: 'worker' },
+    { id: 'a1', label: 'api-1', sub: 'Node 22.3, lib 4.1', x: 10, y: 0.6, w: 5.5, h: 2.4, kind: 'server' },
+    { id: 'a2', label: 'api-2', sub: 'Node 22.9, lib 4.2', x: 10, y: 8, w: 5.5, h: 2.4, kind: 'server' },
+    { id: 'reg', label: 'npm registry', sub: 'moves on', x: 19, y: 4.2, w: 4.5, h: 2.4, kind: 'external' },
+  ]}
+  hops={[
+    { from: 'dep', to: 'a1', label: 'deploy v1.4.0', note: 'The script copies the code to api-1 and installs dependencies on the machine, in the morning.', set: { a1: 'good' } },
+    { from: 'a1', to: 'reg', label: 'npm install', kind: 'data', note: 'The install runs on the host and fetches whatever is current at that moment.' },
+    { from: 'dep', to: 'a2', label: 'deploy v1.4.0', note: 'api-2 is deployed after lunch, from the same commit. The shop code is identical.', set: { a2: 'good' } },
+    { from: 'a2', to: 'reg', label: 'npm install', kind: 'data', note: 'By now a library has a new patch release, and api-2 installs that one. The host also has a different Node patch version, from an earlier update.', tag: { a2: 'newer lib' } },
+    { at: 'a2', note: 'The same release behaves differently on two machines. A bug shows up for half the requests, and nobody can reproduce it on a laptop.', set: { a2: 'hot' } },
+  ]}
+/>
+
+What is wrong with building on the server? The result depends on **when** and **where** the build
+ran. Two VMs installed hours apart, with different system packages, drift. The failure then looks
+random: it hits half the traffic, and is gone on a laptop.
+
+The fix is to build the thing **once**, somewhere controlled, and ship that exact result to every
+host. That is what an image is, and what the rest of this lesson takes apart.
+
+## Shipping the app with its runtime
+<StepMeta short="One bundle" kind="idea" />
+
+<Flow
+  label="CI builds one image holding the app, Node 22 and its libraries, pushes it to a registry, and both VMs pull the identical image"
+  w={24}
+  h={11}
+  nodes={[
+    { id: 'ci', label: 'CI build', sub: 'commit 3f9c2a1', x: 0.5, y: 4.2, w: 4.5, h: 2.4, kind: 'worker' },
+    { id: 'reg', label: 'registry', sub: 'registry.example.com', x: 9, y: 4.2, w: 5.5, h: 2.4, kind: 'db' },
+    { id: 'a1', label: 'api-1', sub: 'runs the image', x: 19, y: 0.6, w: 4.5, h: 2.4, kind: 'server' },
+    { id: 'a2', label: 'api-2', sub: 'runs the image', x: 19, y: 8, w: 4.5, h: 2.4, kind: 'server' },
+  ]}
+  hops={[
+    { at: 'ci', note: 'The build runs once, on a clean runner, with the locked dependencies. Nothing from a host leaks in.', tag: { ci: 'build once' } },
+    { from: 'ci', to: 'reg', label: 'push image', kind: 'data', note: 'The image is stored under a name, shop/shop-api, and a tag, the commit 3f9c2a1.', tag: { reg: 'shop-api:3f9c2a1' } },
+    { from: 'reg', to: 'a1', label: 'pull image', kind: 'data', note: 'api-1 downloads the image. It needs no Node install, no npm and no build tools.', set: { a1: 'good' } },
+    { from: 'reg', to: 'a2', label: 'pull image', kind: 'data', note: 'api-2 downloads the same bytes, so it runs the same Node and the same libraries.', set: { a2: 'good' } },
+    { at: 'a2', note: 'What the host provides is a kernel and a container runtime. Everything else came in the image.', tag: { a2: 'identical' } },
+  ]}
+/>
+
+An **image** is a read-only bundle: the compiled shop API, the Node 22 runtime, the system libraries
+and the settings for how to start it. It is built in CI, stored in a **registry**, and pulled
+by each host. The registry is a server for images: it stores them by name and version and hands
+them out over HTTP. The shop's registry is at `registry.example.com`, and its image is
+`registry.example.com/shop/shop-api`.
+
+Because the host runs a copy of what was built, the **build-once, deploy-many** rule from the
+build lessons holds. Staging and production run the same bytes, and configuration such as
+`DATABASE_URL` and `JWT_SECRET` arrives at start-up as environment variables, never baked into
+the image.
+
+## Manifest, config, layers
+<StepMeta short="Anatomy" kind="idea" />
+
+<Flow
+  label="A manifest lists a config and three layers by digest, the host downloads only the layers it does not have, and verifies each digest"
+  w={24}
+  h={12.5}
+  nodes={[
+    { id: 'host', label: 'api-1', sub: 'has the base layer', x: 0.5, y: 9.6, w: 4.5, h: 2.4, kind: 'server' },
+    { id: 'man', label: 'manifest', sub: 'shop-api:3f9c2a1', x: 7.8, y: 5, w: 5, h: 2.4, kind: 'plain' },
+    { id: 'cfg', label: 'config', sub: 'env, user, command', x: 16.5, y: 0.4, w: 7, h: 2.4, kind: 'plain' },
+    { id: 'l1', label: 'layer 1: Node 22', sub: 'sha256:5c0d…', x: 16.5, y: 3.6, w: 7, h: 2.2, kind: 'db' },
+    { id: 'l2', label: 'layer 2: libraries', sub: 'sha256:a74f…', x: 16.5, y: 6.6, w: 7, h: 2.2, kind: 'db' },
+    { id: 'l3', label: 'layer 3: dist/', sub: 'sha256:9b1e…', x: 16.5, y: 9.6, w: 7, h: 2.4, kind: 'db' },
+  ]}
+  hops={[
+    { from: 'host', to: 'man', label: 'get manifest', note: 'A pull starts with the manifest: a small JSON document that lists the parts of the image.' },
+    { from: 'man', to: 'cfg', label: 'config digest', kind: 'data', note: 'The config holds how to run it: environment variables, the user, the command, and the order of the layers.' },
+    { from: 'man', to: ['l1', 'l2', 'l3'], label: 'layer digests', kind: 'data', note: 'Each layer is a tar archive of file changes, named by the sha256 of its content (shortened here). Names and content cannot drift apart.' },
+    { at: 'host', note: 'api-1 already has layer 1 from the last release, since the digest matches. Only the other two need downloading.', tag: { host: 'pulls 2' } },
+    { from: 'l3', to: 'host', label: 'download', kind: 'data', note: 'After the download the host hashes the layer. A mismatch means a corrupt or tampered file, and it is refused.', set: { l3: 'good' } },
+  ]}
+/>
+
+What is inside an image? Three kinds of piece, as in the **OCI image** format that all the main tools share.
+
+- A **manifest**: a small JSON document that lists the config and the layers by digest.
+- A **config**: the settings to run it, such as environment variables, the user and the start
+  command.
+- An ordered list of **layers**: each a tar archive of file changes (files added, changed or
+  removed relative to the layer below).
+
+Every piece is addressed by its **digest**, the `sha256` hash of its content, written
+`sha256:9b1e…` here (shortened; real ones are 64 hex characters). Identical content gets an
+identical digest, so layers are shared. Two images built on the same base store and download the
+base layer once, and a host that already has a layer skips it. The digest also proves the
+download is what the registry meant to send.
+
+## A Dockerfile for the shop API
+<StepMeta short="Dockerfile" kind="technique" />
+
+<Flow
+  label="The builder reads the Dockerfile and the build context, runs each instruction in order, and records a new layer for each COPY and RUN"
+  w={24}
+  h={11.5}
+  nodes={[
+    { id: 'df', label: 'Dockerfile', sub: 'the instructions', x: 0.5, y: 0.8, w: 5, h: 2.4, kind: 'plain' },
+    { id: 'ctx', label: 'build context', sub: 'package files, dist/', x: 0.5, y: 8.2, w: 5, h: 2.4, kind: 'plain' },
+    { id: 'b', label: 'image builder', sub: 'one step at a time', x: 9.5, y: 4.5, w: 5.5, h: 2.4, kind: 'worker' },
+    { id: 'img', label: 'shop-api image', sub: 'base + 3 layers', x: 19, y: 4.5, w: 4.8, h: 2.4, kind: 'server' },
+  ]}
+  hops={[
+    { from: 'df', to: 'b', label: 'instructions', note: 'The file is a recipe, top to bottom. FROM names the base image to start from.' },
+    { from: 'ctx', to: 'b', label: 'COPY files', kind: 'data', note: 'COPY can only read from the build context: the folder you hand the builder. A .dockerignore file keeps node_modules and secrets out of it.' },
+    { at: 'b', note: 'RUN executes a command in the image being built, and the changes it makes to files become a layer. COPY adds the copied files as one.', tag: { b: '3 layers' }, set: { b: 'active' } },
+    { from: 'b', to: 'img', label: 'seal image', kind: 'response', note: 'ENV, USER, EXPOSE and CMD change the image\'s config, not its files. The result is a manifest, a config and layers.', set: { img: 'good' } },
+    { at: 'img', note: 'CMD starts node directly, in exec form, so SIGTERM reaches the app, as in the Express production lesson.', tag: { img: 'v1.4.0' } },
+  ]}
+/>
+
+Here is a Dockerfile for the shop API. CI has already run `npm ci`, the tests and
+`npm run build`, so it only packages the result. (The multi-stage variant that builds inside the
+image is in [Production-Ready Express](#/frameworks/ex-production).)
+
+```dockerfile
+FROM node:22-slim
+WORKDIR /app
+COPY package.json package-lock.json ./
+RUN npm ci --omit=dev
+COPY dist ./dist
+ENV NODE_ENV=production
+USER node
+EXPOSE 3000
+CMD ["node", "dist/server.js"]
+```
+
+Read it from the top. `FROM` starts from the official Node 22 image, in its slim variant.
+`WORKDIR` sets the folder. The first `COPY` brings in the two package files, and `RUN npm ci
+--omit=dev` installs exactly the locked production dependencies. The second `COPY` adds the
+compiled `dist/`. `ENV`, `USER`, `EXPOSE` and `CMD` finish the config: production mode, a
+non-root user, and the start command in **exec form** (a JSON array), so `node` is the main process.
+
+`EXPOSE 3000` is documentation only. It does not open anything: ports are published when the
+container runs, and the firewall rules decide who may reach them.
+
+## Layer cache and instruction order
+<StepMeta short="Layer cache" kind="technique" />
+
+<Flow
+  label="After a code-only change the builder reuses the base and install layers from its cache and rebuilds only the layer that copies dist"
+  w={24}
+  h={11}
+  nodes={[
+    { id: 'dev', label: 'Priya', sub: 'commit 8d41e07', x: 0.5, y: 4.2, w: 4.2, h: 2.4, kind: 'client' },
+    { id: 'b', label: 'image builder', sub: 'checks each layer', x: 8, y: 4.2, w: 5.5, h: 2.4, kind: 'worker' },
+    { id: 'c', label: 'layer cache', sub: 'from the last build', x: 17.5, y: 0.6, w: 6, h: 2.4, kind: 'db' },
+    { id: 'new', label: 'new layer', sub: 'COPY dist', x: 17.5, y: 8, w: 6, h: 2.4, kind: 'plain' },
+  ]}
+  hops={[
+    { from: 'dev', to: 'b', label: 'change a route', note: 'The commit changes one file in src/. After the build, only dist/ differs. package-lock.json is the same.' },
+    { from: 'b', to: 'c', label: 'FROM, COPY package', note: 'For each instruction the builder asks: same instruction, same inputs as last time?' },
+    { from: 'c', to: 'b', label: 'cache hit', kind: 'response', note: 'The base layer and the package files are unchanged, so those layers are reused with no work.', set: { c: 'good' } },
+    { from: 'c', to: 'b', label: 'hit: npm ci', kind: 'response', note: 'The install layer depends only on the package files above it, which did not change. A step that took 40 seconds (illustrative) takes none.', tag: { b: '2 hits' } },
+    { from: 'b', to: 'new', label: 'COPY dist: miss', note: 'The files copied by this instruction changed, so this layer is rebuilt. A miss also invalidates every layer after it.', set: { new: 'active' } },
+    { at: 'b', note: 'Total: a few seconds. Had the install come after the source copy, every code change would have reinstalled all packages.', tag: { b: 'seconds' }, set: { b: 'good' } },
+  ]}
+/>
+
+How does a rebuild stay fast? The builder caches each layer. For an instruction it compares the
+instruction text and its inputs (the files a `COPY` reads) with the last build. If nothing
+changed, it reuses the layer. The first change **invalidates that layer and all after it**,
+because later layers were built on the earlier ones.
+
+That gives the rule for ordering instructions: **put what changes rarely first, what changes
+often last.** The Dockerfile above copies the package files and installs **before** copying
+`dist/`, because dependencies change weekly and code changes hourly. Writing `COPY . .` before
+`RUN npm ci` is a common mistake. It makes any edit to any file invalidate the install.
+
+One caution: a CI runner starts clean, so it has no cache unless you give it one. Builders can
+load and save the cache in a registry or in CI's own cache storage; see
+[Fast Pipelines: Caching & Parallelism](#/devops/ops-ci-caching).
+
+## Copy-on-write at run time
+<StepMeta short="Run time" kind="idea" />
+
+<Flow
+  label="A container reads from shared read-only layers, writes go to a thin writable layer on top, and removing the container removes those writes"
+  w={24}
+  h={11}
+  nodes={[
+    { id: 'ct', label: 'container', sub: 'shop-api', x: 0.5, y: 4.2, w: 4.5, h: 2.4, kind: 'server' },
+    { id: 'rw', label: 'writable layer', sub: 'thin, per container', x: 9.5, y: 0.5, w: 6, h: 2.4, kind: 'plain' },
+    { id: 'ro', label: 'image layers', sub: 'read-only, shared', x: 9.5, y: 8, w: 6, h: 2.4, kind: 'db' },
+    { id: 'vol', label: 'external storage', sub: 'Postgres on db-1', x: 19, y: 4.2, w: 4.8, h: 2.4, kind: 'db' },
+  ]}
+  hops={[
+    { from: 'ct', to: 'ro', label: 'read dist/server.js', note: 'The runtime stacks the layers into one file system. Reads fall through the stack to the layer that holds the file.' },
+    { from: 'ct', to: 'rw', label: 'write a temp file', kind: 'data', note: 'A write never touches the image. The first change to a file copies it up into the container\'s own thin layer: copy-on-write.', tag: { rw: 'tiny' } },
+    { at: 'ro', note: 'Other containers started from the same image share these layers on the host. Ten copies cost one set of layers plus ten thin layers.', tag: { ro: 'shared' } },
+    { at: 'ct', note: 'The container is removed, and its writable layer goes with it. A new container starts again from the clean image.', set: { ct: 'down' }, tag: { ct: 'removed' } },
+    { from: 'ct', to: 'vol', label: 'orders to Postgres', kind: 'data', note: 'Anything that must survive goes outside the container: the shop keeps its data in Postgres, with a volume for the rare file that needs to stay.', set: { vol: 'good' } },
+  ]}
+/>
+
+What happens when the container runs? The runtime stacks the layers read-only with an empty
+**writable layer** on top, joined by an overlay file system. Reads go down the stack. A write
+copies the file into the top layer and changes the copy: **copy-on-write**. The image itself never
+changes.
+
+Two consequences matter for operating the shop.
+
+- **Containers are disposable.** Delete one and its writes vanish, which is exactly why
+  replacing a container is a safe way to deploy. Do not keep state in the writable layer; state
+  lives in Postgres, in object storage or in an explicitly mounted **volume**.
+- **Many copies are cheap.** Containers from one image share its layers on disk, and each adds
+  only its small writable layer.
+
+## Base images and size
+<StepMeta short="Base images" kind="technique" />
+
+<Flow
+  label="A scanner finds many known flaws in the layers of a full base image and fewer in a slim one, and the smaller image also pulls faster"
+  w={24}
+  h={11}
+  nodes={[
+    { id: 'scan', label: 'image scanner', sub: 'known vulnerabilities', x: 0.5, y: 4.2, w: 5, h: 2.4, kind: 'worker' },
+    { id: 'full', label: 'shop-api on a full base', sub: 'about 1.1 GB, illustrative', x: 9, y: 0.6, w: 7.5, h: 2.4, kind: 'server' },
+    { id: 'slim', label: 'shop-api on a slim base', sub: 'about 190 MB, illustrative', x: 9, y: 8, w: 7.5, h: 2.4, kind: 'server' },
+    { id: 'a1', label: 'api-1', sub: 'pulls on deploy', x: 19.5, y: 4.2, w: 4.2, h: 2.4, kind: 'server' },
+  ]}
+  hops={[
+    { from: 'scan', to: 'full', label: 'scan layers', note: 'The scanner compares every package in the image against lists of known flaws. A full base brings compilers and tools the API never uses.' },
+    { from: 'full', to: 'scan', label: 'many findings', kind: 'error', note: 'Each unused package is something to patch and to explain. The finding count here is a stand-in; real counts change daily.', set: { full: 'hot' } },
+    { from: 'scan', to: 'slim', label: 'scan layers', note: 'The slim base holds the Node runtime and little else, so there is less to scan.' },
+    { from: 'slim', to: 'scan', label: 'few findings', kind: 'response', note: 'Fewer packages, fewer flaws, and a smaller attack surface if the app is ever broken into.', set: { slim: 'good' } },
+    { from: 'slim', to: 'a1', label: 'pull', kind: 'data', note: 'Smaller layers download quicker, which shortens each deploy and each autoscaling start.', set: { a1: 'good' } },
+  ]}
+/>
+
+Your image starts with someone else's: the `FROM` line. The choice matters more than its size
+suggests.
+
+- **Smaller is better.** A slim base, or a minimal one with no shell or package manager, has fewer
+  packages to patch and fewer things for an attacker to use. It also pulls and starts faster.
+  The sizes above are the shop team's own, for illustration.
+- **Use official, maintained bases** and rebuild regularly, so security patches in the base reach
+  your image. An image nobody rebuilds keeps its old flaws forever.
+- **Pin the base.** `node:22-slim` is a tag, and it moves as patches ship. For repeatable builds
+  you can pin by digest (`node:22-slim@sha256:…`) and update it deliberately, as in
+  [Reproducible Builds & Dependencies](#/devops/ops-reproducible-builds).
+- **Scan images** in CI and in the registry. Scanning is only a start, and security lessons
+  later in this track cover what to do with the results.
+
+Multi-stage builds help twice: the compilers and dev dependencies stay in an earlier stage and
+never reach the final image.
+
+## Deploy by digest
+<StepMeta short="Digest" kind="solution" />
+
+<Flow
+  label="CI pushes a tag and receives its digest, the deploy uses the digest, a tag is moved by mistake, and api-2 still runs exactly what api-1 runs"
+  w={24}
+  h={12}
+  nodes={[
+    { id: 'ci', label: 'CI', sub: 'commit 3f9c2a1', x: 0.5, y: 9.2, w: 4.2, h: 2.4, kind: 'worker' },
+    { id: 'reg', label: 'registry', sub: 'registry.example.com', x: 9, y: 9.2, w: 5.5, h: 2.4, kind: 'db' },
+    { id: 'dep', label: 'deploy job', sub: 'v1.4.0', x: 0.5, y: 0.6, w: 4.2, h: 2.4, kind: 'worker' },
+    { id: 'a1', label: 'api-1', x: 19.5, y: 0.6, w: 4.2, h: 2.4, kind: 'server' },
+    { id: 'a2', label: 'api-2', x: 19.5, y: 8.6, w: 4.2, h: 2.4, kind: 'server' },
+  ]}
+  hops={[
+    { from: 'ci', to: 'reg', label: 'push :3f9c2a1', kind: 'data', note: 'CI logs in with a short-lived credential and pushes the image under a tag.', tag: { reg: 'tag 3f9c2a1' } },
+    { from: 'reg', to: 'dep', label: 'digest sha256:9b1e…', kind: 'response', note: 'The registry replies with the digest of the manifest it stored. The digest is the content\'s name.', set: { reg: 'good' } },
+    { from: 'dep', to: 'a1', label: 'run @sha256:9b1e…', note: 'The deploy asks for the image by digest. That reference can mean one set of bytes only.', set: { a1: 'good' } },
+    { at: 'reg', note: 'Someone re-pushes a different image under the tag 3f9c2a1 (or latest). The tag now points elsewhere. The digest 9b1e… is still the old content.', set: { reg: 'hot' }, tag: { reg: 'tag moved' } },
+    { from: 'dep', to: 'a2', label: 'run @sha256:9b1e…', note: 'api-2 starts later and still gets the image api-1 runs. Had it used the tag, the two hosts could be running different code.', set: { a2: 'good' } },
+  ]}
+/>
+
+A **tag** is a label such as `:3f9c2a1`, `:v1.4.0` or `:latest`, and tags can be **moved** to
+another image at any time. A **digest** names content and cannot change. Compare:
+
+```text
+tag     registry.example.com/shop/shop-api:3f9c2a1      can move
+digest  registry.example.com/shop/shop-api@sha256:9b1e…  never changes
+```
+
+The pipeline records the digest when it pushes (the registry returns it), and every later stage
+refers to it, from staging to production, and in rollbacks:
+
+```text
+build     3f9c2a1  ->  pushed as shop-api:3f9c2a1  ->  sha256:9b1e…
+staging   registry.example.com/shop/shop-api@sha256:9b1e…
+prod      registry.example.com/shop/shop-api@sha256:9b1e…   (v1.4.0)
+```
+
+Keep human-friendly tags for people, since `v1.4.0` is easier to read in a ticket. Deploy and
+audit with the digest. Rolling back means deploying the digest of the previous release, as the
+[rolling and blue/green](#/devops/ops-rolling-blue-green) lesson describes. Registries also
+apply **retention rules** that delete old, untagged images, so keep the ones you may roll back to.
+
+<Callout kind="watch-out">`:latest` is only a tag with a friendly name. It is not "the newest build" by any rule except what was pushed last, and two hosts pulling it a minute apart can get different images. Never deploy `:latest` to production.</Callout>
+
+## Recap
+<StepMeta short="Recap" kind="recap" />
+
+<Flow
+  label="A Dockerfile builds layers in a cache-friendly order, the image goes to a registry, and hosts run it by digest on a thin writable layer"
+  w={24}
+  h={10}
+  nodes={[
+    { id: 'df', label: 'Dockerfile', sub: 'rare changes first', x: 0.5, y: 3.9, w: 4, h: 2.4, kind: 'plain' },
+    { id: 'img', label: 'image', sub: 'manifest + layers', x: 7.2, y: 3.9, w: 4.2, h: 2.4, kind: 'pattern' },
+    { id: 'reg', label: 'registry', sub: 'digest sha256:9b1e…', x: 14, y: 3.9, w: 4.3, h: 2.4, kind: 'db' },
+    { id: 'host', label: 'api-1, api-2', sub: 'run by digest', x: 20.8, y: 3.9, w: 3, h: 2.4, kind: 'server' },
+  ]}
+  hops={[
+    { from: 'df', to: 'img', label: 'build', kind: 'data', note: 'Each COPY and RUN adds a layer, and the cache reuses layers until an input changes.' },
+    { from: 'img', to: 'reg', label: 'push', kind: 'data', note: 'Every layer and the manifest are addressed by digest, so identical layers are stored once.' },
+    { from: 'reg', to: 'host', label: 'pull by digest', kind: 'data', note: 'The reference names content, not a movable label.', set: { host: 'good' } },
+    { at: 'host', note: 'The container adds a thin writable layer. Remove it and the state goes, so keep data elsewhere.', tag: { host: 'disposable' } },
+  ]}
+/>
+
+- A deploy that builds on each host drifts. An **image** is built once and shipped as it is.
+- An OCI image is a **manifest**, a **config** and ordered **layers**, each addressed by its
+  `sha256` digest, so identical layers are shared and downloads can be verified.
+- Each `COPY` and `RUN` adds a layer; `ENV`, `USER`, `EXPOSE` and `CMD` set the config. Use
+  exec form for `CMD`.
+- The build cache reuses layers until an input changes, so copy the lockfile and install before
+  copying sources.
+- A container reads the layers and writes to a thin **copy-on-write** layer that disappears with it.
+- Choose small, maintained base images and scan them. **Tags move; digests do not**, so deploy by digest.
+
+Next, [How Containers Work: Namespaces & cgroups](#/devops/ops-container-internals) shows how the
+kernel builds the walls around a container process.
