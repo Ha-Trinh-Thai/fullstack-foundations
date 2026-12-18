@@ -34,7 +34,7 @@ Node 22.12+ (`.nvmrc`). Parallel agents must not run `npm run build` (it writes 
   Patterns modules (both tracks), System Design, Frameworks & Libraries, Testing, TypeScript, Python, Rust and Go use a `<Flow>` on every step.
 - Components: CSS modules + design tokens, accessible names on every control, respect reduced motion, a test
   next to the code (`*.test.tsx`).
-- Content is original writing; the running examples are a shop (Frontend, Frameworks) and the Express + `pg` shop API (Backend; the Frameworks NestJS module rebuilds it); Testing tests both; TypeScript types both; Python, Rust and Go use a small, self-contained example per lesson.
+- Content is original writing; the running examples are a shop (Frontend, Frameworks) and the Express + `pg` shop API (Backend; the Frameworks Express module builds it and the NestJS module rebuilds it); Testing tests both; TypeScript types both; Python, Rust and Go use a small, self-contained example per lesson.
 - Git: work on a branch, conventional messages (`feat(…)`, `content(…)`, `fix(…)`, `style(…)`), commit or push only
   when asked.
 

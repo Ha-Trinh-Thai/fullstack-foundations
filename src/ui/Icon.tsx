@@ -6,7 +6,7 @@ import {
   SkipForward, Smartphone, Sparkles, Terminal, Timer, User, Zap,
   type LucideIcon,
 } from 'lucide-react';
-import { siAngular, siGo, siNestjs, siPython, siReact, siRust, siVuedotjs } from 'simple-icons';
+import { siAngular, siExpress, siGo, siNestjs, siPython, siReact, siRust, siVuedotjs } from 'simple-icons';
 
 /**
  * Curated icon set (imported individually to keep the bundle small).
@@ -70,6 +70,7 @@ const brands = {
   react: siReact,
   vue: siVuedotjs,
   angular: siAngular,
+  express: siExpress,
   nestjs: siNestjs,
 } satisfies Record<string, { path: string }>;
 
@@ -91,6 +92,7 @@ export function Icon({
   title?: string;
 }) {
   // Brand icons always draw in their --brand-* colour; a caller's colour does not apply.
+  // A --brand-tile-* token (dark mode, black marks) draws a rounded tile just outside the mark.
   if (isBrand(name)) {
     return (
       <svg
@@ -99,10 +101,12 @@ export function Icon({
         width={size}
         height={size}
         className={className}
+        overflow="visible"
         style={{ color: `var(--brand-${name})` }}
         {...(title ? { role: 'img', 'aria-label': title } : { 'aria-hidden': true })}
       >
         {title ? <title>{title}</title> : null}
+        <rect x={-2} y={-2} width={28} height={28} rx={5} style={{ fill: `var(--brand-tile-${name}, none)` }} />
         <path d={brands[name].path} />
       </svg>
     );

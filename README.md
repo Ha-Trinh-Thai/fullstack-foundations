@@ -10,7 +10,7 @@ A personal course site for full-stack fundamentals, organized in ten tracks:
 - **Python**: the language end to end, from how the interpreter runs code to classes, type hints, packaging, asyncio and profiling
 - **Rust**: the language's fundamentals, from cargo and the compiler to ownership, traits, smart pointers, concurrency, async and unsafe
 - **Go**: the language's fundamentals, from the go command and the compiler to interfaces, errors, generics, goroutines, channels, testing, net/http and profiling
-- **Frameworks & Libraries**: React, Vue and Angular, building the same shop three times, then NestJS rebuilding the Backend shop API
+- **Frameworks & Libraries**: React, Vue and Angular, building the same shop three times, then Express building the Backend shop API and NestJS rebuilding it
 - **Testing**: manual testing and test design, then automated tests from unit to end-to-end, load and CI
 
 Each lesson is a short series of steps. A step pairs a little text with a diagram that animates

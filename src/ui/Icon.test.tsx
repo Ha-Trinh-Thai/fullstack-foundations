@@ -28,7 +28,7 @@ describe('Icon', () => {
     const { container } = render(<Icon name="check" className="x" />);
     expect(container.querySelector('svg')!.classList.contains('x')).toBe(true);
   });
-  it.each(['rust', 'go', 'python', 'react', 'vue', 'angular', 'nestjs'] as const)(
+  it.each(['rust', 'go', 'python', 'react', 'vue', 'angular', 'express', 'nestjs'] as const)(
     'brand icon %s is an inline svg with a path, filled with currentColor',
     (name) => {
       const { container } = render(<Icon name={name} size={20} className="x" />);
@@ -46,6 +46,12 @@ describe('Icon', () => {
     const svg = getByRole('img', { name: 'Rust' });
     expect(svg.querySelector('title')?.textContent).toBe('Rust');
     expect(svg.getAttribute('aria-hidden')).toBeNull();
+  });
+  it('brand icons draw an optional tile behind the mark from the brand tile token', () => {
+    const { container } = render(<Icon name="rust" />);
+    const tile = container.querySelector('svg > rect')!;
+    expect((tile as SVGRectElement).style.fill).toBe('var(--brand-tile-rust, none)');
+    expect(container.querySelector('svg')!.getAttribute('overflow')).toBe('visible');
   });
   it('brand icons take their colour from the brand token', () => {
     const { container } = render(<Icon name="react" />);

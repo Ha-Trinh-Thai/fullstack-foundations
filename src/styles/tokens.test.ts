@@ -174,20 +174,41 @@ describe('track title colours', () => {
 });
 
 describe('brand logo colours', () => {
-  const brands = ['rust', 'go', 'python', 'react', 'vue', 'angular', 'nestjs'];
-  it('reach 3:1 on the paper, sheet, card and card-2 in both themes', () => {
+  const brands = ['rust', 'go', 'python', 'react', 'vue', 'angular', 'express', 'nestjs'];
+  /** Official colours that stay as published, below 3:1 on the light paper. */
+  const officialLowContrast = new Set(['go light']);
+  /** Black marks that sit on a light tile in dark mode instead of on the paper. */
+  const tiled = new Set(['rust', 'express']);
+  it('reach 3:1 on the paper, sheet, card and card-2 (or on their tile) in both themes', () => {
     for (const b of brands) {
       for (const [theme, vars] of [['light', light], ['dark', dark]] as const) {
         const ink = vars[`--brand-${b}`];
         expect(ink, `${b} ${theme}`).toMatch(/^#[0-9a-f]{6}$/);
+        if (officialLowContrast.has(`${b} ${theme}`)) continue;
+        if (theme === 'dark' && tiled.has(b)) {
+          const tile = vars[`--brand-tile-${b}`];
+          expect(tile, `${b} tile`).toMatch(/^#[0-9a-f]{6}$/);
+          expect(contrast(ink, tile), `${b} on its tile`).toBeGreaterThanOrEqual(3);
+          for (const bg of ['--paper', '--sheet', '--card', '--card-2']) {
+            expect(contrast(tile, vars[bg]), `${b} tile on ${bg}`).toBeGreaterThanOrEqual(3);
+          }
+          continue;
+        }
         for (const bg of ['--paper', '--sheet', '--card', '--card-2']) {
           expect(contrast(ink, vars[bg]), `${b} ${theme} on ${bg}`).toBeGreaterThanOrEqual(3);
         }
       }
     }
   });
-  it('Rust is black in light and light in dark', () => {
-    expect(light['--brand-rust']).toBe('#000000');
-    expect(contrast(dark['--brand-rust'], dark['--paper'])).toBeGreaterThan(10);
+  it('Go uses its official blue #00ADD8 in both themes', () => {
+    expect(light['--brand-go']).toBe('#00add8');
+    expect(dark['--brand-go']).toBe('#00add8');
+  });
+  it('Rust and Express are official black in both themes, on a light tile in dark', () => {
+    for (const b of ['rust', 'express']) {
+      expect(light[`--brand-${b}`], b).toBe('#000000');
+      expect(dark[`--brand-${b}`], b).toBe('#000000');
+      expect(light[`--brand-tile-${b}`], `${b} has no tile in light`).toBeUndefined();
+    }
   });
 });
