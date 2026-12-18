@@ -1,7 +1,7 @@
 import {
   Activity, AlertTriangle, AppWindow, Archive, ArrowLeft, ArrowRight, BookOpen, Braces, Check, ChevronDown,
   ChevronRight, Circle, CircleCheck,
-  Clock, Code, Cog, Cpu, Database, DoorOpen, Folder, FolderOpen, Gauge, Globe, HardDrive, Info,
+  Clock, Code, Cog, Cpu, Database, DoorOpen, Folder, FolderOpen, Gauge, Globe, HardDrive, Info, Infinity as InfinityIcon,
   Laptop, Layers, Lightbulb, List, ListOrdered, Lock, FlaskConical, Network, PanelLeftClose, PanelLeftOpen, Pause, Play, RotateCcw, Server,
   SkipForward, Smartphone, Sparkles, Terminal, Timer, User, Zap,
   type LucideIcon,
@@ -15,6 +15,7 @@ import { siAngular, siExpress, siGo, siNestjs, siPython, siReact, siRust, siVued
  */
 const icons = {
   clock: Clock,
+  infinity: InfinityIcon,
   gauge: Gauge,
   'list-ordered': ListOrdered,
   'rotate-ccw': RotateCcw,

@@ -76,6 +76,16 @@ test('go fences are highlighted for the Go track', async () => {
   expect(go!.querySelectorAll('span[style]').length).toBeGreaterThan(5);
 });
 
+test('ini, hcl and dockerfile fences are highlighted for the DevOps track', async () => {
+  const { default: Devops } = await import('./__fixtures__/devops-langs.mdx');
+  const { container } = render(<Devops components={mdxComponents} />);
+  for (const lang of ['ini', 'hcl', 'dockerfile']) {
+    const pre = container.querySelector(`pre.shiki[data-lang="${lang}"]`);
+    expect(pre, lang).not.toBeNull();
+    expect(pre!.querySelectorAll('span[style]').length, lang).toBeGreaterThan(3);
+  }
+});
+
 test('angular-ts and angular-html fences are highlighted for the Angular module', async () => {
   const { default: Angular } = await import('./__fixtures__/angular-lang.mdx');
   const { container } = render(<Angular components={mdxComponents} />);

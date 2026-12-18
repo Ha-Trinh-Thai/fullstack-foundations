@@ -22,6 +22,7 @@ export const TRACK_ICONS: Record<string, IconName> = {
   python: 'python',
   rust: 'rust',
   go: 'go',
+  devops: 'infinity',
 };
 
 /** Modules that show their language/framework logo instead of a folder in the sidebar. */

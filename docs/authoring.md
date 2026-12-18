@@ -9,7 +9,7 @@ update by hand.
 content/<track>/<module>/<slug>.mdx
 ```
 
-- `<track>` is one of `generic-cs`, `frontend`, `backend`, `system-design`, `frameworks`, `testing`, `typescript`, `python`, `rust`, `go`.
+- `<track>` is one of `generic-cs`, `frontend`, `backend`, `system-design`, `frameworks`, `testing`, `typescript`, `python`, `rust`, `go`, `devops`.
 - `<module>` must be listed in `content/<track>/_track.yaml` (that file also sets the module order
   and titles). A module with no lessons shows as "coming soon".
 - `<slug>` is the file name. It becomes the URL (`#/<track>/<slug>`) and must be unique within the
@@ -374,7 +374,7 @@ the others slide one slot left.)
 
 ## Flows (animated 2D)
 
-The Testing, TypeScript, Python, Rust and Go tracks, like System Design and Frameworks & Libraries, use a `<Flow>` on every step.
+The Testing, TypeScript, Python, Rust, Go and DevOps tracks, like System Design and Frameworks & Libraries, use a `<Flow>` on every step.
 
 A `<Flow>` is a flat 2D drawing that **animates by itself**: boxes for objects or services, arrows
 between them, and messages that travel the arrows one **hop** at a time while a note under the
@@ -496,7 +496,7 @@ b { padding: 8px 12px; border: 1.5px solid var(--edge); border-radius: 8px; }`}
 
 Fenced code blocks are highlighted at build time (light and dark themes, a small language tag, sideways
 scroll inside the block). Highlighted languages: `html`, `css`, `js`, `ts`, `jsx`, `tsx`, `json`, `bash`,
-`sql`, `http`, `yaml`, `vue`, `angular-html`, `angular-ts`, `python`, `rust`, `go`, `toml` (and their usual aliases such as `javascript`, `typescript`, `sh`). Any other language, or none,
+`sql`, `http`, `yaml`, `vue`, `angular-html`, `angular-ts`, `python`, `rust`, `go`, `toml`, `ini`, `hcl`, `dockerfile` (and their usual aliases such as `javascript`, `typescript`, `sh`). Any other language, or none,
 renders as plain text.
 
 ````mdx
@@ -521,7 +521,7 @@ A reader should be able to follow every step without knowing the topic. Length i
 3. **Why, then how.** Say what goes wrong without the idea before you show how it works.
 4. **A worked example with real values.** Walk through one case with numbers, showing each intermediate value, not
    only the result. Use the values on the stage. When the stage has none, use the shop: Mug (id 1, 800 cents), Cap
-   (id 2, 1200), Tote (id 3, 2000), carts, orders `pending → paid → shipped → delivered`, and the Express + `pg` API (the NestJS module rebuilds it). Python, Rust and Go lessons use their own small example instead of the shop (see "Python example rules", "Rust example rules" and "Go example rules" below).
+   (id 2, 1200), Tote (id 3, 2000), carts, orders `pending → paid → shipped → delivered`, and the Express + `pg` API (the NestJS module rebuilds it). Python, Rust and Go lessons use their own small example instead of the shop (see "Python example rules", "Rust example rules" and "Go example rules" below). DevOps lessons use the shop API as it runs in production (see "DevOps example rules").
 5. **Code, where it helps.** Give a short example in the track's language (table below). Follow it with one or two
    sentences that walk through it: what runs first, what it prints or returns, and which line is the point.
 6. **Optional:** an "In plain words:" line that restates a hard idea simply, or a `<Callout kind="watch-out">` with
@@ -536,6 +536,7 @@ A reader should be able to follow every step without knowing the topic. Length i
 | Python | `python`, `toml`, `bash`, `text` |
 | Rust | `rust`, `toml`, `bash`, `text` |
 | Go | `go`, `bash`, `text` (`go.mod` and `go.sum` in `text`) |
+| DevOps | bash, yaml, ini (systemd units, env files), hcl (illustrative provider), dockerfile, json, sql, http, ts (the shop's own code), text |
 | Frontend | `html`, `css`, `js`, `ts`, `tsx` |
 | Backend | the language the lesson already uses for Express and `pg` (`js` or `ts`), plus `sql`, `http`, `bash` |
 | Frameworks | `tsx` (React), `vue`, `angular-ts`, `angular-html`, `ts` (NestJS, plus `bash`, `json`, `http`, `text`) |
@@ -548,7 +549,7 @@ A reader should be able to follow every step without knowing the topic. Length i
 - One idea per block. Leave out imports and setup that teach nothing, and say in the prose what is assumed ("`pool`
   is a `pg` Pool").
 - Make it runnable as written where you can. Generic CS and TypeScript samples type-check under `strict` and run with
-  `node --experimental-strip-types`. Python samples run as written on Python 3.12+. Rust samples compile as written on stable Rust 1.85+ with edition 2024. Go samples pass `go vet` and run as written on Go 1.25+. Mark deliberate errors with `// error: <short reason>`.
+  `node --experimental-strip-types`. Python samples run as written on Python 3.12+. Rust samples compile as written on stable Rust 1.85+ with edition 2024. Go samples pass `go vet` and run as written on Go 1.25+. DevOps `bash` passes `bash -n`, `yaml` parses. Mark deliberate errors with `// error: <short reason>`.
 - Show what it prints in a trailing comment (`// 9`) or in the sentence after the block.
 - Use names from the shop or the stage (`prices`, `cart`, `orderId`), never `foo` or `bar` (Python, Rust, Go: the lesson's own example).
 - The code agrees with the stage: the same values, the same names, the same order of events.
@@ -646,6 +647,19 @@ After:
 - Put braces, `<-`, `*T`, square brackets and struct tags in backticks in prose and headings: bare `<T>` or `{}` is
   parsed as JSX and breaks the build.
 
+## DevOps example rules
+
+- The example is the shop API (Express + `pg`) as it runs in production. Keep its names, ports, hosts, versions and
+  environment names identical across all DevOps lessons and consistent with the Frameworks Express module.
+- Use only documentation-reserved names: hostnames ending in `example.com`, `example.org` or `.internal`, and IPs from
+  10.x, 172.16-31.x, 192.168.x, 127.0.0.1, 0.0.0.0 or the three documentation ranges.
+- One concrete tool per topic; name the alternatives in a clause, with no code. HCL uses an illustrative provider
+  (`example_server`), not a real vendor's resources.
+- Numbers are illustrative and labelled as the shop team's own. No benchmarks, prices, market-share or current
+  vendor-product claims.
+- Put `${{ }}`, `<pid>`, `*.yml`, `~1.4.0` and `[Unit]` in backticks in prose and headings: bare they are parsed as
+  JSX, italics, strikethrough or links.
+
 ## Build errors
 
 `npm run dev` shows content errors as an overlay, and `npm run build` fails on them:
@@ -670,7 +684,7 @@ Before you finish a lesson, check:
 
 - 7-10 `##` steps, each with one `<StepMeta short="..." kind="..." />`: `short` is 1-3 words and `kind` is a valid kind. Use string literals only; expressions like `kind={"x"}` are ignored.
 - The `learn` list has 4-6 items, each pointing at the step that first teaches it.
-- Every step has its own `<Scene>` (System Design, Frameworks & Libraries, Testing, TypeScript, Python, Rust, Go and both Design Patterns modules: its own `<Flow>`, checked by `content-lint.test.ts`).
+- Every step has its own `<Scene>` (System Design, Frameworks & Libraries, Testing, TypeScript, Python, Rust, Go, DevOps and both Design Patterns modules: its own `<Flow>`, checked by `content-lint.test.ts`).
 - `Stat` ids start with `stat-`, and one id keeps one meaning (label and unit) across all steps.
 - Piece ids are never reused for a different person or kind.
 - `Tag` text is 1-3 words; put details in the `Note`.

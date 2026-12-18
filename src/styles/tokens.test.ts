@@ -142,6 +142,15 @@ describe('go track colour', () => {
   });
 });
 
+describe('devops track colour', () => {
+  it('is crimson', () => {
+    expect(light['--track-devops']).toBe('#c43c4a');
+    expect(light['--track-text-devops']).toBe('#a32f3c');
+    expect(dark['--track-devops']).toBe('#f08a92');
+    expect(dark['--track-text-devops']).toBe('#f08a92');
+  });
+});
+
 describe('frameworks track colour', () => {
   it('is indigo, so the cyan belongs to Go', () => {
     expect(light['--track-frameworks']).toBe('#4a55b8');
@@ -161,7 +170,7 @@ describe('frontend track colour', () => {
 });
 
 describe('track title colours', () => {
-  const tracks = ['generic-cs', 'frontend', 'backend', 'system-design', 'frameworks', 'testing', 'typescript', 'python', 'rust', 'go'];
+  const tracks = ['generic-cs', 'frontend', 'backend', 'system-design', 'frameworks', 'testing', 'typescript', 'python', 'rust', 'go', 'devops'];
   it('reach 4.5:1 on the card in both themes', () => {
     for (const t of tracks) {
       for (const [theme, vars] of [['light', light], ['dark', dark]] as const) {
