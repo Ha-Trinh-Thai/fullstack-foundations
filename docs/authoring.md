@@ -659,6 +659,9 @@ After:
   vendor-product claims.
 - Put `${{ }}`, `<pid>`, `*.yml`, `~1.4.0` and `[Unit]` in backticks in prose and headings: bare they are parsed as
   JSX, italics, strikethrough or links.
+- The Docker module (`content/devops/docker/`, slugs `docker-`) is hands-on and links the container fundamentals
+  instead of repeating them; commands in `bash`, output in `text`, `.dockerignore` in `text`, Compose in `yaml`,
+  `daemon.json` in `json`.
 
 ## Build errors
 

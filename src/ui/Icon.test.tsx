@@ -32,7 +32,7 @@ describe('Icon', () => {
     const { container } = render(<Icon name="check" className="x" />);
     expect(container.querySelector('svg')!.classList.contains('x')).toBe(true);
   });
-  it.each(['rust', 'go', 'python', 'react', 'vue', 'angular', 'express', 'nestjs'] as const)(
+  it.each(['rust', 'go', 'python', 'react', 'vue', 'angular', 'express', 'nestjs', 'docker'] as const)(
     'brand icon %s is an inline svg with a path, filled with currentColor',
     (name) => {
       const { container } = render(<Icon name={name} size={20} className="x" />);

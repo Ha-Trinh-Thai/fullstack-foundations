@@ -25,11 +25,12 @@ export const TRACK_ICONS: Record<string, IconName> = {
   devops: 'infinity',
 };
 
-/** Modules that show their language/framework logo instead of a folder in the sidebar. */
+/** Modules that show their language, framework or tool logo instead of a folder in the sidebar. */
 export const MODULE_ICONS: Record<string, IconName> = {
   react: 'react',
   vue: 'vue',
   angular: 'angular',
   express: 'express',
   nestjs: 'nestjs',
+  docker: 'docker',
 };

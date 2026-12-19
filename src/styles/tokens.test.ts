@@ -183,7 +183,7 @@ describe('track title colours', () => {
 });
 
 describe('brand logo colours', () => {
-  const brands = ['rust', 'go', 'python', 'react', 'vue', 'angular', 'express', 'nestjs'];
+  const brands = ['rust', 'go', 'python', 'react', 'vue', 'angular', 'express', 'nestjs', 'docker'];
   /** Official colours that stay as published, below 3:1 on the light paper. */
   const officialLowContrast = new Set(['go light']);
   /** Black marks that sit on a light tile in dark mode instead of on the paper. */
@@ -212,6 +212,10 @@ describe('brand logo colours', () => {
   it('Go uses its official blue #00ADD8 in both themes', () => {
     expect(light['--brand-go']).toBe('#00add8');
     expect(dark['--brand-go']).toBe('#00add8');
+  });
+  it('Docker is #1d63ed in light and #2496ed in dark', () => {
+    expect(light['--brand-docker']).toBe('#1d63ed');
+    expect(dark['--brand-docker']).toBe('#2496ed');
   });
   it('Rust and Express are official black in both themes, on a light tile in dark', () => {
     for (const b of ['rust', 'express']) {
