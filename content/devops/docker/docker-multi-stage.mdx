@@ -1,0 +1,344 @@
+---
+title: "Multi-Stage Builds"
+order: 7
+group: "Writing Dockerfiles"
+summary: "Build and ship in separate stages: the shop API's base, deps, build, test and runtime stages, copying files between stages, building one stage with target, keeping dev dependencies out, and comparing sizes."
+minutes: 15
+level: intermediate
+status: ready
+learn:
+  - text: Why one stage ships the compiler and the test tools to production
+    step: 2
+  - text: How named stages and COPY --from move files between them
+    step: 3
+  - text: What the base, deps and build stages of the shop API hold
+    step: 4
+  - text: How to run the tests in CI with docker build --target test
+    step: 5
+  - text: What the runtime stage contains and what stays behind
+    step: 7
+  - text: How to compare image sizes stage by stage
+    step: 8
+---
+
+[Production-Ready Express](#/frameworks/ex-production) ended with a two-stage Dockerfile: compile in one stage, run in
+another. This lesson takes that file apart and grows it to the five stages the rest of the Docker module uses:
+`base`, `deps`, `build`, `test` and `runtime`. The tricks here are Docker's: `AS name`, `COPY --from`, `--target`, and
+what BuildKit builds or skips. Each step has a flow on the stage; **Pause**, **Step** and **Replay** sit next to the
+note.
+
+## Three jobs, one Dockerfile
+<StepMeta short="Three jobs" kind="problem" />
+
+<Flow
+  label="CI needs the test tools, a developer needs the compiler, and production needs only the compiled files, but a single Dockerfile stage serves all three the same image"
+  w={24}
+  h={11}
+  nodes={[
+    { id: 'df', label: 'Dockerfile', sub: 'one stage', x: 9, y: 4.2, w: 5, h: 2.4, kind: 'plain' },
+    { id: 'ci', label: 'CI job', sub: 'needs lint, tests', x: 0.5, y: 0.6, w: 5, h: 2.4, kind: 'worker' },
+    { id: 'dev', label: 'Priya', sub: 'needs tsc', x: 0.5, y: 8, w: 5, h: 2.4, kind: 'client' },
+    { id: 'prod', label: 'api-1', sub: 'needs dist only', x: 18.5, y: 4.2, w: 5, h: 2.4, kind: 'server' },
+  ]}
+  hops={[
+    { from: 'ci', to: 'df', label: 'run tests', note: 'CI needs devDependencies: the linter, the test runner, TypeScript.' },
+    { from: 'dev', to: 'df', label: 'compile', note: 'A developer needs the compiler and the sources to build and debug.' },
+    { from: 'df', to: 'prod', label: 'ship image', kind: 'data', note: 'Production needs the compiled dist/ and the production packages. In one stage, it gets everything the other two needed as well.', set: { prod: 'hot' } },
+    { at: 'prod', note: 'The cost is size, patch work and attack surface: a compiler and test tools sit on a server that never uses them.', tag: { prod: 'too much' } },
+    { at: 'df', note: 'Stages let one file produce a different end state for each job. The jobs share the early layers.', set: { df: 'good' }, tag: { df: 'stages' } },
+  ]}
+/>
+
+How does one Dockerfile serve three jobs? Without stages it does not. The usual answer is three Dockerfiles that drift
+apart. Multi-stage builds give you one file with several `FROM` lines, and you choose the end point per job. The shop API
+has these jobs: run the tests in CI, build the `dist/` folder, and ship a small image to `api-1` and `api-2`.
+
+A **stage** is the part of a Dockerfile from one `FROM` to the next. Each stage starts from a fresh file system, and
+only the files you copy forward survive.
+
+## One stage carries the compiler into production
+<StepMeta short="One stage" kind="idea" />
+
+<Flow
+  label="A single-stage image keeps node_modules with dev dependencies, the TypeScript sources and the compiler next to the compiled files that production runs"
+  w={24}
+  h={11}
+  nodes={[
+    { id: 'src', label: 'src/*.ts', sub: 'TypeScript', x: 0.5, y: 0.6, w: 4.5, h: 2.4, kind: 'plain' },
+    { id: 'dev', label: 'devDependencies', sub: 'tsc, vitest, eslint', x: 0.5, y: 8, w: 5.5, h: 2.4, kind: 'plain' },
+    { id: 'img', label: 'shop-api:single', sub: 'one stage', x: 10, y: 4.2, w: 5.5, h: 2.4, kind: 'db' },
+    { id: 'ct', label: 'container', sub: 'node dist/server.js', x: 19, y: 4.2, w: 4.8, h: 2.4, kind: 'server' },
+  ]}
+  hops={[
+    { from: 'src', to: 'img', label: 'COPY src', kind: 'data', note: 'The sources go in so that tsc can compile them.' },
+    { from: 'dev', to: 'img', label: 'npm ci', kind: 'data', note: 'npm ci installs all packages, including the dev ones, because the build needs them.', set: { img: 'hot' } },
+    { at: 'img', note: 'After npm run build the image holds the sources, the compiler, the test tools and dist/. Only dist/ and the production packages run.', tag: { img: 'full of tools' } },
+    { from: 'img', to: 'ct', label: 'docker run', note: 'The container runs node dist/server.js. Every extra package is code that can contain a flaw.', set: { ct: 'hot' } },
+  ]}
+/>
+
+What is wrong with building and running in one stage? Everything the build needed stays in the final image. A single-stage
+image of the shop (illustrative, 391 MB) carries the TypeScript compiler, the linter and the sources, none of which run
+in production. Each one adds size to every pull, and each is a package a vulnerability scanner will report.
+
+The classic fix before multi-stage was a shell script that built the image, copied `dist/` out and built a second one.
+Multi-stage builds do that in one file, and BuildKit runs the stages as a graph, not as separate builds.
+
+## Named stages, and the two-stage file
+<StepMeta short="Named stages" kind="idea" />
+
+<Flow
+  label="The two-stage Dockerfile builds in the build stage and copies only dist into the runtime stage, and the compiler never reaches the final image"
+  w={24}
+  h={11}
+  nodes={[
+    { id: 'b', label: 'stage: build', sub: 'node:22-slim, tsc', x: 1, y: 4.2, w: 6, h: 2.4, kind: 'worker' },
+    { id: 'r', label: 'stage: runtime', sub: 'node:22-slim', x: 12.5, y: 4.2, w: 5.5, h: 2.4, kind: 'server' },
+    { id: 'img', label: 'shop-api image', sub: 'last stage wins', x: 20.2, y: 8.2, w: 3.6, h: 2.4, kind: 'db' },
+  ]}
+  zones={[
+    { x: 0.2, y: 3.2, w: 7.6, h: 4.4, title: 'discarded' },
+  ]}
+  hops={[
+    { at: 'b', note: 'The first FROM ... AS build compiles the shop. Its file system holds the sources, node_modules and dist/.', tag: { b: 'compile' } },
+    { from: 'b', to: 'r', label: 'COPY --from=build', kind: 'data', note: 'The runtime stage starts clean and copies in only /app/dist from the build stage.', set: { r: 'active' } },
+    { at: 'r', note: 'It installs only the production packages and sets USER and CMD. Nothing else crosses over.', tag: { r: 'dist and deps' } },
+    { from: 'r', to: 'img', label: 'becomes the image', kind: 'response', note: 'Only the final stage becomes the image. The build stage stays in the build cache but never ships.', set: { img: 'good' } },
+  ]}
+/>
+
+What does the two-stage file from the Express module do? A `FROM node:22-slim AS build` stage compiles, and a second
+`FROM node:22-slim` stage runs, copying only `dist` from the first: the compiler stays behind. That is the whole idea.
+This lesson names the stages and splits them further:
+
+- **`AS name`** labels a stage so later lines can refer to it (`FROM build AS test`, `COPY --from=build`).
+- **`FROM <stage>`** starts a stage from the end of another stage, so work is shared, not repeated.
+- The **last stage** becomes the image, unless you pick another with `--target`.
+
+## base, deps and build
+<StepMeta short="base, deps, build" kind="technique" />
+
+<Flow
+  label="The base stage copies the package files, deps installs everything on top, and build adds the sources and compiles, each stage starting from the one before"
+  w={24}
+  h={11}
+  nodes={[
+    { id: 'base', label: 'base', sub: 'node, /app, package files', x: 0.5, y: 4.2, w: 5.8, h: 2.4, kind: 'plain' },
+    { id: 'deps', label: 'deps', sub: 'npm ci, all packages', x: 9, y: 4.2, w: 5.5, h: 2.4, kind: 'plain' },
+    { id: 'build', label: 'build', sub: 'src + tsc = dist', x: 17, y: 4.2, w: 5.5, h: 2.4, kind: 'worker' },
+  ]}
+  hops={[
+    { at: 'base', note: 'base is the shared start: the Node image, the working folder and the two package files, nothing else.', tag: { base: 'shared' } },
+    { from: 'base', to: 'deps', label: 'FROM base', kind: 'data', note: 'deps starts where base ended and runs npm ci. It changes only when the package files change, so the cache keeps it for days.', set: { deps: 'active' } },
+    { from: 'deps', to: 'build', label: 'FROM deps', kind: 'data', note: 'build adds tsconfig.json and src/ on top of the installed packages. The sources change hourly, below the slow step.', set: { build: 'active' } },
+    { at: 'build', note: 'npm run build compiles TypeScript into /app/dist. This stage has the compiler, which is fine: it never ships.', tag: { build: 'dist/' }, set: { build: 'good' } },
+  ]}
+/>
+
+How do the first three stages of the shop look? Here they are; `# syntax` is the line from the
+[previous lesson](#/devops/docker-dockerfile-instructions), and the `RUN npm ci` lines gain a cache mount later, in
+[BuildKit, Buildx & Build Caches](#/devops/docker-buildkit-cache):
+
+```dockerfile
+# syntax=docker/dockerfile:1
+FROM node:22-slim AS base
+WORKDIR /app
+COPY package.json package-lock.json ./
+
+FROM base AS deps
+RUN npm ci
+
+FROM deps AS build
+COPY tsconfig.json ./
+COPY src ./src
+RUN npm run build
+```
+
+`base` is shared by `deps` and, later, `runtime`. `deps` installs all packages, dev ones included. `build` adds the
+source and compiles. The order is the cache rule from [Build Context, .dockerignore & the Cache](#/devops/docker-build-context-cache),
+now written as stages: slow and stable first, the often-edited `src` last.
+
+## A test stage for CI
+<StepMeta short="test stage" kind="technique" />
+
+<Flow
+  label="CI builds the test target, which runs lint and unit tests on top of the build stage, and a failure stops the pipeline before any image is built for release"
+  w={24}
+  h={11}
+  nodes={[
+    { id: 'ci', label: 'CI job', sub: 'docker build --target test', x: 0.5, y: 4.2, w: 6.5, h: 2.4, kind: 'worker' },
+    { id: 'bk', label: 'BuildKit', sub: 'stage graph', x: 10, y: 0.6, w: 4.5, h: 2.4, kind: 'worker' },
+    { id: 'test', label: 'stage: test', sub: 'lint and tests', x: 18, y: 3.4, w: 5.5, h: 2.4, kind: 'pattern' },
+    { id: 'rt', label: 'stage: runtime', sub: 'skipped here', x: 18, y: 8.4, w: 5.5, h: 2.4, kind: 'plain' },
+  ]}
+  hops={[
+    { from: 'ci', to: 'bk', label: '--target test', note: 'The target names the stage to build. BuildKit builds that stage and the stages it depends on, and nothing more.' },
+    { from: 'bk', to: 'test', label: 'run stage', kind: 'data', note: 'The stage runs npm run lint and npm test on the code from build, with the dev tools that deps installed.', set: { test: 'active' } },
+    { from: 'test', to: 'ci', label: 'exit code', kind: 'response', note: 'A failing test makes the RUN fail, so docker build exits non-zero and CI stops. A green run discards the stage.', set: { ci: 'good' } },
+    { at: 'rt', note: 'A normal docker build . skips test, because no later stage depends on it. Test tools cost nothing at release time.', tag: { rt: 'skips test' } },
+  ]}
+/>
+
+How do you run the tests inside the same Dockerfile? Add a `test` stage that depends on `build`:
+
+```dockerfile
+FROM build AS test
+RUN npm run lint && npm test
+```
+
+Build it by name in CI, and build the image by naming the final stage:
+
+```bash
+docker build --target test .
+docker build --target runtime -t shop-api:dev .
+```
+
+`--target` builds up to the named stage. With BuildKit, a stage the target does not depend on is **skipped**, and stages
+that do not depend on each other build **in parallel**. A scratch run showed it: a plain `docker build .` printed no
+`[test 1/1]` line at all, and `--target test` printed `[test 1/1] RUN npm run lint && npm test` after the `build` steps.
+The tests here are unit tests that need no database; integration tests with Postgres belong in a Compose job.
+[Continuous Integration Pipelines](#/devops/ops-ci-pipelines) covers where this command sits in a pipeline.
+
+## COPY --from: a stage or an image
+<StepMeta short="COPY --from" kind="technique" />
+
+<Flow
+  label="COPY --from takes a path from another stage or from any image by name, and the runtime stage uses it to take only dist from build"
+  w={24}
+  h={11}
+  nodes={[
+    { id: 'build', label: 'stage: build', sub: '/app/dist', x: 0.5, y: 0.6, w: 5.5, h: 2.4, kind: 'worker' },
+    { id: 'tool', label: 'another image', sub: 'a single tool', x: 0.5, y: 8, w: 5.5, h: 2.4, kind: 'db' },
+    { id: 'rt', label: 'stage: runtime', sub: 'clean start', x: 10.5, y: 4.2, w: 5.5, h: 2.4, kind: 'server' },
+    { id: 'img', label: 'final image', sub: 'dist only', x: 19, y: 4.2, w: 4.8, h: 2.4, kind: 'db' },
+  ]}
+  hops={[
+    { from: 'build', to: 'rt', label: 'COPY --from=build', kind: 'data', note: 'The path /app/dist is read from the end state of the build stage and written into the runtime stage.', set: { rt: 'active' } },
+    { from: 'tool', to: 'rt', label: 'COPY --from=image', kind: 'data', note: 'The same flag can name an image instead of a stage. That is handy for one file, for example a single binary, without installing a package.' },
+    { at: 'rt', note: 'Everything else from the earlier stages is left behind: sources, node_modules with dev packages, compiler caches.', tag: { rt: 'selective' } },
+    { from: 'rt', to: 'img', label: 'last stage', kind: 'response', note: 'The runtime stage is the last one, so it is the image you tag and push.', set: { img: 'good' } },
+  ]}
+/>
+
+How do files cross a stage boundary? With `COPY --from=<stage or image> <source> <destination>`. The source path is
+read from the end state of that stage, and the destination is in the current one. The shop uses it once:
+`COPY --from=build /app/dist ./dist`. Nothing else moves.
+
+Two details. First, the flag works with an **image name** as well: `COPY --from=<image> <path> <path>` copies a file
+from any image you can pull, which is the clean way to take one binary without a package manager. Second, copying
+creates files owned by root, as in
+[Dockerfile Instructions in Practice](#/devops/docker-dockerfile-instructions); add `--chown=node:node` when the app must
+write there.
+
+## The runtime stage
+<StepMeta short="runtime stage" kind="technique" />
+
+<Flow
+  label="The runtime stage starts from base, installs only production packages, copies dist from build, runs as the node user and starts the server in exec form"
+  w={24}
+  h={11}
+  nodes={[
+    { id: 'base', label: 'base', sub: 'package files', x: 0.5, y: 4.2, w: 4.2, h: 2.4, kind: 'plain' },
+    { id: 'rt', label: 'runtime', sub: 'prod deps + dist', x: 8.2, y: 4.2, w: 5, h: 2.4, kind: 'server' },
+    { id: 'build', label: 'build', sub: '/app/dist', x: 8.2, y: 8.6, w: 5, h: 2.2, kind: 'worker' },
+    { id: 'img', label: 'shop-api:dev', sub: 'runs as node', x: 17.5, y: 4.2, w: 5.5, h: 2.4, kind: 'db' },
+  ]}
+  hops={[
+    { from: 'base', to: 'rt', label: 'FROM base', note: 'runtime starts from base, not from build or deps, so it has none of their packages.' },
+    { at: 'rt', note: 'npm ci --omit=dev installs only the production dependencies. TypeScript, Vitest and ESLint are not installed.', tag: { rt: 'prod only' } },
+    { from: 'build', to: 'rt', label: 'dist/', kind: 'data', note: 'The compiled JavaScript is the one thing taken from build.', set: { rt: 'active' } },
+    { from: 'rt', to: 'img', label: 'USER node, CMD', kind: 'response', note: 'The config lines finish the image: a non-root user, the port, and the start command in exec form.', set: { img: 'good' } },
+  ]}
+/>
+
+What does the final stage hold? It starts from `base`, so only the two package files are there, and installs what production needs:
+
+```dockerfile
+FROM base AS runtime
+ENV NODE_ENV=production
+RUN npm ci --omit=dev
+COPY --from=build /app/dist ./dist
+USER node
+EXPOSE 3000
+CMD ["node", "dist/server.js"]
+```
+
+`ENV NODE_ENV=production` first, so the install and the app both see it. `npm ci --omit=dev` installs the locked
+production dependencies only. `COPY --from=build` brings the compiled code. `USER node`, `EXPOSE 3000` and the exec-form
+`CMD` are explained in the previous lesson. This is the stage tagged `shop-api:dev` locally. The `HEALTHCHECK` line joins
+it in [PID 1, Signals & HEALTHCHECK](#/devops/docker-pid1-healthcheck).
+
+Starting `runtime` from `base` rather than `deps` is the point: the packages in `deps` include `devDependencies`, so
+building from there would ship them again.
+
+## What stayed behind
+<StepMeta short="Sizes" kind="case" />
+
+<Flow
+  label="docker image ls compares the single-stage image with the build stage and the runtime image, and the runtime image is the smallest because dev packages stayed behind"
+  w={24}
+  h={11}
+  nodes={[
+    { id: 'pri', label: 'Priya', sub: 'docker image ls', x: 0.5, y: 4.2, w: 4.5, h: 2.4, kind: 'client' },
+    { id: 'one', label: 'shop-api:single', sub: '391 MB, illustrative', x: 9, y: 0.6, w: 6.5, h: 2.4, kind: 'db' },
+    { id: 'bld', label: 'shop-api:build', sub: '389 MB, illustrative', x: 9, y: 4.2, w: 6.5, h: 2.4, kind: 'db' },
+    { id: 'run', label: 'shop-api:dev', sub: '268 MB, illustrative', x: 9, y: 8, w: 6.5, h: 2.4, kind: 'db' },
+    { id: 'rest', label: 'left behind', sub: 'compiler, sources, tests', x: 19, y: 4.2, w: 4.8, h: 2.4, kind: 'plain' },
+  ]}
+  hops={[
+    { from: 'pri', to: 'one', label: 'list images', note: 'The old single-stage build is the baseline, with everything in it.' },
+    { from: 'pri', to: 'bld', label: 'list images', note: 'The build stage, built with --target build and a tag, is about as large: it has the same compiler and packages.' },
+    { from: 'pri', to: 'run', label: 'list images', note: 'The runtime image is the smallest. Most of what remains is the Node base itself.', set: { run: 'good' } },
+    { from: 'bld', to: 'rest', label: 'not copied', kind: 'data', note: 'The difference is what never crossed the boundary. Smaller to pull, fewer packages to patch.' },
+    { at: 'run', note: 'The numbers are the shop team\'s own. Measure yours: the ratio depends on how many dev dependencies you have.', tag: { run: 'smallest' } },
+  ]}
+/>
+
+How much do you save? Tag each stage once with `--target` and compare. The numbers below are illustrative, for the
+shop team's own build:
+
+```text
+REPOSITORY   TAG      IMAGE ID       SIZE
+shop-api     single   1c2d3e4f5a6b   391MB
+shop-api     build    7a8b9c0d1e2f   389MB
+shop-api     dev      9b1e4d2a6c3f   268MB
+```
+
+`single` and `build` hold the same tools. `dev` (the `runtime` stage) is smaller by what stayed behind: the
+TypeScript compiler, the linter and test runner with their dependencies, and the `src/` folder. Most of the 268 MB is
+the Node base, a size you shrink by choosing another base (see
+[Secure Images: Bases, Scanning & Pinning](#/devops/docker-image-security)). The **base** of a multi-stage build can be
+shared by every stage, so the cache is shared too.
+
+<Callout kind="watch-out">`docker build .` builds the last stage in the file. If you add a stage after `runtime`, say a debug stage, the plain build now produces that one. Keep `runtime` last, or always pass `--target runtime`.</Callout>
+
+## Recap
+<StepMeta short="Recap" kind="recap" />
+
+<Flow
+  label="base, deps and build compile the shop, test runs the checks in CI, and runtime ships only dist and production packages"
+  w={24}
+  h={10}
+  nodes={[
+    { id: 'base', label: 'base', sub: 'package files', x: 0.5, y: 3.9, w: 3.6, h: 2.4, kind: 'plain' },
+    { id: 'deps', label: 'deps', sub: 'npm ci', x: 6.8, y: 3.9, w: 3.6, h: 2.4, kind: 'plain' },
+    { id: 'build', label: 'build', sub: 'tsc', x: 13.1, y: 3.9, w: 3.6, h: 2.4, kind: 'worker' },
+    { id: 'rt', label: 'runtime', sub: 'dist + prod', x: 19.4, y: 3.9, w: 4.2, h: 2.4, kind: 'server' },
+  ]}
+  hops={[
+    { from: 'base', to: 'deps', label: 'FROM', note: 'Each stage starts from the one before and caches on its own inputs.' },
+    { from: 'deps', to: 'build', label: 'FROM', note: 'build compiles. A test stage hangs off it for CI.', kind: 'data' },
+    { from: 'build', to: 'rt', label: 'COPY --from', kind: 'data', note: 'Only dist crosses to runtime, which started from base.', set: { rt: 'good' } },
+    { at: 'rt', note: 'The last stage is the image.', tag: { rt: 'ships' } },
+  ]}
+/>
+
+- A **stage** is the part of a Dockerfile from one `FROM` to the next; only the last stage (or `--target`) becomes the image.
+- The shop has five: `base`, `deps`, `build`, `test` and `runtime`, with `AS name` and `FROM <stage>`.
+- `docker build --target test .` runs lint and tests in CI; a normal build skips `test`, and BuildKit builds independent
+  stages in parallel.
+- `COPY --from=build /app/dist ./dist` moves only the compiled files; the same flag takes a file from any image.
+- `runtime` starts from `base` and runs `npm ci --omit=dev`, so no dev packages ship.
+- Compare with `docker image ls`: here 391 MB single-stage against 268 MB runtime (illustrative).
+
+Next, [PID 1, Signals & HEALTHCHECK](#/devops/docker-pid1-healthcheck) makes this image stop cleanly and report its health.

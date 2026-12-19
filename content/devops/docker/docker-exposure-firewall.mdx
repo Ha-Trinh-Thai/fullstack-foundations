@@ -1,0 +1,329 @@
+---
+title: "Published Ports, Firewalls & Proxies"
+order: 12
+group: "Data & Networking"
+summary: "Decide what the internet can reach: how published ports become packet-filter rules, why they can bypass a firewall front-end like ufw, binding to one address, internal-only networks, and a reverse proxy container as the only public port."
+minutes: 16
+level: advanced
+status: ready
+learn:
+  - text: Why EXPOSE opens nothing and which flag actually publishes a port
+    step: 2
+  - text: How a published port becomes a packet-filter rule plus a docker-proxy listener
+    step: 3
+  - text: Why a published port can answer while ufw says deny, and where your own rules go
+    step: 4
+  - text: How to bind a published port to one address such as 127.0.0.1
+    step: 5
+  - text: What an internal network cuts off
+    step: 6
+  - text: How to make a reverse proxy container the only public port, and check it from outside
+    step: 7
+---
+
+Sam wants to open `psql` from his laptop against the database on `api-1`, so he starts it with `-p 5432:5432`. The
+host has a firewall that denies everything but SSH, and he assumes the port is closed. It is not. This lesson explains
+how Docker publishes ports, why that can ignore the firewall, and how to expose only what must be public.
+
+The networking inside the host is [Container Networks & DNS](#/devops/docker-networks); the proxy's own job (TLS,
+certificates, routing) is [Reverse Proxies, Load Balancers & TLS](#/devops/ops-proxies-tls), and [DNS, IPs & Ports for Ops](#/devops/ops-dns-ports)
+explains ports and listeners. The commands below that touch the host's packet filter need Linux and root; on Docker
+Desktop the same rules live inside its VM.
+
+Every step has a **flow** on the stage. Boxes are machines, rules and containers; messages are connections.
+
+## Postgres on api-1, reachable from anywhere
+<StepMeta short="Open port" kind="problem" />
+
+<Flow
+  label='A connection from another machine reaches Postgres on api-1 through a published port that nobody meant to open to the network'
+  w={24}
+  h={10.5}
+  zones={[{ x: 8.2, y: 3.2, w: 15.6, h: 6.8, title: 'api-1' }]}
+  nodes={[
+    { id: 'o', label: 'other machine', sub: 'on the network', x: 0.5, y: 4.2, w: 4.6, h: 2, kind: 'external' },
+    { id: 'port', label: '0.0.0.0:5432', sub: 'published port', x: 9.5, y: 7.4, w: 5, h: 2, kind: 'external' },
+    { id: 'db', label: 'shop-db', sub: 'postgres:17', x: 19, y: 4.2, w: 4.6, h: 2, kind: 'db' },
+  ]}
+  hops={[
+    { at: 'port', note: 'Sam ran docker run -p 5432:5432 on api-1 to peek at the data. A bare port number means every interface of the host.', tag: { port: 'all interfaces' }, set: { port: 'hot' } },
+    { from: 'o', to: 'port', label: 'connect :5432', note: 'Any machine that can reach api-1 can now open a connection. No rule that Sam wrote is in the way.' },
+    { from: 'port', to: 'db', label: 'forward', kind: 'data', note: 'Docker forwards the connection into the container.', set: { db: 'hot' } },
+    { from: 'db', to: 'o', label: 'password prompt', kind: 'response', note: 'Postgres asks for a login. The only thing between this and the orders is a password, which may be the dev one.', tag: { db: 'exposed' } },
+    { at: 'o', note: 'Scanners probe every reachable address for database ports all the time. A weak password here would let someone copy the orders.', set: { o: 'hot' } },
+  ]}
+/>
+
+How can a port be open when the firewall says closed? Because publishing a port is not an ordinary listener. When Docker publishes `5432`, it also adds its own rules to the host's packet filter. Those rules decide, and they were written for you, not by you.
+
+Start with what each part of the setup means. A **published port** (`-p`) connects a port on the **host** to a port in a container. **Exposure** is who can reach that host port: the host itself, the private network, or the whole internet. In `api-1`'s case the network is the company's private range (`10.0.1.11`), so the danger is every other machine inside it; if the host also has a public address, it is the world.
+
+## EXPOSE documents; -p publishes
+<StepMeta short="EXPOSE vs -p" kind="idea" />
+
+<Flow
+  label='EXPOSE in the Dockerfile only records a port, nothing is reachable until docker run publishes it with -p or -P'
+  w={24}
+  h={10.5}
+  nodes={[
+    { id: 'df', label: 'Dockerfile', sub: 'EXPOSE 3000', x: 0.5, y: 4.2, w: 4.6, h: 2, kind: 'plain' },
+    { id: 'c', label: 'shop-api', sub: 'listens on 3000', x: 9.5, y: 4.2, w: 5, h: 2, kind: 'server' },
+    { id: 'p3', label: '0.0.0.0:3000', sub: 'you pick the port', x: 19, y: 0.8, w: 4.6, h: 2, kind: 'external' },
+    { id: 'pr', label: '0.0.0.0:49153', sub: 'Docker picks it', x: 19, y: 7.6, w: 4.6, h: 2, kind: 'external' },
+  ]}
+  hops={[
+    { from: 'df', to: 'c', label: 'EXPOSE 3000', kind: 'event', note: 'It records the port in the image metadata, as documentation for people and tools. It opens nothing.', tag: { c: 'unpublished' } },
+    { at: 'c', note: 'With no -p, nothing on the host forwards to the container. Other containers on the same network can still connect to it.' },
+    { from: 'p3', to: 'c', label: 'run -p 3000:3000', note: 'You choose the host port and the container port. This is what publishes.', set: { p3: 'active' } },
+    { from: 'pr', to: 'c', label: 'run -P', note: 'Capital -P publishes every EXPOSEd port on a random host port. This is the only thing EXPOSE changes.', set: { pr: 'active' } },
+  ]}
+/>
+
+Does `EXPOSE 3000` in the Dockerfile open port 3000? No. `EXPOSE` records which port the app listens on, as documentation. `docker run` publishes with:
+
+- `-p 3000:3000`: host port 3000 to container port 3000, on all interfaces.
+- `-p 8080:3000`: host 8080 to container 3000.
+- `-P`: every `EXPOSE`d port, on a random host port (look it up with `docker port`).
+
+A container with no `-p` is not reachable from outside the host, but it is reachable from other containers on the same network, using the container port directly. That is why Postgres on `shop-net` needs no `-p` at all: the API connects to `shop-db:5432` inside the network.
+
+## What -p does to the host
+<StepMeta short="How -p works" kind="technique" />
+
+<Flow
+  label='A packet for port 5432 on the host is rewritten by a Docker rule to the container address, while a docker-proxy process also holds the host port'
+  w={24}
+  h={10.5}
+  nodes={[
+    { id: 'o', label: 'other machine', x: 0.5, y: 4.2, w: 4.6, h: 2, kind: 'external' },
+    { id: 'rule', label: 'Docker rules', sub: 'packet filter, NAT', x: 9.5, y: 4.2, w: 5, h: 2, kind: 'worker' },
+    { id: 'c', label: 'shop-db', sub: '172.18.0.2:5432', x: 19, y: 4.2, w: 4.6, h: 2, kind: 'server' },
+    { id: 'px', label: 'docker-proxy', sub: 'listener process', x: 9.5, y: 8.2, w: 5, h: 2, kind: 'worker' },
+  ]}
+  hops={[
+    { from: 'o', to: 'rule', label: 'to host:5432', note: 'The packet arrives at the host and meets Docker\'s rules in the kernel before any process sees it.' },
+    { at: 'rule', note: 'A NAT rule matches the destination port and rewrites the destination to the container address. Docker created it when you ran -p.', tag: { rule: 'DNAT' }, set: { rule: 'active' } },
+    { from: 'rule', to: 'c', label: 'to 172.18.0.2', kind: 'data', note: 'The packet is routed on to the container on its bridge network.', set: { c: 'active' } },
+    { at: 'px', note: 'A docker-proxy process also listens on the host port. That is why ss shows docker-proxy as the owner of the port.', set: { px: 'good' } },
+  ]}
+/>
+
+What happens on the host when you publish? Docker writes **packet-filter rules** (iptables on most hosts; newer releases can use nftables, so check the documentation for your version) and starts a **`docker-proxy`** process that holds the port open. Packets for the host port are rewritten to the container's address. The NAT rule for the database looks like this:
+
+```text
+# iptables -t nat -S DOCKER   (trimmed, illustrative)
+-A DOCKER ! -i br-91d3f6a2e8c5 -p tcp -m tcp --dport 5432 -j DNAT --to-destination 172.18.0.2:5432
+```
+
+Read it left to right: for TCP packets with destination port 5432, arriving on any interface except the container's own bridge, change the destination (`DNAT`) to `172.18.0.2:5432`. The bridge name and address are illustrative. You do not write this; `docker run -p` does, and removing the container removes it.
+
+## ufw says deny, the port answers
+<StepMeta short="ufw bypass" kind="idea" />
+
+<Flow
+  label='A packet to a published port is handled by Docker rules and forwarded to the container before the rules that ufw adds are consulted, so ufw deny does not stop it'
+  w={24}
+  h={10.5}
+  nodes={[
+    { id: 'o', label: 'other machine', x: 0.5, y: 4.2, w: 4.6, h: 2, kind: 'external' },
+    { id: 'rule', label: 'Docker rules', sub: 'run first', x: 9.5, y: 4.2, w: 5, h: 2, kind: 'worker' },
+    { id: 'db', label: 'shop-db', sub: 'port 5432', x: 19, y: 4.2, w: 4.6, h: 2, kind: 'db' },
+    { id: 'ufw', label: 'ufw', sub: 'deny incoming', x: 9.5, y: 0.4, w: 5, h: 2, kind: 'external' },
+    { id: 'du', label: 'DOCKER-USER', sub: 'your own rules', x: 9.5, y: 8.2, w: 5, h: 2, kind: 'pattern' },
+  ]}
+  hops={[
+    { at: 'ufw', note: 'ufw status shows a default of deny for incoming traffic and an allow for SSH only. Sam thinks 5432 is covered.', tag: { ufw: 'deny 5432' } },
+    { from: 'o', to: 'rule', label: 'connect :5432', kind: 'error', note: 'The connection is matched by Docker\'s own rules, which forward it to the container.', set: { rule: 'hot' } },
+    { from: 'rule', to: 'db', label: 'forwarded', kind: 'data', note: 'It reaches Postgres. The rules ufw added on the host\'s INPUT path were never consulted for this traffic.', set: { db: 'hot' } },
+    { at: 'ufw', note: 'The firewall front-end is not wrong, only not in the path. Do not rely on it for published ports.', set: { ufw: 'down' } },
+    { at: 'du', note: 'Docker\'s documented place for your own filtering is the DOCKER-USER chain, which you fill and Docker leaves alone.', set: { du: 'active' } },
+  ]}
+/>
+
+Why does `ufw status` say deny while the port answers? Docker's published-port rules are evaluated **before** the rules a front-end such as `ufw` adds to the host's INPUT chain, so the front-end never sees the traffic that Docker forwards to a container. A published port can be reachable even though `ufw` "denies" it. That is documented behaviour, not a bug, and it surprises people on every new server.
+
+Two things follow, in this order of preference:
+
+- **Do not publish what you do not need.** A port that is not published has no rule to bypass anything (step 2).
+- **When you need filtering, use the chain Docker provides.** Rules you add to the `DOCKER-USER` chain are Docker's documented way to restrict published ports: it runs before Docker's own rules, and Docker does not rewrite it. The exact syntax depends on your Docker version and on whether the host uses iptables or nftables, so take it from Docker's packet-filtering documentation, not from a forum answer.
+
+<Callout kind="watch-out" title="Test from another machine">
+Never trust `ufw status` or your memory. After every deploy, try the port from a different host, as step 8 shows.
+</Callout>
+
+## Bind to one address
+<StepMeta short="Bind address" kind="technique" />
+
+<Flow
+  label='A published port bound to 10.0.1.11 answers the load balancer on the private network, and a connection to any other address of the host is refused'
+  w={24}
+  h={10.5}
+  nodes={[
+    { id: 'lb', label: 'balancer', sub: 'private network', x: 0.5, y: 0.8, w: 4.6, h: 2, kind: 'external' },
+    { id: 'o', label: 'other source', sub: 'another address', x: 0.5, y: 7.6, w: 4.6, h: 2, kind: 'external' },
+    { id: 'port', label: '10.0.1.11:3000', sub: 'published on one IP', x: 9.5, y: 4.2, w: 5, h: 2, kind: 'external' },
+    { id: 'c', label: 'shop-api', sub: 'api-1', x: 19, y: 4.2, w: 4.6, h: 2, kind: 'server' },
+  ]}
+  hops={[
+    { from: 'lb', to: 'port', label: 'GET /healthz', note: 'The load balancer reaches api-1 on its private address, which is the address in the published rule.' },
+    { from: 'port', to: 'c', label: 'forward', kind: 'data', note: 'The rule matches that address and port, so the request is forwarded.', set: { c: 'good' } },
+    { from: 'o', to: 'port', label: 'other address', kind: 'error', note: 'A connection to any other address of the host does not match the rule. It is not forwarded.', tag: { o: 'refused' }, set: { o: 'hot' } },
+    { at: 'port', note: 'Binding is the cheapest control: one prefix on -p. It does not replace network design, but it removes the biggest mistake.', set: { port: 'good' } },
+  ]}
+/>
+
+What is the simplest fix? Put the address in front of the port: `-p IP:host:container`. Docker then publishes on that one address.
+
+```bash
+docker run -d --name shop-db --network shop-net \
+  -p 127.0.0.1:5432:5432 \
+  -e POSTGRES_PASSWORD=shop-dev-password \
+  -v pgdata:/var/lib/postgresql/data postgres:17
+docker run -d --name shop-api --network shop-net \
+  -p 10.0.1.11:3000:3000 --env-file .env shop-api:dev
+docker port shop-api
+```
+
+```text
+3000/tcp -> 10.0.1.11:3000
+```
+
+`127.0.0.1:5432:5432` makes the database reachable from the host itself only (Sam's `psql` through an SSH tunnel, say), and never from another machine. `10.0.1.11:3000:3000` is the private address of `api-1`, the one the balancer calls. Without an address, `-p` listens on `0.0.0.0` and on `::`, every interface including IPv6. The `docker port` output above is for the API; the exact lines vary with your Docker version.
+
+## An internal network has no way out
+<StepMeta short="Internal networks" kind="technique" />
+
+<Flow
+  label='The API reaches the database on an internal network, while the database itself has no route to the outside and cannot be published'
+  w={24}
+  h={10.5}
+  zones={[{ x: 0.1, y: 3.2, w: 6.2, h: 4.2, title: 'backend, internal' }]}
+  nodes={[
+    { id: 'db', label: 'shop-db', sub: 'backend only', x: 0.6, y: 4.2, w: 4.6, h: 2, kind: 'db' },
+    { id: 'api', label: 'shop-api', sub: 'shop-net + backend', x: 9.5, y: 4.2, w: 5, h: 2, kind: 'server' },
+    { id: 'net', label: 'outside', sub: 'the host network', x: 19, y: 4.2, w: 4.6, h: 2, kind: 'external' },
+  ]}
+  hops={[
+    { from: 'net', to: 'api', label: 'GET /products', note: 'The API has a normal network too, so requests reach it and it can call out when it must.' },
+    { from: 'api', to: 'db', label: 'SQL', kind: 'data', note: 'It shares the internal network backend with the database, so the name shop-db resolves and the query works.', set: { db: 'good' } },
+    { at: 'db', note: 'The database is on backend only. That network has no route to the outside, in either direction.', tag: { db: 'no route' }, set: { db: 'active' } },
+    { at: 'db', note: 'A broken-into database cannot download tools or send rows out, and a -p on it would publish nothing.', set: { db: 'good' } },
+  ]}
+/>
+
+Can the database be cut off entirely? Create the network with `--internal`. Containers on it talk to each other, but the network has no route to the outside. A container that is only on an internal network cannot be reached through a published port either, so `-p` on it does nothing.
+
+```bash
+docker network create --internal backend
+docker run -d --name shop-db --network backend \
+  -e POSTGRES_PASSWORD=shop-dev-password postgres:17
+docker network connect backend shop-api
+```
+
+The API stays on `shop-net` for its own traffic and joins `backend` to reach `shop-db`. The database has one network and no way out. The trade-off: it cannot pull anything from the internet, which is exactly the point for Postgres, and a problem for containers that call outside APIs.
+
+## A proxy container is the only public port
+<StepMeta short="Proxy in front" kind="solution" />
+
+<Flow
+  label='Only the proxy container publishes a port, and it forwards to the API on an internal network, which in turn talks to the database'
+  w={24}
+  h={10.5}
+  nodes={[
+    { id: 'in', label: 'clients', sub: 'the internet', x: 0.4, y: 4.2, w: 3.8, h: 2, kind: 'external' },
+    { id: 'px', label: 'proxy', sub: 'publishes 443', x: 6.8, y: 4.2, w: 3.8, h: 2, kind: 'server' },
+    { id: 'api', label: 'shop-api', sub: 'publishes none', x: 13.2, y: 4.2, w: 3.8, h: 2, kind: 'server' },
+    { id: 'db', label: 'shop-db', sub: 'publishes none', x: 19.6, y: 4.2, w: 3.8, h: 2, kind: 'db' },
+  ]}
+  hops={[
+    { from: 'in', to: 'px', label: 'HTTPS :443', note: 'The proxy is the one container with a published port. It ends TLS and decides where each request goes.' },
+    { from: 'px', to: 'api', label: 'HTTP :3000', kind: 'data', note: 'It reaches the API by name on a shared network. The API has no -p, so nobody else can connect to it directly.', set: { px: 'active' } },
+    { from: 'api', to: 'db', label: 'SQL', kind: 'data', note: 'The API reaches Postgres on the internal network.', set: { api: 'active' } },
+    { from: 'db', to: 'api', label: 'rows', kind: 'response', note: 'The database answers only the API.', set: { db: 'good' } },
+    { from: 'api', to: 'px', label: '200', kind: 'response', note: 'The reply goes back along the same path.' },
+    { from: 'px', to: 'in', label: '200', kind: 'response', note: 'Three containers, one public port. Everything else has nothing to scan.', set: { px: 'good', api: 'good' } },
+  ]}
+/>
+
+How should a whole stack look from outside? With **one** public door. A **reverse proxy** container (nginx, Caddy or Traefik, named here only) takes the public port, terminates TLS and forwards to the API. Everything behind it publishes nothing. The three networks and what each container publishes:
+
+```text
+container   networks        published
+proxy       edge, app       443, 80
+shop-api    app, backend    -
+shop-db     backend         -
+```
+
+`edge` is an ordinary network, so the proxy can publish from it. `app` joins the proxy to the API. `backend` is the internal one from step 6. If the API gets compromised, the attacker still cannot reach the database from outside, and the proxy is the only thing that needs a hard look. Certificates, routing rules and rate limits are the subject of [Reverse Proxies, Load Balancers & TLS](#/devops/ops-proxies-tls).
+
+## Check from outside
+<StepMeta short="Check it" kind="technique" />
+
+<Flow
+  label='ss on api-1 lists the listening ports, and nc from another machine shows port 5432 refused and port 443 open'
+  w={24}
+  h={10.5}
+  nodes={[
+    { id: 'sam', label: 'Sam', sub: 'ssh on api-1', x: 0.5, y: 0.8, w: 4.6, h: 2, kind: 'client' },
+    { id: 'host', label: 'api-1', sub: '10.0.1.11', x: 9.5, y: 4.2, w: 5, h: 2, kind: 'server' },
+    { id: 'priya', label: 'Priya', sub: 'on her laptop', x: 0.5, y: 7.6, w: 4.6, h: 2, kind: 'client' },
+  ]}
+  hops={[
+    { from: 'sam', to: 'host', label: 'ss -ltnp', note: 'On the host, list every listening TCP port and the process that owns it.' },
+    { from: 'host', to: 'sam', label: 'listeners', kind: 'response', note: 'Only SSH and the proxy on 443. Anything else, such as 5432, would be a surprise.', set: { host: 'good' } },
+    { from: 'priya', to: 'host', label: 'nc -zv :5432', note: 'Priya tests from another machine. A test from api-1 itself does not follow the same path, so it proves nothing.' },
+    { from: 'host', to: 'priya', label: 'refused', kind: 'error', note: 'No rule forwards 5432, so the connection is refused. That is the pass.', tag: { priya: '5432 closed' } },
+    { from: 'priya', to: 'host', label: 'nc -zv :443', note: 'The one port that should be open gets checked too.' },
+    { from: 'host', to: 'priya', label: 'succeeded', kind: 'response', note: 'Add both checks to the deploy checklist, so a later change cannot open a port unnoticed.', tag: { priya: '443 open' }, set: { priya: 'good' } },
+  ]}
+/>
+
+How do you know what is really exposed? Look from both sides. On `api-1`, `ss -ltnp` lists the listening TCP sockets and their processes. From a different machine, `nc -zv host port` tries one connection and reports.
+
+```bash
+ss -ltnp
+nc -zv 10.0.1.11 5432
+nc -zv 10.0.1.11 443
+```
+
+```text
+State   Local Address:Port   Process
+LISTEN  0.0.0.0:22           users:(("sshd",pid=811,fd=3))
+LISTEN  0.0.0.0:443          users:(("docker-proxy",pid=2402,fd=7))
+nc: connect to 10.0.1.11 port 5432 (tcp) failed: Connection refused
+Connection to 10.0.1.11 port 443 [tcp/https] succeeded!
+```
+
+The output is trimmed and illustrative; column sets and the wording of `nc` differ between versions. The point is the shape: `docker-proxy` owns 443, and 5432 is not in the list. If 5432 appears, find the container with `docker ps` and its published ports in the `PORTS` column.
+
+## Recap
+<StepMeta short="Recap" kind="recap" />
+
+<Flow
+  label='Publish nothing by default, bind what you publish to an address, put the database on an internal network and make a proxy the only public port'
+  w={24}
+  h={10}
+  nodes={[
+    { id: 'bind', label: 'bind an address', sub: '127.0.0.1, 10.0.1.11', x: 0.6, y: 3.9, w: 6.4, h: 2, kind: 'pattern' },
+    { id: 'int', label: '--internal', sub: 'no way out', x: 8.8, y: 3.9, w: 6.4, h: 2, kind: 'pattern' },
+    { id: 'px', label: 'proxy only', sub: 'one public port', x: 17, y: 3.9, w: 6.4, h: 2, kind: 'pattern' },
+  ]}
+  hops={[
+    { at: 'bind', note: 'A bare -p 5432:5432 opens every interface. Put an address in front of it.', set: { bind: 'good' } },
+    { from: 'bind', to: 'int', label: 'then isolate', kind: 'event', note: 'Addresses limit who connects. An internal network also limits where a container can go.' },
+    { from: 'int', to: 'px', label: 'then funnel', kind: 'event', note: 'One reverse proxy takes the public traffic, so there is one door to watch.' },
+    { at: 'px', note: 'Then test from another machine, because ufw alone will not tell you.', set: { px: 'good' } },
+  ]}
+/>
+
+What to remember:
+
+- **`EXPOSE` documents.** `-p` publishes; `-P` publishes every `EXPOSE`d port on a random host port.
+- **A bare `-p 5432:5432` listens on all host interfaces.** Use `-p 127.0.0.1:5432:5432`, or the host's private address.
+- **Published ports can bypass `ufw`**, because Docker's rules run first. Your own rules belong in `DOCKER-USER`.
+- **Publish as little as possible.** Containers on one network reach each other with no `-p`.
+- **`--internal` networks** have no route out, and nothing on them can be published.
+- **One reverse proxy** takes the public port; the API and Postgres publish none.
+- **Check from another machine** with `nc -zv`, and on the host with `ss -ltnp`.
+
+Next, the Compose group puts all of this in one file, starting with [Compose: The Shop Stack in One File](#/devops/docker-compose-basics).

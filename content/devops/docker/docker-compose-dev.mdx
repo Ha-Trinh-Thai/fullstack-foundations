@@ -1,0 +1,407 @@
+---
+title: "Compose for Development: Watch, Overrides & Profiles"
+order: 15
+group: "Docker Compose"
+summary: "Use Compose for a fast inner loop: compose.override.yaml merged on top, bind mounts versus compose watch with sync and rebuild, profiles for optional tools, several files, and docker compose config to see the result."
+minutes: 15
+level: intermediate
+status: ready
+learn:
+  - text: Why rebuilding the image after every edit breaks the inner loop
+    step: 1
+  - text: How compose.override.yaml is merged, and which keys replace or combine
+    step: 3
+  - text: How a bind mount plus a node_modules mask gives live reload
+    step: 4
+  - text: How develop.watch uses sync, rebuild and sync+restart
+    step: 5
+  - text: How a profile keeps a psql tool out of the default stack
+    step: 6
+  - text: How docker compose config prints the merged result
+    step: 8
+---
+
+Priya changes one line in an order route and wants to see the result. The stack from the last two lessons runs the
+**compiled** image: the code is baked in at build time. This lesson keeps that file as the shared, production-shaped
+base and adds a development layer on top. The loop to shorten is *edit, save, see the change*.
+
+Project setup for the TypeScript side (`tsx watch`, the `dev` script) is in
+[Project Setup](#/frameworks/ex-project-setup). Here the focus is what Compose does to run it in containers.
+
+## Rebuilding the image for every edit
+<StepMeta short="Slow loop" kind="problem" />
+
+<Flow
+  label="Each edit needs a rebuild, an image export and a container restart, about 40 seconds before Priya sees the change"
+  w={24}
+  h={10.5}
+  nodes={[
+    { id: 'priya', label: 'Priya', sub: 'edits src/orders.ts', x: 0.5, y: 7.8, w: 4.5, h: 2.2, kind: 'client' },
+    { id: 'cli', label: 'docker compose', sub: 'up -d --build', x: 8.5, y: 4, w: 5, h: 2.2, kind: 'client' },
+    { id: 'build', label: 'BuildKit', sub: 'COPY src, tsc', x: 17.5, y: 0.5, w: 5, h: 2.2, kind: 'worker' },
+    { id: 'api', label: 'shop-api-api-1', sub: 'recreated', x: 17.5, y: 7.8, w: 5, h: 2.2, kind: 'server' },
+  ]}
+  hops={[
+    { at: 'priya', note: 'A one-line change in an order route. In the compiled image the old code is baked in, so only a new image shows it.', tag: { priya: '1 line' } },
+    { from: 'priya', to: 'cli', label: 'up -d --build', note: 'The only way to get the line into the container is to rebuild the image.' },
+    { from: 'cli', to: 'build', label: 'build', kind: 'data', note: 'The changed src layer invalidates the cache from there on, so tsc runs again. Dependencies stay cached.', set: { build: 'active' } },
+    { from: 'build', to: 'api', label: 'new image', kind: 'data', note: 'Compose recreates the api container from the new image, stopping the old one first.', set: { api: 'hot' }, tag: { api: 'restarting' } },
+    { from: 'api', to: 'priya', label: 'ready, 40 s', kind: 'response', note: 'About 40 seconds in the shop team\'s setup (an illustrative number). Forty seconds per edit, a hundred edits a day, is more than an hour of waiting.', set: { api: 'good' } },
+  ]}
+/>
+
+What is wrong with this loop? Nothing about the build is broken. The image is exactly right for CI and production, and it
+is the wrong tool for editing, where you change a line and want the answer in a second. An edit-compile-restart cycle
+that takes 40 seconds (an illustrative number) teaches people to batch their changes, so they find mistakes later.
+
+The fix is to run the same stack in development with the **source code coming from your laptop**, not from the image.
+Compose has two ways to do that, and a way to keep that development setup out of the shared file.
+
+## Layering files
+<StepMeta short="Layering" kind="idea" />
+
+<Flow
+  label="compose.yaml holds the shared stack, compose.override.yaml holds the development changes, and Compose merges both into one project automatically"
+  w={24}
+  h={10.5}
+  nodes={[
+    { id: 'base', label: 'compose.yaml', sub: 'shared, committed', x: 0.5, y: 0.5, w: 5, h: 2.4, kind: 'plain' },
+    { id: 'over', label: 'compose.override.yaml', sub: 'development', x: 0.5, y: 7.6, w: 5.5, h: 2.4, kind: 'plain' },
+    { id: 'merge', label: 'docker compose', sub: 'merges in memory', x: 10, y: 4, w: 5, h: 2.4, kind: 'pattern' },
+    { id: 'stack', label: 'dev stack', sub: 'api, db, migrate', x: 19, y: 4, w: 4.5, h: 2.4, kind: 'server' },
+  ]}
+  hops={[
+    { from: 'base', to: 'merge', label: 'read first', kind: 'data', note: 'The base file is the stack every environment shares: services, the volume, the healthcheck, the order.' },
+    { from: 'over', to: 'merge', label: 'read second', kind: 'data', note: 'Compose finds compose.override.yaml next to it with no flag. The override only lists what differs for development.' },
+    { at: 'merge', note: 'It merges them in memory into one model. Where both set a value, the override wins; nothing in the files on disk changes.', tag: { merge: 'one model' } },
+    { from: 'merge', to: 'stack', label: 'create', kind: 'event', note: 'Priya runs the same docker compose up as before, and gets the development behaviour.', set: { stack: 'good' } },
+  ]}
+/>
+
+Why not just edit `compose.yaml`? Because it is shared. Production-shaped settings (the compiled `runtime` stage, no
+source mounts) belong in the base, and development conveniences (live reload, debug logs, a `psql` tool) would then
+leak into everything that uses it, including CI.
+
+So Compose reads **two** files by default. `compose.yaml` is the base. If `compose.override.yaml` exists in the same
+folder, Compose reads it *on top*, automatically. Commit both: the override is the team's development setup. Priya runs
+`docker compose up` and does not know the difference.
+
+## compose.override.yaml
+<StepMeta short="The override" kind="technique" />
+
+<Flow
+  label="The override replaces the api service's build target and command, merges its environment keys with the base, and keeps the base ports"
+  w={24}
+  h={11}
+  nodes={[
+    { id: 'base', label: 'base: api', sub: 'runtime, node dist', x: 0.5, y: 0.5, w: 5.5, h: 2.4, kind: 'plain' },
+    { id: 'over', label: 'override: api', sub: 'build, npm run dev', x: 0.5, y: 8, w: 5.5, h: 2.4, kind: 'plain' },
+    { id: 'rules', label: 'merge rules', sub: 'replace or combine', x: 10, y: 4.3, w: 5, h: 2.4, kind: 'pattern' },
+    { id: 'result', label: 'merged api', sub: 'what runs', x: 19, y: 4.3, w: 4.5, h: 2.4, kind: 'server' },
+  ]}
+  hops={[
+    { from: 'base', to: 'rules', label: 'target, ports', kind: 'data', note: 'The base sets target runtime, the command from the image, port 3000 and the dependencies.' },
+    { from: 'over', to: 'rules', label: 'target, command', kind: 'data', note: 'The override sets target build and command npm run dev. Single values like these replace the base value.' },
+    { at: 'rules', note: 'Maps such as environment merge key by key. Lists such as ports and volumes combine into one longer list.', tag: { rules: 'replace, merge, combine' } },
+    { from: 'rules', to: 'result', label: 'merged', kind: 'response', note: 'The api service now builds the build stage, runs npm run dev, and still publishes 3000 and waits for db and migrate.', set: { result: 'good' } },
+  ]}
+/>
+
+The override file contains only the differences. This is the first part; the next step adds the source.
+
+```yaml
+services:
+  api:
+    build:
+      target: build
+    image: shop-api:dev-build
+    command: ["npm", "run", "dev"]
+    environment:
+      NODE_ENV: development
+      LOG_LEVEL: debug
+  migrate:
+    image: shop-api:dev-build
+```
+
+`target: build` selects the `build` stage of the [multi-stage Dockerfile](#/devops/docker-multi-stage) instead of
+`runtime`. That stage has the dev dependencies, so `tsx` is there. `command` replaces the image's `node dist/server.js`
+with `npm run dev`, the `tsx watch` script. `environment` adds two variables.
+
+The new `image` name matters. Without it, `api` would inherit `shop-api:dev` and tag the `build` stage (root user, no
+`HEALTHCHECK`) with the name that the runtime image uses everywhere else. So development gets its own tag,
+`shop-api:dev-build`, and `migrate` points at it too: that stage holds `dist/migrate.js` as well, and nothing in
+development builds `shop-api:dev`.
+
+How do the keys combine? The rules are short.
+
+- **Single values** (`target`, `image`, `restart`): the later file replaces the earlier one.
+- **`command` and `entrypoint`**: replaced as a whole, not mixed.
+- **Maps** (`environment`, `labels`): merged key by key; the later file wins on a shared key.
+- **Lists** such as `ports` and `volumes`: combined, so the base's `3000:3000` stays.
+
+One caution: the override is read only when you run `docker compose` with no `-f` flag. An explicit `-f compose.yaml`
+turns the automatic file off, which step 7 uses on purpose.
+
+## Bind mount with tsx watch
+<StepMeta short="Bind mount" kind="technique" />
+
+<Flow
+  label="The project folder is bind-mounted over /app, tsx watch sees the saved file at once and restarts, and an anonymous volume keeps the image's node_modules"
+  w={24}
+  h={11}
+  zones={[
+    { x: 7.5, y: 0.3, w: 16, h: 10.4, title: 'container shop-api-api-1' },
+  ]}
+  nodes={[
+    { id: 'host', label: 'laptop folder', sub: 'shop-api/', x: 0.3, y: 1.2, w: 5.2, h: 2.2, kind: 'plain' },
+    { id: 'src', label: '/app', sub: 'bind mount of the folder', x: 9, y: 1.2, w: 5.5, h: 2.2, kind: 'plain' },
+    { id: 'tsx', label: 'tsx watch', sub: 'npm run dev', x: 17.5, y: 1.2, w: 5, h: 2.2, kind: 'pattern' },
+    { id: 'nm', label: '/app/node_modules', sub: 'anonymous volume', x: 9, y: 7.4, w: 6, h: 2.2, kind: 'db' },
+    { id: 'api', label: 'API process', sub: 'restarted', x: 17.5, y: 7.4, w: 5, h: 2.2, kind: 'server' },
+  ]}
+  hops={[
+    { from: 'host', to: 'src', label: 'save orders.ts', kind: 'data', note: 'A bind mount is the same folder seen from two places, so the save is visible inside the container at once, with no copy.' },
+    { from: 'src', to: 'tsx', label: 'file changed', kind: 'event', note: 'tsx watch is looking at the files that server.ts imports, and sees the change.' },
+    { from: 'tsx', to: 'api', label: 'restart', kind: 'event', note: 'It stops the Node process and starts a new one in well under a second.', set: { api: 'good' }, tag: { api: 'restarted' } },
+    { at: 'nm', note: 'The mounted folder has the laptop\'s node_modules, maybe built for macOS. The anonymous volume on top keeps the Linux modules from the image, such as argon2 binaries.', tag: { nm: 'from the image' }, set: { nm: 'good' } },
+  ]}
+/>
+
+A **bind mount** shows a host folder inside the container (the [volumes lesson](#/devops/docker-volumes-mounts) covers
+them). Add two lines to the same service in the override:
+
+```yaml
+    volumes:
+      - .:/app
+      - /app/node_modules
+```
+
+The first line mounts the whole project folder over `/app`, so the container sees your files, and `tsx watch` restarts
+when you save. Seconds, not 40.
+
+The second line needs an explanation. A bind mount hides whatever the image had at that path. The image's `/app` has
+`node_modules` installed for Linux, but your folder's `node_modules`, if you ever ran `npm install` on your laptop,
+may hold binaries built for macOS or Windows. The line `/app/node_modules`, with no host side, creates an **anonymous
+volume** at that path, mounted on top of the bind mount. It starts with the image's modules, so the container keeps the
+Linux ones. After a `package.json` change, run `docker compose up --build -V` (`-V` renews anonymous volumes), or the
+mask keeps the old modules.
+
+Two costs to know. The container now sees every file in the folder, including `.env`. And files created inside it by
+a process running as root are owned by root on your laptop. The `build` stage runs as root, which is another reason this
+setup is for development only.
+
+## docker compose watch
+<StepMeta short="compose watch" kind="technique" />
+
+<Flow
+  label="Compose watches the host's src folder and package.json: a src change is synced into the container, a package.json change rebuilds the image"
+  w={24}
+  h={11}
+  nodes={[
+    { id: 'priya', label: 'Priya', sub: 'saves a file', x: 0.5, y: 4.4, w: 4, h: 2.2, kind: 'client' },
+    { id: 'watch', label: 'compose watch', sub: 'develop.watch', x: 8.5, y: 4.4, w: 5, h: 2.2, kind: 'pattern' },
+    { id: 'cont', label: 'shop-api-api-1', sub: '/app/src', x: 18.5, y: 0.5, w: 5, h: 2.2, kind: 'server' },
+    { id: 'img', label: 'image shop-api:dev', sub: 'rebuilt', x: 18.5, y: 8.2, w: 5, h: 2.2, kind: 'db' },
+  ]}
+  hops={[
+    { from: 'priya', to: 'watch', label: 'edit src/orders.ts', kind: 'event', note: 'Compose watches the paths listed under develop.watch on the host.' },
+    { from: 'watch', to: 'cont', label: 'sync', kind: 'data', note: 'action sync copies the changed file into the running container. tsx watch inside restarts the process. No rebuild.', set: { cont: 'good' }, tag: { cont: 'synced' } },
+    { from: 'priya', to: 'watch', label: 'edit package.json', kind: 'event', note: 'A new dependency means npm ci must run again, which a file copy cannot do.' },
+    { from: 'watch', to: 'img', label: 'rebuild', kind: 'data', note: 'action rebuild runs the build and recreates the service, so the image has the new node_modules.', set: { img: 'active' }, tag: { img: 'rebuilt' } },
+    { from: 'img', to: 'cont', label: 'recreate', kind: 'event', note: 'The container comes back from the new image, with no manual up --build.', set: { cont: 'active' } },
+  ]}
+/>
+
+The second way keeps the code in the image and has Compose **copy changes in**. It is a feature of a recent Compose v2.
+Instead of the bind mount, give `api` a `develop.watch` list:
+
+```yaml
+    develop:
+      watch:
+        - action: sync
+          path: ./src
+          target: /app/src
+        - action: rebuild
+          path: package.json
+```
+
+Start it with `docker compose up --watch`, or `docker compose watch`, which also builds and starts the services if they are not running. The three
+actions are:
+
+- **`sync`**: copy the changed file to `target` in the running container. The right choice when something inside, like
+  `tsx watch`, already reloads on change.
+- **`sync+restart`**: copy, then restart the container. For an app without its own watcher.
+- **`rebuild`**: build the image again and recreate the service. For `package.json`, where a dependency changed.
+
+Which way to pick? A bind mount is the simplest and shows every change instantly, but it exposes the whole folder and
+needs the `node_modules` mask. `watch` copies only the paths you list, never touches your host modules and rebuilds on
+dependency changes by itself, at the price of a copy step. Use one at a time: with `watch`, drop the `.:/app` mount.
+
+## A tools profile with psql
+<StepMeta short="Profiles" kind="technique" />
+
+<Flow
+  label="A psql service tagged with the tools profile is skipped by plain up, and starts only when asked for by name or with the profile flag"
+  w={24}
+  h={10.5}
+  nodes={[
+    { id: 'priya', label: 'Priya', x: 0.5, y: 4, w: 4, h: 2.2, kind: 'client' },
+    { id: 'up', label: 'docker compose up', sub: 'no profile', x: 8, y: 0.5, w: 5.5, h: 2.2, kind: 'client' },
+    { id: 'run', label: 'compose run psql', sub: 'asked by name', x: 8, y: 7.8, w: 5.5, h: 2.2, kind: 'client' },
+    { id: 'stack', label: 'api, db, migrate', sub: 'default services', x: 18, y: 0.5, w: 5.5, h: 2.2, kind: 'server' },
+    { id: 'psql', label: 'psql', sub: 'profile: tools', x: 18, y: 7.8, w: 5.5, h: 2.2, kind: 'server' },
+  ]}
+  hops={[
+    { from: 'priya', to: 'up', label: 'up -d', note: 'The everyday command.' },
+    { from: 'up', to: 'stack', label: 'start', kind: 'event', note: 'Services without a profile always start. psql has a profile, so it is left out.', set: { stack: 'good' } },
+    { from: 'priya', to: 'run', label: 'run --rm psql', note: 'When Priya needs a SQL prompt she names the service.' },
+    { from: 'run', to: 'psql', label: 'start', kind: 'event', note: 'Naming a profiled service starts it. So does --profile tools on any command.', set: { psql: 'active' } },
+    { from: 'psql', to: 'stack', label: 'SELECT ...', kind: 'data', note: 'psql connects to db over the project network, as a client from inside it.', tag: { psql: 'on the network' } },
+  ]}
+/>
+
+Postgres is not published to the laptop (see the basics lesson), so how does Priya get a `psql` prompt? Not by exposing
+5432. A `psql` service in the override file, tagged with a **profile**, runs the client inside the network:
+
+```yaml
+  psql:
+    image: postgres:17
+    profiles: [tools]
+    command: ["psql", "-h", "db", "-U", "shop", "-d", "shop"]
+    environment:
+      PGPASSWORD: shop-dev-password
+    depends_on:
+      db:
+        condition: service_healthy
+```
+
+A **profile** is a label that makes a service optional. A service with `profiles` is skipped by `docker compose up`.
+`docker compose run --rm psql` starts it, because naming a service activates its profile, and `--profile tools` does
+the same for a whole group. `PGPASSWORD` is the dev password from `.env`, which is fine for a throwaway tool container
+but never for anything real. The same trick suits one-off tools: a seed script, a mail catcher, an admin UI.
+
+## Several files and include
+<StepMeta short="-f and include" kind="technique" />
+
+<Flow
+  label="With no flag Compose merges base and override; with explicit -f flags it merges exactly the listed files; include pulls in a whole other Compose file"
+  w={24}
+  h={11}
+  nodes={[
+    { id: 'dev', label: 'up', sub: 'no flags', x: 0.5, y: 0.5, w: 4.5, h: 2.2, kind: 'client' },
+    { id: 'prod', label: 'up -f compose.yaml', sub: 'explicit', x: 0.5, y: 8.2, w: 5.5, h: 2.2, kind: 'client' },
+    { id: 'merged', label: 'base + override', sub: 'development', x: 10, y: 0.5, w: 5.5, h: 2.2, kind: 'pattern' },
+    { id: 'only', label: 'base only', sub: 'production-shaped', x: 10, y: 8.2, w: 5.5, h: 2.2, kind: 'pattern' },
+    { id: 'inc', label: 'include', sub: 'another file', x: 19, y: 4.3, w: 4.5, h: 2.2, kind: 'plain' },
+  ]}
+  hops={[
+    { from: 'dev', to: 'merged', label: 'auto override', kind: 'event', note: 'No -f flag: Compose reads compose.yaml and then compose.override.yaml.', set: { merged: 'good' } },
+    { from: 'prod', to: 'only', label: 'only the base', kind: 'event', note: 'Any -f flag turns the automatic override off. The command reads exactly the files you name, in order.', set: { only: 'good' } },
+    { from: 'merged', to: 'inc', label: 'include: path', kind: 'data', note: 'include pulls another Compose file in as part of the project, with its own relative paths.' },
+    { at: 'only', note: 'A second -f file merges on top of the first, with the same rules as the override. Later files win.', tag: { only: 'later wins' } },
+  ]}
+/>
+
+The automatic override is a convenience, and it has an edge: the same `docker compose up` behaves differently with and
+without it. For a server or CI, run `docker compose -f compose.yaml up -d`. The explicit `-f` skips the override, so the
+shop runs the production-shaped base. Add `-f compose.prod.yaml` after it to layer production settings;
+[Docker in Production on One Host](#/devops/docker-production-host) builds one.
+
+Two more tools exist for bigger projects. `-f a.yaml -f b.yaml` merges any files you like, with the same rules as the
+override. A top-level `include:` list pulls other Compose files in as part of the project (a feature of recent
+Compose v2). Unlike a merge, `include` keeps each file's own paths and reports a conflict instead of merging when two
+files define the same service. Use `include` for shared pieces, like a database file that several projects reuse.
+
+## docker compose config
+<StepMeta short="compose config" kind="technique" />
+
+<Flow
+  label="docker compose config reads every file, merges them, fills in variables and prints the final model that Compose would run"
+  w={24}
+  h={10.5}
+  nodes={[
+    { id: 'files', label: 'compose.yaml', sub: '+ override, .env', x: 0.5, y: 4, w: 5, h: 2.4, kind: 'plain' },
+    { id: 'config', label: 'compose config', sub: 'no containers made', x: 9.5, y: 4, w: 5.5, h: 2.4, kind: 'pattern' },
+    { id: 'out', label: 'merged YAML', sub: 'what would run', x: 19, y: 0.5, w: 4.5, h: 2.4, kind: 'plain' },
+    { id: 'priya', label: 'Priya', sub: 'checks the result', x: 19, y: 7.8, w: 4.5, h: 2.2, kind: 'client' },
+  ]}
+  hops={[
+    { from: 'files', to: 'config', label: 'merge', kind: 'data', note: 'Same code path as up: all the files, all the interpolation, the profiles that are active.' },
+    { from: 'config', to: 'out', label: 'print', kind: 'data', note: 'It prints the result and starts nothing, so it is safe to run any time.', set: { out: 'good' } },
+    { from: 'out', to: 'priya', label: 'read it', kind: 'response', note: 'She sees target build, command npm run dev, port 3000 from the base, and the env_file values folded into environment.' },
+    { at: 'priya', note: 'A wrong override, such as a typo in a key, is visible here before anything runs. In CI the same command fails the job on an invalid file.', tag: { priya: 'verified' } },
+  ]}
+/>
+
+When an override does not do what you expect, ask Compose for the merged result:
+
+```bash
+docker compose config
+docker compose config --services
+docker compose --profile tools config --services
+```
+
+The first line prints the full merged model (add a service name to print just that one, and `-q` to only validate). It
+resolves paths, folds `env_file` values into `environment`, and expands `${VAR}` interpolation. The other two list
+service names, first without and then with the `tools` profile. Output for `api`, trimmed:
+
+```text
+services:
+  api:
+    build:
+      context: /home/priya/shop-api
+      dockerfile: Dockerfile
+      target: build
+    command:
+      - npm
+      - run
+      - dev
+    environment:
+      LOG_LEVEL: debug
+      NODE_ENV: development
+    ports:
+      - mode: ingress
+        target: 3000
+        published: "3000"
+    volumes:
+      - type: bind
+        source: /home/priya/shop-api
+        target: /app
+```
+
+Every line of the override is here: the target and command replaced the base, `LOG_LEVEL` and `NODE_ENV` merged with
+the variables from `.env`, the base's port 3000 survived, and the volumes list was added. Make `docker compose config
+-q` a CI step, and a broken Compose file fails the pipeline before anyone deploys it.
+
+## Recap
+<StepMeta short="Recap" kind="recap" />
+
+<Flow
+  label="The base file is shared, the override adds live reload and tools for development, watch or a bind mount shortens the loop, and config shows the merge"
+  w={24}
+  h={10.5}
+  nodes={[
+    { id: 'base', label: 'compose.yaml', sub: 'shared base', x: 0.5, y: 0.5, w: 5, h: 2.2, kind: 'plain' },
+    { id: 'over', label: 'override', sub: 'dev layer', x: 0.5, y: 7.8, w: 5, h: 2.2, kind: 'plain' },
+    { id: 'loop', label: 'live reload', sub: 'bind mount or watch', x: 10, y: 4, w: 5.5, h: 2.4, kind: 'pattern' },
+    { id: 'tools', label: 'psql', sub: 'profile tools', x: 19, y: 0.5, w: 4.5, h: 2.2, kind: 'server' },
+    { id: 'cfg', label: 'compose config', sub: 'see the merge', x: 19, y: 7.8, w: 4.5, h: 2.2, kind: 'client' },
+  ]}
+  hops={[
+    { from: 'over', to: 'base', label: 'merged on top', note: 'No flag, no change to the shared file.' },
+    { from: 'over', to: 'loop', label: 'dev settings', kind: 'data', note: 'target build, npm run dev and either a bind mount or develop.watch.', set: { loop: 'good' } },
+    { from: 'loop', to: 'tools', label: 'profile', kind: 'event', note: 'Optional tools sit behind a profile and start only on request.' },
+    { from: 'cfg', to: 'over', label: 'verify', note: 'config prints exactly what the two files add up to.', set: { cfg: 'good' } },
+    { at: 'base', note: 'On a server, an explicit -f compose.yaml leaves the override out.', tag: { base: 'prod-shaped' } },
+  ]}
+/>
+
+- Rebuilding the image per edit costs about 40 seconds here (illustrative); development runs source from the laptop.
+- **`compose.override.yaml`** merges on top of `compose.yaml` automatically: single values replace, maps merge, lists
+  combine.
+- A **bind mount** of the project plus an anonymous volume on `/app/node_modules` gives `tsx watch` live reload.
+- **`develop.watch`** with `sync`, `sync+restart` and `rebuild` copies changes in and rebuilds on `package.json`.
+- A **profile** (`tools`) keeps a `psql` service out of plain `up`; `-f` flags skip the override; `include` shares files.
+- `docker compose config` prints the merged model: check it, and run it with `-q` in CI.
+
+Next, [Compose Configuration & Secrets](#/devops/docker-compose-config-secrets) takes the passwords out of the file.

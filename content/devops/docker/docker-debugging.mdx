@@ -1,0 +1,315 @@
+---
+title: "Debugging Containers"
+order: 23
+group: "Security & Production"
+summary: "Find out why a container will not start, keeps restarting or cannot connect: exit codes and OOMKilled, crash loops and restart counts, logs of dead containers, overriding the entrypoint, debug containers that share namespaces, and network checks from inside."
+minutes: 16
+level: advanced
+status: ready
+learn:
+  - text: Why a restart policy turns one crash into a loop, and what the status line shows
+    step: 2
+  - text: What exit codes 125, 126, 127, 137 and 143 each say about where it failed
+    step: 3
+  - text: How docker inspect shows OOMKilled, RestartCount and Health
+    step: 4
+  - text: How to read the logs of a dead container and start its image with a shell
+    step: 5
+  - text: How to debug an image with no shell by sharing its namespaces
+    step: 6
+  - text: A fixed order of checks that finds the cause without guessing
+    step: 8
+---
+
+It is 02:10. The load balancer reports `api-1` unhealthy, and `docker ps` shows the shop API container starting over and
+over. Restarting it again will not help: it is already restarting itself. You need the cause.
+
+This lesson is about finding it, in the order that fails fastest. The everyday commands (`logs`, `exec`, `inspect`,
+`stats`) are in [Logs, Exec & Inspect](#/devops/docker-logs-exec-inspect); here they run in a hurry on a broken
+container. Exit codes and signals come from [Processes & Signals](#/devops/ops-linux-processes), and the kernel side of
+memory limits from [How Containers Work](#/devops/ops-container-internals). The numbers and output below are the shop
+team's own, illustrative, except where a step says it was run.
+
+Every step has a **flow** on the stage. Boxes are you, the Docker daemon and the containers; messages are commands and
+exit codes.
+
+## The container that restarts every few seconds
+<StepMeta short="Restart loop" kind="problem" />
+
+<Flow
+  label="The load balancer cannot reach shop-api, the daemon keeps restarting it after each crash, and Sam sees a Restarting status in docker ps"
+  w={24}
+  h={10.5}
+  nodes={[
+    { id: 'lb', label: 'load balancer', sub: 'health check', x: 0.4, y: 4.2, w: 4.4, h: 2, kind: 'external' },
+    { id: 'api', label: 'shop-api', sub: 'container', x: 8, y: 4.2, w: 4.2, h: 2, kind: 'server' },
+    { id: 'dd', label: 'dockerd', sub: 'restart policy', x: 15.2, y: 4.2, w: 3.8, h: 2, kind: 'worker' },
+    { id: 'sam', label: 'Sam', sub: 'on call', x: 20.6, y: 0.6, w: 3, h: 2, kind: 'client' },
+  ]}
+  hops={[
+    { from: 'lb', to: 'api', label: 'GET /healthz', kind: 'error', note: 'The balancer asks again and again. Each try lands in the few seconds when nothing is listening.', set: { api: 'down' } },
+    { from: 'api', to: 'dd', label: 'exit 1', kind: 'error', note: 'The process ends. The daemon notices the exit, not the cause.', tag: { api: 'exited' } },
+    { from: 'dd', to: 'api', label: 'start again', kind: 'event', note: 'restart unless-stopped says: run it again. The same code, the same config, so it fails the same way.', tag: { api: 'starting' } },
+    { from: 'sam', to: 'dd', label: 'docker ps -a', note: 'Sam looks at the state instead of restarting by hand.', set: { sam: 'active' } },
+    { from: 'dd', to: 'sam', label: 'Restarting (1) 3 s ago', kind: 'response', note: 'Restarting, with exit code 1 in brackets. The code is the first clue: it says who ended the process.', tag: { dd: 'crash loop' }, set: { dd: 'hot' } },
+  ]}
+/>
+
+What are you looking at? A **crash loop**: the container starts, fails, and a restart policy starts it again. The loop hides the failure, because the container is "running" for a moment between crashes, and `docker exec` has nothing stable to attach to.
+
+The status line already holds three facts. `Restarting` means the daemon is between attempts. The number in brackets is the last **exit code**. The time is when it last ended. The rest of the lesson uses them in order: what the code means (step 3), what the daemon recorded (step 4), what the app printed (step 5), then the cases where you must look inside (steps 6 and 7).
+
+## Why it loops
+<StepMeta short="Crash loop" kind="idea" />
+
+<Flow
+  label="The daemon restarts a crashing container with a growing delay that resets only after it has run for 10 seconds, and counts the restarts"
+  w={24}
+  h={10.5}
+  nodes={[
+    { id: 'dd', label: 'dockerd', sub: 'restart: unless-stopped', x: 9, y: 0.8, w: 6, h: 2, kind: 'worker' },
+    { id: 'api', label: 'shop-api', sub: 'crashes on start', x: 0.4, y: 7.6, w: 4.6, h: 2, kind: 'server' },
+    { id: 'delay', label: 'back-off', sub: '100 ms, 200 ms, …', x: 18.4, y: 7.6, w: 5, h: 2, kind: 'pattern' },
+  ]}
+  hops={[
+    { from: 'api', to: 'dd', label: 'exit 1', kind: 'error', note: 'The app fails during start-up, for instance because DATABASE_URL is wrong. It lived under a second.', tag: { dd: 'count 1' } },
+    { from: 'dd', to: 'delay', label: 'wait', note: 'The first delay is 100 ms and doubles with each failed start. Quick crashes mean quick retries at first, then slower ones.', tag: { delay: '100 ms' } },
+    { from: 'delay', to: 'api', label: 'start', kind: 'event', note: 'Same image, same environment: same crash. The delay resets only after the container has run for 10 seconds.', tag: { delay: '200 ms' }, set: { api: 'hot' } },
+    { at: 'dd', note: 'Each restart adds one to RestartCount. A count of 14 after a few minutes tells you the loop has been going a while.', tag: { dd: 'count 14' } },
+  ]}
+/>
+
+Why does Docker keep going? That is what the restart policy is for. `--restart unless-stopped` (and `always`) means: when the main process exits, run it again, unless you stopped the container by hand. The wait between tries doubles, starting at 100 ms, and resets after the container has run for 10 seconds.
+
+Two consequences matter when you debug:
+
+- **A restart policy reacts to the process exiting.** It does not react to a failing health check; an unhealthy container that still runs is not restarted (see [PID 1, Signals & HEALTHCHECK](#/devops/docker-pid1-healthcheck)).
+- **A loop is not a fix.** It helps for a rare crash and hides a permanent one. When the count climbs fast, stop the loop with `docker update --restart no shop-api` and `docker stop shop-api` so you can work on a quiet container.
+
+## Reading exit codes
+<StepMeta short="Exit codes" kind="technique" />
+
+<Flow
+  label="Exit codes 125, 126 and 127 are born in docker run and the runtime before the app starts, while 137 and 143 come from signals that end a running app"
+  w={24}
+  h={10.5}
+  nodes={[
+    { id: 'cli', label: 'docker run', sub: 'the command', x: 0.4, y: 4.2, w: 4.2, h: 2, kind: 'client' },
+    { id: 'rt', label: 'daemon + runtime', sub: 'creates, execs', x: 9.2, y: 4.2, w: 5.4, h: 2, kind: 'worker' },
+    { id: 'app', label: 'the app', sub: 'node dist/server.js', x: 19, y: 4.2, w: 4.6, h: 2, kind: 'server' },
+  ]}
+  hops={[
+    { from: 'cli', to: 'rt', label: 'create', note: 'A bad flag or an unknown image fails right here, and docker run itself exits 125. The container never existed.', tag: { cli: '125 fails here' } },
+    { from: 'rt', to: 'app', label: 'exec the command', kind: 'event', note: 'The runtime runs your CMD or ENTRYPOINT. Not executable gives 126. Not found gives 127. The app did not even start.', tag: { rt: '126, 127 here' } },
+    { at: 'app', note: 'The app runs. Its own failures are 1 (an error it raised) or 0 (a clean end).', tag: { app: 'exit 0 or 1' }, set: { app: 'active' } },
+    { from: 'rt', to: 'app', label: 'SIGKILL or SIGTERM', kind: 'error', note: 'A signal ends it from outside. A code above 128 is 128 plus the signal number: 137 is SIGKILL (9), 143 is SIGTERM (15).', tag: { app: '137 or 143' }, set: { app: 'down' } },
+  ]}
+/>
+
+Where did it fail? The code says. Shells and Docker report a process killed by signal n as `128 + n`, and use a few fixed numbers of their own. For the shop:
+
+```text
+Code  Born where   Meaning                      First look
+0     the app      clean exit                   nothing to fix
+1     the app      error in the app             docker logs
+125   docker run   docker itself failed         the message on screen
+126   the runtime  command cannot be run        file mode, path
+127   the runtime  command not found            CMD, ENTRYPOINT
+137   the kernel   SIGKILL (128 + 9)            State.OOMKilled
+143   Docker       SIGTERM (128 + 15)           was it a docker stop?
+```
+
+Against `node:22-slim`, a misspelled `--entrypoint nope` exits `127`, `--entrypoint /etc/passwd` (not executable) exits `126`, and an unknown flag exits `125`. Exit `137` with `OOMKilled` true is the memory limit from [Hardening Containers at Run Time](#/devops/docker-runtime-hardening); `137` with `OOMKilled` false means something else sent `SIGKILL`: a `docker kill`, or a `docker stop` whose 10-second grace period ran out. `143` after you stopped it is normal.
+
+## What the daemon recorded
+<StepMeta short="docker inspect" kind="technique" />
+
+<Flow
+  label="Sam runs docker inspect, and the daemon returns the container state: exit code, whether it was OOM killed, the restart count and the last health results"
+  w={24}
+  h={10.5}
+  nodes={[
+    { id: 'sam', label: 'Sam', sub: 'terminal', x: 0.4, y: 4.2, w: 4, h: 2, kind: 'client' },
+    { id: 'cli', label: 'docker inspect', sub: 'CLI', x: 8.2, y: 4.2, w: 4.6, h: 2, kind: 'client' },
+    { id: 'dd', label: 'dockerd', sub: 'keeps the state', x: 16.6, y: 4.2, w: 4.2, h: 2, kind: 'worker' },
+  ]}
+  hops={[
+    { from: 'sam', to: 'cli', label: 'inspect shop-api', note: 'One command, three fields: the exit code, the OOM flag and the restart count.' },
+    { from: 'cli', to: 'dd', label: 'GET container', kind: 'data', note: 'The CLI asks the daemon for the container record. It exists even when the process is gone.' },
+    { from: 'dd', to: 'cli', label: 'JSON state', kind: 'response', note: 'State.ExitCode, State.OOMKilled, State.Error, RestartCount and State.Health, all in one document.', tag: { dd: 'State' } },
+    { from: 'cli', to: 'sam', label: '1 false 14', kind: 'response', note: 'Exit 1, not OOM killed, 14 restarts: an app error, not a limit. Next, read its log.', set: { sam: 'good' } },
+  ]}
+/>
+
+What did Docker see? `docker inspect` prints the container's whole record as JSON, and a Go template with `--format` picks fields out of it. Three commands cover most cases:
+
+```bash
+docker ps -a --filter name=shop-api
+docker inspect shop-api \
+  --format '{{.State.ExitCode}} {{.State.OOMKilled}} {{.RestartCount}}'
+docker inspect shop-api --format '{{json .State.Health}}'
+```
+
+The first prints the status line from step 1. The second prints the numbers:
+
+```text
+Restarting (1) 3 seconds ago
+1 false 14
+```
+
+Exit `1`, not OOM killed, `14` restarts. `.State.Error` holds the daemon's own message when it could not start the process (for example a missing command), and `.State.Health` lists the last health check results with their output, which for a container that stays up long enough shows why `/healthz` fails. Whatever the numbers say, the cause of an exit `1` is in the logs.
+
+## Logs of a dead container, and a shell in its image
+<StepMeta short="Dead logs, shell" kind="technique" />
+
+<Flow
+  label="docker logs still reads the output of an exited container, and an entrypoint override starts the same image with a shell so Sam can run the command by hand"
+  w={24}
+  h={10.5}
+  nodes={[
+    { id: 'sam', label: 'Sam', sub: 'terminal', x: 0.4, y: 4.2, w: 3.8, h: 2, kind: 'client' },
+    { id: 'dead', label: 'shop-api', sub: 'exited, still on disk', x: 9.6, y: 0.8, w: 5.2, h: 2, kind: 'server' },
+    { id: 'img', label: 'shop-api:dev', sub: 'image', x: 9.6, y: 7.8, w: 5.2, h: 2, kind: 'db' },
+    { id: 'sh', label: 'shell container', sub: 'entrypoint sh', x: 18.6, y: 7.8, w: 5, h: 2, kind: 'server' },
+  ]}
+  hops={[
+    { from: 'sam', to: 'dead', label: 'docker logs', note: 'A stopped container keeps its logs until you remove it. Do not run docker rm before you have read them.' },
+    { from: 'dead', to: 'sam', label: 'last error', kind: 'response', note: 'Illustrative line: invalid environment, DATABASE_URL is required. The cause was a config error all along.', set: { sam: 'active' } },
+    { from: 'sam', to: 'img', label: 'run --entrypoint sh', kind: 'event', note: 'When the log is empty or unclear, start the same image with a shell instead of the app.' },
+    { from: 'img', to: 'sh', label: 'start', kind: 'event', note: 'Same files, same user, no app running. Now you can run node dist/server.js yourself and watch it fail.', set: { sh: 'good' } },
+    { at: 'sh', note: 'Try it with the real env file, then remove one variable at a time until you reproduce it.' },
+  ]}
+/>
+
+Start with the output. `docker logs --tail 50 shop-api` shows the last 50 lines even after the container has exited, and the last lines are almost always the answer. The Express shop validates its configuration on start (see [Configuration & Environments](#/frameworks/ex-configuration)), so a missing variable prints which one and exits with `1`.
+
+If the log is empty or does not explain it, run the image by hand. The official `node` image's entrypoint script runs a command like `sh` as given, so no override is needed (`--entrypoint sh` is for images whose entrypoint is a binary; a distroless image has no shell at all, see the next step):
+
+```bash
+docker logs --tail 50 shop-api
+docker run --rm -it --env-file .env shop-api:dev sh
+node dist/server.js
+```
+
+The first line reads the dead container's log. The second starts a shell in a fresh container from the same image (`--rm` deletes it on exit). The third, inside it, runs the app so you can see the error and edit variables on the spot. Note that this fresh container has none of the volumes or networks of the broken one unless you add them; add `--network shop-net` when the failure depends on the database.
+
+## An image with no shell
+<StepMeta short="Debug container" kind="technique" />
+
+<Flow
+  label="A busybox container started with the pid and network of shop-api shares its namespaces, so Sam can see its processes and use its network without a shell in the image"
+  w={24}
+  h={10.5}
+  zones={[{ x: 0.2, y: 3.2, w: 14.6, h: 7.1, title: 'shared namespaces' }]}
+  nodes={[
+    { id: 'api', label: 'shop-api', sub: 'distroless, no shell', x: 0.6, y: 7.2, w: 5, h: 2, kind: 'server' },
+    { id: 'bb', label: 'busybox', sub: 'debug container', x: 9.2, y: 4.2, w: 4.6, h: 2, kind: 'worker' },
+    { id: 'sam', label: 'Sam', sub: 'terminal', x: 19.4, y: 4.2, w: 4.2, h: 2, kind: 'client' },
+  ]}
+  hops={[
+    { from: 'sam', to: 'bb', label: 'run --pid --network', kind: 'event', note: 'Sam starts a second container and joins it to the first one\'s process and network namespaces.', set: { bb: 'active' } },
+    { from: 'bb', to: 'api', label: 'ps', note: 'The debug container sees shop-api\'s processes. exec could not do this: the image has no shell to start.', tag: { api: 'node, PID 1' } },
+    { from: 'api', to: 'bb', label: 'process list', kind: 'response', note: 'Node is PID 1 in the shared PID namespace, as it is for the app itself.', set: { api: 'good' } },
+    { at: 'bb', note: 'localhost here is the API\'s localhost, so wget or nc test the same ports and routes the app uses.', tag: { bb: 'same network' } },
+  ]}
+/>
+
+What if there is no shell? A distroless image (see [Secure Images](#/devops/docker-image-security)) has no `sh`, so `docker exec -it shop-api sh` fails. So does `node:22-slim` for tools it lacks: it has `sh` and `bash`, but no `curl`, `wget` or `ps`. Bring the tools in a second container that shares the first one's namespaces (the [fundamentals](#/devops/ops-container-internals) explain what those are):
+
+```bash
+docker run --rm -it \
+  --pid container:shop-api \
+  --network container:shop-api \
+  busybox
+```
+
+`--pid container:shop-api` puts the new container in `shop-api`'s process namespace, so its `ps` lists the API's processes. `--network container:shop-api` gives it the same network namespace: same interfaces, same `localhost`, same DNS. On a running container, `ps` in the debug shell lists its processes next to the shell itself. Docker Desktop also ships a `docker debug` command for the same job; this recipe works on any engine. The debug container has its own file system, so to read the API's files you would still need another route (`docker cp`, covered in the [everyday lesson](#/devops/docker-logs-exec-inspect)).
+
+## DNS and TCP from inside
+<StepMeta short="Network checks" kind="technique" />
+
+<Flow
+  label="From the API's network namespace, nslookup asks Docker's embedded DNS for db and nc opens a TCP connection to port 5432"
+  w={24}
+  h={10.5}
+  nodes={[
+    { id: 'bb', label: 'busybox', sub: 'in api\'s network', x: 0.4, y: 4.2, w: 4.6, h: 2, kind: 'worker' },
+    { id: 'dns', label: 'embedded DNS', sub: '127.0.0.11', x: 9.2, y: 0.8, w: 5, h: 2, kind: 'external' },
+    { id: 'db', label: 'db', sub: 'Postgres, port 5432', x: 17.4, y: 4.2, w: 5.2, h: 2, kind: 'db' },
+  ]}
+  hops={[
+    { from: 'bb', to: 'dns', label: 'nslookup db', note: 'First check: does the name resolve? On a user-defined network, Docker answers for every service name.' },
+    { from: 'dns', to: 'bb', label: '172.18.0.3', kind: 'response', note: 'An address means the name and the network are right. No answer means the two containers are not on the same network.', tag: { bb: 'name ok' } },
+    { from: 'bb', to: 'db', label: 'nc -zv db 5432', kind: 'data', note: 'Second check: does a TCP connection open? This tests the port, the same path the app\'s pg driver takes.' },
+    { from: 'db', to: 'bb', label: 'open', kind: 'response', note: 'Open means the network is fine. Then look at the credentials and the database name in DATABASE_URL.', set: { db: 'good' } },
+  ]}
+/>
+
+Is it the app, or the network? Test each layer separately, from inside the API's own network namespace (the debug container above). In its shell:
+
+- `nslookup db` checks **DNS**. Docker's built-in resolver at `127.0.0.11` answers for container and service names on a user-defined network; if it fails, the two containers are on different networks (see [Container Networks & DNS](#/devops/docker-networks)).
+- `nc -zv db 5432` checks **TCP**. `open` means something listens and nothing blocks the path. `refused` means nothing listens on that port: Postgres is still starting or crashed. A timeout points at a network or firewall problem.
+
+`busybox` has `nslookup` and `nc`, but not `getent`; the Debian images have `getent hosts db`. When both checks pass and the app still cannot connect, the failure is above TCP: a wrong password or database name in `DATABASE_URL`, which the app's log shows as an authentication error. Run both checks in this order: a DNS failure makes the TCP check meaningless.
+
+## A debugging ladder
+<StepMeta short="The ladder" kind="solution" />
+
+<Flow
+  label="Four checks in order, each cheaper than the next: the status, the logs, the daemon record and finally looking inside the container"
+  w={24}
+  h={10}
+  nodes={[
+    { id: 'ps', label: 'docker ps -a', sub: 'status, exit code', x: 0.1, y: 3.9, w: 4.2, h: 2, kind: 'client' },
+    { id: 'lg', label: 'docker logs', sub: 'what the app said', x: 6.6, y: 3.9, w: 4.2, h: 2, kind: 'client' },
+    { id: 'in', label: 'docker inspect', sub: 'state, events', x: 13.1, y: 3.9, w: 4.2, h: 2, kind: 'client' },
+    { id: 'ns', label: 'inside', sub: 'shell or sidecar', x: 19.6, y: 3.9, w: 4.2, h: 2, kind: 'client' },
+  ]}
+  hops={[
+    { from: 'ps', to: 'lg', label: 'exit 1 or 137?', note: 'A code of 0 or 1 sends you to the log. 125 to 127 means the command itself is wrong, so go straight to the Dockerfile.' },
+    { from: 'lg', to: 'in', label: 'log empty?', note: 'No output, or killed from outside: read OOMKilled, RestartCount and Health, and docker events for what the daemon did.' },
+    { from: 'in', to: 'ns', label: 'still unclear', note: 'Only now start a shell or a debug container. It costs the most, and it changes the thing you are looking at.' },
+    { at: 'ns', note: 'Cheapest first, one check at a time, write down what each one shows.', set: { ns: 'good' } },
+  ]}
+/>
+
+How do you avoid guessing at 02:10? Always go in the same order, cheapest first:
+
+1. `docker ps -a`: state and exit code. 125 to 127 are command problems, 137 a kill, 1 an app error.
+2. `docker logs --tail 50`: the app's last words, also for a dead container.
+3. `docker inspect`: `OOMKilled`, `RestartCount`, `State.Error`, `Health`. `docker events` shows what the daemon did and when (a die, an oom, a restart).
+4. Look inside: `--entrypoint sh` for an image that will not stay up; a debug container for one with no shell; `nslookup` and `nc` for the network.
+
+Stop the restart loop before step 4, change one thing at a time, and when you find the cause, fix the image or the config rather than the running container: a container you repaired by hand disappears at the next deploy ([Immutable Infrastructure](#/devops/ops-immutable-infra)).
+
+## Recap
+<StepMeta short="Recap" kind="recap" />
+
+<Flow
+  label="Each symptom points at a first tool: an exit code, the logs, the daemon record or a debug container"
+  w={24}
+  h={10}
+  nodes={[
+    { id: 'c', label: 'exit code', sub: 'who ended it', x: 0.1, y: 3.9, w: 4, h: 2, kind: 'pattern' },
+    { id: 'l', label: 'logs', sub: 'what it said', x: 6.7, y: 3.9, w: 4, h: 2, kind: 'pattern' },
+    { id: 's', label: 'State', sub: 'OOM, restarts', x: 13.3, y: 3.9, w: 4, h: 2, kind: 'pattern' },
+    { id: 'd', label: 'debug container', sub: 'ps, nslookup, nc', x: 19.9, y: 3.9, w: 4, h: 2, kind: 'pattern' },
+  ]}
+  hops={[
+    { at: 'c', note: '125 to 127: the command. 137: a kill. 1: the app.', tag: { c: 'where' } },
+    { at: 'l', note: 'Dead containers keep their logs until removed.', tag: { l: 'why' } },
+    { at: 's', note: 'OOMKilled and RestartCount separate a limit from a bug.', tag: { s: 'how often' } },
+    { at: 'd', note: 'Share the namespaces when the image has no shell.', tag: { d: 'inside' }, set: { d: 'good' } },
+  ]}
+/>
+
+What to remember:
+
+- **A restart policy hides a permanent crash.** The status `Restarting (1)` is a loop; stop it before you work.
+- **Exit codes locate the failure**: `125` docker, `126` and `127` the command, `137` `SIGKILL` (check `OOMKilled`), `143` `SIGTERM`.
+- **`docker inspect --format`** gives `State.ExitCode`, `State.OOMKilled`, `RestartCount` and `State.Health`.
+- **`docker logs` works on dead containers**; `docker run --rm -it --entrypoint sh shop-api:dev` runs the image by hand.
+- **No shell?** Join its namespaces with `--pid container:shop-api --network container:shop-api` and use busybox.
+- **Test DNS, then TCP** (`nslookup db`, `nc -zv db 5432`), in that order.
+
+Next, [Docker in Production on One Host](#/devops/docker-production-host) runs the shop API on `api-1` and `api-2`.

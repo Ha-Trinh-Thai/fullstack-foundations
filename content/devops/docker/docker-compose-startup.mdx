@@ -1,0 +1,375 @@
+---
+title: "Startup Order, Healthchecks & Migrations"
+order: 14
+group: "Docker Compose"
+summary: "Start the stack in the right order: what depends_on really waits for, a pg_isready healthcheck, waiting for healthy services, a one-off migration service, docker compose run for admin tasks, and retrying anyway."
+minutes: 15
+level: intermediate
+status: ready
+learn:
+  - text: Why a started container is not a ready one
+    step: 2
+  - text: What the short form of depends_on does and does not wait for
+    step: 3
+  - text: How a pg_isready healthcheck marks the db service healthy
+    step: 4
+  - text: How service_healthy and service_completed_successfully order db, migrate and api
+    step: 6
+  - text: How docker compose run --rm and exec run one-off admin tasks
+    step: 7
+  - text: Why the API keeps retrying even with a perfect start order
+    step: 8
+---
+
+`docker compose up -d` printed two green lines, and the API crashed anyway. The stack from
+[the last lesson](#/devops/docker-compose-basics) starts both containers at the same moment, and Postgres needs longer
+than the API to be useful. This lesson makes the order explicit: wait for the database, run the migrations once, then
+start the API.
+
+Migration design (expand and contract, locks, rollbacks) belongs to
+[Rollbacks & Database Migrations](#/devops/ops-rollbacks-migrations). Here the question is only how Compose runs them.
+A migration is an *admin process* in the sense of [The Twelve-Factor App](#/devops/ops-twelve-factor): a one-off job
+that uses the same image and config as the app. The probes the API exposes are in
+[Production-Ready Express](#/frameworks/ex-production).
+
+## The API crashes before Postgres is ready
+<StepMeta short="Crash on start" kind="problem" />
+
+<Flow
+  label="Compose starts db and api together, the API connects while Postgres is still initialising, exits with code 1, and the restart policy hides the problem on a second try"
+  w={24}
+  h={10.5}
+  nodes={[
+    { id: 'cli', label: 'docker compose', sub: 'up -d', x: 0.5, y: 4, w: 4.5, h: 2.2, kind: 'client' },
+    { id: 'db', label: 'shop-api-db-1', sub: 'postgres:17', x: 10, y: 0.5, w: 5, h: 2.2, kind: 'server' },
+    { id: 'api', label: 'shop-api-api-1', sub: 'shop-api:dev', x: 10, y: 7.8, w: 5, h: 2.2, kind: 'server' },
+    { id: 'policy', label: 'unless-stopped', sub: 'restart policy', x: 19, y: 7.8, w: 4.5, h: 2.2, kind: 'pattern' },
+  ]}
+  hops={[
+    { from: 'cli', to: 'db', label: 'start', kind: 'event', note: 'The container is running within a second. Postgres inside it is creating the data directory on the first start, which takes seconds.', set: { db: 'hot' }, tag: { db: 'initialising' } },
+    { from: 'cli', to: 'api', label: 'start', kind: 'event', note: 'depends_on says db starts first. It does not say db has finished starting, so the API follows at once.' },
+    { from: 'api', to: 'db', label: 'connect :5432', kind: 'error', note: 'Nothing is listening yet. The pool\'s first query fails with ECONNREFUSED.' },
+    { at: 'api', note: 'In this example the API checks the database before it listens. The failed check ends the process with code 1.', set: { api: 'down' }, tag: { api: 'exit 1' } },
+    { from: 'api', to: 'policy', label: 'exited', kind: 'event', note: 'The restart policy reacts to the exit, not to the cause.' },
+    { from: 'policy', to: 'api', label: 'restart', note: 'A few seconds later Postgres is up, and the second start works. The bug is hidden: a slow disk or a bigger database fails every try.', set: { api: 'active', db: 'good' }, tag: { api: 'restarted' } },
+  ]}
+/>
+
+What does the log of the first `up` show? In a typical run (illustrative) the API exits with code 1 within a second, and
+`docker compose ps` shows `Restarting (1)` for a moment before it settles. People then say "it works on my machine,
+just run it twice". On a fast laptop the restart policy covers for the missing order. On a CI runner or a laptop that is
+busy, Postgres takes longer, and the same file fails.
+
+Two separate problems hide in this picture.
+
+- **Ordering.** Postgres must accept connections before the API starts.
+- **Schema.** Even a ready Postgres has no tables on its first start, so the first `POST /orders` fails. Something has to
+  run the migrations before the API serves traffic.
+
+## Started, ready, migrated
+<StepMeta short="Three gates" kind="idea" />
+
+<Flow
+  label="Three conditions in a row: db is started, db accepts connections, and migrate has finished; only then does the API start"
+  w={24}
+  h={10.5}
+  nodes={[
+    { id: 'db', label: 'db', sub: 'postgres:17', x: 0.5, y: 4, w: 4.5, h: 2.4, kind: 'server' },
+    { id: 'check', label: 'healthcheck', sub: 'pg_isready', x: 8, y: 0.5, w: 4.5, h: 2.2, kind: 'pattern' },
+    { id: 'mig', label: 'migrate', sub: 'node dist/migrate.js', x: 8, y: 7.8, w: 5.5, h: 2.2, kind: 'worker' },
+    { id: 'api', label: 'api', sub: 'serves shoppers', x: 18.5, y: 4, w: 5, h: 2.4, kind: 'server' },
+  ]}
+  hops={[
+    { at: 'db', note: 'Gate 1: started. The container exists and its process runs. Compose can see this on its own.', tag: { db: 'started' } },
+    { from: 'check', to: 'db', label: 'pg_isready', note: 'Gate 2: ready. Only the service knows when it is ready, so we give Docker a command that asks it.' },
+    { from: 'db', to: 'check', label: 'accepting', kind: 'response', note: 'The command exits 0. Docker marks the container healthy.', set: { db: 'good' }, tag: { db: 'healthy' } },
+    { from: 'db', to: 'mig', label: 'healthy: go', kind: 'event', note: 'The migration job needs a database that accepts connections, so it waits for gate 2.', set: { mig: 'active' } },
+    { from: 'mig', to: 'api', label: 'exit 0', kind: 'response', note: 'Gate 3: migrated. A job is finished when its process exits with 0. Then the API starts on a schema it can use.', set: { mig: 'good', api: 'good' } },
+  ]}
+/>
+
+What does "ready" mean? There are three different facts about the database, and only the first is visible without help.
+
+1. **Started**: the container's main process is running. Docker and Compose see this.
+2. **Ready**: Postgres accepts connections. Only a command that asks Postgres can tell, and Docker runs such a command
+   as a **healthcheck**.
+3. **Migrated**: the tables the API expects exist. A job has to create them.
+
+The next steps give each fact a mechanism: the healthcheck for gate 2, `depends_on` conditions to wait on it, and a
+`migrate` service for gate 3. Gate 1 is the only one `depends_on` gives you by default, which is where the trouble
+started.
+
+## Short depends_on orders starts only
+<StepMeta short="Short depends_on" kind="technique" />
+
+<Flow
+  label="With the short depends_on, Compose waits only until the db container is started, then starts api even though Postgres is still initialising"
+  w={24}
+  h={10}
+  nodes={[
+    { id: 'compose', label: 'docker compose', sub: 'up', x: 0.5, y: 3.9, w: 4.5, h: 2.2, kind: 'client' },
+    { id: 'db', label: 'db', sub: 'started, not ready', x: 10, y: 0.5, w: 5, h: 2.2, kind: 'server' },
+    { id: 'api', label: 'api', sub: 'depends_on: db', x: 10, y: 7.3, w: 5, h: 2.2, kind: 'server' },
+    { id: 'later', label: 'stop order', sub: 'api first, then db', x: 19, y: 3.9, w: 4.5, h: 2.2, kind: 'pattern' },
+  ]}
+  hops={[
+    { from: 'compose', to: 'db', label: 'create, start', kind: 'event', note: 'Compose reads depends_on and picks db first.', set: { db: 'hot' } },
+    { at: 'db', note: 'The container counts as started the moment its process runs. Compose does not look inside it.', tag: { db: 'started' } },
+    { from: 'compose', to: 'api', label: 'create, start', kind: 'event', note: 'The condition is met, so api starts. This is the whole guarantee of the short form.', set: { api: 'active' } },
+    { from: 'compose', to: 'later', label: 'on down', kind: 'event', note: 'The same list also orders shutdown in reverse: api stops first, so it is not left talking to a dead database.' },
+  ]}
+/>
+
+The form you wrote in the last lesson is the short one: `depends_on` with a list holding `db`. It does three things.
+It starts `db` before `api`. It also starts `db` when you run `docker compose up api`. And it stops `api` before `db`
+on `down`. It does **not** wait for Postgres to accept connections: for Compose, the dependency is met when the
+container has started.
+
+That is why the first `up` raced in the last step. The ordering is real, but it orders *container starts*, and what the
+API needs is a database that answers. The long form of `depends_on` adds a `condition`, and one of the conditions waits
+for health. It needs something to wait on, so the healthcheck comes first.
+
+## A healthcheck for db
+<StepMeta short="db healthcheck" kind="technique" />
+
+<Flow
+  label="Docker runs pg_isready inside the db container every five seconds and marks it starting, then healthy once the command exits 0"
+  w={24}
+  h={10.5}
+  zones={[
+    { x: 7.5, y: 0.3, w: 16, h: 9.9, title: 'container shop-api-db-1' },
+  ]}
+  nodes={[
+    { id: 'dockerd', label: 'dockerd', sub: 'runs the check', x: 0.3, y: 4, w: 5.2, h: 2.2, kind: 'worker' },
+    { id: 'check', label: 'pg_isready', sub: 'CMD-SHELL', x: 9, y: 0.8, w: 5, h: 2.2, kind: 'pattern' },
+    { id: 'pg', label: 'postgres', sub: 'port 5432', x: 18, y: 4, w: 4.8, h: 2.2, kind: 'db' },
+    { id: 'state', label: 'health status', sub: 'starting, healthy', x: 9, y: 7.4, w: 5, h: 2.2, kind: 'plain' },
+  ]}
+  hops={[
+    { from: 'dockerd', to: 'check', label: 'every 5 s', kind: 'event', note: 'The interval is how often Docker runs the command. The first run happens one interval after the container starts.' },
+    { from: 'check', to: 'pg', label: 'are you ready?', note: 'pg_isready connects as the shop user and database. It does not run a query; it only asks whether the server accepts connections.' },
+    { from: 'pg', to: 'check', label: 'not yet', kind: 'error', note: 'While Postgres starts, pg_isready exits non-zero (2 when nothing answers, 1 when the server refuses). Failures in the start period do not count, so the status stays starting.', tag: { state: 'starting' } },
+    { from: 'pg', to: 'check', label: 'exit 0', kind: 'response', note: 'Seconds later the server accepts connections and the command exits 0.' },
+    { from: 'check', to: 'state', label: 'healthy', kind: 'response', note: 'Docker records the result. ps shows it, and other services can now wait for it.', set: { state: 'good' }, tag: { state: 'healthy' } },
+  ]}
+/>
+
+A **healthcheck** is a command Docker runs inside a container on a timer. Exit code 0 means healthy, 1 means unhealthy.
+Postgres ships a tool made for this, `pg_isready`. Add it to the `db` service:
+
+```yaml
+  db:
+    image: postgres:17
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U shop -d shop"]
+      interval: 5s
+      timeout: 3s
+      retries: 10
+      start_period: 10s
+```
+
+`test` is the command: `CMD-SHELL` runs the string through the container's shell. `interval` is the gap between runs,
+`timeout` the time one run may take, and `retries` the number of consecutive failures before the status is
+`unhealthy`. `start_period` gives a slow start 10 seconds during which failures do not count. These numbers are the shop
+team's choice, not defaults (the defaults are 30 s, 30 s and 3 retries).
+
+`docker compose ps` now shows `Up 12 seconds (healthy)` once the check passes, and `(health: starting)` before that.
+One caution: on the very first start, the Postgres image briefly runs a temporary server to apply its set-up, and a
+check can pass in that window. Step 8 explains why that does not matter if the API retries.
+
+## depends_on with a condition
+<StepMeta short="service_healthy" kind="technique" />
+
+<Flow
+  label="Compose keeps the dependent service waiting in created state until the db health status is healthy, and then starts it"
+  w={24}
+  h={10.5}
+  nodes={[
+    { id: 'compose', label: 'docker compose', sub: 'up', x: 0.5, y: 4, w: 4.5, h: 2.2, kind: 'client' },
+    { id: 'db', label: 'db', sub: 'with healthcheck', x: 10, y: 0.5, w: 5, h: 2.2, kind: 'server' },
+    { id: 'api', label: 'api', sub: 'waits', x: 10, y: 7.8, w: 5, h: 2.2, kind: 'server' },
+    { id: 'conds', label: 'conditions', sub: 'three kinds', x: 19, y: 4, w: 4.5, h: 2.2, kind: 'pattern' },
+  ]}
+  hops={[
+    { from: 'compose', to: 'db', label: 'start', kind: 'event', note: 'db starts first, as before, and its healthcheck begins to run.', set: { db: 'hot' }, tag: { db: 'starting' } },
+    { from: 'compose', to: 'api', label: 'hold', note: 'The API\'s depends_on has condition service_healthy. Compose does not start it yet, and the terminal shows db as Waiting.', tag: { api: 'waiting' } },
+    { from: 'db', to: 'compose', label: 'healthy', kind: 'response', note: 'After a few checks, pg_isready passes and the container turns healthy.', set: { db: 'good' }, tag: { db: 'healthy' } },
+    { from: 'compose', to: 'api', label: 'start', kind: 'event', note: 'The condition is met. The start now happens after Postgres answers.', set: { api: 'good' }, tag: { api: 'running' } },
+    { from: 'compose', to: 'conds', label: 'pick one', note: 'Compose offers three conditions. Pick the one that matches what the dependency does.' },
+  ]}
+/>
+
+The long form of `depends_on` is a map from service name to a `condition`. There are three.
+
+- `service_started`: the container has started. This is the short form's behaviour.
+- `service_healthy`: the container's healthcheck reports healthy. It needs a `healthcheck`, from the container's image or
+  from the Compose file.
+- `service_completed_successfully`: the container has exited with code 0. It fits a **one-off job**, as the next step shows.
+
+`service_healthy` needs a healthcheck to wait on, which is why step 4 came first: without one, `up` stops with
+`container shop-api-db-1 has no healthcheck configured`. And a dependency that never becomes
+healthy stops `up` from going further: it ends with a message such as
+`dependency failed to start: container shop-api-db-1 is unhealthy`, which is far easier to read than a crash loop.
+
+## A migrate service
+<StepMeta short="migrate job" kind="technique" />
+
+<Flow
+  label="After db is healthy, a migrate container runs the migrations and exits with code 0; the API starts only after it completes successfully, and a failed migration stops the start"
+  w={24}
+  h={11}
+  nodes={[
+    { id: 'db', label: 'db', sub: 'healthy', x: 0.5, y: 4.4, w: 4.5, h: 2.2, kind: 'db' },
+    { id: 'mig', label: 'migrate', sub: 'node dist/migrate.js', x: 9, y: 0.5, w: 5.5, h: 2.2, kind: 'worker' },
+    { id: 'api', label: 'api', sub: 'runtime stage', x: 9, y: 8.2, w: 5.5, h: 2.2, kind: 'server' },
+    { id: 'ok', label: 'exit 0', sub: 'job complete', x: 19, y: 0.5, w: 4.5, h: 2.2, kind: 'plain' },
+  ]}
+  hops={[
+    { from: 'db', to: 'mig', label: 'healthy: go', kind: 'event', note: 'migrate depends on db with service_healthy, so it never runs against a database that is still starting.', set: { mig: 'active' } },
+    { from: 'mig', to: 'db', label: 'CREATE TABLE', kind: 'data', note: 'It applies the pending migrations. On the first start that is the whole schema; on later starts, usually nothing.', tag: { db: 'schema ok' } },
+    { from: 'mig', to: 'ok', label: 'exit 0', kind: 'response', note: 'The process ends. A container that exited with 0 is how a job says "done".', set: { mig: 'good', ok: 'good' } },
+    { from: 'ok', to: 'api', label: 'completed', kind: 'event', note: 'The API waits on migrate with service_completed_successfully, so it starts on a finished schema.', set: { api: 'good' }, tag: { api: 'running' } },
+    { at: 'mig', note: 'If a migration fails, the exit code is not 0. The API never starts, and up reports the failure instead of serving on a half-migrated database.', tag: { mig: 'failure stops up' } },
+  ]}
+/>
+
+The migration is a second service. It uses the same image as the API and runs once per `up`. The command path `dist/migrate.js` is illustrative: the Express module never fixed a migration runner, so use
+yours.
+
+```yaml
+  migrate:
+    image: shop-api:dev
+    command: ["node", "dist/migrate.js"]
+    env_file: .env
+    depends_on:
+      db:
+        condition: service_healthy
+```
+
+`image: shop-api:dev` reuses the image that `api` builds, and `command` replaces the image's default `CMD`. There is no
+`restart` key, so after it finishes the container stays exited with code 0. It has no `build` section of its own, but
+`up` builds `api` before it starts anything, so the tag exists by the time `migrate` runs. Then the `api` service waits for
+both dependencies:
+
+```yaml
+  api:
+    depends_on:
+      db:
+        condition: service_healthy
+      migrate:
+        condition: service_completed_successfully
+```
+
+Only the changed `depends_on` is shown. Everything else in `api` is as before. Now `up` follows a fixed order: `db`
+starts, turns healthy, `migrate` runs and exits 0, `api` starts.
+
+## docker compose run and exec
+<StepMeta short="run and exec" kind="technique" />
+
+<Flow
+  label="docker compose run starts a new one-off container from a service definition and removes it when done, while exec opens a shell in the container that is already running"
+  w={24}
+  h={11}
+  nodes={[
+    { id: 'you', label: 'Sam', x: 0.5, y: 4.4, w: 4, h: 2.2, kind: 'client' },
+    { id: 'run', label: 'compose run --rm', sub: 'a new container', x: 9, y: 0.5, w: 5.5, h: 2.2, kind: 'pattern' },
+    { id: 'exec', label: 'compose exec', sub: 'the running one', x: 9, y: 8.2, w: 5.5, h: 2.2, kind: 'pattern' },
+    { id: 'one', label: 'shop-api-migrate-run-…', sub: 'one-off', x: 18, y: 0.5, w: 5.5, h: 2.2, kind: 'server' },
+    { id: 'db', label: 'shop-api-db-1', sub: 'running', x: 18, y: 8.2, w: 5.5, h: 2.2, kind: 'server' },
+  ]}
+  hops={[
+    { from: 'you', to: 'run', label: 'run --rm migrate', note: 'Sam wants to rerun the migrations by hand after adding one.' },
+    { from: 'run', to: 'one', label: 'new container', kind: 'event', note: 'It uses the service\'s image, env and network, starts the dependencies that are not up, and gives the container a one-off name.', set: { one: 'active' } },
+    { at: 'one', note: 'The job runs, the terminal shows its output, and the exit code becomes the command\'s exit code. With --rm the container is deleted after.', tag: { one: 'exit 0' } },
+    { from: 'you', to: 'exec', label: 'exec db psql', note: 'For a look at the data, Sam does not need a new container.' },
+    { from: 'exec', to: 'db', label: 'new process', kind: 'event', note: 'exec starts one more process inside the running db container, in its namespaces. It fails if the service is not running.', set: { db: 'good' } },
+  ]}
+/>
+
+Two commands cover the work that is not "run the stack". **`run`** creates a new container from a service definition.
+**`exec`** starts a process inside a container that is already running.
+
+```bash
+docker compose run --rm migrate
+docker compose run --rm api node dist/migrate.js
+docker compose exec db psql -U shop -d shop
+docker compose exec api sh
+```
+
+The first line reruns the `migrate` service once and deletes its container after (`--rm`). The second overrides the
+command: the same image, any command, which is how you run a one-off script with the app's exact config. Both start
+the services they depend on unless you add `--no-deps`. `run` publishes no ports by default, so a one-off API cannot
+clash with the running one on 3000. The last two lines are `exec`: a Postgres shell in `db` and a shell in `api`, as in
+[Logs, exec & inspect](#/devops/docker-logs-exec-inspect).
+
+The rule of thumb: use `exec` to look at something that runs, `run` to do a job. A job in a one-off container leaves
+the running API untouched, and it dies with its own exit code, which a script can check.
+
+## Retry anyway
+<StepMeta short="Retry anyway" kind="solution" />
+
+<Flow
+  label="Postgres restarts while the API runs; /readyz returns 503, the API retries its connection with back-off, and traffic resumes once the database is back"
+  w={24}
+  h={10.5}
+  nodes={[
+    { id: 'api', label: 'api', sub: 'pool + retries', x: 0.5, y: 4, w: 4.5, h: 2.4, kind: 'server' },
+    { id: 'db', label: 'db', sub: 'restarts later', x: 10, y: 0.5, w: 4.5, h: 2.2, kind: 'db' },
+    { id: 'probe', label: '/readyz', sub: 'SELECT 1', x: 10, y: 8, w: 4.5, h: 2.2, kind: 'pattern' },
+    { id: 'policy', label: 'unless-stopped', sub: 'restart policy', x: 19, y: 4, w: 4.5, h: 2.4, kind: 'pattern' },
+  ]}
+  hops={[
+    { at: 'db', note: 'Postgres restarts: a package update, an out-of-memory kill, or a Docker daemon restart. The start order was perfect an hour ago and says nothing now.', set: { db: 'down' }, tag: { db: 'restarting' } },
+    { from: 'api', to: 'db', label: 'query', kind: 'error', note: 'The pool\'s connections are gone. The query fails with a connection error.' },
+    { from: 'probe', to: 'api', label: '503', kind: 'error', note: 'ex-production\'s readiness probe runs SELECT 1, so it reports 503 while the database is away and the balancer stops sending shoppers.', set: { api: 'hot' } },
+    { from: 'api', to: 'db', label: 'retry, back-off', kind: 'event', note: 'The app retries with growing delays instead of exiting. Nobody has to restart it.' },
+    { from: 'db', to: 'api', label: 'accepting', kind: 'response', note: 'The database is back, the retry works, and /readyz returns 200 again.', set: { db: 'good', api: 'good' }, tag: { api: 'ready' } },
+    { at: 'policy', note: 'The restart policy is the last net: if the process does exit, Docker starts it again with a growing delay.', tag: { policy: 'safety net' } },
+  ]}
+/>
+
+If `depends_on` waits for health, why can the API still fail? Because `depends_on` acts **once, at start**. A database can restart later: an out-of-memory kill, an upgrade, a daemon restart. The healthcheck can also pass during the Postgres image's first-start window described in step 4, before the database is final. A start order helps the first minute; resilience helps the rest of the week.
+
+Three layers work together.
+
+1. **The app retries.** A failed query or connect is retried with a growing delay, and `/readyz` reports 503 until
+   the database answers ([Production-Ready Express](#/frameworks/ex-production) has the probes).
+2. **`restart: unless-stopped`** brings back a process that exits anyway. It reacts to exits, never to an unhealthy
+   status: plain Docker does not restart a container for failing its healthcheck.
+3. **A restart of the dependency can restart the dependent.** Recent Compose v2 accepts `restart: true` inside a
+   `depends_on` entry, which restarts `api` when Compose restarts `db`. It covers a `docker compose restart db`, not a
+   crash.
+
+The start order is a convenience for development and CI. Production correctness comes from the first layer.
+
+## Recap
+<StepMeta short="Recap" kind="recap" />
+
+<Flow
+  label="db starts and turns healthy, migrate runs and exits 0, api starts last; run and exec handle one-off work, and retries cover later restarts"
+  w={24}
+  h={11.5}
+  nodes={[
+    { id: 'db', label: 'db', sub: 'healthcheck', x: 0.5, y: 4, w: 4.5, h: 2.4, kind: 'db' },
+    { id: 'mig', label: 'migrate', sub: 'exit 0', x: 8, y: 4, w: 4.5, h: 2.4, kind: 'worker' },
+    { id: 'api', label: 'api', sub: 'retries', x: 15.5, y: 4, w: 4.5, h: 2.4, kind: 'server' },
+    { id: 'run', label: 'run --rm', sub: 'one-off jobs', x: 8, y: 8.8, w: 4.5, h: 2, kind: 'client' },
+  ]}
+  hops={[
+    { at: 'db', note: 'The healthcheck turns a started container into a ready one.', set: { db: 'good' }, tag: { db: 'healthy' } },
+    { from: 'db', to: 'mig', label: 'service_healthy', kind: 'event', note: 'The migration runs once, after the database accepts connections.', set: { mig: 'good' } },
+    { from: 'mig', to: 'api', label: 'completed', kind: 'response', note: 'The API starts on a migrated schema.', set: { api: 'good' } },
+    { from: 'run', to: 'mig', label: 'rerun by hand', note: 'The same job on demand, in a throwaway container that uses the same image and config.' },
+    { at: 'api', note: 'The order covers the start. Retries cover everything after it.', tag: { api: 'still retries' } },
+  ]}
+/>
+
+- A **started** container is not **ready**, and a ready database is not **migrated**. The short `depends_on` gives only the first.
+- A **healthcheck** (`pg_isready`) lets Docker say healthy; `service_healthy` makes a service wait for it.
+- A **migrate** service plus `service_completed_successfully` runs migrations once, before the API, and a failure stops
+  the start.
+- `docker compose run --rm` does a one-off job in a new container; `exec` enters a running one.
+- Start order covers the first minute. The app still retries, and `/readyz` and the restart policy cover the rest.
+
+Next, [Compose for Development](#/devops/docker-compose-dev) shortens the edit loop with an override file, bind mounts
+and `compose watch`.

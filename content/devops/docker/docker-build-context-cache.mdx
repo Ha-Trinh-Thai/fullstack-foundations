@@ -1,0 +1,388 @@
+---
+title: "Build Context, .dockerignore & the Cache"
+order: 6
+group: "Writing Dockerfiles"
+summary: "Make builds small and quick: what the build context is, a .dockerignore for the shop API, reading build output and docker history, what busts the cache, and when to use no-cache and pull."
+minutes: 15
+level: intermediate
+status: ready
+learn:
+  - text: What the build context is and why a big one slows every build
+    step: 2
+  - text: What the shop's .dockerignore keeps out, and why
+    step: 3
+  - text: How to read CACHED lines in --progress=plain output
+    step: 4
+  - text: Which edits invalidate which steps
+    step: 5
+  - text: What docker history shows about the layers
+    step: 6
+  - text: When to use --no-cache and --pull, and what to do after a .env reached an image
+    step: 8
+---
+
+[Images, Layers & Registries](#/devops/ops-images-layers) gave the rule for the build cache: put what changes rarely
+first. This lesson is the practice. You will look at what the builder receives, trim it with a `.dockerignore`, read the
+build output line by line, and learn which edit invalidates which step. The shop API is the example throughout, and the
+one-sentence version of its Dockerfile is "install the locked packages, compile the TypeScript". Each step has a flow on
+the stage; **Pause**, **Step** and **Replay** sit next to the note.
+
+## A one-line change, a slow build
+<StepMeta short="Slow build" kind="problem" />
+
+<Flow
+  label="Priya changes one route, the build uploads the whole project folder and reinstalls every package, and she waits more than two minutes for a one-line change"
+  w={24}
+  h={11}
+  nodes={[
+    { id: 'pri', label: 'Priya', sub: 'edits one route', x: 0.5, y: 4.2, w: 4.5, h: 2.4, kind: 'client' },
+    { id: 'cli', label: 'docker build', sub: 'CLI', x: 8, y: 4.2, w: 4.5, h: 2.4, kind: 'client' },
+    { id: 'b', label: 'BuildKit', sub: 'rebuilds all', x: 15.5, y: 4.2, w: 4.5, h: 2.4, kind: 'worker' },
+    { id: 'img', label: 'shop-api:dev', sub: 'ready at last', x: 20.5, y: 8.4, w: 3.2, h: 2.2, kind: 'db' },
+  ]}
+  hops={[
+    { from: 'pri', to: 'cli', label: 'docker build .', note: 'One line in src/routes changed. Priya expects a few seconds.' },
+    { from: 'cli', to: 'b', label: 'upload context', kind: 'data', note: 'The CLI sends the folder to the builder. Here that includes node_modules, .git and a log file nobody needs.', set: { b: 'active' } },
+    { at: 'b', note: 'The install step runs again because something it depends on changed earlier in the file. A 2-minute build (illustrative) for a one-line edit.', set: { b: 'hot' }, tag: { b: '2 min' } },
+    { from: 'b', to: 'img', label: 'image', kind: 'response', note: 'The image is the same size as before, plus one line of code.', set: { img: 'good' } },
+    { at: 'pri', note: 'Two causes: too much goes into the build context, and the Dockerfile lets one edit invalidate too much. This lesson fixes both.', tag: { pri: 'waiting' } },
+  ]}
+/>
+
+Why does a one-line change take minutes? Two things pile up. The builder receives far more files than it needs, and the
+build cache throws away steps that did not need to change. Both are fixable without changing the app.
+
+The lesson's Dockerfile builds *inside* the image, so the shop's source goes in and `dist/` comes out. (The packaging
+Dockerfile from [Dockerfile Instructions in Practice](#/devops/docker-dockerfile-instructions) instead copies a `dist/`
+built by CI.) The next lesson splits this file into stages.
+
+## A 612 MB context for a 2 MB app
+<StepMeta short="Big context" kind="idea" />
+
+<Flow
+  label="docker build sends the build context to BuildKit, a context with node_modules and git history is hundreds of megabytes, while the shop source is two"
+  w={24}
+  h={11}
+  nodes={[
+    { id: 'dir', label: 'shop-api folder', sub: 'src 2 MB, rest 610 MB', x: 0.5, y: 4.2, w: 6, h: 2.4, kind: 'plain' },
+    { id: 'cli', label: 'docker build .', sub: 'CLI', x: 9.5, y: 4.2, w: 4.8, h: 2.4, kind: 'client' },
+    { id: 'b', label: 'BuildKit', sub: 'the builder', x: 18, y: 4.2, w: 4.8, h: 2.4, kind: 'worker' },
+  ]}
+  hops={[
+    { from: 'dir', to: 'cli', label: 'the last argument', note: 'The dot in docker build . names the build context: the folder the builder may read from. COPY can only reach files inside it.' },
+    { from: 'cli', to: 'b', label: 'send context', kind: 'data', note: 'The CLI uploads what COPY instructions ask for. With COPY . . that is every file in the folder.', set: { b: 'active' } },
+    { at: 'b', note: 'node_modules alone is about 580 MB here (illustrative). All of it is uploaded, then copied into a layer, then thrown away or shipped.', tag: { b: '612 MB' }, set: { b: 'hot' } },
+    { at: 'dir', note: 'The real source is 2 MB. The rest is installed packages, git history, test coverage and an .env file with secrets.', tag: { dir: '2 MB real' } },
+  ]}
+/>
+
+What does the builder actually receive? The **build context** is the folder you name in the last argument of
+`docker build`. `COPY` and `ADD` can only read from it. The Dockerfile is a single-stage version of the shop's:
+
+```dockerfile
+FROM node:22-slim
+WORKDIR /app
+COPY package.json package-lock.json ./
+RUN npm ci
+COPY tsconfig.json ./
+COPY src ./src
+RUN npm run build
+CMD ["node", "dist/server.js"]
+```
+
+With a single `COPY . .` in place of the two `COPY` lines for `tsconfig.json` and `src`, the build output starts like this (the sizes are the shop team's own,
+illustrative):
+
+```text
+#6 [internal] load build context
+#6 transferring context: 612.40MB 14.2s done
+```
+
+612 MB for a 2 MB app. A scratch project showed the shape: a 100 MB `node_modules` was uploaded as `100.02MB` in 0.3 s
+with `COPY . .`, and as `118B` once it was ignored. The upload alone costs 14 seconds before any instruction runs.
+BuildKit sends only the files a `COPY` names, so the Dockerfile above already avoids most of it. That does not stay true
+once someone adds `COPY . .`, which is why the ignore file is cheap insurance.
+
+## The context and .dockerignore
+<StepMeta short="dockerignore" kind="technique" />
+
+<Flow
+  label="A .dockerignore file in the context root removes node_modules, git history, env files and logs before anything is uploaded, and an exclamation mark re-includes one file"
+  w={24}
+  h={11}
+  nodes={[
+    { id: 'dir', label: 'project folder', sub: 'everything', x: 0.5, y: 4.2, w: 5, h: 2.4, kind: 'plain' },
+    { id: 'ign', label: '.dockerignore', sub: 'context root', x: 9, y: 0.6, w: 5.5, h: 2.4, kind: 'plain' },
+    { id: 'cli', label: 'docker build', sub: 'CLI', x: 9, y: 8, w: 5.5, h: 2.4, kind: 'client' },
+    { id: 'ctx', label: 'build context', sub: 'package files, src', x: 18.5, y: 4.2, w: 5, h: 2.4, kind: 'db' },
+  ]}
+  hops={[
+    { from: 'cli', to: 'ign', label: 'read rules', note: 'Before it uploads anything, the CLI reads .dockerignore from the root of the context.' },
+    { from: 'dir', to: 'cli', label: 'all files', kind: 'data', note: 'Each file is matched against the rules. The last matching rule wins, which is why a re-include comes after the pattern it undoes.' },
+    { from: 'cli', to: 'ctx', label: 'filtered upload', kind: 'data', note: 'node_modules, dist, .git, the .env files and logs stay behind. .env.example survives because of the ! rule.', set: { ctx: 'good' } },
+    { at: 'ctx', note: 'A smaller context uploads faster, and it cannot leak what it never contained: a COPY . . copies only what survived.', tag: { ctx: 'small' } },
+  ]}
+/>
+
+What stays out? The shop's `.dockerignore`, in the project root next to the `Dockerfile`:
+
+```text
+node_modules
+dist
+.git
+.env
+.env.*
+!.env.example
+coverage
+*.log
+Dockerfile
+compose*.yaml
+.github
+```
+
+- `node_modules` and `dist` are rebuilt inside the image, so the host copies are noise (and host-built native modules do
+  not run in a container anyway).
+- `.git` holds the whole history, often larger than the source.
+- `.env` and `.env.*` hold secrets, with `!.env.example` re-including the committed template. Order matters: the `!`
+  line comes after `.env.*`.
+- `coverage`, `*.log`, `.github` and the Compose files change often and the image never reads them. Excluding them
+  keeps a docs edit from invalidating a `COPY . .` step. The builder still reads the `Dockerfile` itself.
+
+The ignore file works in the context root only. To check the result, add a `COPY . .` to a scratch Dockerfile and run
+`docker run --rm shop-api:dev ls -A /app`: you see exactly what the image holds.
+
+## Reading build output
+<StepMeta short="Build output" kind="technique" />
+
+<Flow
+  label="The plain progress output lists each step as CACHED or DONE, and after a source edit the first four steps are cached and the last two run"
+  w={24}
+  h={11}
+  nodes={[
+    { id: 'cli', label: 'docker build', sub: 'progress=plain', x: 0.5, y: 4.2, w: 5, h: 2.4, kind: 'client' },
+    { id: 'c', label: 'build cache', sub: 'steps from before', x: 9, y: 0.6, w: 5.5, h: 2.4, kind: 'db' },
+    { id: 'b', label: 'BuildKit', sub: 'checks each step', x: 9, y: 8, w: 5.5, h: 2.4, kind: 'worker' },
+    { id: 'out', label: 'terminal', sub: 'CACHED / DONE', x: 18.5, y: 4.2, w: 5, h: 2.4, kind: 'plain' },
+  ]}
+  hops={[
+    { from: 'cli', to: 'b', label: 'build', note: 'The default output redraws one live view. --progress=plain prints every step as a line, which is what you want in CI logs.' },
+    { from: 'b', to: 'c', label: 'steps 1-5 seen?', note: 'For every step the builder asks the cache: same instruction, same inputs?' },
+    { from: 'c', to: 'b', label: 'CACHED', kind: 'response', note: 'The base, WORKDIR, both package files and npm ci all hit. The slow install costs nothing this time.', set: { c: 'good' } },
+    { from: 'b', to: 'out', label: 'DONE 0.2s', note: 'COPY src missed because a file changed, so npm run build ran too. Only these two cost time.', set: { b: 'active' }, tag: { out: '2 steps ran' } },
+  ]}
+/>
+
+Which steps ran, and which came from the cache? Add `--progress=plain`:
+
+```bash
+docker build -t shop-api:dev .
+docker build -t shop-api:dev . --progress=plain
+```
+
+`-t shop-api:dev` names the result with the local tag from this module. After editing one file under `src/`, the plain
+output (trimmed to the step lines) reads:
+
+```text
+#6 [3/7] COPY package.json package-lock.json ./
+#6 CACHED
+#7 [2/7] WORKDIR /app
+#7 CACHED
+#8 [4/7] RUN npm ci
+#8 CACHED
+#9 [5/7] COPY tsconfig.json ./
+#9 CACHED
+#10 [6/7] COPY src ./src
+#11 [7/7] RUN npm run build
+#11 DONE 0.2s
+```
+
+Read the `[n/7]` counter as the line of the Dockerfile that counts as a step (the `FROM` is `[1/7]`). `CACHED` means the
+step was skipped and its layer reused. A step without it ran: here `[6/7]` and `[7/7]`, the two after the edit. The ids
+(`#6`, `#7`) are in the order BuildKit started the work, not the order of the file, because independent steps run in
+parallel. On the first build, `RUN npm ci` is the long line (for the shop, tens of seconds, illustrative).
+
+## What invalidates a step
+<StepMeta short="Invalidation" kind="idea" />
+
+<Flow
+  label="Editing a source file invalidates the COPY src step and the build after it, editing package-lock.json invalidates the install and everything below it"
+  w={24}
+  h={12}
+  nodes={[
+    { id: 'pk', label: 'COPY package files', sub: 'checksum of 2 files', x: 0.5, y: 0.6, w: 6.5, h: 2.2, kind: 'plain' },
+    { id: 'ci', label: 'RUN npm ci', sub: 'same text, same input', x: 0.5, y: 4.9, w: 6.5, h: 2.2, kind: 'plain' },
+    { id: 'src', label: 'COPY src', sub: 'checksum of src', x: 0.5, y: 9.2, w: 6.5, h: 2.2, kind: 'plain' },
+    { id: 'ed1', label: 'edit src/routes', sub: 'Priya', x: 13, y: 9.2, w: 5, h: 2.2, kind: 'client' },
+    { id: 'ed2', label: 'edit the lockfile', sub: 'a new dependency', x: 13, y: 0.6, w: 5, h: 2.2, kind: 'client' },
+  ]}
+  hops={[
+    { from: 'ed1', to: 'src', label: 'changed content', note: 'COPY is judged by the checksums of the files it copies, not their dates. Touching a file without changing it keeps the cache.', set: { src: 'hot' } },
+    { at: 'src', note: 'This step and every step after it in the stage run again. The two above it are untouched.', tag: { src: 'miss' } },
+    { from: 'ed2', to: 'pk', label: 'new package', note: 'Now Priya adds a dependency, so package-lock.json differs.', set: { pk: 'hot' } },
+    { at: 'ci', note: 'The install text is identical, but it sits below a missed step, so it reruns. That is the right call: the packages changed.', set: { ci: 'hot' }, tag: { ci: 'miss' } },
+    { at: 'src', note: 'Everything below reruns, too. One miss spoils the rest of its stage, so the order of the lines is the real optimisation.', tag: { src: 'miss' } },
+  ]}
+/>
+
+When does a step run again? The cache key of a step is its **instruction text plus its inputs**:
+
+- For `COPY` and `ADD`, the inputs are the checksums of the copied files. An edit to a file that the step does not copy
+  changes nothing.
+- A `RUN` has no files to hash, so only its text counts. `RUN npm ci` stays cached while `package-lock.json` is
+  unchanged, because the `COPY` above it is part of the chain.
+- An `ARG` whose value changed invalidates later steps that use it.
+- Any miss invalidates that step **and every later step in the stage**, because later layers were built on it.
+
+A worked case from the output above. Priya edits `src/routes/orders.ts`: `COPY src` misses, `npm run build` reruns, the
+steps above stay `CACHED`. Then she adds a dependency: the `COPY package.json package-lock.json` step misses, so
+`npm ci`, `COPY src` and `npm run build` all rerun. That is why the Dockerfile copies the lockfile first. The theory is
+in [Images, Layers & Registries](#/devops/ops-images-layers).
+
+A cache hit on `RUN` also hides the outside world. `RUN apt-get update` is cached forever unless the lines above it
+change, so a package list can be months old. Step 7 shows how to refresh it on purpose.
+
+## docker history
+<StepMeta short="docker history" kind="technique" />
+
+<Flow
+  label="docker history lists each layer of shop-api:dev with the instruction that made it and its size, and the install layer is by far the largest"
+  w={24}
+  h={11}
+  nodes={[
+    { id: 'pri', label: 'Priya', sub: 'why is it 248 MB?', x: 0.5, y: 4.2, w: 4.5, h: 2.4, kind: 'client' },
+    { id: 'cli', label: 'docker history', sub: 'CLI', x: 8, y: 4.2, w: 5, h: 2.4, kind: 'client' },
+    { id: 'img', label: 'shop-api:dev', sub: 'config + layers', x: 16.5, y: 4.2, w: 5.5, h: 2.4, kind: 'db' },
+  ]}
+  hops={[
+    { from: 'pri', to: 'cli', label: 'docker history', note: 'The image feels big. Priya wants to know which instruction added the weight.' },
+    { from: 'cli', to: 'img', label: 'read layer list', kind: 'data', note: 'The image config records, for every layer, the instruction that created it and its size.' },
+    { from: 'img', to: 'cli', label: 'table', kind: 'response', note: 'Newest layer first. Layers from the base image are listed too, below the shop\'s own.', set: { img: 'good' } },
+    { at: 'cli', note: 'The npm ci layer holds the packages and dominates. A COPY of 77 bytes of source barely shows. Optimise the big layer first.', tag: { cli: 'npm ci biggest' } },
+  ]}
+/>
+
+Which instruction made the image big? `docker history` prints every layer with the command that created it and its size.
+This is the output for a scratch project, with the `npm ci` size replaced by a plausible 142 MB for the shop
+(illustrative):
+
+```text
+CREATED BY                                      SIZE
+CMD ["node" "dist/server.js"]                   0B
+RUN /bin/sh -c npm run build # buildkit         3.51kB
+COPY src ./src # buildkit                       77B
+COPY tsconfig.json ./ # buildkit                3B
+RUN /bin/sh -c npm ci # buildkit                142MB
+COPY package.json package-lock.json ./ # bui…   318B
+WORKDIR /app                                    0B
+CMD ["node"]                                    0B
+ENTRYPOINT ["docker-entrypoint.sh"]             0B
+```
+
+Instructions that only change config (`CMD`, `WORKDIR`, `ENV`) show `0B`. Add `--no-trunc` for the full command text.
+The layers of the base image appear below the shop's, and a column of `<missing>` image ids is normal: BuildKit does not
+keep an image per step. It also prints the value of any `ARG` a `RUN` used, as the
+[Dockerfile Instructions](#/devops/docker-dockerfile-instructions) lesson showed, so never pass secrets that way.
+
+## --no-cache, --pull and stale bases
+<StepMeta short="no-cache, pull" kind="technique" />
+
+<Flow
+  label="A cached build keeps an old base image and an old package list, while a build with --pull and --no-cache fetches the current base and reruns every step"
+  w={24}
+  h={11}
+  nodes={[
+    { id: 'ci', label: 'weekly job', sub: 'scheduled build', x: 0.5, y: 4.2, w: 5, h: 2.4, kind: 'worker' },
+    { id: 'b', label: 'BuildKit', sub: 'builder', x: 9, y: 4.2, w: 4.5, h: 2.4, kind: 'worker' },
+    { id: 'old', label: 'cached base', sub: 'node:22-slim, old', x: 17.5, y: 0.6, w: 6, h: 2.4, kind: 'db' },
+    { id: 'hub', label: 'Docker Hub', sub: 'node:22-slim, new', x: 17.5, y: 8, w: 6, h: 2.4, kind: 'external' },
+  ]}
+  hops={[
+    { from: 'ci', to: 'b', label: 'docker build --pull', note: 'A plain build uses the node:22-slim already on the host. --pull asks the registry whether the tag moved.' },
+    { from: 'b', to: 'old', label: 'local copy', note: 'Without --pull, an old tag on a busy builder can be weeks behind. The build succeeds and ships old OS packages.', set: { old: 'hot' } },
+    { from: 'b', to: 'hub', label: 'check the tag', note: 'With --pull the builder fetches the current image for the tag.' },
+    { from: 'hub', to: 'b', label: 'new base layers', kind: 'data', note: 'A new base digest invalidates every step after FROM, so the whole image is rebuilt on the patched base.', set: { b: 'good' } },
+    { at: 'b', note: '--no-cache additionally ignores every cached step, so RUN lines such as an apt-get update run fresh too.', tag: { b: 'all steps run' } },
+  ]}
+/>
+
+When do you skip the cache on purpose? Two flags.
+
+- **`--pull`** fetches a newer version of the base image for the tag, even if one is cached locally. A laptop that built
+  the image in October still has October's `node:22-slim` in December.
+- **`--no-cache`** ignores all cached steps. It is slow, and it is the right tool when you suspect a step that depends
+  on the outside world.
+
+Use neither in the daily loop. Use both in a scheduled build (say weekly), so base-image patches arrive even when
+nobody changed the code. For repeatable builds, pin the base by digest and update it on a schedule, as in
+[Reproducible Builds & Dependencies](#/devops/ops-reproducible-builds). A fresh CI runner has no cache at all, which
+is its own topic, covered later with BuildKit's cache export.
+
+## The .env that went into an image
+<StepMeta short="Leaked .env" kind="case" />
+
+<Flow
+  label="A COPY dot dot with no .dockerignore puts .env in an image layer, the image is pushed, anyone with pull access reads it, and the fix starts with rotating the secrets"
+  w={24}
+  h={11}
+  nodes={[
+    { id: 'sam', label: 'Sam', sub: 'COPY . .', x: 0.5, y: 4.2, w: 4.5, h: 2.4, kind: 'client' },
+    { id: 'img', label: 'shop-api:old', sub: '/app/.env inside', x: 8.5, y: 4.2, w: 5.5, h: 2.4, kind: 'db' },
+    { id: 'reg', label: 'registry', sub: 'pull access', x: 17.5, y: 0.6, w: 5.5, h: 2.4, kind: 'db' },
+    { id: 'sec', label: 'secret store', sub: 'rotate JWT_SECRET', x: 0.5, y: 8.2, w: 5.5, h: 2.4, kind: 'external' },
+  ]}
+  hops={[
+    { from: 'sam', to: 'img', label: 'docker build', note: 'No .dockerignore, so COPY . . takes the git-ignored .env with it. Git ignores it, the Docker context does not.', set: { img: 'hot' } },
+    { from: 'img', to: 'reg', label: 'push', kind: 'data', note: 'The image goes out with the file in a layer. Every account that can pull it can read the file.' },
+    { at: 'reg', note: 'Priya finds it with docker run --rm shop-api:old cat /app/.env. The values show JWT_SECRET and a dev database URL.', set: { reg: 'hot' }, tag: { reg: 'leaked' } },
+    { from: 'sam', to: 'sec', label: 'rotate first', note: 'Deleting the tag does not un-leak it: copies were pulled and cached. Treat every value in the file as compromised and replace it.', set: { sec: 'good' } },
+    { at: 'img', note: 'Then add the ignore rules and rebuild. A new image without the file is the fix; a RUN rm in the Dockerfile would not remove it from the older layer.', tag: { img: 'rebuild' } },
+  ]}
+/>
+
+What if a secret already reached an image? Suppose the first Dockerfile had `COPY . .` and no `.dockerignore`. The
+`.env` file is in `.gitignore`, so `git` never saw it, but the Docker context is the folder, not the repository. The file
+went into a layer and the image went to the registry.
+
+The order of the repair matters:
+
+1. **Rotate** every value in that `.env` (the JWT secret, database passwords, API keys), as the policy in
+   [Secrets Management](#/devops/ops-secrets) says. Assume it is public.
+2. **Add the ignore rules** from step 3, with `.env` and `.env.*` before `!.env.example`.
+3. **Rebuild and push** a new image, and remove the old tags and digests from deploy files so nothing runs the leaked
+   one.
+4. **Check** with `docker run --rm shop-api:dev ls -A /app`: no `.env` in the list.
+
+Deleting the file in a later `RUN` does not help, because layers are immutable and the earlier one still holds it.
+[Build Secrets & Private Dependencies](#/devops/docker-build-secrets) shows how to give a build a secret that never
+lands in a layer.
+
+## Recap
+<StepMeta short="Recap" kind="recap" />
+
+<Flow
+  label="A small context, an ordered Dockerfile and reading the build output give fast builds, while pull and no-cache keep the base current"
+  w={24}
+  h={10}
+  nodes={[
+    { id: 'ctx', label: 'small context', sub: '.dockerignore', x: 0.5, y: 3.9, w: 4.2, h: 2.4, kind: 'plain' },
+    { id: 'df', label: 'ordered steps', sub: 'lockfile first', x: 7.4, y: 3.9, w: 4.3, h: 2.4, kind: 'pattern' },
+    { id: 'out', label: 'build output', sub: 'CACHED, history', x: 14.4, y: 3.9, w: 4.3, h: 2.4, kind: 'worker' },
+    { id: 'fresh', label: 'fresh base', sub: '--pull weekly', x: 21.2, y: 3.9, w: 2.6, h: 2.4, kind: 'db' },
+  ]}
+  hops={[
+    { from: 'ctx', to: 'df', label: 'upload less', note: 'The context holds only what the image needs, and no secrets.' },
+    { from: 'df', to: 'out', label: 'build', kind: 'data', note: 'Stable steps first means one edit reruns only the steps below it.' },
+    { from: 'out', to: 'fresh', label: 'scheduled', note: 'A weekly --pull --no-cache build brings in base patches on purpose.', set: { fresh: 'good' } },
+    { at: 'out', note: 'CACHED lines and docker history show whether it worked.', tag: { out: 'measure' } },
+  ]}
+/>
+
+- The **build context** is the last argument of `docker build`. A `.dockerignore` keeps `node_modules`, `.git`, `.env`
+  files and logs out of it (612 MB down to a few, illustrative).
+- `.env` and `.env.*` stay out, with `!.env.example` after them. Git ignoring a file does not keep it out of a context.
+- `--progress=plain` prints one line per step: `CACHED` means reused, no tag means it ran.
+- A step's cache key is its text plus its inputs (checksums for `COPY`). A miss invalidates the rest of the stage.
+- `docker history` shows the instruction and size of each layer, so you shrink the largest first.
+- `--pull` refreshes the base, `--no-cache` reruns everything, and a leaked `.env` means rotate first, then rebuild.
+
+Next, [Multi-Stage Builds](#/devops/docker-multi-stage) splits this Dockerfile into stages for build, test and runtime.

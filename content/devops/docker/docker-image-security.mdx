@@ -1,0 +1,313 @@
+---
+title: "Secure Images: Bases, Scanning & Pinning"
+order: 22
+group: "Security & Production"
+summary: "Ship images with less to attack: slim, Alpine and distroless bases, pinning the base by digest and updating it on purpose, scheduled rebuilds, scanning with Trivy or Docker Scout, and SBOM and provenance attestations."
+minutes: 16
+level: advanced
+status: ready
+learn:
+  - text: Why most findings in a scan come from the base image, not from the shop's code
+    step: 2
+  - text: How slim, Alpine and distroless bases differ, and what a distroless runtime stage looks like
+    step: 3
+  - text: How to pin a base by digest and let a bot propose updates
+    step: 4
+  - text: Why an unchanged image still needs a scheduled rebuild
+    step: 5
+  - text: How to fail a CI job on HIGH and CRITICAL findings with Trivy
+    step: 6
+  - text: What an SBOM and a provenance attestation add, and where signing fits
+    step: 7
+---
+
+A scanner reads the shop image and prints a list. Most of it is not the shop's code: it is packages that came with the
+base image. This lesson is about those packages. What do you ship, how do you pin it, how do you notice when it ages, and
+what do you attach to the image so others can check it?
+
+Docker practice only. Why scanning belongs early in the pipeline, and how to triage a report, are in
+[Shift-Left Security](#/devops/ops-shift-left-security); signing and provenance as ideas are in
+[Supply-Chain Security](#/devops/ops-supply-chain). Layers and digests are in
+[Images, Layers & Registries](#/devops/ops-images-layers), and why a rebuild may differ is in
+[Reproducible Builds](#/devops/ops-reproducible-builds). Container-level flags are the previous lesson,
+[Hardening Containers at Run Time](#/devops/docker-runtime-hardening). The numbers below are the shop team's own, illustrative.
+
+Every step has a **flow** on the stage. Boxes are tools, images and people; messages are what each sends or checks.
+
+## A CVE in a package the app never uses
+<StepMeta short="The scan report" kind="problem" />
+
+<Flow
+  label="Sam runs a scanner on the shop image, it reports a high severity CVE in an image library the API never loads, and Sam has to decide what to do"
+  w={24}
+  h={10}
+  nodes={[
+    { id: 'sam', label: 'Sam', sub: 'on call', x: 0.4, y: 3.9, w: 4.4, h: 2, kind: 'client' },
+    { id: 'sc', label: 'scanner', sub: 'Trivy', x: 8.7, y: 3.9, w: 4.6, h: 2, kind: 'worker' },
+    { id: 'img', label: 'shop-api:dev', sub: 'image', x: 17.2, y: 3.9, w: 4.8, h: 2, kind: 'db' },
+  ]}
+  hops={[
+    { from: 'sam', to: 'sc', label: 'scan the image', note: 'Sam runs the scanner on the image that is about to ship to api-1.' },
+    { from: 'sc', to: 'img', label: 'list packages', kind: 'data', note: 'The scanner reads every layer and lists the operating-system packages and the npm packages it finds.' },
+    { from: 'sc', to: 'sam', label: '1 HIGH, 9 total', kind: 'error', note: 'Illustrative report: one HIGH finding, in a system library for reading image files. The Node app never loads it.', tag: { sam: 'HIGH found' }, set: { sam: 'hot' } },
+    { at: 'sam', note: 'Is it exploitable? Probably not here. But Sam cannot be sure, and tomorrow the scanner may report more. A smaller image gives it less to report.' },
+  ]}
+/>
+
+What does a finding in code you never call mean? A **CVE** (Common Vulnerabilities and Exposures) is a public ID for a known flaw in a specific package version. The scanner matches package versions in the image against that list. It cannot tell whether your app reaches the flawed code, so it reports the package.
+
+In a typical `node:22-slim` scan the shop's own `node_modules` contribute a few findings and the operating system packages contribute the rest. The base image carries a shell, `apt`, `perl`, libraries and tools the API never starts. Each is something that can be on tomorrow's list, and each is a tool for an attacker who gets in. The goal of this lesson is to ship less, and to know what you ship.
+
+## Know what is in the image
+<StepMeta short="What you ship" kind="idea" />
+
+<Flow
+  label="The shop image is a base image plus the shop's code, so a scanner finds the base's packages as well as the app's"
+  w={24}
+  h={10.5}
+  nodes={[
+    { id: 'base', label: 'node:22-slim', sub: 'OS + Node, base', x: 0.4, y: 0.8, w: 4.8, h: 2, kind: 'db' },
+    { id: 'code', label: 'dist + node_modules', sub: 'the shop\'s part', x: 0.4, y: 7.8, w: 4.8, h: 2, kind: 'plain' },
+    { id: 'img', label: 'shop-api image', sub: 'everything together', x: 9.8, y: 4.2, w: 5, h: 2, kind: 'pattern' },
+    { id: 'sc', label: 'scanner', sub: 'reads all layers', x: 19, y: 4.2, w: 4.6, h: 2, kind: 'worker' },
+  ]}
+  hops={[
+    { from: 'base', to: 'img', label: 'OS packages, Node', kind: 'data', note: 'The FROM line pulls in a whole Debian system: libraries, a shell, a package manager.', tag: { img: 'OS + Node' } },
+    { from: 'code', to: 'img', label: 'app files', kind: 'data', note: 'The Dockerfile then adds the compiled code and the production dependencies, a small part of the total.', tag: { img: 'OS + Node + app' } },
+    { from: 'sc', to: 'img', label: 'read layers', note: 'The scanner does not care which layer a package came from. It lists everything it recognises.', set: { sc: 'active' } },
+    { at: 'img', note: 'Three levers: a smaller base, a base you update on purpose, and watching for new reports. The next steps go through them.', set: { img: 'good' } },
+  ]}
+/>
+
+Where do findings come from? Think of the image as two parts. The shop's part is `dist/` and the production `node_modules` (the multi-stage `runtime` stage already leaves out compilers and dev dependencies; see [Multi-Stage Builds](#/devops/docker-multi-stage)). The other part is the base: the operating system and the Node runtime.
+
+The base is usually the bigger part and the one you cannot patch yourself. You update it by pulling a newer base image. So the first choice is how big a base to start from.
+
+## Slim, Alpine, distroless
+<StepMeta short="Pick a base" kind="technique" />
+
+<Flow
+  label="One Dockerfile can start from a Debian slim base, an Alpine base or a distroless base, each with fewer tools than the one before"
+  w={24}
+  h={10.5}
+  nodes={[
+    { id: 'df', label: 'Dockerfile', sub: 'FROM ?', x: 0.4, y: 4.2, w: 4.2, h: 2, kind: 'plain' },
+    { id: 'slim', label: 'node:22-slim', sub: 'Debian, shell, apt', x: 12.4, y: 0.6, w: 5.6, h: 2, kind: 'db' },
+    { id: 'alp', label: 'node:22-alpine', sub: 'musl libc, small', x: 12.4, y: 4.2, w: 5.6, h: 2, kind: 'db' },
+    { id: 'dl', label: 'distroless', sub: 'no shell, no apt', x: 12.4, y: 7.8, w: 5.6, h: 2, kind: 'db' },
+  ]}
+  hops={[
+    { from: 'df', to: ['slim', 'alp', 'dl'], label: 'FROM', note: 'Three common choices, each with fewer parts than the one above it.' },
+    { at: 'slim', note: 'The course default. It has a shell and apt, so it is easy to debug and almost every native addon works. It also has the most packages.', tag: { slim: 'most tools' } },
+    { at: 'alp', note: 'Much smaller. It uses musl instead of glibc, so some native modules and tools behave differently. Test argon2 before you commit.', tag: { alp: 'musl libc' } },
+    { at: 'dl', note: 'Only Node and the libraries it needs: no shell, no package manager. An attacker finds no shell to start, and a scan has little to report. You lose docker exec sh.', tag: { dl: 'least to attack' }, set: { dl: 'good' } },
+  ]}
+/>
+
+What does each base give you? A short comparison:
+
+- **`node:22-slim`** (Debian): the course default. It has a shell and a package manager, and glibc, so native addons such as the shop's `argon2` install without surprises.
+- **`node:22-alpine`**: far smaller, built on **musl** libc. Fine for many apps; native addons and tools may differ from what you tested on Debian, so run the full test stage on it.
+- **Distroless** (`gcr.io/distroless/nodejs22-debian12`): images from Google that hold the runtime and nothing else. No shell, no `apt`. Its entrypoint is `node`, so `CMD` is only the script. A `:nonroot` tag runs as UID 65532.
+
+A distroless runtime stage keeps the earlier stages. Install production dependencies where `npm` exists, then copy them over:
+
+```dockerfile
+FROM base AS prod-deps
+RUN --mount=type=cache,target=/root/.npm npm ci --omit=dev
+
+FROM gcr.io/distroless/nodejs22-debian12:nonroot AS runtime-distroless
+WORKDIR /app
+ENV NODE_ENV=production
+COPY package.json ./
+COPY --from=prod-deps /app/node_modules ./node_modules
+COPY --from=build /app/dist ./dist
+EXPOSE 3000
+HEALTHCHECK --interval=10s --timeout=3s --start-period=10s --retries=3 \
+  CMD ["/nodejs/bin/node", "dist/healthcheck.js"]
+CMD ["dist/server.js"]
+```
+
+Build it with `docker build --target runtime-distroless -t shop-api:distroless .`. Four differences from the canonical `runtime` stage: production dependencies now install in a separate `prod-deps` stage, because the final image has no `npm`; `HEALTHCHECK` names the full path `/nodejs/bin/node`, because the image has no shell and its entrypoint is `node`, not a `CMD` you can reuse; there is no `USER` line, since the `:nonroot` tag already runs as a non-root user; and `CMD` has no `node`. A bare distroless Node image measured 155 MB on a laptop against 247 MB for `node:22-slim` alone (illustrative; sizes vary by platform). The real gain is that `docker exec shop-api sh` fails, for you and for an attacker. [Debugging Containers](#/devops/docker-debugging) shows how to look inside anyway. Check the distroless README for the current tags before you pin one.
+
+## Pin the base by digest, update by pull request
+<StepMeta short="Pin it" kind="technique" />
+
+<Flow
+  label="A bot checks the registry for a new digest of the pinned base, opens a pull request that changes one line, and Sam reviews and merges it"
+  w={24}
+  h={10.5}
+  nodes={[
+    { id: 'bot', label: 'update bot', sub: 'Dependabot', x: 0.4, y: 4.2, w: 4.2, h: 2, kind: 'worker' },
+    { id: 'reg', label: 'Docker Hub', sub: 'node:22-slim', x: 10, y: 0.8, w: 4.6, h: 2, kind: 'db' },
+    { id: 'df', label: 'Dockerfile', sub: 'FROM …@sha256:', x: 10, y: 7.8, w: 4.6, h: 2, kind: 'plain' },
+    { id: 'sam', label: 'Sam', sub: 'reviews', x: 19, y: 4.2, w: 4.2, h: 2, kind: 'client' },
+  ]}
+  hops={[
+    { from: 'bot', to: 'reg', label: 'what is the digest?', note: 'The bot reads the pinned reference and asks the registry what the tag points at now.' },
+    { from: 'reg', to: 'bot', label: 'new sha256', kind: 'response', note: 'The tag node:22-slim moves when the maintainers rebuild it with patches. The old digest does not move.', tag: { bot: 'newer digest' } },
+    { from: 'bot', to: 'df', label: 'edit one line', kind: 'event', note: 'The bot changes the digest in FROM and opens a pull request. CI builds and tests the image with it.', set: { df: 'active' } },
+    { from: 'df', to: 'sam', label: 'pull request', kind: 'event', note: 'Sam reads a one-line diff plus a green build. The update is a decision with a history, not a surprise.', set: { sam: 'active' } },
+    { at: 'sam', note: 'After the merge, the next build uses the new base, and git log says when and why it changed.', set: { df: 'good', sam: 'good' } },
+  ]}
+/>
+
+Why not trust the tag? `node:22-slim` is a **tag**, a movable label. Next week it points at a different image, so two builds of the same Dockerfile can ship different bases without any change in git. A **digest** is the content hash of one exact image. Pinning means writing both, the tag for people and the digest for the build:
+
+```dockerfile
+FROM node:22-slim@sha256:9b1e… AS base
+```
+
+Docker uses the digest and ignores the tag, and the `…` stands for the full 64 hex characters from `docker buildx imagetools inspect node:22-slim`. The catch: a pinned digest never gets patches by itself. That is why you pair the pin with a bot, for example Dependabot (Renovate is the other common one), which opens a pull request when the tag moves:
+
+```yaml
+version: 2
+updates:
+  - package-ecosystem: "docker"
+    directory: "/"
+    schedule:
+      interval: "weekly"
+```
+
+Put that in `.github/dependabot.yml`. Updates become reviewed pull requests with CI behind them, so a bad base fails a build, not a deploy.
+
+## Rebuild on a schedule
+<StepMeta short="Scheduled rebuild" kind="technique" />
+
+<Flow
+  label="A weekly schedule makes CI rebuild the image from the same source, the new base brings patches, and the new digest is deployed to api-1"
+  w={24}
+  h={10}
+  nodes={[
+    { id: 'cron', label: 'weekly schedule', sub: 'CI trigger', x: 0.4, y: 3.9, w: 4, h: 2, kind: 'worker' },
+    { id: 'job', label: 'image job', sub: 'build, scan', x: 6.8, y: 3.9, w: 4, h: 2, kind: 'worker' },
+    { id: 'reg', label: 'registry', sub: 'new digest', x: 13.2, y: 3.9, w: 4, h: 2, kind: 'db' },
+    { id: 'host', label: 'api-1', sub: 'runs the image', x: 19.6, y: 3.9, w: 4, h: 2, kind: 'server' },
+  ]}
+  hops={[
+    { from: 'cron', to: 'job', label: 'Monday 06:00', kind: 'event', note: 'No commit happened. The schedule starts the same pipeline anyway.' },
+    { at: 'job', note: 'It builds with the pull flag, so Docker fetches the newest base, and with no cache, so no old package layer is reused.', tag: { job: 'pull + rebuild' }, set: { job: 'active' } },
+    { from: 'job', to: 'reg', label: 'push 3f9c2a1-w51', note: 'The result is a new image with a new digest, tagged with the week.', set: { reg: 'good' } },
+    { from: 'reg', to: 'host', label: 'deploy new digest', kind: 'data', note: 'The usual deploy path rolls it out. Patches arrive even when the code is unchanged.', set: { host: 'good' } },
+  ]}
+/>
+
+Why rebuild an image whose code did not change? Because its packages did age. Security fixes arrive in the base image, and your image only gets them when you build again. An image built in June and deployed unchanged until December carries six months of known flaws.
+
+Add a **scheduled** trigger to the image job, for example a weekly cron entry in the workflow's `on:` section. The scheduled run uses `docker build --pull`, which fetches the newest image for the `FROM` tag, and `--no-cache` so no old package layer is reused (the [cache lesson](#/devops/docker-build-context-cache) explains both). With a digest pin, the rebuild only changes anything after the bot's pull request has merged, so run the schedule and the bot together. The pipeline pieces are in [Registries & CI](#/devops/docker-registries-ci).
+
+## Scan in CI and fail on HIGH
+<StepMeta short="Scan in CI" kind="technique" />
+
+<Flow
+  label="After the build, Trivy scans the image in CI and exits with status 1 when it finds a HIGH or CRITICAL issue, which fails the job before the push"
+  w={24}
+  h={10}
+  nodes={[
+    { id: 'job', label: 'CI job', sub: 'docker build', x: 0.4, y: 3.9, w: 4, h: 2, kind: 'worker' },
+    { id: 'img', label: 'shop-api:dev', sub: 'local image', x: 6.8, y: 3.9, w: 4, h: 2, kind: 'db' },
+    { id: 'sc', label: 'Trivy', sub: 'severity gate', x: 13.2, y: 3.9, w: 4, h: 2, kind: 'worker' },
+    { id: 'gate', label: 'job result', sub: 'exit code', x: 19.6, y: 3.9, w: 4, h: 2, kind: 'pattern' },
+  ]}
+  hops={[
+    { from: 'job', to: 'img', label: 'docker build', kind: 'data', note: 'The image is built first and kept local. Nothing is pushed yet.' },
+    { from: 'sc', to: 'img', label: 'read packages', kind: 'data', note: 'The scanner downloads its vulnerability database, then reads the OS and npm packages from the image.', set: { sc: 'active' } },
+    { from: 'sc', to: 'gate', label: 'exit 1', kind: 'error', note: 'With the exit-code flag, a HIGH or CRITICAL finding returns 1. A shell step that returns non-zero fails the job.', tag: { gate: 'red' }, set: { gate: 'down' } },
+    { at: 'gate', note: 'The push step never runs. Fix the package (a new base) or record a reviewed exception. Do not remove the gate.' },
+  ]}
+/>
+
+How do you stop a vulnerable image from shipping? Put a scan between build and push, and make it fail the job. Trivy is open source and runs as one command. Docker Scout and Grype are the other common choices:
+
+```bash
+docker build -t shop-api:dev .
+trivy image --severity HIGH,CRITICAL --exit-code 1 shop-api:dev
+docker push registry.example.com/shop/shop-api:3f9c2a1
+```
+
+`--severity HIGH,CRITICAL` limits the report to the serious findings, and `--exit-code 1` makes the command return 1 when any exist. With a failing scan the shell stops before `docker push` in a CI step that uses `set -e` (the default in most CI runners). Keep the gate strict for new findings and write exceptions down with a reason and an expiry, as the shift-left lesson says. Findings change from day to day, so a build that passed on Monday may fail on Tuesday with no code change: that is the scanner doing its job.
+
+## SBOM and provenance attestations
+<StepMeta short="Attestations" kind="technique" />
+
+<Flow
+  label="BuildKit pushes the image with an SBOM and a provenance attestation attached, so later tools can read what is inside and how it was built"
+  w={24}
+  h={10.5}
+  nodes={[
+    { id: 'bk', label: 'BuildKit', sub: 'buildx build', x: 0.4, y: 4.2, w: 4.4, h: 2, kind: 'worker' },
+    { id: 'reg', label: 'registry', sub: 'image + attachments', x: 9.4, y: 4.2, w: 5.2, h: 2, kind: 'db' },
+    { id: 'sbom', label: 'SBOM', sub: 'list of packages', x: 18.6, y: 0.8, w: 4.6, h: 2, kind: 'plain' },
+    { id: 'prov', label: 'provenance', sub: 'how it was built', x: 18.6, y: 7.8, w: 4.6, h: 2, kind: 'plain' },
+  ]}
+  hops={[
+    { from: 'bk', to: 'reg', label: 'push image', kind: 'data', note: 'buildx builds as usual and pushes. Two flags ask it to record more about the build.', tag: { reg: 'image' } },
+    { from: 'reg', to: 'sbom', label: 'attach SBOM', kind: 'event', note: 'A Software Bill of Materials lists every package in the image. When a new CVE is announced you can search your SBOMs instead of re-scanning every image.', set: { sbom: 'good' } },
+    { from: 'reg', to: 'prov', label: 'attach provenance', kind: 'event', note: 'Provenance says which source, which Dockerfile and which builder made the image. It answers the question: did this come from our pipeline?', set: { prov: 'good' } },
+    { at: 'reg', note: 'The attachments are stored next to the image in the registry. They are statements, not proof; signing is what makes them trustworthy.', tag: { reg: '3 artifacts' } },
+  ]}
+/>
+
+What does an image not tell you? What is in it, and how it was made. BuildKit can attach both as **attestations**, extra documents stored next to the image in the registry. Ask for them when you build and push:
+
+- `--sbom=true` attaches an **SBOM** (Software Bill of Materials), a machine-readable package list.
+- `--provenance=mode=max` attaches a **provenance** statement with the source repository, commit and build steps. When you push, buildx may add a minimal provenance statement by default; `mode=max` records more.
+
+Use them with the push command from the previous lessons, for example `docker buildx build --sbom=true --provenance=mode=max --push -t registry.example.com/shop/shop-api:3f9c2a1 .`. Scanners and policy tools can then read the SBOM rather than unpack the image. Check your registry's documentation for how it lists attestations.
+
+## Signing and gates
+<StepMeta short="Sign, gate" kind="solution" />
+
+<Flow
+  label="CI signs the pushed digest, and the deploy host verifies the signature before it runs the image, so only images from the pipeline start"
+  w={24}
+  h={10}
+  nodes={[
+    { id: 'ci', label: 'CI job', sub: 'built the image', x: 0.4, y: 3.9, w: 4, h: 2, kind: 'worker' },
+    { id: 'sign', label: 'signer', sub: 'cosign', x: 6.8, y: 3.9, w: 4, h: 2, kind: 'worker' },
+    { id: 'reg', label: 'registry', sub: 'digest + signature', x: 13.2, y: 3.9, w: 4, h: 2, kind: 'db' },
+    { id: 'host', label: 'api-1', sub: 'checks before run', x: 19.6, y: 3.9, w: 4, h: 2, kind: 'server' },
+  ]}
+  hops={[
+    { from: 'ci', to: 'sign', label: 'sign this digest', note: 'The signature covers the digest, the exact content, not the movable tag.' },
+    { from: 'sign', to: 'reg', label: 'store signature', kind: 'data', note: 'The signature lives next to the image in the registry. Signing keys are a secret: keep them out of the repo.', set: { reg: 'good' } },
+    { from: 'host', to: 'reg', label: 'pull + verify', note: 'Before it starts a new image, the host checks the signature against the key it trusts.' },
+    { from: 'reg', to: 'host', label: 'verified', kind: 'response', note: 'An image someone pushed by hand, without the pipeline\'s key, fails this check and never runs.', set: { host: 'good' } },
+  ]}
+/>
+
+What closes the loop? A **gate** that refuses what the pipeline did not produce. The chain is: build from a pinned base, scan, attach the SBOM and provenance, **sign** the digest, and verify the signature before deploy. Each link catches a different failure: an old base, a known CVE, an unknown origin, a tampered image.
+
+Signing images (with a tool such as cosign), keys versus keyless signing and policy enforcement are covered in [Supply-Chain Security](#/devops/ops-supply-chain), and how to treat the findings is in [Shift-Left Security](#/devops/ops-shift-left-security). For this module the rule is short: deploy by digest, scan before push, and rebuild weekly.
+
+## Recap
+<StepMeta short="Recap" kind="recap" />
+
+<Flow
+  label="A secure image starts from a small pinned base, is rebuilt on a schedule, scanned in CI, attested with an SBOM and provenance, and signed"
+  w={24}
+  h={10}
+  nodes={[
+    { id: 'b', label: 'small base', sub: 'slim, distroless', x: 0.1, y: 3.9, w: 4, h: 2, kind: 'pattern' },
+    { id: 'p', label: 'pinned digest', sub: 'plus update PRs', x: 6.7, y: 3.9, w: 4, h: 2, kind: 'pattern' },
+    { id: 's', label: 'scan + rebuild', sub: 'CI and weekly', x: 13.3, y: 3.9, w: 4, h: 2, kind: 'pattern' },
+    { id: 'a', label: 'attest + sign', sub: 'SBOM, provenance', x: 19.9, y: 3.9, w: 4, h: 2, kind: 'pattern' },
+  ]}
+  hops={[
+    { from: 'b', to: 'p', label: 'then pin', note: 'Less to patch, and a known version of it.' },
+    { from: 'p', to: 's', label: 'then check', note: 'A pin freezes the base, so scans and rebuilds keep it fresh.' },
+    { from: 's', to: 'a', label: 'then prove', note: 'What you checked becomes something others can verify.' },
+    { at: 'a', note: 'None of these is hard, and each one catches something the others miss.', set: { a: 'good' } },
+  ]}
+/>
+
+What to remember:
+
+- **Most findings come from the base image**, not from the shop's code. Ship less: `node:22-slim` is the default, distroless is the smallest, Alpine needs testing for native addons.
+- **A distroless runtime stage** copies `node_modules` and `dist` from earlier stages; `CMD` is just the script, and the health check uses `/nodejs/bin/node`.
+- **Pin by digest** (`FROM node:22-slim@sha256:…`) and let Dependabot or Renovate send updates as pull requests.
+- **Rebuild on a schedule** so base patches arrive without code changes.
+- **Scan in CI**: `trivy image --severity HIGH,CRITICAL --exit-code 1`, before the push.
+- **`--sbom=true` and `--provenance=mode=max`** attach a package list and a build record; **signing** makes them trustworthy.
+
+Next, [Debugging Containers](#/devops/docker-debugging) covers what to do when the container will not start, keeps restarting or cannot connect.

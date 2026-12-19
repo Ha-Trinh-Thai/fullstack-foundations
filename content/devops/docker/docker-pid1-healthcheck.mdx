@@ -1,0 +1,371 @@
+---
+title: "PID 1, Signals & HEALTHCHECK"
+order: 8
+group: "Writing Dockerfiles"
+summary: "Make the container stop cleanly and report its health: exec form versus a shell wrapper, entrypoint scripts that exec, --init as PID 1, matching grace periods, a HEALTHCHECK for /healthz without curl, and what unhealthy does not do."
+minutes: 15
+level: intermediate
+status: ready
+learn:
+  - text: Why docker stop takes 10 seconds when a shell sits in front of node
+    step: 2
+  - text: How exec form and exec "$@" keep node as PID 1
+    step: 3
+  - text: What --init adds as PID 1, and when you want it
+    step: 4
+  - text: How to match docker's stop timeout to the app's drain time
+    step: 5
+  - text: How to write a HEALTHCHECK for /healthz without curl
+    step: 6
+  - text: What unhealthy changes in docker ps, and what it does not do
+    step: 8
+---
+
+`docker stop` ends every deploy of the shop API, and `docker ps` is how you find out whether the new container is well.
+[Production-Ready Express](#/frameworks/ex-production) built the app side: a `SIGTERM` handler that drains requests,
+and `/healthz` and `/readyz` routes. This lesson makes Docker's side agree. The theory of signals and PID 1 is in
+[Linux Processes](#/devops/ops-linux-processes) and [How Containers Work](#/devops/ops-container-internals); here you
+measure it on the shop. Each step has a flow on the stage; **Pause**, **Step** and **Replay** sit next to the note.
+
+## A deploy that cuts off Ana's order
+<StepMeta short="Cut off" kind="problem" />
+
+<Flow
+  label="Ana's order is in flight when the deploy runs docker stop, the signal never reaches node, and ten seconds later Docker kills the container and the order fails"
+  w={24}
+  h={11}
+  nodes={[
+    { id: 'dep', label: 'deploy job', sub: 'docker stop', x: 0.5, y: 0.6, w: 5, h: 2.4, kind: 'worker' },
+    { id: 'ana', label: 'Ana', sub: 'places an order', x: 0.5, y: 8, w: 5, h: 2.4, kind: 'client' },
+    { id: 'ct', label: 'shop-api', sub: 'old container', x: 11, y: 4.2, w: 6, h: 2.4, kind: 'server' },
+  ]}
+  hops={[
+    { from: 'ana', to: 'ct', label: 'POST /orders', note: 'Ana taps pay. The request is in flight when the deploy starts: it needs about two seconds.' },
+    { from: 'dep', to: 'ct', label: 'docker stop', kind: 'event', note: 'The deploy replaces the container. Docker sends the stop signal, SIGTERM, and starts a timer.' },
+    { at: 'ct', note: 'The app has a SIGTERM handler that would finish the order. It never runs, because the signal went to a shell, not to node.', set: { ct: 'hot' }, tag: { ct: 'no drain' } },
+    { from: 'dep', to: 'ct', label: 'SIGKILL at 10 s', kind: 'error', note: 'When the timer ends, Docker kills the container. The process cannot catch SIGKILL.', set: { ct: 'down' } },
+    { from: 'ct', to: 'ana', label: 'connection reset', kind: 'error', note: 'Ana sees an error, and the order is half-written. The exit code is 137, which is 128 plus 9, the number of SIGKILL.', tag: { ana: 'error' } },
+  ]}
+/>
+
+Why did the drain from the Express lesson not run? Docker did its part: it sent `SIGTERM`. The signal reached the wrong
+process. The container's main process is **PID 1**, the first process in the container's own process-ID namespace, and
+Docker delivers signals to PID 1 only. If PID 1 is a shell, node never hears about the signal.
+
+Everything below is a way to make PID 1 the process that should get the signal, to give it enough time, and to let Docker
+see whether it is healthy.
+
+## docker stop always takes 10 seconds
+<StepMeta short="10 s stop" kind="idea" />
+
+<Flow
+  label="docker stop sends SIGTERM to PID 1, which is a shell that does not pass it on, so Docker waits ten seconds and sends SIGKILL, and node dies with the container"
+  w={24}
+  h={11.5}
+  nodes={[
+    { id: 'cli', label: 'docker stop', sub: 'CLI', x: 0.5, y: 4.5, w: 4.5, h: 2.4, kind: 'client' },
+    { id: 'd', label: 'dockerd', sub: '10 s timer', x: 7.8, y: 4.5, w: 4.5, h: 2.4, kind: 'worker' },
+    { id: 'sh', label: 'PID 1: /bin/sh -c', sub: 'node app.js', x: 15.5, y: 0.8, w: 7.6, h: 2.4, kind: 'server' },
+    { id: 'nd', label: 'PID 8: node', sub: 'has a handler', x: 15.5, y: 8.4, w: 7.6, h: 2.4, kind: 'server' },
+  ]}
+  edges={[
+    { from: 'sh', to: 'nd', label: 'child', dashed: true },
+  ]}
+  zones={[
+    { x: 14.8, y: 0, w: 9, h: 11.4, title: 'container' },
+  ]}
+  hops={[
+    { from: 'cli', to: 'd', label: 'stop shop-api', note: 'docker stop asks the daemon over the API to stop the container.' },
+    { from: 'd', to: 'sh', label: 'SIGTERM', kind: 'event', note: 'The daemon signals the container\'s main process, PID 1. With shell form that is /bin/sh -c node app.js.' },
+    { at: 'sh', note: 'The shell has no code that forwards signals, and the kernel gives PID 1 no default action for a signal it has no handler for. SIGTERM is ignored.', tag: { sh: 'ignores it' } },
+    { at: 'd', note: 'The daemon waits. The default is 10 seconds, so every stop of this container takes 10 seconds.', tag: { d: '10 s wait' }, set: { d: 'hot' } },
+    { from: 'd', to: 'sh', label: 'SIGKILL', kind: 'error', note: 'SIGKILL cannot be caught or ignored. The shell dies, and the kernel kills every process in the container with it.', set: { sh: 'down', nd: 'down' } },
+  ]}
+/>
+
+What does the wait look like? Start a test app with `CMD node app.js` (shell form) and again with
+`CMD ["node", "app.js"]` (exec form), then read `/proc/1/cmdline` in each:
+
+```text
+shell form   PID 1: /bin/sh -c node app.js    docker stop: 10 s, exit 137
+exec form    PID 1: node app.js               docker stop: 0 s,  exit 0
+```
+
+Shell form wraps the command in `/bin/sh -c`, so the shell is PID 1 and `node` is its child (PID 8 in the run). The shell
+did not forward the signal, `docker stop` waited out the full 10 seconds, and `SIGKILL` ended the container with exit
+code 137. Exec form made `node` PID 1: it got `SIGTERM`, its handler ran and the container stopped at once with
+exit code 0. Exit codes are in [The Container Lifecycle](#/devops/docker-container-lifecycle).
+
+## Exec form, and exec in an entrypoint script
+<StepMeta short="exec form" kind="technique" />
+
+<Flow
+  label="An entrypoint script runs setup and then execs the real command, replacing the shell so node becomes PID 1 and receives SIGTERM"
+  w={24}
+  h={11}
+  nodes={[
+    { id: 'stop', label: 'docker stop', sub: 'SIGTERM', x: 0.5, y: 4.2, w: 5, h: 2.4, kind: 'client' },
+    { id: 'p1', label: 'PID 1', sub: 'the container\'s main process', x: 9.5, y: 4.2, w: 6.5, h: 2.4, kind: 'server' },
+    { id: 'nd', label: 'node dist/server.js', sub: 'the app', x: 19.2, y: 4.2, w: 4.6, h: 2.4, kind: 'server' },
+  ]}
+  hops={[
+    { at: 'p1', note: 'The container starts the entrypoint script. PID 1 is a sh process running the script.', tag: { p1: 'sh script' } },
+    { from: 'p1', to: 'nd', label: 'no exec: child', kind: 'data', note: 'The script ends with a plain command line. The shell starts node as a child and waits for it, and stays PID 1.', set: { p1: 'hot' } },
+    { from: 'stop', to: 'p1', label: 'SIGTERM', kind: 'event', note: 'The signal goes to the script. It does not forward it: ten seconds, then SIGKILL.' },
+    { at: 'p1', note: 'With exec "$@" as the last line, the shell process is replaced by the command. The same PID 1 now is node.', tag: { p1: 'node' }, set: { p1: 'good' } },
+    { from: 'stop', to: 'p1', label: 'SIGTERM', kind: 'event', note: 'Now the handler runs and the container stops at once. The script cost nothing at stop time.', set: { nd: 'good' } },
+  ]}
+/>
+
+How do you keep `node` as PID 1 when you want a script to run first? The rule has two halves.
+
+- Write `CMD` and `ENTRYPOINT` in **exec form** (a JSON array). The shop uses `CMD ["node", "dist/server.js"]`.
+- If an entrypoint script runs setup, end it with `exec "$@"`. `exec` replaces the shell process with the command,
+  keeping the PID.
+
+The shop image does not need a script (config comes in as environment variables), so this is the pattern for when you add
+one. A script that logs the user and starts the command:
+
+```bash
+#!/bin/sh
+set -e
+echo "shop-api starting as $(id -un)"
+exec "$@"
+```
+
+`"$@"` is the original command, here `node dist/server.js`. Run the script with and without the last `exec` and list
+the processes:
+
+```text
+no exec    1 /bin/sh /usr/local/bin/entry-noexec.sh node app.js
+           8 node app.js                           docker stop: 10 s
+with exec  1 node app.js                           docker stop: 0 s
+```
+
+Without `exec`, the script stays PID 1 with `node` as its child. With it, `node` is PID 1. The official Node image's
+own entrypoint script ends with `exec`, and PID 1 of a container running `sleep 20` on it showed `sleep 20`.
+
+## --init and zombies
+<StepMeta short="--init" kind="technique" />
+
+<Flow
+  label="With --init, a tiny init program is PID 1, it forwards SIGTERM to node, and it collects exited child processes so they do not stay as zombies"
+  w={24}
+  h={11}
+  nodes={[
+    { id: 'cli', label: 'docker stop', sub: 'SIGTERM', x: 0.5, y: 4.2, w: 5, h: 2.4, kind: 'client' },
+    { id: 'init', label: 'PID 1: docker-init', sub: 'tiny init (tini)', x: 9, y: 4.2, w: 6.5, h: 2.4, kind: 'pattern' },
+    { id: 'nd', label: 'node dist/server.js', sub: 'PID 7', x: 18.8, y: 0.6, w: 5, h: 2.4, kind: 'server' },
+    { id: 'ch', label: 'helper process', sub: 'exited child', x: 18.8, y: 8, w: 5, h: 2.4, kind: 'plain' },
+  ]}
+  hops={[
+    { from: 'cli', to: 'init', label: 'SIGTERM', kind: 'event', note: 'The signal goes to PID 1 as always. This time PID 1 is a program that exists to handle it.' },
+    { from: 'init', to: 'nd', label: 'forwards SIGTERM', kind: 'event', note: 'The init passes the signal to its child. node runs its handler, drains and exits.', set: { nd: 'good' } },
+    { from: 'ch', to: 'init', label: 'exited', kind: 'event', note: 'A child that exits stays in the process table until its parent reads its exit status. Orphans get PID 1 as parent.' },
+    { at: 'init', note: 'PID 1 must wait for them. The init does; a plain node process does not, so exited orphans would stay as zombies.', tag: { init: 'reaps' }, set: { ch: 'down' } },
+  ]}
+/>
+
+When do you need an init process? `docker run --init` (Compose: `init: true`) starts a tiny init, shipped as
+`docker-init`, as PID 1. It forwards signals to your process and **reaps** zombies: a *zombie* is a finished process
+whose parent never collected its exit status. With `--init` on the shop image, `/proc/1/cmdline` read
+`/sbin/docker-init -- docker-entrypoint.sh node server.js`.
+
+The shop API starts no child processes, so it is not at risk of zombies, and exec form already delivers the signal.
+`--init` is cheap insurance: use it when the image runs a shell script that starts several things, or any tool that
+spawns subprocesses. It does not fix a shell-form `CMD` by itself; the shell is simply a child of the init.
+
+## Grace periods that match
+<StepMeta short="Grace period" kind="technique" />
+
+<Flow
+  label="The app needs about 15 seconds to drain, Docker's default 10 second timeout kills it mid-drain, and a 30 second stop timeout lets it exit by itself"
+  w={24}
+  h={11}
+  nodes={[
+    { id: 'd', label: 'dockerd', sub: 'stop timer', x: 0.5, y: 4.2, w: 5, h: 2.4, kind: 'worker' },
+    { id: 'app', label: 'shop-api', sub: 'SIGTERM handler', x: 9.5, y: 4.2, w: 5.5, h: 2.4, kind: 'server' },
+    { id: 'lb', label: 'balancer', sub: 'polls /readyz', x: 18.5, y: 4.2, w: 5, h: 2.4, kind: 'external' },
+  ]}
+  hops={[
+    { from: 'd', to: 'app', label: 'SIGTERM', kind: 'event', note: 'The stop starts. The Express lesson\'s handler flips /readyz to 503 and waits 5 s so the balancer sees it.' },
+    { from: 'app', to: 'lb', label: '/readyz: 503', kind: 'response', note: 'The balancer stops sending new requests. The server then closes and finishes the requests in flight.', tag: { app: 'draining' } },
+    { at: 'd', note: 'With the 10 s default, Docker sends SIGKILL at 10 s. The handler\'s own safety timer is also 10 s, so the two race, and in-flight work can be cut off.', set: { app: 'hot', d: 'hot' }, tag: { d: '10 s' } },
+    { at: 'd', note: 'The fix is a longer timeout: docker stop -t 30, docker run --stop-timeout 30, or stop_grace_period: 30s in Compose.', set: { d: 'good', app: 'good' }, tag: { d: '30 s' } },
+    { from: 'app', to: 'd', label: 'exit 0 at about 7 s', kind: 'response', note: 'The app finishes the drain, closes the pool and exits. The stop took 7 seconds (illustrative), not 30.' },
+  ]}
+/>
+
+How long should Docker wait? Longer than the app needs to drain. The Express lesson's handler waits 5 s for the balancer
+to notice, then closes, and has its own 10 s hard timer. Docker's default wait is also 10 s, so a slow drain loses a race
+it did not know it was in.
+
+Three ways to give it more, all to the same effect:
+
+- `docker stop -t 30 shop-api` for one stop.
+- `docker run --stop-timeout 30` when the container is created.
+- `stop_grace_period: 30s` on the service in Compose (its default is 10 s).
+
+The timeout is only an upper bound: a clean exit at 7 s stops the wait at 7 s. `STOPSIGNAL` in the Dockerfile changes
+*which* signal `docker stop` sends, for programs that want another one for graceful shutdown. Node on its default
+`SIGTERM` needs no `STOPSIGNAL`.
+
+## HEALTHCHECK without curl
+<StepMeta short="HEALTHCHECK" kind="technique" />
+
+<Flow
+  label="Every ten seconds Docker runs dist/healthcheck.js inside the container, the script calls /healthz with fetch, and its exit code decides healthy or unhealthy"
+  w={24}
+  h={11}
+  nodes={[
+    { id: 'd', label: 'dockerd', sub: 'every 10 s', x: 0.5, y: 4.2, w: 5, h: 2.4, kind: 'worker' },
+    { id: 'hc', label: 'healthcheck.js', sub: 'exits 0 or 1', x: 9.5, y: 4.2, w: 5.5, h: 2.4, kind: 'pattern' },
+    { id: 'api', label: 'shop-api', sub: 'GET /healthz', x: 18.2, y: 4.2, w: 5.4, h: 2.4, kind: 'server' },
+  ]}
+  zones={[
+    { x: 8.8, y: 2.6, w: 15.2, h: 5.8, title: 'container shop-api' },
+  ]}
+  hops={[
+    { from: 'd', to: 'hc', label: 'run the command', note: 'Docker starts the HEALTHCHECK command as a new process in the container, at every interval, with a 3 s timeout.' },
+    { from: 'hc', to: 'api', label: 'GET /healthz', note: 'The script calls the liveness route over the loopback address. /healthz touches nothing else, as the Express lesson says.' },
+    { from: 'api', to: 'hc', label: '200', kind: 'response', note: 'A running process answers 200.' },
+    { from: 'hc', to: 'd', label: 'exit 0', kind: 'response', note: 'Exit 0 means healthy. Exit 1 means unhealthy. After 3 failures in a row (the retries) the container is marked unhealthy.', set: { d: 'good' } },
+    { at: 'd', note: 'The start period of 10 s gives node time to boot before failures count.', tag: { d: 'healthy' } },
+  ]}
+/>
+
+How do you check `/healthz` from inside the container? `node:22-slim` has no `curl` and no `wget`. Adding one costs a
+package to patch, and a `node -e "…"` string passes the 80-character line limit and is hard to quote. So the shop adds a
+4-line file, `src/healthcheck.ts`, which compiles to `dist/healthcheck.js` with the rest of the app (an addition to the
+shop code that the Express module did not show):
+
+```ts
+const port = process.env.PORT ?? '3000';
+fetch(`http://127.0.0.1:${port}/healthz`)
+  .then((res) => process.exit(res.ok ? 0 : 1))
+  .catch(() => process.exit(1));
+```
+
+It uses Node's global `fetch`, exits `0` when the route answers with a 2xx status and `1` on any failure, including a
+refused connection. The Dockerfile registers it as the last lines of the `runtime` stage:
+
+```dockerfile
+USER node
+EXPOSE 3000
+HEALTHCHECK --interval=10s --timeout=3s --start-period=10s --retries=3 \
+  CMD ["node", "dist/healthcheck.js"]
+CMD ["node", "dist/server.js"]
+```
+
+Docker's defaults are `--interval=30s`, `--timeout=30s`, `--start-period=0s` and `--retries=3`; the shop tightens the
+first three. The check runs as the `node` user, and `HEALTHCHECK NONE` turns
+off a check inherited from a base image.
+
+## Health states in ps and inspect
+<StepMeta short="Health states" kind="technique" />
+
+<Flow
+  label="A new container shows starting, then healthy after the first passing check, and after three failing checks in a row docker ps shows unhealthy"
+  w={24}
+  h={11}
+  nodes={[
+    { id: 'ct', label: 'shop-api', sub: 'running', x: 0.5, y: 4.2, w: 5, h: 2.4, kind: 'server' },
+    { id: 'd', label: 'dockerd', sub: 'runs the check', x: 9.5, y: 4.2, w: 5, h: 2.4, kind: 'worker' },
+    { id: 'ps', label: 'docker ps', sub: 'and inspect', x: 18.5, y: 4.2, w: 5, h: 2.4, kind: 'client' },
+  ]}
+  hops={[
+    { from: 'd', to: 'ct', label: 'first check', note: 'The container is up, so Docker begins to check it. Until a check passes, the state is starting.', tag: { ps: 'starting' } },
+    { from: 'ct', to: 'd', label: 'exit 0', kind: 'response', note: 'The first passing check moves the status to healthy.', set: { ct: 'good' } },
+    { from: 'd', to: 'ps', label: 'healthy', kind: 'response', note: 'docker ps shows (healthy) next to the uptime, and inspect keeps the last five results.', tag: { ps: 'healthy' } },
+    { from: 'ct', to: 'd', label: 'exit 1, three times', kind: 'error', note: 'The route starts failing. One failure is not enough: it needs the retries in a row.', set: { ct: 'hot' } },
+    { from: 'd', to: 'ps', label: 'unhealthy', kind: 'error', note: 'The status flips to unhealthy. The container keeps running: Docker only records the fact.', tag: { ps: 'unhealthy' } },
+  ]}
+/>
+
+Where do you see the state? In the status column of `docker ps`, and in full in `docker inspect`:
+
+```bash
+docker ps
+docker inspect shop-api --format '{{json .State.Health}}'
+```
+
+```text
+CONTAINER ID   IMAGE          STATUS                   NAMES
+4e1a9c07b2d3   shop-api:dev   Up 6 seconds (healthy)   shop-api
+
+{"Status":"unhealthy","FailingStreak":4,"Log":[{"Start":"…","End":"…",
+"ExitCode":1,"Output":""}, …]}
+```
+
+A new container reads `Up 2 seconds (health: starting)` until the first check passes (6 seconds in a scratch run).
+`docker inspect` shows `Status` (`starting`, `healthy` or `unhealthy`), the `FailingStreak` and a `Log` of the last
+results with their `ExitCode` and `Output`. When a test server's `/healthz` was made to fail, the status became `unhealthy` after the
+retries. `docker ps --filter health=unhealthy` lists only the sick ones.
+
+## Docker does not restart unhealthy containers
+<StepMeta short="Who acts" kind="idea" />
+
+<Flow
+  label="An unhealthy container keeps running with a restart count of zero, because restart policies watch the process exit, and only Compose conditions, orchestrators and monitoring act on health"
+  w={24}
+  h={11}
+  nodes={[
+    { id: 'ct', label: 'shop-api', sub: 'unhealthy', x: 0.5, y: 4.2, w: 5, h: 2.4, kind: 'server' },
+    { id: 'd', label: 'dockerd', sub: 'restart policy', x: 9, y: 4.2, w: 5, h: 2.4, kind: 'worker' },
+    { id: 'comp', label: 'Compose', sub: 'service_healthy', x: 18.5, y: 0.6, w: 5, h: 2.4, kind: 'client' },
+    { id: 'orch', label: 'orchestrator', sub: 'or monitoring', x: 18.5, y: 8, w: 5, h: 2.4, kind: 'external' },
+  ]}
+  hops={[
+    { at: 'ct', note: 'The route fails and the status is unhealthy. The process is still running, so the container has not exited.', set: { ct: 'hot' }, tag: { ct: 'unhealthy' } },
+    { from: 'ct', to: 'd', label: 'status event', kind: 'event', note: 'The daemon records the status and emits a health_status event. That is all it does with it.' },
+    { at: 'd', note: 'A restart policy such as unless-stopped reacts to the process exiting, not to a failing health check. RestartCount stays 0.', tag: { d: 'restart 0' } },
+    { from: 'd', to: 'comp', label: 'service_healthy', kind: 'event', note: 'Compose can wait on health at start-up, so the API starts after Postgres is ready. That is a gate, not a repair.', set: { comp: 'good' } },
+    { from: 'd', to: 'orch', label: 'health status', kind: 'event', note: 'An orchestrator, or your monitoring and alerts, is what acts on health while running: replace the container, page Priya.', set: { orch: 'good' } },
+  ]}
+/>
+
+Does Docker fix an unhealthy container? No. In a scratch run the status stayed `unhealthy` and `RestartCount` stayed `0`.
+A **restart policy** reacts when the process exits. A hung process that still runs is invisible to it, even if the check
+fails.
+
+Who acts on the status, then?
+
+- **Compose** uses it as a gate at start-up: `depends_on` with `condition: service_healthy` holds the API until
+  Postgres is healthy. That is the next group, starting with [Startup Order, Healthchecks & Migrations](#/devops/docker-compose-startup).
+- **An orchestrator** such as Swarm or Kubernetes can replace an unhealthy container (named only here).
+- **You**: an alert on the health event, or a deploy script that waits for `healthy` before it takes the old container
+  away, as the production lesson does with [rolling deploys](#/devops/ops-rolling-blue-green).
+
+Keep the check cheap and local. A health check that calls the database turns a Postgres outage into every API container
+being marked unhealthy at once, which is why `/healthz` stays shallow.
+
+## Recap
+<StepMeta short="Recap" kind="recap" />
+
+<Flow
+  label="Exec form keeps node as PID 1, a long enough stop timeout lets it drain, and a HEALTHCHECK reports its state to Docker"
+  w={24}
+  h={10}
+  nodes={[
+    { id: 'p1', label: 'PID 1 = node', sub: 'exec form', x: 0.5, y: 3.9, w: 4.2, h: 2.4, kind: 'server' },
+    { id: 'stop', label: 'stop timeout', sub: '30 s', x: 7.2, y: 3.9, w: 4, h: 2.4, kind: 'worker' },
+    { id: 'hc', label: 'HEALTHCHECK', sub: 'healthcheck.js', x: 13.7, y: 3.9, w: 4.4, h: 2.4, kind: 'pattern' },
+    { id: 'who', label: 'who acts', sub: 'Compose, you', x: 20.6, y: 3.9, w: 3.2, h: 2.4, kind: 'external' },
+  ]}
+  hops={[
+    { from: 'p1', to: 'stop', label: 'SIGTERM', kind: 'event', note: 'The signal arrives, so the handler can drain.' },
+    { from: 'stop', to: 'hc', label: 'clean stop', note: 'The drain fits in the grace period, so docker stop ends with exit 0.' },
+    { from: 'hc', to: 'who', label: 'status', kind: 'event', note: 'Docker records starting, healthy or unhealthy.', set: { who: 'good' } },
+    { at: 'who', note: 'Docker does not restart on unhealthy; others do.', tag: { who: 'you act' } },
+  ]}
+/>
+
+- Shell form makes `/bin/sh -c` PID 1: `docker stop` took 10 s and exit 137. Exec form made it 0 s and exit 0.
+- An entrypoint script ends with `exec "$@"`, so the command replaces the shell and keeps PID 1.
+- `--init` (Compose `init: true`) puts `docker-init` at PID 1: it forwards signals and reaps zombies.
+- The drain needs more than the 10 s default: `docker stop -t 30`, `--stop-timeout 30` or `stop_grace_period: 30s`.
+- `HEALTHCHECK ... CMD ["node", "dist/healthcheck.js"]` calls `/healthz` with `fetch`: no curl in `node:22-slim`.
+- Status shows in `docker ps` and `docker inspect`. Plain Docker does not restart an unhealthy container.
+
+Next, [Volumes, Bind Mounts & tmpfs](#/devops/docker-volumes-mounts) starts the data and networking group, and
+[Docker Compose](#/devops/docker-compose-basics) later uses the health status this lesson set up.

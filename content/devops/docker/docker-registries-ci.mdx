@@ -1,0 +1,404 @@
+---
+title: "Registries & CI: Build, Tag, Push"
+order: 20
+group: "BuildKit, Registries & CI"
+summary: "Ship the shop image from CI: image names and registries, logging in without long-lived passwords, a tagging scheme of commit SHA and version, a GitHub Actions job with the Docker actions, and recording and promoting the digest."
+minutes: 16
+level: intermediate
+status: ready
+learn:
+  - text: How an image name breaks into registry, repository and tag, and what Docker Hub's limits mean for CI
+    step: 3
+  - text: How to log in to a registry without putting a password on the command line
+    step: 4
+  - text: Why the shop tags every image with its commit SHA, adds version tags on release, and never deploys latest
+    step: 5
+  - text: How the setup-buildx, login and metadata actions prepare an image job
+    step: 6
+  - text: How build-push-action pushes with a gha cache and returns the image digest
+    step: 7
+  - text: How to record the digest and promote or re-tag it without rebuilding
+    step: 8
+---
+
+[CI Pipelines](#/devops/ops-ci-pipelines) built and tested the shop API; [Artifacts & Registries](#/devops/ops-artifacts)
+explained why the deployable output is an image identified by a digest. This lesson connects the two with Docker's own
+tools: a CI job that builds `shop-api`, tags it, pushes it and records what it pushed.
+
+The job reuses everything from this group: the cache from [BuildKit, Buildx & Build Caches](#/devops/docker-buildkit-cache)
+and the multi-platform build from [Multi-Platform Images](#/devops/docker-multi-platform). Pipeline hardening, such as
+pinning actions to commit SHAs and limiting token scope, belongs to [Securing the Pipeline](#/devops/ops-ci-security);
+the lesson points to it where it matters. Each step has a flow on the stage; **Pause**, **Step** and **Replay** sit next
+to the note.
+
+## Which image is in production?
+<StepMeta short="Which image?" kind="problem" />
+
+<Flow
+  label="Priya asks which image runs on api-1, the tag is latest, three different laptops pushed it this week, and nobody can say which commit it holds"
+  w={24}
+  h={11}
+  nodes={[
+    { id: 'pri', label: 'Priya', sub: 'on call', x: 0.5, y: 4.2, w: 4, h: 2.4, kind: 'client' },
+    { id: 'a1', label: 'api-1', sub: 'runs shop-api:latest', x: 9, y: 0.6, w: 5.5, h: 2.4, kind: 'server' },
+    { id: 'reg', label: 'registry', sub: ':latest moved 3 times', x: 18.5, y: 4.2, w: 5, h: 2.4, kind: 'db' },
+    { id: 'git', label: 'git log', sub: 'no link to the image', x: 18.5, y: 8.2, w: 5, h: 2.4, kind: 'plain' },
+  ]}
+  hops={[
+    { from: 'pri', to: 'a1', label: 'docker ps', note: 'An error rate is rising after a deploy. Priya wants to know which code is running.' },
+    { from: 'a1', to: 'pri', label: 'shop-api:latest', kind: 'response', note: 'The container reports its tag. latest says nothing about the code inside it.' },
+    { from: 'pri', to: 'reg', label: 'what is latest?', note: 'The registry has moved latest three times this week. Each push replaced the name, not the content.', set: { reg: 'hot' } },
+    { from: 'pri', to: 'git', label: 'which commit?', kind: 'error', note: 'Nothing connects the image to a commit. Sam pushed from his laptop, and it may have held uncommitted edits.', set: { git: 'down' } },
+    { at: 'pri', note: 'There is no answer, so there is no safe rollback target. The cure is a name that identifies the commit, plus a pipeline that is the only thing allowed to push.', tag: { pri: 'cannot tell' } },
+  ]}
+/>
+
+What goes wrong without a naming and pushing discipline? You cannot tell what is running, and you cannot go back to
+what was. A tag such as `latest` is a **movable label**: pushing again moves it, and the old image still exists, but no
+name points at it.
+
+Two decisions fix this, and this lesson makes both. Tag every image so that the name encodes the commit. And let CI,
+not a person's laptop, build and push it.
+
+## docker push from a laptop
+<StepMeta short="Laptop push" kind="case" />
+
+<Flow
+  label="Sam builds on his laptop, tags the image by hand, pushes with a password saved in his shell, and the pushed image reflects his local files, not a commit"
+  w={24}
+  h={11}
+  nodes={[
+    { id: 'sam', label: 'Sam', sub: 'laptop, arm64', x: 0.5, y: 4.2, w: 4.5, h: 2.4, kind: 'client' },
+    { id: 'fs', label: 'working tree', sub: '2 edits uncommitted', x: 9, y: 0.8, w: 5.5, h: 2.4, kind: 'plain' },
+    { id: 'img', label: 'shop-api:1.5.0', sub: 'built locally', x: 9, y: 8, w: 5.5, h: 2.4, kind: 'db' },
+    { id: 'reg', label: 'registry', sub: 'overwrites 1.5.0', x: 18.5, y: 4.2, w: 5, h: 2.4, kind: 'db' },
+  ]}
+  hops={[
+    { from: 'fs', to: 'img', label: 'docker build', kind: 'data', note: 'The build context is whatever is on disk: committed code, two uncommitted edits and a stale dist/. Nobody can reproduce it later.', set: { img: 'hot' } },
+    { from: 'sam', to: 'img', label: 'docker tag 1.5.0', note: 'Sam picks the version tag by hand. Nothing stops him from reusing a number that already exists.' },
+    { from: 'sam', to: 'reg', label: 'docker push', note: 'It works, because his laptop is logged in with a long-lived password stored on disk.', set: { reg: 'hot' } },
+    { at: 'reg', note: 'The tag 1.5.0 now points at a different image than yesterday. Anyone who deployed it before and anyone who deploys it now run different code.', tag: { reg: '1.5.0 moved' } },
+    { at: 'sam', note: 'Add the platform problem from the last lesson: the image is arm64. A laptop push has four weaknesses, and none is Sam\'s fault.', tag: { sam: 'fragile' } },
+  ]}
+/>
+
+Why not just push from a laptop? Four reasons, in order of damage:
+
+1. **The input is unrecorded.** The build uses the working directory, committed or not, so the image does not match any
+   commit.
+2. **The environment varies.** Node version, platform, and a leftover `dist/` all change the result.
+3. **The credential lives on laptops.** A password that can push to production's registry is stored on every
+   developer's machine.
+4. **Nothing records who pushed what.**
+
+CI fixes each of these. It builds from a clean checkout of one commit, on a fresh runner, with a credential that only
+the pipeline holds, and the build log is the record. Developers still run `docker build` locally to test, with a local tag
+such as `shop-api:dev`; they just do not push production names.
+
+## Image names and registries
+<StepMeta short="Image names" kind="technique" />
+
+<Flow
+  label="docker resolves a name in three parts, the registry host, the repository path and the tag, and a short name like node:22-slim fills in Docker Hub by default"
+  w={24}
+  h={11}
+  nodes={[
+    { id: 'name', label: 'image name', sub: 'as written', x: 0.5, y: 4.2, w: 4.8, h: 2.4, kind: 'client' },
+    { id: 'hub', label: 'Docker Hub', sub: 'docker.io, the default', x: 9, y: 0.8, w: 5.5, h: 2.4, kind: 'external' },
+    { id: 'mine', label: 'registry.example.com', sub: 'the shop\'s registry', x: 9, y: 8, w: 6, h: 2.4, kind: 'db' },
+    { id: 'mirror', label: 'mirror', sub: 'pull-through cache', x: 19, y: 4.2, w: 4.5, h: 2.4, kind: 'cache' },
+  ]}
+  hops={[
+    { from: 'name', to: 'hub', label: 'node:22-slim', note: 'No host in the name, so Docker means docker.io. Official images live under library/, so this is docker.io/library/node:22-slim.' },
+    { from: 'name', to: 'mine', label: 'registry.example.com/…', note: 'A name whose first part looks like a host goes to that host. The shop\'s own images always spell it out.', set: { mine: 'active' } },
+    { at: 'hub', note: 'Docker Hub rate-limits pulls, anonymous and free ones most of all. Check its current limits: a CI farm pulling the same base on every job can hit them.', set: { hub: 'hot' }, tag: { hub: 'rate-limited' } },
+    { from: 'mirror', to: 'hub', label: 'pull once', kind: 'data', note: 'A pull-through cache (a mirror) fetches an image once and serves it to every runner after that.' },
+    { from: 'mirror', to: 'name', label: 'cached copy', kind: 'response', note: 'Runners that point at the mirror stop depending on Hub\'s limits. Logging in to Hub with a token, or mirroring your base images, are the usual fixes.', set: { mirror: 'good' } },
+  ]}
+/>
+
+What is in an image name? A full reference has up to four parts:
+
+```text
+registry.example.com/shop/shop-api:3f9c2a1
+ registry            repository   tag
+
+node:22-slim          = docker.io/library/node:22-slim
+registry.example.com/shop/shop-api@sha256:9b1e…   (by digest)
+```
+
+The **registry** is the server that stores images, the **repository** is the name inside it, and the **tag** is a label.
+Without a tag Docker adds `:latest`. A `@sha256:…` digest identifies exact content, as
+[Artifacts & Registries](#/devops/ops-artifacts) explains; use it where you must be sure.
+
+Where a pull can fail matters in CI. Docker Hub limits pulls, and CI runners pull a lot of the same base images. Check its
+current limits instead of guessing them. If you hit them, log in to Hub with a token so CI pulls count as an account, or
+run a pull-through mirror, or copy your base images into your own registry.
+
+## Logging in without a long-lived password
+<StepMeta short="docker login" kind="technique" />
+
+<Flow
+  label="The CI job pipes a scoped token into docker login on standard input, Docker stores a credential, and the registry accepts only pushes into the shop repository"
+  w={24}
+  h={11}
+  zones={[
+    { x: 6.8, y: 0.3, w: 11.2, h: 10.4, title: 'CI runner' },
+  ]}
+  nodes={[
+    { id: 'sec', label: 'secret store', sub: 'REGISTRY_TOKEN', x: 0.3, y: 4.2, w: 5.4, h: 2.4, kind: 'external' },
+    { id: 'cli', label: 'docker login', sub: '--password-stdin', x: 8.2, y: 1, w: 5.5, h: 2.4, kind: 'client' },
+    { id: 'cfg', label: 'config.json', sub: '~/.docker', x: 8.2, y: 7.6, w: 5.5, h: 2.4, kind: 'plain' },
+    { id: 'reg', label: 'registry', sub: 'checks the token', x: 19, y: 4.2, w: 4.6, h: 2.4, kind: 'db' },
+  ]}
+  hops={[
+    { from: 'sec', to: 'cli', label: 'stdin', kind: 'data', note: 'The token is piped in, so it never appears in the command line, the process list, or the shell history.' },
+    { from: 'cli', to: 'reg', label: 'authenticate', note: 'Docker presents the username and token to the registry over TLS.' },
+    { from: 'reg', to: 'cli', label: 'Login Succeeded', kind: 'response', note: 'The token is scoped to push and pull the shop repository only, so a leak cannot touch anything else.', set: { reg: 'good' } },
+    { from: 'cli', to: 'cfg', label: 'store credential', kind: 'data', note: 'Docker keeps it in config.json, base64-encoded, which is not encryption. A credential helper stores it in the OS keychain instead. On a throwaway runner this is acceptable.' },
+    { at: 'cfg', note: 'The runner is deleted after the job, and the credential with it.', tag: { cfg: 'discarded' } },
+  ]}
+/>
+
+How does a job prove it may push? With a credential. The command is:
+
+```bash
+echo "$REGISTRY_TOKEN" | docker login registry.example.com \
+  --username shop-ci --password-stdin
+```
+
+```text
+Login Succeeded
+```
+
+Never write `docker login -p secret`. A password on the command line lands in shell history and in the process list, and
+Docker itself warns against it. `--password-stdin` reads it from standard input instead.
+
+Prefer credentials that are weak by design. A **scoped token** can only push to `shop/shop-api`, and rotates on a
+schedule. Registries that support **OIDC** (the same mechanism as in [Securing the Pipeline](#/devops/ops-ci-security))
+let a job exchange its identity for a short-lived token, so nothing long-lived is stored at all. On GitHub's own
+registry, GHCR, the job's built-in `GITHUB_TOKEN` with `packages: write` logs in. In a workflow you use the login action,
+not this command; it does the same.
+
+## Tags: the commit, the version, never latest
+<StepMeta short="Tag scheme" kind="solution" />
+
+<Flow
+  label="Every build is tagged with its commit SHA, a release tag also adds 1.5.0 and 1.5 pointing at the same digest, and latest is never produced or deployed"
+  w={24}
+  h={11.5}
+  nodes={[
+    { id: 'git', label: 'git', sub: 'main, tag v1.5.0', x: 0.5, y: 0.5, w: 4.5, h: 2.4, kind: 'plain' },
+    { id: 'img', label: 'one image', sub: 'digest sha256:9b1e…', x: 9, y: 4.5, w: 5.5, h: 2.4, kind: 'db' },
+    { id: 't1', label: '3f9c2a1', sub: 'every build', x: 18.5, y: 4.7, w: 5, h: 2, kind: 'pattern' },
+    { id: 't2', label: '1.5.0', sub: 'release only', x: 18.5, y: 0.5, w: 5, h: 2, kind: 'pattern' },
+    { id: 't3', label: '1.5', sub: 'moves with patches', x: 18.5, y: 8.9, w: 5, h: 2, kind: 'pattern' },
+  ]}
+  hops={[
+    { from: 'git', to: 'img', label: 'build 3f9c2a1', kind: 'data', note: 'Each push to main builds one image from that exact commit.', set: { img: 'active' } },
+    { from: 'img', to: 't1', label: 'tag: SHA', kind: 'data', note: 'The commit SHA is the tag that says where the code came from. It is unique and never moves.', set: { t1: 'good' } },
+    { from: 'git', to: 't2', label: 'v1.5.0', kind: 'event', note: 'A release tag in git adds the version tag. Humans talk in versions.' },
+    { from: 'img', to: ['t2', 't3'], label: 'same digest', kind: 'data', note: '1.5.0 and 1.5 point at the same content as the SHA tag. 1.5 moves up to 1.5.1 on the next patch, so it names a release line, and 1.5.0 stays fixed.', set: { t2: 'good', t3: 'good' } },
+    { at: 'img', note: 'There is no latest in the picture. It would move on every push and mean "something recent".', tag: { img: 'no latest' } },
+  ]}
+/>
+
+Which tags should an image get? The shop uses three, each for a purpose.
+
+| Tag | When | Moves? | Used for |
+|---|---|---|---|
+| `3f9c2a1` | every build | never | tracing an image to a commit; deploying |
+| `1.5.0` | a release tag `v1.5.0` | never | talking about a release |
+| `1.5` | the same release | on each patch | following a release line |
+
+All three tags can point at **one image**, with one digest. The commit SHA is the one that matters most: given a running
+container, `3f9c2a1` takes you to the commit, the diff and the pipeline log.
+
+Do not produce `latest`, and never deploy it. It names no particular build, so two hosts that pulled it an hour apart
+can run different code, and a rollback has no target. Deploying by tag at all has a weaker form of the same problem, as a
+tag can be moved; the strongest practice is to deploy the digest, as step 8 shows. Versions follow the
+[Versions, Tags & Changelogs](#/devops/ops-commits-releases) rules: a `v1.5.0` git tag triggers the release tags here.
+
+## The image job, part 1: buildx, login, metadata
+<StepMeta short="Job, part 1" kind="technique" />
+
+<Flow
+  label="The job checks out the code, sets up buildx, logs in to the registry with secrets, and the metadata action computes the tags and labels from the git event"
+  w={24}
+  h={11.5}
+  zones={[
+    { x: 0.3, y: 0.3, w: 23.4, h: 10.9, title: 'job: image, on ubuntu-latest' },
+  ]}
+  nodes={[
+    { id: 'co', label: 'checkout', sub: 'commit 3f9c2a1', x: 0.8, y: 1.4, w: 4.5, h: 2.4, kind: 'worker' },
+    { id: 'bx', label: 'setup-buildx', sub: 'docker-container', x: 7, y: 1.4, w: 4.8, h: 2.4, kind: 'worker' },
+    { id: 'lg', label: 'login-action', sub: 'secrets', x: 13.5, y: 1.4, w: 4.5, h: 2.4, kind: 'worker' },
+    { id: 'meta', label: 'metadata-action', sub: 'tags + labels', x: 7, y: 7.4, w: 5.6, h: 2.4, kind: 'pattern' },
+    { id: 'out', label: 'outputs', sub: 'tags, labels', x: 17, y: 7.4, w: 5, h: 2.4, kind: 'plain' },
+  ]}
+  hops={[
+    { from: 'co', to: 'bx', label: 'next step', note: 'The job begins like the CI job: the exact commit, on a clean runner.' },
+    { at: 'bx', note: 'setup-buildx creates a docker-container builder and selects it, which is what cache export and multi-platform builds need.', set: { bx: 'good' } },
+    { from: 'bx', to: 'lg', label: 'next step', note: 'The login action runs docker login for you, reading username and token from secrets.', set: { lg: 'good' } },
+    { from: 'lg', to: 'meta', label: 'event data', kind: 'event', note: 'The metadata action reads the git event: branch main, or tag v1.5.0, and the commit SHA.' },
+    { from: 'meta', to: 'out', label: 'tags, labels', kind: 'data', note: 'It computes the tag list from your rules and the OCI labels, such as the source repository and the revision, so the image records where it came from.', set: { out: 'good' } },
+  ]}
+/>
+
+Here is the first half of `.github/workflows/image.yml`. It runs on a push to `main` and on version tags:
+
+```yaml
+on:
+  push:
+    branches: [main]
+    tags: ["v*"]
+permissions:
+  contents: read
+jobs:
+  image:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: docker/setup-buildx-action@v3
+      - uses: docker/login-action@v3
+        with:
+          registry: registry.example.com
+          username: ${{ secrets.REGISTRY_USER }}
+          password: ${{ secrets.REGISTRY_TOKEN }}
+      - id: meta
+        uses: docker/metadata-action@v5
+        with:
+          images: registry.example.com/shop/shop-api
+          tags: |
+            type=sha,prefix=,format=short
+            type=semver,pattern={{version}}
+            type=semver,pattern={{major}}.{{minor}}
+```
+
+The `tags` rules are the table from step 5. `type=sha` with `prefix=` empty and `format=short` gives `3f9c2a1`; without
+`prefix=` the action would write `sha-3f9c2a1`. The two `semver` rules fire only for a tag such as `v1.5.0`, and give
+`1.5.0` and `1.5`. For GHCR, drop the secrets and give the job `packages: write`.
+
+The `@v3` and `@v5` here are the majors current when this lesson was written; check each action's README for its current
+major version. For anything that publishes to production, pin third-party actions to a full commit SHA, as
+[Securing the Pipeline](#/devops/ops-ci-security) shows.
+
+## The image job, part 2: build, push, digest
+<StepMeta short="Job, part 2" kind="technique" />
+
+<Flow
+  label="build-push-action builds the runtime target with the gha cache, pushes every tag, and returns the digest, which a final step writes into the job summary"
+  w={24}
+  h={11.5}
+  nodes={[
+    { id: 'meta', label: 'metadata outputs', sub: 'tags, labels', x: 0.5, y: 4.5, w: 5, h: 2.4, kind: 'plain' },
+    { id: 'bp', label: 'build-push-action', sub: 'target: runtime', x: 9, y: 4.5, w: 5.5, h: 2.4, kind: 'worker' },
+    { id: 'gha', label: 'gha cache', sub: 'layers', x: 9, y: 0.5, w: 5, h: 2.2, kind: 'cache' },
+    { id: 'reg', label: 'registry', sub: '3f9c2a1, 1.5.0, 1.5', x: 18.5, y: 4.5, w: 5, h: 2.4, kind: 'db' },
+    { id: 'sum', label: 'job summary', sub: 'digest recorded', x: 9, y: 8.9, w: 5.5, h: 2.2, kind: 'client' },
+  ]}
+  hops={[
+    { from: 'meta', to: 'bp', label: 'tags, labels', kind: 'data', note: 'The action receives the computed tags and labels, so the build step never hard-codes a version.' },
+    { from: 'gha', to: 'bp', label: 'cache-from', kind: 'data', note: 'type=gha restores the layers of the previous run, so unchanged steps show CACHED.', set: { bp: 'active' } },
+    { from: 'bp', to: 'reg', label: 'push all tags', kind: 'data', note: 'One build, one image, three tags. The push is the last thing the build does.', set: { reg: 'good' } },
+    { from: 'bp', to: 'gha', label: 'cache-to, max', kind: 'data', note: 'The updated layers go back, including intermediate stages, ready for the next run.' },
+    { from: 'bp', to: 'sum', label: 'digest', kind: 'response', note: 'The action\'s digest output is the sha256 of what the registry stored. A last step writes it where the team will find it.', set: { sum: 'good' } },
+  ]}
+/>
+
+The second half builds and pushes, then records the digest. The step with `id: build` is what later steps read outputs
+from:
+
+```yaml
+      - id: build
+        uses: docker/build-push-action@v6
+        with:
+          context: .
+          target: runtime
+          push: true
+          tags: ${{ steps.meta.outputs.tags }}
+          labels: ${{ steps.meta.outputs.labels }}
+          cache-from: type=gha
+          cache-to: type=gha,mode=max
+      - name: Record the digest
+        env:
+          DIGEST: ${{ steps.build.outputs.digest }}
+        run: echo "image digest $DIGEST" >> "$GITHUB_STEP_SUMMARY"
+```
+
+`target: runtime` builds only what ships, so the `test` stage stays in the CI job from
+[Multi-Stage Builds](#/devops/docker-multi-stage). `cache-from` and `cache-to` use the GitHub Actions cache from the
+BuildKit lesson. To publish both platforms, add `platforms: linux/amd64,linux/arm64`, plus the
+`docker/setup-qemu-action` step before buildx. The step passes the digest through an `env` variable and not straight
+into the shell line, the habit from the security lesson for any value you did not type yourself.
+
+The job summary now says `image digest sha256:9b1e…` for this commit. That line is the handoff: the deploy job takes it from
+here. Pull request builds should not push; give them a separate trigger or set `push` to false for the `pull_request`
+event.
+
+## Promote the digest, not a rebuild
+<StepMeta short="Promote" kind="solution" />
+
+<Flow
+  label="The digest recorded by CI is deployed to staging, tested, and promoted to production by re-tagging in the registry, with no second build, and retention keeps the last releases"
+  w={24}
+  h={11.5}
+  nodes={[
+    { id: 'ci', label: 'CI image job', sub: 'digest sha256:9b1e…', x: 0.5, y: 4.5, w: 5, h: 2.4, kind: 'worker' },
+    { id: 'reg', label: 'registry', sub: 'one image', x: 9, y: 4.5, w: 5, h: 2.4, kind: 'db' },
+    { id: 'stg', label: 'staging', sub: 'deploys the digest', x: 18.5, y: 0.5, w: 5, h: 2.4, kind: 'server' },
+    { id: 'prod', label: 'production', sub: 'same digest', x: 18.5, y: 8.6, w: 5, h: 2.4, kind: 'server' },
+  ]}
+  hops={[
+    { from: 'ci', to: 'reg', label: 'push, record digest', kind: 'data', note: 'The pipeline pushes once and records the digest next to the commit.', set: { reg: 'good' } },
+    { from: 'reg', to: 'stg', label: 'pull by digest', kind: 'data', note: 'Staging runs the digest, not a tag, so it runs these exact bytes.', set: { stg: 'active' } },
+    { at: 'stg', note: 'Tests pass on staging. This is the evidence that this image is good.', set: { stg: 'good' } },
+    { at: 'reg', note: 'A registry-side re-tag makes 1.5.0 point at the same digest with no pull, build or push of layers.' },
+    { from: 'reg', to: 'prod', label: 'pull by digest', kind: 'data', note: 'Production gets the identical digest staging tested. A rebuild would make a different image, even from the same commit.', set: { prod: 'good' } },
+  ]}
+/>
+
+How does an image reach production without being rebuilt? Build once, then **promote** the digest, the idea from
+[Artifacts & Registries](#/devops/ops-artifacts) and [Images, Layers & Registries](#/devops/ops-images-layers). CI
+records the digest. Staging runs it. When it passes, the release tag is added to that same digest.
+
+The re-tag happens in the registry. In the command `docker buildx imagetools create -t $REF:1.5.0 $REF@$DIGEST`, `$REF` is the repository name and `$DIGEST` the recorded `sha256:…` value. It creates a new
+tag for an existing image without pulling it, building it or re-uploading its layers. The metadata action above adds the
+version tags during the build, which is simpler; use `imagetools` when promotion must be a separate, later decision, taken
+after staging passes.
+
+Two housekeeping rules close the loop. **Record** the digest for every deployment, so a rollback is "deploy the previous
+digest". And set a **retention policy** in the registry: keep the last releases and anything deployed, delete old
+untagged and SHA-only images, so the registry does not grow without limit. Never delete what a running host references.
+
+## Recap
+<StepMeta short="Recap" kind="recap" />
+
+<Flow
+  label="CI builds the shop image once, logs in with a scoped token, tags it by commit and version, pushes it, records the digest, and production runs that digest"
+  w={24}
+  h={10.5}
+  nodes={[
+    { id: 'git', label: 'commit 3f9c2a1', sub: 'or tag v1.5.0', x: 0.5, y: 3.8, w: 5, h: 2.4, kind: 'plain' },
+    { id: 'job', label: 'image job', sub: 'buildx, login, build-push', x: 8.5, y: 3.8, w: 6, h: 2.4, kind: 'worker' },
+    { id: 'reg', label: 'registry', sub: 'SHA, 1.5.0, 1.5', x: 18.5, y: 0.6, w: 5, h: 2.4, kind: 'db' },
+    { id: 'prod', label: 'api-1, api-2', sub: 'run the digest', x: 18.5, y: 7.6, w: 5, h: 2.4, kind: 'server' },
+  ]}
+  hops={[
+    { from: 'git', to: 'job', label: 'push event', kind: 'event', note: 'Only the pipeline builds. A laptop never pushes production names.' },
+    { at: 'job', note: 'The token is scoped, piped to docker login, and discarded with the runner.', tag: { job: 'scoped login' } },
+    { from: 'job', to: 'reg', label: 'push 3 tags', kind: 'data', note: 'One image, tagged by commit and version, never latest.', set: { reg: 'good' } },
+    { from: 'job', to: 'prod', label: 'digest', kind: 'response', note: 'The recorded digest is what gets deployed, and what a rollback goes back to.', set: { prod: 'good' } },
+  ]}
+/>
+
+- An image name is **registry / repository : tag**; a short name means Docker Hub, which rate-limits pulls (a login or a
+  mirror helps).
+- **`docker login --password-stdin`** with a scoped, short-lived token; never `-p`, and prefer OIDC where supported.
+- Tag each build with the **commit SHA**, add **`1.5.0` and `1.5`** on a release, and never produce or deploy `latest`.
+- The job: `checkout`, `setup-buildx`, `login`, `metadata`, then `build-push` with `cache-from type=gha`.
+- The action's **`digest` output** is the build's permanent name; record it with the deployment.
+- **Promote** by digest or re-tag in the registry (`imagetools create`); do not rebuild, and keep a retention policy.
+
+Next group, **Security & Production**, starts with [Hardening Containers at Run Time](#/devops/docker-runtime-hardening):
+what a broken-into shop API container can do, and the flags that shrink it.

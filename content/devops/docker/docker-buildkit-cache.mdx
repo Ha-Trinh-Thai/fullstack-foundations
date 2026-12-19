@@ -1,0 +1,385 @@
+---
+title: "BuildKit, Buildx & Build Caches"
+order: 17
+group: "BuildKit, Registries & CI"
+summary: "Use the modern builder well: BuildKit as the default since Engine 23, buildx builders and drivers, parallel and skipped stages, cache mounts for npm, and exporting the build cache to a registry or to CI."
+minutes: 16
+level: intermediate
+status: ready
+learn:
+  - text: Why a fresh CI runner rebuilds every layer that your laptop remembers
+    step: 2
+  - text: How BuildKit builds stages as a graph, in parallel, and skips the ones the target does not need
+    step: 3
+  - text: How to list builders and create a docker-container builder with buildx
+    step: 4
+  - text: What a cache mount does for npm ci, and why it is not part of the image
+    step: 5
+  - text: When the layer cache helps and when the cache mount does
+    step: 6
+  - text: How to export the build cache to a registry with mode=max and reuse it on a clean runner
+    step: 7
+---
+
+The shop API's Dockerfile builds in seconds on Sam's laptop and in minutes on CI. Nothing in the file differs. The
+difference is where the build **cache** lives, and who can reach it. This lesson is about the builder behind
+`docker build`: how it schedules work, how to give it a persistent memory, and how to share that memory with machines that
+start empty.
+
+It builds on [Fast Pipelines: Caching & Parallelism](#/devops/ops-ci-caching) (why runners start clean) and on
+[Images, Layers & Registries](#/devops/ops-images-layers) (why a layer is reused only if everything above it is
+unchanged). The Dockerfile is the module's canonical one. The next lessons in this group wire the same build into a
+GitHub Actions job. Each step has a flow on the stage; **Pause**, **Step** and **Replay** sit next to the note.
+
+## Six minutes for one changed line
+<StepMeta short="Slow CI build" kind="problem" />
+
+<Flow
+  label="Sam changes one route, the laptop build takes 25 seconds, and the same build on a CI runner takes 6 minutes because every step runs again"
+  w={24}
+  h={11}
+  nodes={[
+    { id: 'sam', label: 'Sam', sub: 'one-line change', x: 0.5, y: 4.2, w: 4, h: 2.4, kind: 'client' },
+    { id: 'lap', label: 'laptop build', sub: '25 s', x: 9, y: 0.6, w: 5, h: 2.4, kind: 'worker' },
+    { id: 'ci', label: 'CI build', sub: '6 min', x: 9, y: 7.6, w: 5, h: 2.4, kind: 'worker' },
+    { id: 'npm', label: 'npm registry', sub: 'downloads', x: 18.5, y: 7.6, w: 5, h: 2.4, kind: 'external' },
+  ]}
+  hops={[
+    { from: 'sam', to: 'lap', label: 'docker build', note: 'The change touches one file in src/. Steps before it are unchanged.' },
+    { at: 'lap', note: 'The laptop reuses its cached layers up to the COPY of src/, then runs tsc. 25 seconds in total (illustrative).', set: { lap: 'good' }, tag: { lap: 'mostly CACHED' } },
+    { from: 'sam', to: 'ci', label: 'git push', kind: 'event', note: 'The same Dockerfile and the same change reach a CI runner.' },
+    { from: 'ci', to: 'npm', label: 'npm ci', note: 'The runner has never built this image, so no layer exists. It downloads every dependency again, twice: once for build, once for runtime.', set: { ci: 'hot' } },
+    { from: 'npm', to: 'ci', label: 'packages', kind: 'data', note: 'About 3 minutes of the 6 are downloads (the shop team\'s own numbers).' },
+    { at: 'ci', note: 'Priya waits 6 minutes for a one-line change. Same Dockerfile, no cache.', tag: { ci: 'no cache' } },
+  ]}
+/>
+
+Why is the same build 14 times slower on CI? The Dockerfile is identical, so the instructions are identical. What the
+laptop has and the runner lacks is the **build cache**: the layers and files BuildKit kept from earlier builds.
+
+**BuildKit** is the engine inside `docker build` that reads a Dockerfile, schedules its steps and keeps that cache. It has
+been the default builder for `docker build` since Docker Engine 23.0 (2023), and `docker build` is an alias for `docker
+buildx build`. Everything below applies to a plain `docker build` too.
+
+The goal of this lesson: make the 6-minute build behave like the 25-second one, on any machine.
+
+## A runner starts with no cache
+<StepMeta short="Clean runners" kind="idea" />
+
+<Flow
+  label="A laptop keeps its build cache on disk between builds, while a CI runner is created empty, builds once and is deleted with its cache"
+  w={24}
+  h={11}
+  zones={[
+    { x: 0.3, y: 0.3, w: 11.4, h: 10.4, title: 'laptop' },
+    { x: 12.3, y: 0.3, w: 11.4, h: 10.4, title: 'CI runner (a fresh VM)' },
+  ]}
+  nodes={[
+    { id: 'lb', label: 'BuildKit', sub: 'on the laptop', x: 1, y: 1.8, w: 4.5, h: 2.4, kind: 'worker' },
+    { id: 'lc', label: 'build cache', sub: 'on disk, kept', x: 6.6, y: 6.6, w: 4.5, h: 2.4, kind: 'db' },
+    { id: 'rb', label: 'BuildKit', sub: 'on the runner', x: 13, y: 1.8, w: 4.5, h: 2.4, kind: 'worker' },
+    { id: 'rc', label: 'build cache', sub: 'empty, then lost', x: 18.6, y: 6.6, w: 4.5, h: 2.4, kind: 'db' },
+  ]}
+  hops={[
+    { from: 'lb', to: 'lc', label: 'save layers', kind: 'data', note: 'Every build stores its layers and cache mounts in the builder\'s own storage, on the laptop\'s disk.', set: { lc: 'good' } },
+    { from: 'lc', to: 'lb', label: 'CACHED', kind: 'response', note: 'The next build finds them again. They stay until you prune them, so the second build costs seconds.' },
+    { at: 'rb', note: 'A hosted runner is a new virtual machine for every job. Its builder has never seen this image.', tag: { rb: 'first build' } },
+    { from: 'rb', to: 'rc', label: 'save layers', kind: 'data', note: 'The runner stores layers too, in a cache that starts empty. Every step executes for real.', set: { rc: 'hot' } },
+    { at: 'rc', note: 'When the job ends the VM is deleted, and the cache goes with it. The next run starts from zero again.', set: { rc: 'down' }, tag: { rc: 'deleted' } },
+  ]}
+/>
+
+What does a clean runner remember? Nothing. A hosted CI runner is created for the job and deleted after it, which is
+good for repeatability (a green build means "works from scratch") and bad for speed.
+
+So the cache must live somewhere that outlives the runner. You have two options, and the rest of the lesson is about
+both: a **persistent builder** whose disk survives between builds, and an **exported cache** that the builder writes to a
+registry or CI service at the end of a build and reads at the start of the next.
+
+The first option helps the laptop and any long-lived build host. The second is what hosted runners need. Neither
+changes the Dockerfile's meaning, only how much of it must run.
+
+## A graph, not a list
+<StepMeta short="Stage graph" kind="idea" />
+
+<Flow
+  label="BuildKit reads the shop Dockerfile as a graph: deps and the runtime install start in parallel, and the test stage is skipped when the target is runtime"
+  w={24}
+  h={12}
+  nodes={[
+    { id: 'base', label: 'base', sub: 'node:22-slim, COPY', x: 0.5, y: 4.8, w: 4.5, h: 2.4, kind: 'plain' },
+    { id: 'deps', label: 'deps', sub: 'npm ci', x: 8.5, y: 0.6, w: 4.5, h: 2.4, kind: 'worker' },
+    { id: 'rt', label: 'runtime', sub: 'npm ci --omit=dev', x: 8.5, y: 9, w: 4.5, h: 2.4, kind: 'worker' },
+    { id: 'build', label: 'build', sub: 'npm run build', x: 16.5, y: 0.6, w: 4.5, h: 2.4, kind: 'worker' },
+    { id: 'test', label: 'test', sub: 'lint, npm test', x: 19.5, y: 4.8, w: 4, h: 2.4, kind: 'plain' },
+  ]}
+  hops={[
+    { from: 'base', to: ['deps', 'rt'], label: 'both start', note: 'deps and runtime both derive from base and need nothing from each other, so BuildKit runs their npm ci steps at the same time.', set: { deps: 'active', rt: 'active' } },
+    { from: 'deps', to: 'build', label: 'dev modules', kind: 'data', note: 'build needs the full node_modules, so it waits for deps. It does not wait for runtime.', set: { deps: 'good', build: 'active' } },
+    { at: 'test', note: 'docker build --target runtime never reaches the test stage: nothing the runtime stage uses derives from it. BuildKit skips it, so lint and tests cost 0 seconds here.', tag: { test: 'skipped' } },
+    { from: 'build', to: 'rt', label: 'dist/', kind: 'data', note: 'runtime copies dist/ from build with COPY --from, the only point where the two branches meet.', set: { build: 'good', rt: 'good' } },
+    { at: 'rt', note: 'Only the runtime stage becomes the image. The other stages leave their layers in the cache for the next build.', tag: { rt: 'the image' } },
+  ]}
+/>
+
+A Dockerfile reads like a list, top to bottom. BuildKit does not run it like one. It turns the file into a **dependency
+graph**: each instruction is a node, and an edge means "this step needs the result of that one". Two rules follow.
+
+- **Independent branches run in parallel.** In the shop Dockerfile, `deps` and `runtime` both start from `base`, and
+  neither uses the other's files. Their two `npm ci` runs overlap.
+- **Unneeded stages are skipped.** With `docker build --target runtime .`, BuildKit builds only what the target
+  reaches. The `test` stage derives from `build` but nothing in `runtime` derives from it, so `lint` and `npm test` never
+  run. CI builds `--target test` in one job, and `--target runtime` in the image job, as in
+  [Multi-Stage Builds](#/devops/docker-multi-stage).
+
+The old builder built stages one after another in file order, including ones the target did not use. With the graph, ordering the file so that slow, independent
+steps do not depend on each other is a speed feature, not only a tidy one.
+
+## Builders and drivers
+<StepMeta short="Buildx builders" kind="technique" />
+
+<Flow
+  label="The docker CLI asks buildx to create a builder named ci, which starts BuildKit in its own container, and later builds run there"
+  w={24}
+  h={10.5}
+  nodes={[
+    { id: 'you', label: 'Priya', sub: 'on a CI host', x: 0.5, y: 3.8, w: 4, h: 2.4, kind: 'client' },
+    { id: 'cli', label: 'docker buildx', sub: 'CLI', x: 7.5, y: 3.8, w: 4.5, h: 2.4, kind: 'client' },
+    { id: 'eng', label: 'dockerd', sub: 'default builder', x: 15.5, y: 0.5, w: 4.5, h: 2.4, kind: 'worker' },
+    { id: 'ci', label: 'builder: ci', sub: 'docker-container', x: 15.5, y: 7.6, w: 5.5, h: 2.4, kind: 'worker' },
+  ]}
+  hops={[
+    { from: 'you', to: 'cli', label: 'buildx ls', note: 'The list shows every builder the CLI knows and its driver. Right now there is one, built into the engine.' },
+    { from: 'cli', to: 'eng', label: 'driver: docker', kind: 'data', note: 'The default builder uses the docker driver: BuildKit runs inside dockerd and stores images in the engine\'s own image store.', set: { eng: 'active' } },
+    { from: 'you', to: 'cli', label: 'buildx create', note: 'create --name ci --driver docker-container --use makes a second builder and selects it.' },
+    { from: 'cli', to: 'ci', label: 'start BuildKit', kind: 'event', note: 'The docker-container driver runs BuildKit as its own container. It has features the default driver lacks, such as exporting the cache to a registry.', set: { ci: 'good' }, tag: { ci: 'selected' } },
+    { at: 'ci', note: 'Its cache lives in a volume of that container, so it survives between builds on the same host. A new host starts empty again.', tag: { ci: 'own cache' } },
+  ]}
+/>
+
+Which builder runs when you type `docker build`? A **builder** is a BuildKit instance plus the driver that runs it, and
+**buildx** is the CLI plugin that manages them. List what you have:
+
+```bash
+docker buildx ls
+docker buildx create --name ci --driver docker-container --use
+docker buildx inspect --bootstrap
+```
+
+The first line prints something like this (trimmed, columns shortened):
+
+```text
+NAME/NODE      DRIVER/ENDPOINT      STATUS    PLATFORMS
+ci*            docker-container
+ \_ ci0         \_ ci0              running   linux/amd64, ...
+default        docker
+ \_ default     \_ default          running   linux/amd64, ...
+```
+
+The star marks the selected builder. The second command creates `ci` with the `docker-container` driver and selects it;
+`inspect --bootstrap` starts it now instead of at the first build. The default `docker` driver is fine on a laptop. You
+need `docker-container` when you export the cache to a registry or a CI service, and for multi-platform builds with the
+classic image store ([Multi-Platform Images](#/devops/docker-multi-platform)). Its images do not land in `docker images`
+unless you add `--load`. Otherwise you push them with `--push`.
+
+## Cache mounts for npm
+<StepMeta short="Cache mounts" kind="technique" />
+
+<Flow
+  label="A RUN step with a cache mount reads npm's download cache from a directory BuildKit keeps outside the image, so a changed lockfile re-downloads only new packages"
+  w={24}
+  h={10.5}
+  nodes={[
+    { id: 'run', label: 'RUN npm ci', sub: 'in the deps stage', x: 0.5, y: 3.8, w: 5, h: 2.4, kind: 'worker' },
+    { id: 'mnt', label: 'cache mount', sub: '/root/.npm', x: 9.5, y: 0.5, w: 5, h: 2.4, kind: 'pattern' },
+    { id: 'npm', label: 'npm registry', sub: 'only new packages', x: 18.5, y: 3.8, w: 5, h: 2.4, kind: 'external' },
+    { id: 'img', label: 'image layer', sub: 'node_modules only', x: 9.5, y: 7.6, w: 5, h: 2.4, kind: 'db' },
+  ]}
+  hops={[
+    { from: 'run', to: 'mnt', label: 'mount /root/.npm', note: 'BuildKit mounts a persistent directory at npm\'s cache path for the duration of this one step.' },
+    { at: 'mnt', note: 'Last build it was filled with every tarball npm downloaded. They are still there, because the mount outlives the step.', tag: { mnt: 'warm' } },
+    { from: 'run', to: 'npm', label: 'one new package', note: 'package-lock.json gained a package, so this layer is rebuilt. npm checks its cache first and asks the registry only for what is missing.' },
+    { from: 'npm', to: 'run', label: 'tarball', kind: 'data', note: 'One download instead of every one. The install takes 40 seconds instead of 3 minutes (illustrative).', set: { run: 'good' } },
+    { from: 'run', to: 'img', label: 'node_modules', kind: 'data', note: 'Only node_modules becomes a layer. The cache directory is not part of the image, so the image does not grow.', set: { img: 'good' } },
+  ]}
+/>
+
+What does a `RUN` do when its layer cache is busted? It starts from nothing, and `npm ci` downloads the whole tree. A
+**cache mount** gives that one step a directory that keeps its contents between builds. The canonical Dockerfile uses it
+for both installs:
+
+```dockerfile
+FROM base AS deps
+RUN --mount=type=cache,target=/root/.npm npm ci
+
+FROM base AS runtime
+RUN --mount=type=cache,target=/root/.npm npm ci --omit=dev
+```
+
+`--mount=type=cache,target=/root/.npm` attaches the directory. It is `/root/.npm` because these stages run as root; the
+`node` user's cache would be `/home/node/.npm`. The mount is **not stored in the image and is not a layer**, so
+`docker history` shows nothing and the image does not get bigger. Changing the lockfile still re-runs the step, but npm
+finds most tarballs on disk.
+
+The `# syntax=docker/dockerfile:1` line at the top of the canonical Dockerfile asks BuildKit for the current Dockerfile
+1.x parser, which is what provides `--mount`.
+
+## Layer cache or cache mount?
+<StepMeta short="Layer vs mount" kind="idea" />
+
+<Flow
+  label="With an unchanged lockfile the whole npm ci layer is reused, with a changed lockfile only the cache mount helps, and on a fresh runner neither exists"
+  w={24}
+  h={11.5}
+  nodes={[
+    { id: 'lock', label: 'package-lock.json', sub: 'the cache key', x: 0.5, y: 4.5, w: 5.5, h: 2.4, kind: 'plain' },
+    { id: 'layer', label: 'layer cache', sub: 'whole step reused', x: 10, y: 0.5, w: 5, h: 2.4, kind: 'db' },
+    { id: 'mnt', label: 'cache mount', sub: 'files reused', x: 10, y: 4.5, w: 5, h: 2.4, kind: 'pattern' },
+    { id: 'none', label: 'fresh runner', sub: 'nothing kept', x: 10, y: 8.6, w: 5, h: 2.4, kind: 'client' },
+    { id: 'out', label: 'node_modules', sub: 'ready', x: 19.5, y: 4.5, w: 4, h: 2.4, kind: 'server' },
+  ]}
+  hops={[
+    { from: 'lock', to: 'layer', label: 'unchanged', kind: 'response', note: 'Same lockfile, same inputs, same instruction: BuildKit reuses the finished layer. The step takes 0 seconds and does not even run npm.', set: { layer: 'good' } },
+    { from: 'layer', to: 'out', label: 'CACHED', kind: 'response', note: 'This is the best case, and it is why package files are copied before the source (a rule from the fundamentals).' },
+    { from: 'lock', to: 'mnt', label: 'changed', kind: 'event', note: 'A new dependency changes the lockfile, so the layer cache misses and npm ci runs again.', set: { layer: 'hot' } },
+    { from: 'mnt', to: 'out', label: 'mostly on disk', kind: 'data', note: 'The mount still holds yesterday\'s tarballs, so only the new package is downloaded.', set: { mnt: 'good' } },
+    { from: 'lock', to: 'none', label: 'any lockfile', kind: 'event', note: 'On a clean runner both caches are empty. Neither helps until you export one.', set: { none: 'down' }, tag: { none: 'no cache' } },
+  ]}
+/>
+
+Two caches, two jobs. Mixing them up is the usual mistake.
+
+| | Layer cache | Cache mount |
+|---|---|---|
+| What is kept | a finished step's result (a layer) | a directory for one step |
+| Reused when | the step's instruction and inputs are unchanged | always, on the same builder |
+| Saves | the whole step | repeated downloads inside a step that runs |
+| In the image | yes, it is the layer | no |
+| Exported with the layer cache | yes | no, it is not a layer |
+
+On a persistent builder you get both. On a hosted runner, the cache mount is empty each time, so what saves you is
+exporting the **layer** cache (next step): with an unchanged lockfile the install step arrives as a ready-made layer, and
+nothing needs downloading at all.
+
+In plain words: the layer cache skips the work, the mount makes the work cheaper when it cannot be skipped.
+
+## Export the cache to a registry
+<StepMeta short="Registry cache" kind="technique" />
+
+<Flow
+  label="A CI build reads the layer cache from a buildcache tag in the registry, builds only what changed, and writes the updated cache back with mode max"
+  w={24}
+  h={11}
+  nodes={[
+    { id: 'ci', label: 'CI job', sub: 'buildx, ci builder', x: 0.5, y: 4.2, w: 4.5, h: 2.4, kind: 'worker' },
+    { id: 'reg', label: 'registry', sub: ':buildcache', x: 18, y: 4.2, w: 5, h: 2.4, kind: 'db' },
+    { id: 'bk', label: 'BuildKit', sub: 'builds the diff', x: 9.5, y: 0.6, w: 5, h: 2.4, kind: 'worker' },
+    { id: 'img', label: 'shop-api:3f9c2a1', sub: 'pushed image', x: 9.5, y: 8, w: 5, h: 2.4, kind: 'db' },
+  ]}
+  hops={[
+    { from: 'ci', to: 'bk', label: 'build', note: 'The job starts BuildKit with --cache-from and --cache-to pointing at the same registry tag.' },
+    { from: 'reg', to: 'bk', label: 'cache-from', kind: 'data', note: 'BuildKit pulls the cache manifest and checks which steps it can reuse. An unchanged lockfile means the npm ci layers come ready-made.', set: { bk: 'active' } },
+    { at: 'bk', note: 'Only the changed COPY of src/ and the tsc step run. Half a minute instead of six (illustrative).', set: { bk: 'good' }, tag: { bk: 'diff only' } },
+    { from: 'bk', to: 'img', label: '--push', kind: 'data', note: 'The finished image goes to its tag, 3f9c2a1.', set: { img: 'good' } },
+    { from: 'bk', to: 'reg', label: 'cache-to, max', kind: 'data', note: 'mode=max also writes the intermediate stages, not only the final image\'s layers. That is what makes the deps and build stages reusable next time.', set: { reg: 'good' } },
+  ]}
+/>
+
+The registry is a place every runner can reach, so it works as a shared cache. The build has two extra flags, one to read
+and one to write. This command assumes the `ci` builder from step 4 and a `$REF` variable that holds the image name:
+
+```bash
+REF=registry.example.com/shop/shop-api
+docker buildx build --target runtime \
+  --cache-from type=registry,ref=$REF:buildcache \
+  --cache-to type=registry,ref=$REF:buildcache,mode=max \
+  -t $REF:3f9c2a1 --push .
+```
+
+`--cache-from` names where to look and `--cache-to` where to write; using the same tag for both is the usual setup. The
+`buildcache` tag is a cache, not an image: never run it.
+
+**`mode=max` matters for multi-stage builds.** The default, `mode=min`, exports only the layers of the final image, so
+the `deps` and `build` stages are gone and their `npm ci` re-runs. With `mode=max`, intermediate stages are exported too,
+at the price of a bigger cache tag.
+
+Other cache types exist. `type=inline` embeds cache metadata in the pushed image itself: simple, but it covers only the
+final stage's layers. The next step shows the CI-native option.
+
+## GitHub's cache, pruning and bake
+<StepMeta short="gha, prune, bake" kind="technique" />
+
+<Flow
+  label="A CI job exports the build cache to the GitHub Actions cache instead of the registry, while a long-lived build host prunes old cache so its disk does not fill"
+  w={24}
+  h={11}
+  zones={[
+    { x: 0.3, y: 0.3, w: 11.4, h: 10.4, title: 'GitHub-hosted runner' },
+    { x: 12.3, y: 0.3, w: 11.4, h: 10.4, title: 'long-lived build host' },
+  ]}
+  nodes={[
+    { id: 'job', label: 'CI job', sub: 'type=gha', x: 1, y: 1.8, w: 4.5, h: 2.4, kind: 'worker' },
+    { id: 'gha', label: 'Actions cache', sub: 'GitHub service', x: 6.6, y: 6.6, w: 4.5, h: 2.4, kind: 'db' },
+    { id: 'host', label: 'build host', sub: 'disk 88% full', x: 13, y: 1.8, w: 4.5, h: 2.4, kind: 'server' },
+    { id: 'prune', label: 'builder prune', sub: 'frees old cache', x: 18.6, y: 6.6, w: 4.5, h: 2.4, kind: 'pattern' },
+  ]}
+  hops={[
+    { from: 'job', to: 'gha', label: 'cache-to gha', kind: 'data', note: 'On GitHub, the cache service is next to the runner, so there is no registry tag to manage. The CI lesson wires this into the workflow.', set: { gha: 'good' } },
+    { from: 'gha', to: 'job', label: 'cache-from gha', kind: 'data', note: 'The next run on any runner restores the layers it needs.' },
+    { at: 'host', note: 'A host that builds all day keeps every cache entry until told otherwise. Last month\'s layers are still on disk.', set: { host: 'hot' }, tag: { host: 'full' } },
+    { from: 'host', to: 'prune', label: 'docker builder prune', note: 'The command deletes cache BuildKit is not using. The next build is slower once, then warm again.', set: { prune: 'active' } },
+    { from: 'prune', to: 'host', label: 'space back', kind: 'response', note: 'Run it on a schedule on shared build hosts, and check docker system df first.', set: { host: 'good' }, tag: { host: '40% used' } },
+  ]}
+/>
+
+GitHub Actions has its own cache service, and BuildKit can use it as a cache backend. The flags are
+`--cache-from type=gha` and `--cache-to type=gha,mode=max`. There is no ref, because the runner knows where its cache is.
+It works from the `docker-container` builder in a workflow; [Registries & CI: Build, Tag, Push](#/devops/docker-registries-ci)
+sets it up with the build-push action.
+
+Caches grow. A host that builds all day keeps everything until you prune:
+
+```bash
+docker system df
+docker builder prune
+```
+
+`docker system df` shows how much disk images, volumes and build cache use. `docker builder prune` deletes cache BuildKit
+is not using right now. Disposable CI runners never need it; long-lived build hosts do.
+
+Last, `docker buildx bake` builds from a file that describes several images and their settings at once. It is useful
+once a repository has more than one image, and the shop does not yet, so this lesson only names it.
+
+## Recap
+<StepMeta short="Recap" kind="recap" />
+
+<Flow
+  label="One build: BuildKit reads the Dockerfile as a graph, reuses layers from a persistent or exported cache, mounts npm's cache, and writes the cache back"
+  w={24}
+  h={10.5}
+  nodes={[
+    { id: 'df', label: 'Dockerfile', sub: 'stage graph', x: 0.5, y: 0.6, w: 4.8, h: 2.4, kind: 'plain' },
+    { id: 'bk', label: 'BuildKit', sub: 'docker-container', x: 9.5, y: 0.6, w: 5, h: 2.4, kind: 'worker' },
+    { id: 'mnt', label: 'cache mount', sub: 'npm tarballs', x: 18.5, y: 0.6, w: 5, h: 2.4, kind: 'pattern' },
+    { id: 'reg', label: 'cache export', sub: 'registry or gha', x: 9.5, y: 7.6, w: 5, h: 2.4, kind: 'db' },
+    { id: 'img', label: 'the image', sub: 'runtime stage only', x: 18.5, y: 7.6, w: 5, h: 2.4, kind: 'server' },
+  ]}
+  hops={[
+    { from: 'df', to: 'bk', label: 'graph', kind: 'data', note: 'Independent stages run in parallel; stages the target does not need are skipped.' },
+    { from: 'reg', to: 'bk', label: 'cache-from', kind: 'data', note: 'A clean runner imports layers, so unchanged steps show CACHED.' },
+    { from: 'bk', to: 'mnt', label: 'npm ci', note: 'A step that must run uses a cache mount, so it downloads only what is new.' },
+    { from: 'bk', to: 'img', label: 'runtime', kind: 'data', note: 'Only the runtime stage ships, and the cache mount stays out of it.', set: { img: 'good' } },
+    { from: 'bk', to: 'reg', label: 'cache-to, max', kind: 'data', note: 'mode=max keeps the intermediate stages for the next run.', set: { reg: 'good' } },
+  ]}
+/>
+
+- **BuildKit** is the default builder. It treats the Dockerfile as a graph: parallel branches, skipped stages.
+- A `docker-container` **builder** (`docker buildx create --use`) is needed to export the cache.
+- `RUN --mount=type=cache,target=/root/.npm` keeps npm's downloads outside the image.
+- The **layer cache** skips a step; the **cache mount** makes a step cheaper. Only layers are exported.
+- `--cache-to type=registry,...,mode=max` and `--cache-from` give a fresh runner the layers; `type=gha` does the same on
+  GitHub.
+- `docker builder prune` clears the cache on hosts that live long.
+
+Next, [Build Secrets & Private Dependencies](#/devops/docker-build-secrets) adds a private npm package to this build
+without leaving its token in the image.

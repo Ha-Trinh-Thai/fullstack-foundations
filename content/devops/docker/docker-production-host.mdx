@@ -1,0 +1,321 @@
+---
+title: "Docker in Production on One Host"
+order: 24
+group: "Security & Production"
+summary: "Run the shop API with Docker on api-1 and api-2: a production Compose file with pinned digests, restart policies and live-restore, log rotation, rolling one host at a time behind the balancer, rollbacks, disk hygiene, and where orchestrators begin."
+minutes: 16
+level: advanced
+status: ready
+learn:
+  - text: Why container logs can fill a disk, and how a rotation setting prevents it
+    step: 2
+  - text: What a production Compose file contains that the development one does not
+    step: 3
+  - text: What log-opts and live-restore do in daemon.json
+    step: 4
+  - text: How to deploy one host at a time without dropping requests
+    step: 5
+  - text: Why a rollback is just the previous digest
+    step: 6
+  - text: Which cleanup commands are safe, and where a single host stops being enough
+    step: 7
+---
+
+At 03:00 the monitor says `api-1` has 0% disk free, and new containers cannot be created because the daemon has no room to write.
+Nothing was deployed. Docker's own logs filled the disk, slowly, over months.
+
+This lesson is the last of the module and the one where everything meets: the hardened, pinned image from the last two
+lessons, running on the two real hosts `api-1` (10.0.1.11) and `api-2` (10.0.1.12), with `db-1` as the database. It
+covers what one Docker host needs to run unattended. How to choose a rollout strategy is in
+[Rolling & Blue-Green Deploys](#/devops/ops-rolling-blue-green), starting Docker through systemd is in
+[systemd & Services](#/devops/ops-systemd-services), log pipelines are in [Logs](#/devops/ops-logs), and why you replace
+rather than repair is in [Immutable Infrastructure](#/devops/ops-immutable-infra). Sizes and settings are the shop
+team's own, illustrative values.
+
+Every step has a **flow** on the stage. Boxes are hosts, the Docker daemon, containers and the files that configure
+them; messages are commands and traffic.
+
+## A disk full of logs at 03:00
+<StepMeta short="Disk full" kind="problem" />
+
+<Flow
+  label="The shop API container writes request logs to stdout, the daemon stores them in a JSON file that never rotates, and months later the disk of api-1 is full"
+  w={24}
+  h={10.5}
+  nodes={[
+    { id: 'api', label: 'shop-api', sub: 'logs to stdout', x: 0.4, y: 4.2, w: 4.4, h: 2, kind: 'server' },
+    { id: 'dd', label: 'dockerd', sub: 'json-file driver', x: 8, y: 4.2, w: 4.4, h: 2, kind: 'worker' },
+    { id: 'disk', label: 'api-1 disk', sub: '/var/lib/docker', x: 15.6, y: 4.2, w: 4.4, h: 2, kind: 'db' },
+    { id: 'mon', label: 'monitor', sub: 'pages Priya', x: 21.4, y: 0.6, w: 2.4, h: 2, kind: 'external' },
+  ]}
+  hops={[
+    { from: 'api', to: 'dd', label: 'a log line', kind: 'data', note: 'Every request prints one JSON line. At 50 requests a second that is millions of lines a day (illustrative).' },
+    { from: 'dd', to: 'disk', label: 'append', kind: 'data', note: 'The default logging driver appends every line to one file per container. The default has no size limit.', tag: { disk: '40 GB log' }, set: { disk: 'hot' } },
+    { at: 'disk', note: 'Nobody rotates it, so it only grows. After a few months the file alone fills the disk.', tag: { disk: 'full' }, set: { disk: 'down' } },
+    { from: 'mon', to: 'disk', label: 'df: 100%', kind: 'error', note: 'Disk usage alert at 03:00. The daemon cannot create or recreate containers, logs stop, and a deploy would fail.', set: { mon: 'hot', api: 'down' } },
+  ]}
+/>
+
+How can a healthy app fill a disk? By succeeding. The shop prints one log line per request (see [Logging](#/frameworks/ex-logging)), the container's output is captured by Docker, and nothing deletes it. A few months of traffic is tens of gigabytes. Nothing in the app is wrong, and the deploy history is clean, which makes this hard to find at night.
+
+This is one of three things a Docker host needs that a laptop does not: **bounded logs**, **a file you can reproduce the deploy from**, and **a routine for cleaning up**. The steps below set them up, then cover the deploy and the rollback.
+
+## Why Docker logs grow
+<StepMeta short="Log driver" kind="idea" />
+
+<Flow
+  label="The default json-file driver keeps all output in one file per container, while a max-size and max-file setting keeps only the last few chunks"
+  w={24}
+  h={10.5}
+  nodes={[
+    { id: 'api', label: 'shop-api', sub: 'stdout, stderr', x: 0.4, y: 4.2, w: 4.4, h: 2, kind: 'server' },
+    { id: 'drv', label: 'logging driver', sub: 'json-file', x: 8.4, y: 4.2, w: 4.8, h: 2, kind: 'pattern' },
+    { id: 'f', label: 'log files', sub: 'on the host', x: 17, y: 4.2, w: 4.6, h: 2, kind: 'plain' },
+  ]}
+  hops={[
+    { from: 'api', to: 'drv', label: 'output', kind: 'data', note: 'Whatever the process prints goes to the daemon. That is why docker logs works, and why the app should not write its own log files.' },
+    { from: 'drv', to: 'f', label: 'append, no limit', kind: 'data', note: 'By default json-file never rotates. Illustrative: one file, 40 GB, and docker logs has to read through it.', tag: { f: '40 GB' }, set: { f: 'hot' } },
+    { at: 'drv', note: 'Two options change that: max-size starts a new file at a size, and max-file keeps only that many files. The oldest is deleted.', tag: { drv: 'max 10m x 3' }, set: { drv: 'active' } },
+    { from: 'drv', to: 'f', label: 'rotate', kind: 'event', note: 'Now the same output takes at most 30 MB per container: three files of 10 MB each.', tag: { f: '30 MB max' }, set: { f: 'good' } },
+  ]}
+/>
+
+Where do the lines go? A container's stdout and stderr go to its **logging driver**. The default, `json-file`, writes JSON lines to a file under `/var/lib/docker/containers`, and it does not rotate unless you tell it to. Three ways to bound it:
+
+- Set `max-size` and `max-file` for the `json-file` driver. With `10m` and `3`, a container keeps at most about 30 MB.
+- Use the `local` driver, which rotates by default.
+- Send logs elsewhere, for example with `journald`, and let the host's log tooling handle them.
+
+Rotation drops the oldest lines. For a record you keep, ship logs off the host first, as in [Logs](#/devops/ops-logs); the host keeps only the recent tail for `docker logs`. The setting goes in one daemon-wide file, shown in step 4.
+
+## The production Compose file
+<StepMeta short="Compose in prod" kind="technique" />
+
+<Flow
+  label="The production compose file names the image by digest, adds restart and hardening keys, and connects to the database on db-1 instead of running one"
+  w={24}
+  h={10.5}
+  zones={[{ x: 0.2, y: 3.2, w: 12.4, h: 4.6, title: 'api-1' }]}
+  nodes={[
+    { id: 'file', label: 'compose.yaml', sub: 'in git', x: 0.6, y: 4.2, w: 4.4, h: 2, kind: 'plain' },
+    { id: 'api', label: 'shop-api', sub: 'image by digest', x: 7.2, y: 4.2, w: 4.8, h: 2, kind: 'server' },
+    { id: 'reg', label: 'registry', sub: 'registry.example.com', x: 15.4, y: 0.8, w: 5.6, h: 2, kind: 'db' },
+    { id: 'db', label: 'db-1', sub: 'Postgres, 10.0.2.21', x: 15.4, y: 7.8, w: 5.6, h: 2, kind: 'db' },
+  ]}
+  hops={[
+    { from: 'file', to: 'api', label: 'compose up', kind: 'event', note: 'The file is the whole description of what runs on the host, so a new host is one git clone away.', set: { api: 'active' } },
+    { from: 'api', to: 'reg', label: 'pull by digest', kind: 'data', note: 'The reference ends in @sha256:, so the host gets exactly the bytes CI built and scanned. A tag could have moved.' },
+    { from: 'api', to: 'db', label: 'DATABASE_URL', kind: 'data', note: 'No db service here. Production data lives on db-1, outside Docker, as the Postgres lesson said.', set: { db: 'good' } },
+    { at: 'api', note: 'restart: unless-stopped brings it back after a crash or a reboot. The hardening keys and limits from the last lessons stay on.', tag: { api: 'hardened' }, set: { api: 'good' } },
+  ]}
+/>
+
+What does production change in the file? The base file from [Compose: The Shop Stack in One File](#/devops/docker-compose-basics) builds an image and starts its own Postgres. A production file does neither. It names a finished image, adds restart and limits, and points at the real database. Here it is for `api-1`:
+
+```yaml
+services:
+  api:
+    image: registry.example.com/shop/shop-api@sha256:9b1e…
+    restart: unless-stopped
+    init: true
+    user: "1000:1000"
+    read_only: true
+    tmpfs: [/tmp]
+    cap_drop: [ALL]
+    security_opt: [no-new-privileges:true]
+    mem_limit: 512m
+    cpus: 1.0
+    pids_limit: 200
+    ports: ["10.0.1.11:3000:3000"]
+    stop_grace_period: 30s
+    env_file: /etc/shop/api.env
+    environment:
+      JWT_SECRET_FILE: /run/secrets/jwt_secret
+    secrets: [jwt_secret]
+
+secrets:
+  jwt_secret:
+    file: /etc/shop/jwt_secret
+```
+
+The differences, line by line. `image` replaces `build` and carries a digest, not a tag; the `…` stands for the full 64 characters CI recorded. `restart: unless-stopped` restarts a crashed container and one that was running before a reboot. The hardening block is [the previous lesson's](#/devops/docker-runtime-hardening). `ports` binds to the host's private address (10.0.1.11 on `api-1`, 10.0.1.12 on `api-2`) rather than every interface, so only the balancer reaches it. `stop_grace_period: 30s` gives the app time for its 10-second drain, which the 10-second default would cut short. `env_file` points outside the repository and holds the plain settings and `DATABASE_URL`, kept readable by root only. The JWT secret is a Compose secret: a file on the host mounted at `/run/secrets/jwt_secret` and read through `JWT_SECRET_FILE`, so it stays out of `docker inspect` ([Compose Configuration & Secrets](#/devops/docker-compose-config-secrets) shows why; [Secrets](#/devops/ops-secrets) covers the policy). There is no `db`, no `migrate` and no `build`: migrations run once from CI, not on every host.
+
+## daemon.json: log rotation and live-restore
+<StepMeta short="daemon.json" kind="technique" />
+
+<Flow
+  label="The daemon reads daemon.json at start, applies log limits to new containers and, with live-restore, leaves containers running when the daemon restarts"
+  w={24}
+  h={10.5}
+  nodes={[
+    { id: 'cfg', label: 'daemon.json', sub: '/etc/docker', x: 0.4, y: 4.2, w: 4.4, h: 2, kind: 'plain' },
+    { id: 'dd', label: 'dockerd', sub: 'restarts for an upgrade', x: 8.4, y: 4.2, w: 5.2, h: 2, kind: 'worker' },
+    { id: 'api', label: 'shop-api', sub: 'keeps serving', x: 17.2, y: 4.2, w: 4.6, h: 2, kind: 'server' },
+  ]}
+  hops={[
+    { from: 'cfg', to: 'dd', label: 'read at start', kind: 'data', note: 'The daemon reads this one file when it starts. Edit it, then restart the daemon (see the note below).', tag: { dd: 'max 10m x 3' } },
+    { at: 'dd', note: 'Log limits apply to containers created after the change. Existing containers keep their old setting until they are recreated.', set: { dd: 'active' } },
+    { from: 'dd', to: 'api', label: 'daemon stops', kind: 'event', note: 'During an upgrade the daemon stops for a moment. Without live-restore, every container stops with it.', tag: { api: 'live-restore' } },
+    { at: 'api', note: 'With live-restore the containers keep running and the new daemon reattaches to them. The API stays up through an engine upgrade.', set: { api: 'good' } },
+  ]}
+/>
+
+Where do these settings go? In `/etc/docker/daemon.json`, the daemon's configuration file:
+
+```json
+{
+  "log-driver": "json-file",
+  "log-opts": { "max-size": "10m", "max-file": "3" },
+  "live-restore": true
+}
+```
+
+`log-opts` bounds the logs: a container keeps three files of up to 10 MB (the shop team's own numbers). `live-restore` keeps containers running while `dockerd` restarts or is upgraded. Two cautions. Changed log options apply only to **new** containers, so recreate the existing ones (`docker compose up -d --force-recreate`) after the edit. And a daemon restart after changing the file is still a restart: do it on a host that is out of the balancer, like a deploy. `live-restore` is not available with Swarm mode. The daemon itself is a systemd service, so `systemctl status docker` tells you whether it is running.
+
+## Deploy one host at a time
+<StepMeta short="Rolling deploy" kind="technique" />
+
+<Flow
+  label="The balancer takes api-1 out, Sam pulls and recreates the container and waits for healthy, the balancer puts api-1 back, and only then does api-2 get the same treatment"
+  w={24}
+  h={10.5}
+  nodes={[
+    { id: 'sam', label: 'Sam', sub: 'runs the deploy', x: 0.4, y: 4.2, w: 3.6, h: 2, kind: 'client' },
+    { id: 'lb', label: 'load balancer', sub: 'api.shop.example.com', x: 7.4, y: 0.6, w: 5.2, h: 2, kind: 'external' },
+    { id: 'a1', label: 'api-1', sub: 'new digest', x: 16, y: 4.2, w: 4.2, h: 2, kind: 'server' },
+    { id: 'a2', label: 'api-2', sub: 'old digest, serving', x: 16, y: 7.9, w: 5, h: 2, kind: 'server' },
+  ]}
+  hops={[
+    { from: 'sam', to: 'lb', label: 'drain api-1', kind: 'event', note: 'First the host leaves rotation. New requests go to api-2, and requests in flight on api-1 finish.', tag: { a1: 'drained' } },
+    { from: 'sam', to: 'a1', label: 'pull, up -d', kind: 'event', note: 'Pull the new digest and recreate the container. Compose replaces only a service whose definition changed.', set: { a1: 'active' } },
+    { at: 'a1', note: 'Wait until docker ps says healthy and /readyz answers. Starting is not the same as ready: the app has to connect to db-1.', tag: { a1: 'healthy' }, set: { a1: 'good' } },
+    { from: 'lb', to: 'a1', label: 'GET /readyz', kind: 'data', note: 'The balancer checks it too, then sends traffic again. api-2 served alone the whole time.', tag: { a1: 'in rotation' } },
+    { from: 'sam', to: 'a2', label: 'repeat on api-2', kind: 'event', note: 'Only after api-1 proves healthy does api-2 get the same steps. A bad image then takes down one host, not both.', set: { a2: 'active' } },
+  ]}
+/>
+
+How do you replace the container without dropping requests? One host at a time, with the other serving. Both hosts take their own copy of the production file, and a release changes only the digest in it. On `api-1`, after the balancer has drained it:
+
+```bash
+cd /srv/shop-api
+git pull --ff-only
+docker compose pull api
+docker compose up -d --wait api
+curl -fsS http://10.0.1.11:3000/readyz
+```
+
+`git pull` fetches the release commit, which holds the new digest. `docker compose pull api` downloads the image first, so the swap takes seconds. `up -d` recreates the container only if its definition changed, and `--wait` blocks until the service is healthy (or fails), so a script stops when the new version does not come up. The `curl` checks readiness from outside the container; `-f` turns an HTTP error into a failing exit code. Then the balancer adds the host back, and you repeat on `api-2` ([Rolling & Blue-Green Deploys](#/devops/ops-rolling-blue-green) covers the balancer side and how the 30-second grace period lets the old container finish its drain).
+
+## Rollback is the previous digest
+<StepMeta short="Rollback" kind="solution" />
+
+<Flow
+  label="A bad release fails its health check on api-1, so Sam sets the previous digest in the file and runs the same pull and up commands, which recreates the old container"
+  w={24}
+  h={10.5}
+  nodes={[
+    { id: 'a1', label: 'api-1', sub: 'new digest, unhealthy', x: 0.4, y: 4.2, w: 4.6, h: 2, kind: 'server' },
+    { id: 'sam', label: 'Sam', sub: 'sees the failure', x: 8.2, y: 4.2, w: 3.8, h: 2, kind: 'client' },
+    { id: 'git', label: 'compose.yaml', sub: 'git history', x: 15.2, y: 4.2, w: 4.2, h: 2, kind: 'plain' },
+    { id: 'reg', label: 'registry', sub: 'old digests', x: 20.4, y: 0.6, w: 3.4, h: 2, kind: 'db' },
+  ]}
+  hops={[
+    { at: 'a1', note: 'up -d --wait reports unhealthy. api-2 is untouched and still serves everything, so there is no outage.', tag: { a1: 'unhealthy' }, set: { a1: 'down' } },
+    { from: 'sam', to: 'git', label: 'git revert', kind: 'event', note: 'The previous digest is one commit back. Reverting the release commit puts that exact line back.' },
+    { from: 'git', to: 'sam', label: 'old digest', kind: 'response', note: 'The file names the image that ran yesterday, byte for byte. No rebuild, no guess about what the tag meant.', set: { sam: 'good' } },
+    { from: 'sam', to: 'a1', label: 'pull, up -d --wait', kind: 'event', note: 'The same two commands. The old image is probably still on the host, so the swap takes seconds.', tag: { a1: 'old digest' }, set: { a1: 'good' } },
+  ]}
+/>
+
+What is a rollback on one host? The deploy run backwards. Because the file names the image by digest, the previous release is simply the previous digest, and git remembers it. You revert the commit, run `docker compose pull api` and `docker compose up -d --wait api`, and the old container replaces the new one. Nothing gets rebuilt, and nothing depends on what a tag meant yesterday.
+
+Two conditions make this safe. The registry must still hold the old digest (retention rules should keep recent releases; see [Artifacts](#/devops/ops-artifacts)). And the database must work with both versions, which is a migration rule, not a Docker one: the [Rollbacks & Migrations](#/devops/ops-rollbacks-migrations) lesson covers it. A new container for an old image, not repairs inside a running container, is the unit of change.
+
+## Disk hygiene and updates
+<StepMeta short="Disk hygiene" kind="technique" />
+
+<Flow
+  label="Old images, stopped containers and build cache pile up on the host, docker system df measures them and prune commands remove the unused ones"
+  w={24}
+  h={10.5}
+  nodes={[
+    { id: 'sam', label: 'Sam', sub: 'monthly check', x: 0.4, y: 4.2, w: 3.8, h: 2, kind: 'client' },
+    { id: 'dd', label: 'dockerd', sub: '/var/lib/docker', x: 8.2, y: 4.2, w: 4.2, h: 2, kind: 'worker' },
+    { id: 'img', label: 'old images', sub: '9 releases', x: 16.6, y: 0.8, w: 4.6, h: 2, kind: 'db' },
+    { id: 'cache', label: 'build cache', sub: 'and stopped containers', x: 16.6, y: 7.8, w: 4.6, h: 2, kind: 'cache' },
+  ]}
+  hops={[
+    { from: 'sam', to: 'dd', label: 'docker system df', kind: 'request', note: 'Measure before you delete. It shows images, containers, volumes and build cache, with how much of each is reclaimable.' },
+    { from: 'dd', to: 'img', label: 'image prune', kind: 'event', note: 'Each deploy leaves the previous image on disk. docker image prune removes dangling ones, and -a removes every image no container uses.', set: { img: 'good' } },
+    { from: 'dd', to: 'cache', label: 'builder prune', kind: 'event', note: 'docker builder prune clears build cache. A production host that only pulls images has little, a build host a lot.', set: { cache: 'good' } },
+    { at: 'dd', note: 'Keep the last release or two, so a rollback pulls nothing. Never prune volumes on a host that holds data.', set: { dd: 'active' } },
+  ]}
+/>
+
+How do you keep the disk from filling again? Look at what Docker holds, then remove what nothing uses:
+
+- `docker system df` shows the space used by images, containers, volumes and build cache.
+- `docker image prune` deletes dangling images; `docker image prune -a` deletes every image no container uses, including the one you would roll back to. Run it only after a release you trust, or keep a filter such as `--filter until=720h`.
+- `docker builder prune` clears the build cache.
+- `docker volume prune` deletes volumes no container uses: **data loss** for a database that is stopped for a moment. The shop's production data is on `db-1`, but do not run it casually on any host.
+
+Put the first three in a monthly job, and alert on disk usage before 80%. Updates work the same way. The Docker engine updates through the OS package manager like any package, on a host drained from the balancer (with `live-restore` the containers survive it, but test that once). Patch the host's OS on a schedule too; a hardened container still shares the host's kernel.
+
+## When one host is not enough
+<StepMeta short="Beyond one host" kind="idea" />
+
+<Flow
+  label="Two hosts with Compose and a balancer cover the shop today, while scheduling across many hosts, self-healing on health and rolling updates as a feature are the job of an orchestrator"
+  w={24}
+  h={10.5}
+  nodes={[
+    { id: 'now', label: 'Compose per host', sub: 'api-1, api-2', x: 0.4, y: 4.2, w: 5.4, h: 2, kind: 'server' },
+    { id: 'need', label: 'the next need', sub: 'many hosts, auto-heal', x: 9.4, y: 4.2, w: 5.4, h: 2, kind: 'pattern' },
+    { id: 'orch', label: 'an orchestrator', sub: 'Kubernetes, Nomad, Swarm', x: 18.2, y: 4.2, w: 5.4, h: 2, kind: 'external' },
+  ]}
+  hops={[
+    { at: 'now', note: 'Two hosts, one file each, a balancer and a checklist. For the shop this is a good size: you can hold the whole system in your head.', set: { now: 'good' } },
+    { from: 'now', to: 'need', label: 'it grows', kind: 'event', note: 'Ten hosts, many services, deploys many times a day. The checklist now takes longer than the deploy.' },
+    { at: 'need', note: 'You want the system to place containers, restart ones that fail health checks, and roll out updates itself. Plain Docker does none of that.', tag: { need: 'scheduling' } },
+    { from: 'need', to: 'orch', label: 'adopt one', kind: 'event', note: 'These tools take the same images and add what Docker alone lacks. They are a different module, with a different cost.', set: { orch: 'active' } },
+  ]}
+/>
+
+Is Compose on two hosts enough? For the shop today, yes. You can read the whole deployment in one file, replace a host in minutes and explain it to a new engineer in an afternoon. Do not adopt more machinery than the problem needs.
+
+The point to look further is when you want the system, not a person, to do the work: placing containers across many hosts, restarting one whose health check fails (plain Docker never does, see [PID 1, Signals & HEALTHCHECK](#/devops/docker-pid1-healthcheck)), and rolling out updates as a built-in feature. That is an **orchestrator**: Kubernetes, Nomad or Docker Swarm. Their images are the ones you built in this module.
+
+The module in one map: you ran containers with the CLI ([Docker Engine & Your First Container](#/devops/docker-engine-first-run)), wrote Dockerfiles ([Multi-Stage Builds](#/devops/docker-multi-stage)), gave them data and networks ([Container Networks & DNS](#/devops/docker-networks)), described the stack in Compose ([Compose: The Shop Stack in One File](#/devops/docker-compose-basics)), built and shipped images ([Registries & CI](#/devops/docker-registries-ci)) and then hardened and ran them ([Hardening Containers at Run Time](#/devops/docker-runtime-hardening)). From here, [Incidents & Postmortems](#/devops/ops-incidents-postmortems) is where running this system for real leads.
+
+## Recap
+<StepMeta short="Recap" kind="recap" />
+
+<Flow
+  label="A production host needs bounded logs, a file that names the image by digest, a one-host-at-a-time deploy, a digest-based rollback and a cleanup routine"
+  w={24}
+  h={10}
+  nodes={[
+    { id: 'l', label: 'bounded logs', sub: 'daemon.json', x: 0.1, y: 3.9, w: 4, h: 2, kind: 'pattern' },
+    { id: 'f', label: 'compose by digest', sub: 'in git', x: 6.7, y: 3.9, w: 4, h: 2, kind: 'pattern' },
+    { id: 'd', label: 'rolling deploy', sub: 'wait healthy', x: 13.3, y: 3.9, w: 4, h: 2, kind: 'pattern' },
+    { id: 'c', label: 'cleanup', sub: 'df, prune', x: 19.9, y: 3.9, w: 4, h: 2, kind: 'pattern' },
+  ]}
+  hops={[
+    { from: 'l', to: 'f', label: 'then describe', note: 'A host that cannot fill its disk can now be described in one file.' },
+    { from: 'f', to: 'd', label: 'then deploy', note: 'The digest in that file is what moves between hosts, one at a time.' },
+    { from: 'd', to: 'c', label: 'then tidy', note: 'Each release leaves an image behind. Keep one or two, remove the rest.' },
+    { at: 'c', note: 'Rollback is the same path run with the previous digest.', set: { c: 'good' } },
+  ]}
+/>
+
+What to remember:
+
+- **`json-file` does not rotate by default.** Set `max-size` and `max-file` in `/etc/docker/daemon.json`, or use the `local` driver; new containers only.
+- **`live-restore: true`** keeps containers running while `dockerd` restarts.
+- **The production Compose file** has an `image` by digest, no `build`, `restart: unless-stopped`, limits and the hardening keys.
+- **Deploy one host at a time**: drain, `docker compose pull`, `docker compose up -d --wait`, check `/readyz`, put back.
+- **Rollback is the previous digest**, one commit back; the registry must keep it.
+- **`docker system df`, `image prune`, `builder prune`** keep the disk healthy; `volume prune` can delete data.
+- **When you need scheduling and self-healing across hosts**, look at an orchestrator.
+
+That is the Docker module. Start again from [Docker Engine & Your First Container](#/devops/docker-engine-first-run) whenever you need the map.

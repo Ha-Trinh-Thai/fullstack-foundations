@@ -1,0 +1,363 @@
+---
+title: "Multi-Platform Images"
+order: 19
+group: "BuildKit, Registries & CI"
+summary: "Build one image name for amd64 servers and arm64 laptops: platforms and image indexes, exec format errors, emulation with QEMU versus cross-building with BUILDPLATFORM, native modules like argon2, and inspecting the result."
+minutes: 16
+level: advanced
+status: ready
+learn:
+  - text: Why an image built on an arm64 laptop can fail on an amd64 server
+    step: 2
+  - text: What an image index is and how a runtime picks the right manifest
+    step: 3
+  - text: How --platform changes what docker run and docker build produce
+    step: 4
+  - text: What emulation costs, and why it works for any Dockerfile
+    step: 5
+  - text: How BUILDPLATFORM lets the build stages run natively while the runtime stage targets the server
+    step: 6
+  - text: Why native modules such as argon2 must be installed for the target platform
+    step: 7
+---
+
+Sam's laptop has an arm64 processor. `api-1` and `api-2`, the production hosts, have amd64 processors. Both run the same
+shop API, yet an image built on one does not simply run on the other. This lesson explains why, and builds a single image
+name, `registry.example.com/shop/shop-api:1.5.0`, that works on both.
+
+It assumes the builders from [BuildKit, Buildx & Build Caches](#/devops/docker-buildkit-cache) (you need a
+`docker-container` builder here) and the image structure from [Images, Layers & Registries](#/devops/ops-images-layers).
+Each step has a flow on the stage; **Pause**, **Step** and **Replay** sit next to the note.
+
+## One name, two kinds of processor
+<StepMeta short="Two CPUs" kind="problem" />
+
+<Flow
+  label="Sam builds on an arm64 laptop and pushes, while the production servers use amd64 processors, so one image name has to serve two kinds of machine"
+  w={24}
+  h={11}
+  nodes={[
+    { id: 'sam', label: 'Sam', sub: 'arm64 laptop', x: 0.5, y: 4.2, w: 4.5, h: 2.4, kind: 'client' },
+    { id: 'reg', label: 'registry', sub: 'shop-api:1.5.0', x: 9.5, y: 4.2, w: 5, h: 2.4, kind: 'db' },
+    { id: 'a1', label: 'api-1', sub: 'amd64 server', x: 18.5, y: 0.6, w: 5, h: 2.4, kind: 'server' },
+    { id: 'a2', label: 'api-2', sub: 'amd64 server', x: 18.5, y: 8, w: 5, h: 2.4, kind: 'server' },
+  ]}
+  hops={[
+    { from: 'sam', to: 'reg', label: 'docker push', note: 'docker build on the laptop produced an image for the laptop\'s own platform, linux/arm64. The registry stores it under 1.5.0.', tag: { reg: 'arm64 only' } },
+    { from: 'a1', to: 'reg', label: 'docker pull', note: 'api-1 pulls the tag. A registry does not check that the image suits the machine.' },
+    { from: 'reg', to: 'a1', label: 'arm64 image', kind: 'data', note: 'The layers arrive intact. They contain arm64 machine code in /usr/local/bin/node and in every native library.', set: { a1: 'hot' } },
+    { at: 'a1', note: 'The container fails to start. The processor cannot run instructions made for another architecture.', set: { a1: 'down' }, tag: { a1: 'exec format error' } },
+    { at: 'a2', note: 'api-2 would fail the same way. The tag is not wrong; it points at the wrong platform.', set: { a2: 'down' } },
+  ]}
+/>
+
+A **platform** is an operating system plus a processor architecture, written `linux/amd64` or `linux/arm64`. A container
+shares the host's kernel, but it still runs the host's processor, so the image's binaries must match. A laptop
+with Apple silicon, an arm64 cloud server and a classic amd64 server can all pull the same tag, yet each runs only
+the matching kind of image.
+
+Two common ways out: build a separate tag per platform and make every script choose, or build **one image name that
+carries both** and let the runtime choose. The second is what this lesson does.
+
+## exec format error
+<StepMeta short="Exec format error" kind="case" />
+
+<Flow
+  label="On api-1 the arm64 image starts, the kernel refuses to execute the first binary, and the container exits at once with an exec format error in its logs"
+  w={24}
+  h={10.5}
+  nodes={[
+    { id: 'eng', label: 'dockerd', sub: 'on api-1', x: 0.5, y: 3.8, w: 4.5, h: 2.4, kind: 'worker' },
+    { id: 'ct', label: 'shop-api', sub: 'arm64 image', x: 9, y: 3.8, w: 5, h: 2.4, kind: 'server' },
+    { id: 'k', label: 'Linux kernel', sub: 'amd64', x: 18.5, y: 0.6, w: 5, h: 2.4, kind: 'plain' },
+    { id: 'log', label: 'docker logs', x: 18.5, y: 7.6, w: 5, h: 2.4, kind: 'client' },
+  ]}
+  hops={[
+    { from: 'eng', to: 'ct', label: 'docker run', note: 'The daemon creates the container from the arm64 image without complaint. It does not compare architectures at pull time.' },
+    { from: 'ct', to: 'k', label: 'exec node', note: 'The container\'s main process asks the kernel to run the image\'s entrypoint, a program compiled for arm64.' },
+    { from: 'k', to: 'ct', label: 'ENOEXEC', kind: 'error', note: 'The kernel reads the file header, sees a foreign architecture and refuses. The container never gets to start node.', set: { ct: 'down' } },
+    { from: 'ct', to: 'log', label: 'exec format error', kind: 'error', note: 'The error is printed once and the container exits. A restart policy would loop on it, as the lifecycle lesson showed for crashes.', set: { log: 'hot' } },
+    { at: 'eng', note: 'The check to remember: when a fresh image dies at once with exec format error, compare platforms before reading the code.', tag: { eng: 'check platform' } },
+  ]}
+/>
+
+What does the failure look like? The container exits within a second, and its log has one line that mentions `exec format
+error` (the program name in front of it varies by image). It is not an application error: the shop code never ran.
+`docker ps -a` shows a non-zero exit code, and there is nothing to debug in the app.
+
+The same error appears the other way round, running an amd64-only image on an arm64 laptop, unless Docker can emulate it
+(step 5). Docker Desktop prints a platform warning before it runs the container in that case.
+
+## Platforms and the image index
+<StepMeta short="Image index" kind="technique" />
+
+<Flow
+  label="A pull asks the registry for the tag, receives an image index, picks the manifest that matches the host's platform and downloads only that image's layers"
+  w={24}
+  h={11.5}
+  nodes={[
+    { id: 'host', label: 'docker pull', sub: 'on an amd64 host', x: 0.5, y: 0.6, w: 4.5, h: 2.4, kind: 'client' },
+    { id: 'idx', label: 'image index', sub: 'shop-api:1.5.0', x: 9, y: 4.5, w: 5, h: 2.4, kind: 'pattern' },
+    { id: 'm1', label: 'manifest', sub: 'linux/amd64', x: 18.5, y: 0.6, w: 5, h: 2.4, kind: 'db' },
+    { id: 'm2', label: 'manifest', sub: 'linux/arm64', x: 18.5, y: 8.6, w: 5, h: 2.4, kind: 'db' },
+  ]}
+  hops={[
+    { from: 'host', to: 'idx', label: 'GET tag', note: 'The host asks for 1.5.0 as always. What comes back is not one image but a list of them.' },
+    { at: 'idx', note: 'An image index (also called a manifest list) holds one entry per platform, each pointing at a normal image manifest with its own layers.', tag: { idx: '2 platforms' } },
+    { from: 'idx', to: 'm1', label: 'amd64 matches', kind: 'response', note: 'The runtime compares each entry with its own platform and selects the match. api-1 gets the amd64 one.', set: { m1: 'good' } },
+    { from: 'idx', to: 'm2', label: 'not for me', kind: 'event', note: 'The arm64 manifest is skipped, and its layers are not downloaded. The laptop would choose it instead.', set: { m2: 'normal' } },
+    { from: 'm1', to: 'host', label: 'layers', kind: 'data', note: 'Same name, same tag, a different image per machine, chosen automatically. No script has to know.', set: { host: 'good' } },
+  ]}
+/>
+
+An **image index** is a small document that lists several image manifests, one per platform. Pulling the tag fetches the
+index first, and the runtime picks the entry that matches the machine. Look at one with buildx:
+
+```bash
+docker buildx imagetools inspect registry.example.com/shop/shop-api:1.5.0
+```
+
+```text
+Name:      registry.example.com/shop/shop-api:1.5.0
+MediaType: application/vnd.oci.image.index.v1+json
+Digest:    sha256:4d2c…
+
+Manifests:
+  Name:      registry.example.com/shop/shop-api:1.5.0@sha256:7a1f…
+  MediaType: application/vnd.oci.image.manifest.v1+json
+  Platform:  linux/amd64
+
+  Name:      registry.example.com/shop/shop-api:1.5.0@sha256:c03e…
+  MediaType: application/vnd.oci.image.manifest.v1+json
+  Platform:  linux/arm64
+```
+
+The output is trimmed, and the digests are shortened as in every lesson. The top **Digest** names the index, the one
+that [Artifacts & Registries](#/devops/ops-artifacts) tells you to record. Each platform's manifest has its own digest
+under it.
+
+## Choosing a platform
+<StepMeta short="--platform" kind="technique" />
+
+<Flow
+  label="The platform flag overrides the host's default on docker run and docker build, so an arm64 laptop can run or build an amd64 image on purpose"
+  w={24}
+  h={10.5}
+  nodes={[
+    { id: 'me', label: 'Sam', sub: 'arm64 laptop', x: 0.5, y: 3.8, w: 4.5, h: 2.4, kind: 'client' },
+    { id: 'cli', label: 'docker CLI', sub: '--platform', x: 8.5, y: 3.8, w: 4.5, h: 2.4, kind: 'client' },
+    { id: 'run', label: 'docker run', sub: 'pulls that platform', x: 17.5, y: 0.6, w: 5.5, h: 2.4, kind: 'worker' },
+    { id: 'bld', label: 'docker build', sub: 'builds that platform', x: 17.5, y: 7.6, w: 5.5, h: 2.4, kind: 'worker' },
+  ]}
+  hops={[
+    { from: 'me', to: 'cli', label: '--platform linux/amd64', note: 'One flag says: use that platform instead of the one this machine has.' },
+    { from: 'cli', to: 'run', label: 'run or pull', note: 'With docker run, Docker pulls the amd64 manifest from the index and starts it. If the host cannot run it natively, it is emulated.', set: { run: 'active' } },
+    { from: 'cli', to: 'bld', label: 'build', note: 'With docker build, the same flag sets what the build targets. By default it is the builder\'s own platform.', set: { bld: 'active' } },
+    { at: 'run', note: 'On an arm64 laptop, docker run --platform linux/amd64 shop-api:dev uname -m prints x86_64: the laptop behaves like api-1, slowly.', tag: { run: 'x86_64' } },
+    { at: 'bld', note: 'A build with several platforms, separated by commas, produces an index with one entry for each.', tag: { bld: 'amd64,arm64' } },
+  ]}
+/>
+
+Two flags, one idea. `docker run --platform linux/amd64 shop-api:dev` runs the amd64 version of an image on any host
+that can emulate it. That reproduces a production-only crash on a laptop, at a cost in speed. `docker buildx build
+--platform linux/amd64` builds for amd64 whatever the builder runs on.
+
+Without the flag, both default to the host's platform, which is why a plain `docker build` on a laptop made the wrong
+image in step 1. `--platform` also accepts a comma-separated list on a build, as step 8 shows.
+
+## Emulation: works, but slowly
+<StepMeta short="Emulation" kind="idea" />
+
+<Flow
+  label="An amd64 builder runs arm64 steps through QEMU, which translates every instruction, so a build that takes 1 minute natively takes about 6 emulated"
+  w={24}
+  h={11}
+  zones={[
+    { x: 6.8, y: 0.3, w: 11, h: 10.4, title: 'amd64 CI runner' },
+  ]}
+  nodes={[
+    { id: 'df', label: 'Dockerfile', sub: 'unchanged', x: 0.3, y: 4.2, w: 5.2, h: 2.4, kind: 'plain' },
+    { id: 'bk', label: 'BuildKit', sub: 'amd64 host', x: 8, y: 1, w: 4.5, h: 2.4, kind: 'worker' },
+    { id: 'q', label: 'QEMU', sub: 'via binfmt', x: 13, y: 7.4, w: 4, h: 2.4, kind: 'pattern' },
+    { id: 'arm', label: 'arm64 step', sub: 'RUN npm ci', x: 19.5, y: 4.2, w: 4, h: 2.4, kind: 'worker' },
+  ]}
+  hops={[
+    { from: 'df', to: 'bk', label: 'platform arm64', note: 'The Dockerfile asks for arm64 on a machine that has amd64. No edit to the Dockerfile is needed.' },
+    { from: 'bk', to: 'q', label: 'run arm64 binary', kind: 'event', note: 'The kernel hands arm64 programs to a translator through binfmt_misc. QEMU is the translator.', set: { q: 'active' } },
+    { from: 'q', to: 'arm', label: 'translate', kind: 'data', note: 'Each arm64 instruction becomes amd64 instructions at run time. Correct, but a lot more work per instruction.', set: { arm: 'hot' } },
+    { at: 'arm', note: 'npm ci is mostly file work and small scripts, so it slows down moderately. A compiler running for minutes slows down most (the shop team measured roughly 6 minutes against 1 minute, illustrative).', tag: { arm: 'slower' } },
+    { from: 'arm', to: 'bk', label: 'layer', kind: 'response', note: 'The result is a correct arm64 layer. Emulation trades time for the simplest setup.', set: { bk: 'good' } },
+  ]}
+/>
+
+How can an amd64 machine build an arm64 image at all? **Emulation**. The kernel's `binfmt_misc` feature sends foreign
+binaries to **QEMU**, a program that translates their instructions one by one as they run. Docker Desktop has it set up.
+On a Linux CI runner you add it with the `docker/setup-qemu-action` step.
+
+Emulation's strength is that it works for **any** Dockerfile unchanged. Its weakness is speed: every instruction of every
+`RUN` is translated. A step that mostly copies files barely notices. A step that compiles for minutes feels it. So the
+rule is: accept emulation for small steps, and avoid it for heavy ones with the next technique.
+
+## Cross-building with BUILDPLATFORM
+<StepMeta short="BUILDPLATFORM" kind="technique" />
+
+<Flow
+  label="The deps and build stages start from the builder's own platform and compile TypeScript natively, while the runtime stage targets each server platform and copies in plain JavaScript"
+  w={24}
+  h={12}
+  zones={[
+    { x: 0.3, y: 0.3, w: 12.3, h: 11.4, title: 'native: BUILDPLATFORM' },
+    { x: 13.2, y: 0.3, w: 10.5, h: 11.4, title: 'target: TARGETPLATFORM' },
+  ]}
+  nodes={[
+    { id: 'deps', label: 'deps', sub: 'npm ci, native', x: 0.8, y: 1.2, w: 4.5, h: 2.4, kind: 'worker' },
+    { id: 'build', label: 'build', sub: 'tsc, native', x: 7.4, y: 1.2, w: 4.5, h: 2.4, kind: 'worker' },
+    { id: 'dist', label: 'dist/', sub: 'plain JavaScript', x: 7.4, y: 8, w: 4.5, h: 2.4, kind: 'db' },
+    { id: 'rt', label: 'runtime', sub: 'per platform', x: 15, y: 4.6, w: 4.5, h: 2.4, kind: 'server' },
+    { id: 'idx', label: 'image index', sub: 'amd64 + arm64', x: 19, y: 8.9, w: 4.4, h: 2.2, kind: 'pattern' },
+  ]}
+  hops={[
+    { from: 'deps', to: 'build', label: 'node_modules', kind: 'data', note: 'Both stages run on the builder\'s own platform, so there is no emulation for installs and TypeScript compilation.', set: { deps: 'good' } },
+    { from: 'build', to: 'dist', label: 'tsc output', kind: 'data', note: 'tsc writes JavaScript. JavaScript is the same file on every platform, so one native build serves both targets.', set: { build: 'good' } },
+    { from: 'dist', to: 'rt', label: 'COPY --from', kind: 'data', note: 'The runtime stage runs once per target platform and copies the same dist/ into each image.', set: { rt: 'active' } },
+    { at: 'rt', note: 'Only the thin runtime stage (npm ci --omit=dev and a few copies) runs on the target, emulated if need be.', tag: { rt: 'target' } },
+    { from: 'rt', to: 'idx', label: 'one per platform', kind: 'data', note: 'BuildKit assembles the per-platform images into one index.', set: { idx: 'good' } },
+  ]}
+/>
+
+How do you avoid emulating the slow steps? **Cross-build**: run the heavy stages on the builder's own platform, and only
+the final assembly on the target. BuildKit gives each stage automatic build arguments for this: `BUILDPLATFORM` is the
+platform the builder runs on, and `TARGETPLATFORM` (with `TARGETOS` and `TARGETARCH`) is the platform of the image being
+made.
+
+For the shop, `tsc` turns TypeScript into plain JavaScript, so the `deps` and `build` stages can run natively. The
+canonical Dockerfile changes in its `deps` stage only (the `build` stage derives from it and inherits the platform):
+
+```dockerfile
+FROM --platform=$BUILDPLATFORM node:22-slim AS deps
+WORKDIR /app
+COPY package.json package-lock.json ./
+RUN --mount=type=cache,target=/root/.npm npm ci
+
+FROM deps AS build
+```
+
+A stage runs on the platform of the image it starts from. `deps` now starts from `node:22-slim` pinned to
+`$BUILDPLATFORM`, and `build` starts from `deps`. Putting `--platform=$BUILDPLATFORM` on `FROM deps` would **not** work:
+the flag does nothing on a reference to another stage, and the stage would keep `deps`' platform. The flag must sit on a
+`FROM` that names an image. `base` and `runtime` stay as they are, with no flag, so they follow the target.
+
+## Native modules install in the target stage
+<StepMeta short="Native addons" kind="idea" />
+
+<Flow
+  label="argon2 has a compiled part that must match the processor, so the runtime stage installs it for the target platform and the native build stage's copy is never shipped"
+  w={24}
+  h={11}
+  zones={[
+    { x: 0.3, y: 0.3, w: 11, h: 10.4, title: 'build stage (native)' },
+    { x: 12.7, y: 0.3, w: 11, h: 10.4, title: 'runtime stage (target)' },
+  ]}
+  nodes={[
+    { id: 'a1', label: 'argon2', sub: 'for the builder', x: 1, y: 1.4, w: 4.5, h: 2.4, kind: 'plain' },
+    { id: 'tsc', label: 'tsc', sub: 'type-checks', x: 6.6, y: 7.4, w: 4, h: 2.4, kind: 'worker' },
+    { id: 'a2', label: 'argon2', sub: 'for the target', x: 13.5, y: 1.4, w: 4.5, h: 2.4, kind: 'pattern' },
+    { id: 'node', label: 'node dist/server.js', sub: 'in the image', x: 19, y: 7.4, w: 4.6, h: 2.4, kind: 'server' },
+  ]}
+  hops={[
+    { from: 'a1', to: 'tsc', label: 'types only', kind: 'data', note: 'The build stage installs every dependency, argon2 included, because tsc needs the types. That copy is compiled for the builder\'s processor.', set: { a1: 'active' } },
+    { at: 'a1', note: 'Nothing from build/node_modules is copied into the runtime stage. Only dist/ crosses over, so the wrong-architecture argon2 stays behind.', tag: { a1: 'not shipped' } },
+    { from: 'a2', to: 'node', label: 'npm ci --omit=dev', kind: 'data', note: 'The runtime stage installs production dependencies itself, on the target platform, so the compiled part matches the processor.', set: { a2: 'good' } },
+    { at: 'node', note: 'node loads argon2\'s native file at start. If it were built for another platform, the load would fail with an error about the module\'s architecture.', tag: { node: 'must match' } },
+    { at: 'a2', note: 'argon2 usually ships prebuilt binaries for common platforms. Where it has none, npm compiles it from source, which needs a compiler in the image and is slow under emulation.', tag: { a2: 'prebuilt or compile' } },
+  ]}
+/>
+
+Some npm packages contain a **native addon**: compiled code that Node loads as a file. The shop's `argon2`, which hashes
+passwords, is one. Unlike TypeScript, that file is built for one processor and operating system.
+
+Two consequences follow from the canonical layout. First, `npm ci --omit=dev` must stay in the **runtime** stage, which
+runs for the target platform. Copying `node_modules` from the native stage into runtime would ship an addon for the wrong
+processor, and the server would fail on its first `require`. Second, only `dist/` is copied between stages, which is safe,
+because compiled JavaScript is the same on both platforms.
+
+Check whether your native dependency ships prebuilt binaries for the platforms you target (the package's documentation
+says), and whether it falls back to compiling. If it compiles, make sure the runtime stage has the compiler it needs, or
+choose the emulated path for that stage and accept the time.
+
+## Build and push both platforms
+<StepMeta short="Build and push" kind="technique" />
+
+<Flow
+  label="One buildx command builds the amd64 and arm64 images in one run, pushes them with an index under the version tag, and api-1 and Sam's laptop each pull their own"
+  w={24}
+  h={11.5}
+  nodes={[
+    { id: 'cmd', label: 'buildx build', sub: '--platform amd64,arm64', x: 0.5, y: 4.5, w: 5.5, h: 2.4, kind: 'client' },
+    { id: 'bk', label: 'docker-container builder', sub: 'ci', x: 8, y: 4.5, w: 6.5, h: 2.4, kind: 'worker' },
+    { id: 'reg', label: 'registry', sub: 'shop-api:1.5.0', x: 17.5, y: 4.5, w: 5.5, h: 2.4, kind: 'db' },
+    { id: 'a1', label: 'api-1', sub: 'gets amd64', x: 17.5, y: 0.5, w: 5.5, h: 2.2, kind: 'server' },
+    { id: 'lap', label: 'laptop', sub: 'gets arm64', x: 17.5, y: 8.7, w: 5.5, h: 2.2, kind: 'client' },
+  ]}
+  hops={[
+    { from: 'cmd', to: 'bk', label: 'two platforms', note: 'The command needs the docker-container builder from the last lesson, because the default store cannot hold an index locally.' },
+    { at: 'bk', note: 'BuildKit runs the native stages once, and the runtime stage twice (once per platform). The cache from the earlier lesson applies to each.', set: { bk: 'active' }, tag: { bk: '2 runtime builds' } },
+    { from: 'bk', to: 'reg', label: '--push', kind: 'data', note: 'It must push: the classic local image store cannot keep a multi-platform image, so the result goes straight to the registry.', set: { reg: 'good' }, tag: { reg: 'index' } },
+    { from: 'reg', to: 'a1', label: 'amd64 manifest', kind: 'data', note: 'The same tag now serves api-1 the amd64 image. The exec format error is gone.', set: { a1: 'good' } },
+    { from: 'reg', to: 'lap', label: 'arm64 manifest', kind: 'data', note: 'And Sam\'s laptop pulls the arm64 image, with no emulation.', set: { lap: 'good' } },
+  ]}
+/>
+
+The final command builds both platforms and pushes the index under the version tag. It runs on the `ci` builder with the
+runtime target:
+
+```bash
+REF=registry.example.com/shop/shop-api
+docker buildx build --platform linux/amd64,linux/arm64 \
+  --target runtime -t $REF:1.5.0 --push .
+```
+
+Check the result with the `imagetools inspect` command from step 3: you should see one manifest for each platform. On a
+Linux runner, the arm64 half of the build needs QEMU (the `docker/setup-qemu-action` step) unless an arm64 builder node
+is available.
+
+Why `--push` and not `--load`? With Docker's classic image store, `--load` puts one platform into the local image list
+and cannot keep an index. Pushing to a registry keeps the whole index. Newer engines can use the containerd image store,
+which stores indexes locally; the wording and the switch differ between versions, so read the current Docker docs if you
+want that.
+
+## Recap
+<StepMeta short="Recap" kind="recap" />
+
+<Flow
+  label="A multi-platform build runs the TypeScript stages natively, assembles amd64 and arm64 runtime images, pushes an index, and each host pulls its own platform"
+  w={24}
+  h={10.5}
+  nodes={[
+    { id: 'src', label: 'shop-api source', sub: 'one Dockerfile', x: 0.5, y: 3.8, w: 5, h: 2.4, kind: 'plain' },
+    { id: 'nat', label: 'native stages', sub: 'deps, build', x: 9, y: 0.6, w: 5, h: 2.4, kind: 'worker' },
+    { id: 'tgt', label: 'runtime x 2', sub: 'amd64, arm64', x: 9, y: 7.6, w: 5, h: 2.4, kind: 'worker' },
+    { id: 'idx', label: 'image index', sub: 'one tag', x: 18.5, y: 3.8, w: 5, h: 2.4, kind: 'pattern' },
+  ]}
+  hops={[
+    { from: 'src', to: 'nat', label: 'BUILDPLATFORM', note: 'Heavy stages run on the builder\'s own processor, without emulation.' },
+    { from: 'nat', to: 'tgt', label: 'dist/', kind: 'data', note: 'Plain JavaScript is copied into the per-platform runtime stages.' },
+    { at: 'tgt', note: 'argon2 installs here, for each target, so the native part matches.', tag: { tgt: 'argon2 per CPU' } },
+    { from: 'tgt', to: 'idx', label: 'two manifests', kind: 'data', note: 'The result is one index that names both.', set: { idx: 'good' } },
+    { from: 'idx', to: 'src', label: 'pull picks one', kind: 'response', note: 'Each host gets the image for its processor. api-1 runs amd64, Sam\'s laptop runs arm64.' },
+  ]}
+/>
+
+- A **platform** is an OS plus a processor architecture (`linux/amd64`, `linux/arm64`). An image built for one fails with
+  `exec format error` on the other.
+- An **image index** lists one manifest per platform. The runtime picks the match; `docker buildx imagetools inspect`
+  shows the list.
+- `--platform` sets what `docker run` pulls and what `docker build` produces; a comma-separated list builds an index.
+- **Emulation** (QEMU through binfmt) needs no Dockerfile change and is slow for heavy steps.
+- **Cross-building** (`FROM --platform=$BUILDPLATFORM node:22-slim`) runs `deps` and `build` natively; the flag must sit on
+  a `FROM` that names an image.
+- **Native addons** such as `argon2` install in the **runtime** stage, for the target; only `dist/` crosses over.
+- Build with `--platform ... --push` on a `docker-container` builder.
+
+Next, [Registries & CI: Build, Tag, Push](#/devops/docker-registries-ci) puts this build in a GitHub Actions job, tags it
+with the commit SHA and version, and records the digest.

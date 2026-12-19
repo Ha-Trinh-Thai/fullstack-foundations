@@ -1,0 +1,334 @@
+---
+title: "Container Networks & DNS"
+order: 11
+group: "Data & Networking"
+summary: "Connect the shop API to Postgres by name: the default bridge, user-defined networks with built-in DNS, why localhost fails between containers, aliases, host and none networks, and reaching the host from a container."
+minutes: 15
+level: intermediate
+status: ready
+learn:
+  - text: Why localhost inside a container is the container itself
+    step: 1
+  - text: Why containers on the default bridge reach each other only by IP
+    step: 2
+  - text: How a user-defined network such as shop-net lets containers use names
+    step: 3
+  - text: How the embedded DNS server at 127.0.0.11 answers, and how to check it
+    step: 4
+  - text: How aliases and several networks per container work
+    step: 5
+  - text: When to use the host, none and container network modes, and host.docker.internal
+    step: 7
+---
+
+The shop API is now in a container, and so is Postgres. The API starts, tries to open its pool, and dies with
+`ECONNREFUSED`. This lesson explains why, and wires the two containers together by name.
+
+Containers get their own network namespace; [How Containers Work: Namespaces & cgroups](#/devops/ops-container-internals) showed what that
+is, and [DNS, IPs & Ports for Ops](#/devops/ops-dns-ports) covered names, addresses and ports. Looking a service up by name instead
+of by a fixed address is **service discovery**, the idea behind [Service Discovery](#/system-design/service-discovery);
+Docker ships a small version of it. Exposure to the outside world is the next lesson.
+
+Every step has a **flow** on the stage. Boxes are containers and Docker's own parts; messages are connections and name
+lookups.
+
+## ECONNREFUSED to localhost:5432
+<StepMeta short="localhost fails" kind="problem" />
+
+<Flow
+  label='The shop API container connects to localhost:5432, which is its own loopback, where nothing listens, so the connection is refused while Postgres runs in another container'
+  w={24}
+  h={10.5}
+  zones={[{ x: 0.1, y: 3.2, w: 15.2, h: 4.4, title: 'shop-api container' }]}
+  nodes={[
+    { id: 'api', label: 'shop-api', sub: 'shop-api:dev', x: 0.8, y: 4.2, w: 4.6, h: 2, kind: 'server' },
+    { id: 'lo', label: 'localhost', sub: '127.0.0.1, its own', x: 9.5, y: 4.2, w: 5, h: 2, kind: 'plain' },
+    { id: 'db', label: 'shop-db', sub: 'postgres:17', x: 19, y: 4.2, w: 4.6, h: 2, kind: 'server' },
+  ]}
+  hops={[
+    { at: 'api', note: 'The .env file says DATABASE_URL points at localhost:5432, which worked when Postgres ran on the laptop.', tag: { api: 'localhost' } },
+    { from: 'api', to: 'lo', label: 'connect :5432', note: 'Inside a container, localhost is the container itself: its own network namespace has its own loopback.' },
+    { from: 'lo', to: 'api', label: 'ECONNREFUSED', kind: 'error', note: 'Nothing in the API container listens on 5432, so the connection is refused at once.', tag: { api: 'exit 1' }, set: { api: 'down' } },
+    { at: 'db', note: 'Postgres is healthy and listening, in a different container with a different loopback. The request never got there.', set: { db: 'good' } },
+  ]}
+/>
+
+Why does `localhost` not work? Each container has its **own network namespace**, a private set of interfaces, addresses and ports. Its `127.0.0.1` is a loopback that exists only inside it. When the shop API opens a connection to `localhost:5432`, it asks itself.
+
+The error you see is `Error: connect ECONNREFUSED 127.0.0.1:5432`, and the fix is not to open a port but to give the API the right **address** for the database. The next steps show what that address is and how to make it stable.
+
+## The default bridge: addresses, no names
+<StepMeta short="Default bridge" kind="idea" />
+
+<Flow
+  label='On the default bridge network the shop API cannot resolve the name shop-db, but it can connect to the database container by its IP address, which changes at every start'
+  w={24}
+  h={10.5}
+  nodes={[
+    { id: 'api', label: 'shop-api', x: 0.5, y: 4.2, w: 4.6, h: 2, kind: 'server' },
+    { id: 'br', label: 'bridge', sub: 'the default network', x: 9.5, y: 4.2, w: 5, h: 2, kind: 'plain' },
+    { id: 'db', label: 'shop-db', sub: '172.17.0.3 today', x: 19, y: 4.2, w: 4.6, h: 2, kind: 'server' },
+  ]}
+  hops={[
+    { from: 'api', to: 'br', label: 'shop-db:5432', note: 'The URL uses the container name, the way you would write it in a config file.' },
+    { from: 'br', to: 'api', label: 'ENOTFOUND', kind: 'error', note: 'On the default bridge there is no name lookup for containers. The name means nothing here.', tag: { api: 'no name' }, set: { api: 'hot' } },
+    { from: 'api', to: 'br', label: '172.17.0.3:5432', note: 'Typing the IP works. Both containers sit on the same bridge, so they can reach each other.' },
+    { from: 'br', to: 'db', label: 'forward', kind: 'data', note: 'The connection arrives. But the address was assigned at start: recreate the container and it may change.', set: { db: 'good' } },
+  ]}
+/>
+
+What does Docker give a container by default? Every container you start with no `--network` joins the **default bridge** network. A **bridge** is a virtual switch inside the host: each container gets an address on it (here from `172.17.0.0/16`), and containers on the same bridge reach each other by address.
+
+Two problems follow. There is **no DNS for container names** on the default bridge, so `shop-db` does not resolve (Node reports `getaddrinfo ENOTFOUND shop-db`). And the IP is assigned at start and handed out again later, so you cannot hard-code it: delete and recreate `shop-db` and the shop's `DATABASE_URL` points at nothing, or worse, at some other container.
+
+The default bridge is a leftover from Docker's early days. For your own containers, make a network.
+
+## A user-defined network: docker network create
+<StepMeta short="shop-net" kind="solution" />
+
+<Flow
+  label='Two containers started on shop-net, the shop API and shop-db, can connect to each other using the container name'
+  w={24}
+  h={10.5}
+  zones={[{ x: 8.2, y: 0.2, w: 15.6, h: 10, title: 'shop-net' }]}
+  nodes={[
+    { id: 'cli', label: 'docker', sub: 'CLI', x: 0.5, y: 4.2, w: 4.2, h: 2, kind: 'client' },
+    { id: 'api', label: 'shop-api', sub: 'shop-api:dev', x: 18.4, y: 1.4, w: 5, h: 2, kind: 'server' },
+    { id: 'db', label: 'shop-db', sub: 'postgres:17', x: 9.5, y: 7, w: 5, h: 2, kind: 'server' },
+  ]}
+  hops={[
+    { at: 'cli', note: 'First, create the network. It is a named object, like a volume, and costs nothing while it is empty.' },
+    { from: 'cli', to: 'db', label: 'run --network shop-net', kind: 'event', note: 'The database joins shop-net. Its name, shop-db, now means something to the other members.', set: { db: 'active' } },
+    { from: 'cli', to: 'api', label: 'run --network shop-net', kind: 'event', note: 'The API joins the same network and publishes port 3000 to the host.', set: { api: 'active' } },
+    { from: 'api', to: 'db', label: 'shop-db:5432', kind: 'data', note: 'The API connects by name. No IP appears in the URL, so recreating shop-db changes nothing.', set: { db: 'good', api: 'good' } },
+    { from: 'db', to: 'api', label: 'rows', kind: 'response', note: 'The pool opens and /readyz can now return 200.' },
+  ]}
+/>
+
+How do you give containers names that work? Create a **user-defined bridge network** and start both containers on it.
+
+```bash
+docker network create shop-net
+docker run -d --name shop-db --network shop-net \
+  -e POSTGRES_USER=shop -e POSTGRES_DB=shop \
+  -e POSTGRES_PASSWORD=shop-dev-password \
+  -v pgdata:/var/lib/postgresql/data postgres:17
+docker run -d --name shop-api --network shop-net \
+  -p 3000:3000 --env-file .env shop-api:dev
+```
+
+The API needs the right address in its environment. In the `.env` file, the host part is the container name:
+
+```ini
+DATABASE_URL=postgres://shop:shop-dev-password@shop-db:5432/shop
+```
+
+Only the API has `-p 3000:3000`. Postgres publishes nothing: containers on `shop-net` reach port 5432 directly, and nothing outside the network can. That is a safer default than the host-published setup from the previous lesson, and the Compose group builds the same thing from one file.
+
+## Embedded DNS at 127.0.0.11
+<StepMeta short="Embedded DNS" kind="technique" />
+
+<Flow
+  label='The shop API asks the embedded DNS server at 127.0.0.11 for shop-db, gets the container address, and connects to it'
+  w={24}
+  h={10.5}
+  nodes={[
+    { id: 'api', label: 'shop-api', sub: 'on shop-net', x: 0.5, y: 4.2, w: 4.6, h: 2, kind: 'server' },
+    { id: 'dns', label: '127.0.0.11', sub: 'Docker embedded DNS', x: 9.5, y: 0.6, w: 5, h: 2, kind: 'worker' },
+    { id: 'db', label: 'shop-db', sub: '172.18.0.2', x: 19, y: 4.2, w: 4.6, h: 2, kind: 'server' },
+  ]}
+  hops={[
+    { from: 'api', to: 'dns', label: 'shop-db?', kind: 'request', note: 'resolv.conf in the container lists 127.0.0.11 as its only nameserver. Docker answers from inside the engine.' },
+    { at: 'dns', note: 'The engine knows every container on shop-net, by name and by alias. It answers only for networks the asker belongs to.', tag: { dns: 'knows shop-net' }, set: { dns: 'active' } },
+    { from: 'dns', to: 'api', label: '172.18.0.2', kind: 'response', note: 'The reply is the current address. If shop-db restarts with a new one, the next lookup returns the new one.' },
+    { from: 'api', to: 'db', label: 'connect :5432', kind: 'data', note: 'The pool connects to the address it just learned.', set: { db: 'good', api: 'good' } },
+  ]}
+/>
+
+Who answers the name lookup? A small DNS server inside the Docker engine, reached at `127.0.0.11` from every container on a user-defined network. Check it from the running API container:
+
+```bash
+docker exec shop-api getent hosts shop-db
+docker exec shop-api grep nameserver /etc/resolv.conf
+```
+
+```text
+172.18.0.2      shop-db
+nameserver 127.0.0.11
+```
+
+`getent hosts` is the system resolver, the same one Node uses, and `node:22-slim` ships it (the address is illustrative: Docker picks the subnet). Do not fall back on `ping` or `curl` to check, because the slim image has no `curl` or `wget` (and may lack `ping` too).
+
+The lookup is dynamic. Remove `shop-db`, start a new one with the same name, and the next lookup returns the new address. Long-lived connections still break when the container goes away, so the app must reconnect; the `pg` pool does that when a connection errors.
+
+## Aliases and several networks per container
+<StepMeta short="Aliases, networks" kind="technique" />
+
+<Flow
+  label='shop-db is attached to shop-net and also to tools-net, so a psql container on tools-net can reach it, while the shop API, on shop-net only, cannot reach containers on tools-net'
+  w={24}
+  h={10.5}
+  nodes={[
+    { id: 'api', label: 'shop-api', sub: 'shop-net only', x: 0.5, y: 0.8, w: 4.6, h: 2, kind: 'server' },
+    { id: 'db', label: 'shop-db', sub: 'two networks', x: 9.5, y: 4.2, w: 5, h: 2, kind: 'server' },
+    { id: 'psql', label: 'psql', sub: 'tools-net only', x: 19, y: 7.6, w: 4.6, h: 2, kind: 'client' },
+    { id: 'other', label: 'adminer', sub: 'tools-net', x: 19, y: 0.8, w: 4.6, h: 2, kind: 'client' },
+  ]}
+  hops={[
+    { at: 'db', note: 'docker network connect adds a running container to a second network. It keeps the first one.', tag: { db: 'two networks' }, set: { db: 'active' } },
+    { from: 'psql', to: 'db', label: 'shop-db:5432', kind: 'data', note: 'The tool container shares tools-net with the database, so the name resolves and the connection works.', set: { psql: 'good' } },
+    { from: 'api', to: 'db', label: 'shop-db:5432', kind: 'data', note: 'The API shares shop-net with it. Both paths work, through the same container.', set: { api: 'good' } },
+    { from: 'api', to: 'other', label: 'adminer:80', kind: 'error', note: 'The API and adminer share no network, so the name does not resolve. A network is a boundary for names and traffic.', tag: { api: 'no route' }, set: { api: 'hot' } },
+  ]}
+/>
+
+Can a container have more than one name or more than one network? Yes to both. A container is reachable by its **name** and by any **network alias** on a network, and it can join several networks.
+
+```bash
+docker network create tools-net
+docker network connect tools-net shop-db
+docker run --rm -it --network tools-net postgres:17 \
+  psql -h shop-db -U shop -d shop
+```
+
+The third command starts a throwaway `psql` on `tools-net` and logs in to `shop-db` by name; it asks for the dev password. The API was never attached to `tools-net`, so it sees nothing of the tools.
+
+An alias is an extra name: `--network-alias database` on `docker run`, or `--alias database` on `docker network connect`. It lets the app say `database` while the container keeps the name `shop-db`, and several containers may share one alias, in which case a lookup returns all their addresses. Names resolve only between containers that share a network, which makes networks a lightweight way to group services.
+
+## Looking at networks
+<StepMeta short="Inspect" kind="technique" />
+
+<Flow
+  label='The docker CLI lists networks, inspects shop-net for its subnet and members, and refuses to remove a network that still has containers attached'
+  w={24}
+  h={10.5}
+  nodes={[
+    { id: 'cli', label: 'docker', sub: 'CLI', x: 0.5, y: 4.2, w: 4.6, h: 2, kind: 'client' },
+    { id: 'd', label: 'dockerd', sub: 'owns the networks', x: 9.5, y: 4.2, w: 5, h: 2, kind: 'worker' },
+    { id: 'net', label: 'shop-net', sub: 'user-defined bridge', x: 19, y: 4.2, w: 4.6, h: 2, kind: 'plain' },
+  ]}
+  hops={[
+    { from: 'cli', to: 'd', label: 'network ls', note: 'Three networks exist on every host: bridge, host and none. Yours come after them.' },
+    { from: 'd', to: 'cli', label: 'list', kind: 'response', note: 'Each row has an ID, a name, a driver and a scope.' },
+    { from: 'cli', to: 'd', label: 'network inspect', note: 'inspect prints JSON about one network. A --format template picks out the members.' },
+    { from: 'd', to: 'net', label: 'read', kind: 'data', note: 'It reads the subnet and the list of attached containers, each with its address.', tag: { net: '2 members' }, set: { net: 'active' } },
+    { from: 'cli', to: 'd', label: 'network rm', kind: 'error', note: 'Removing a network with containers attached fails with active endpoints. Stop or disconnect them first.', set: { net: 'hot' } },
+  ]}
+/>
+
+How do you see what is on a network? `docker network ls` lists them, and `docker network inspect` shows the subnet and the members.
+
+```bash
+docker network ls
+docker network inspect shop-net \
+  --format '{{range .Containers}}{{.Name}} {{.IPv4Address}} {{end}}'
+```
+
+```text
+NETWORK ID     NAME       DRIVER    SCOPE
+2f6c1d0a9b3e   bridge     bridge    local
+7c81e4a05d12   host       host      local
+c04a9e7712bb   none       null      local
+91d3f6a2e8c5   shop-net   bridge    local
+shop-db 172.18.0.2/16 shop-api 172.18.0.3/16
+```
+
+The IDs and addresses are illustrative. The `--format` argument is a Go template: `.Containers` is a map of members, and the template prints each name with its address. The same option works on every `inspect` command.
+
+`docker network rm shop-net` removes it once nothing is attached; `docker network prune` removes every unused user-defined network, and since a network holds no data, that is safe. The three built-in ones can never be removed.
+
+## host, none and container: other network modes
+<StepMeta short="Network modes" kind="idea" />
+
+<Flow
+  label='A container can use the host network stack with network host, only a loopback with network none, or the network namespace of another container with network container'
+  w={24}
+  h={10.5}
+  nodes={[
+    { id: 'c', label: 'a container', sub: 'docker run --network …', x: 0.5, y: 4.2, w: 5, h: 2, kind: 'server' },
+    { id: 'host', label: 'host network', sub: 'network host', x: 19, y: 0.8, w: 4.6, h: 2, kind: 'external' },
+    { id: 'none', label: 'loopback only', sub: 'network none', x: 19, y: 4.2, w: 4.6, h: 2, kind: 'plain' },
+    { id: 'other', label: 'shop-api', sub: 'network container:', x: 19, y: 7.6, w: 4.6, h: 2, kind: 'server' },
+  ]}
+  hops={[
+    { from: 'c', to: 'host', label: 'network host', note: 'The container shares the host\'s network stack: it listens on the host\'s ports directly and -p does nothing. A Linux feature, so check your Docker Desktop docs.', tag: { host: 'no isolation' } },
+    { from: 'c', to: 'none', label: 'network none', note: 'The container gets a loopback and nothing else. Right for a batch job that must not touch the network.', tag: { none: 'no traffic' } },
+    { from: 'c', to: 'other', label: 'container:shop-api', note: 'It joins another container\'s namespace: the same localhost, the same addresses, the same ports. Debug containers use this.', tag: { other: 'shared' }, set: { other: 'active' } },
+    { at: 'c', note: 'For the shop API and Postgres none of these is the right default. A user-defined bridge keeps the isolation and still gives names.', set: { c: 'good' } },
+  ]}
+/>
+
+When is a plain bridge not what you want? Three other modes exist, set with `--network`:
+
+- `--network host`: the container uses the **host's** network stack. There is no port mapping, because a listener on 3000 is a listener on the host's 3000, and two containers cannot both take it. It gives up isolation for speed or for tools that must see host interfaces. It is a Linux feature, and Docker Desktop's VM limits it, so read the Desktop docs before relying on it.
+- `--network none`: loopback only, nothing else. Good for a job that processes local files and must not reach the network.
+- `--network container:shop-api`: share the namespace of another container. In it, `localhost:3000` is the shop API. The debugging lesson uses this to attach a tool to a container that has no shell.
+
+Overlay and macvlan drivers exist for multi-host and LAN-address set-ups; they are named here only.
+
+## Reaching the host: host.docker.internal
+<StepMeta short="Reach the host" kind="technique" />
+
+<Flow
+  label='A container connects to the special name host.docker.internal, which resolves to the host, where a Postgres outside Docker listens on 5432'
+  w={24}
+  h={10.5}
+  nodes={[
+    { id: 'api', label: 'shop-api', sub: 'in a container', x: 0.5, y: 4.2, w: 4.6, h: 2, kind: 'server' },
+    { id: 'gw', label: 'host.docker.internal', sub: 'name for the host', x: 8.7, y: 0.6, w: 6.6, h: 2, kind: 'external' },
+    { id: 'host', label: 'the laptop', sub: 'Postgres on :5432', x: 19, y: 4.2, w: 4.6, h: 2, kind: 'client' },
+  ]}
+  hops={[
+    { from: 'api', to: 'gw', label: 'connect :5432', note: 'The API needs a database that runs on the host, outside Docker: the company VPN client, an old local install, a tool.' },
+    { at: 'gw', note: 'Docker Desktop defines this name for you. On Linux you add it with --add-host=host.docker.internal:host-gateway.', tag: { gw: 'resolves' } },
+    { from: 'gw', to: 'host', label: 'to the host', kind: 'data', note: 'The connection leaves the bridge and arrives at the host.', set: { host: 'active' } },
+    { from: 'host', to: 'api', label: 'rows', kind: 'response', note: 'On a Linux host the service must listen on an address the container can reach, not only on 127.0.0.1.', set: { api: 'good', host: 'good' } },
+  ]}
+/>
+
+What if the thing you need runs on the host, not in Docker? Inside a container `localhost` is the container, so the host needs a name. Docker Desktop provides `host.docker.internal`. On Linux, ask for it when you start the container:
+
+```bash
+docker run --rm \
+  --add-host=host.docker.internal:host-gateway \
+  node:22-slim getent hosts host.docker.internal
+```
+
+The `host-gateway` value is a special word Docker replaces with the host's address on the bridge. The shop's `.env` then points at it:
+
+```ini
+DATABASE_URL=postgres://shop:shop-dev-password@host.docker.internal:5432/shop
+```
+
+Use this for things that cannot move into Docker. For the shop's own database, prefer a container on `shop-net`: names stay the same on every machine and nothing depends on what runs on the host.
+
+## Recap
+<StepMeta short="Recap" kind="recap" />
+
+<Flow
+  label='The default bridge has addresses only, a user-defined network adds DNS names, and host.docker.internal reaches the host'
+  w={24}
+  h={10}
+  nodes={[
+    { id: 'br', label: 'default bridge', sub: 'IPs only', x: 1, y: 3.9, w: 5.4, h: 2, kind: 'pattern' },
+    { id: 'net', label: 'shop-net', sub: 'names via DNS', x: 9.3, y: 3.9, w: 5.4, h: 2, kind: 'pattern' },
+    { id: 'hd', label: 'host.docker.internal', sub: 'the host', x: 16.8, y: 3.9, w: 6.8, h: 2, kind: 'pattern' },
+  ]}
+  hops={[
+    { at: 'br', note: 'No names, and addresses that change. Avoid it for your own containers.', set: { br: 'hot' } },
+    { from: 'br', to: 'net', label: 'create a network', kind: 'event', note: 'One docker network create gives containers working names through the embedded DNS.', set: { net: 'good' } },
+    { from: 'net', to: 'hd', label: 'when needed', kind: 'event', note: 'For a service that lives on the host, use the special name, with add-host on Linux.' },
+    { at: 'net', note: 'The shop API and Postgres meet on shop-net, and only the API publishes a port.', set: { hd: 'normal' } },
+  ]}
+/>
+
+What to remember:
+
+- **`localhost` is the container itself.** `ECONNREFUSED 127.0.0.1:5432` in an API container means the URL is wrong, not Postgres.
+- **The default bridge** gives addresses but no names, and the addresses change.
+- **A user-defined network** (`docker network create shop-net`) adds names through the embedded DNS at `127.0.0.11`; check with `getent hosts shop-db`.
+- **Aliases and extra networks** (`--network-alias`, `docker network connect`) shape who can reach whom.
+- **`host`, `none` and `container:`** are special modes; the plain bridge is the default for the shop.
+- **`host.docker.internal`** reaches the host; on Linux add `--add-host=host.docker.internal:host-gateway`.
+
+Next, [Published Ports, Firewalls & Proxies](#/devops/docker-exposure-firewall) asks what the outside world can reach once these containers run on a server.

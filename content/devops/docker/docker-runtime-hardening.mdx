@@ -1,0 +1,338 @@
+---
+title: "Hardening Containers at Run Time"
+order: 21
+group: "Security & Production"
+summary: "Shrink what a broken-into container can do: a non-root user, a read-only file system with tmpfs, dropping all capabilities, no-new-privileges, memory, CPU and process limits, never privileged or the Docker socket, and rootless Docker."
+minutes: 16
+level: advanced
+status: ready
+learn:
+  - text: What a default container hands an attacker who finds a bug in a dependency
+    step: 2
+  - text: Why the shop runs as the node user (UID 1000) and how to check it
+    step: 3
+  - text: How --read-only with --tmpfs stops an attacker from writing files
+    step: 4
+  - text: What --cap-drop ALL and no-new-privileges remove, and why the API loses nothing
+    step: 5
+  - text: How memory, CPU and process limits turn a runaway into one dead container
+    step: 6
+  - text: Why --privileged and the Docker socket undo every other flag
+    step: 7
+---
+
+One night Priya reads an advisory: a library the shop API uses to parse uploads can run attacker code. Nobody can patch
+before morning. The question for tonight is smaller than "is the code safe?": if someone does get in, how much can they
+do from inside the container?
+
+This lesson answers it with flags. Each one removes a power the shop API never uses. The kernel features behind them
+are in [How Containers Work](#/devops/ops-container-internals); here we only use them. It assumes the canonical shop
+image (`shop-api:dev`, built from the multi-stage Dockerfile, which ends in `USER node`) and the container names from
+the earlier lessons. The values (512 MB, 200 processes) are the shop team's own, illustrative numbers.
+
+Every step has a **flow** on the stage. Boxes are the attacker, the container and the host; messages are the attacker's
+moves.
+
+## A bug in a dependency
+<StepMeta short="The break-in" kind="problem" />
+
+<Flow
+  label="An attacker sends a crafted upload, runs commands inside the shop API container and starts reaching for the database and the host"
+  w={24}
+  h={10.5}
+  zones={[{ x: 6.2, y: 3.2, w: 6.4, h: 4.6, title: 'container shop-api' }]}
+  nodes={[
+    { id: 'att', label: 'attacker', sub: 'on the internet', x: 0.4, y: 4.2, w: 4.6, h: 2, kind: 'external' },
+    { id: 'api', label: 'shop API', sub: 'vulnerable library', x: 7.2, y: 4.2, w: 4.2, h: 2, kind: 'server' },
+    { id: 'db', label: 'Postgres', sub: 'db', x: 16, y: 0.8, w: 4, h: 2, kind: 'db' },
+    { id: 'host', label: 'host api-1', sub: 'Docker daemon', x: 16, y: 7.8, w: 4, h: 2, kind: 'server' },
+  ]}
+  hops={[
+    { from: 'att', to: 'api', label: 'crafted upload', kind: 'error', note: 'The bug lives in a dependency, so the shop code never sees anything wrong. The request is valid HTTP.', set: { api: 'hot' } },
+    { at: 'api', note: 'The library runs the attacker command inside the Node process. From now on the attacker is the shop API, with all its rights.', tag: { api: 'compromised' }, set: { api: 'down' } },
+    { from: 'api', to: 'db', label: 'read DATABASE_URL', kind: 'error', note: 'The password is in the process environment. The app needs it, so the attacker has it. Hardening cannot hide a secret the app itself needs; it shrinks what else the attacker can do.', set: { db: 'hot' } },
+    { from: 'api', to: 'host', label: 'look for a way out', kind: 'error', note: 'The attacker tries the file system, extra privileges and the host. Which of these work depends on how the container was started.', set: { host: 'hot' } },
+    { at: 'host', note: 'With no hardening, several of those doors are open. With the flags in this lesson, they are shut one by one.', tag: { host: 'goal' } },
+  ]}
+/>
+
+What does a break-in look like from inside? The attacker is not "in the server". The attacker is one process in one container, with exactly the rights that process had. You cannot make the bug disappear tonight, but you decide how big that process's powers are.
+
+The plan is to start from the container the shop runs today and remove power in layers. A layer that costs the API nothing is free security. If one fails, the next still limits the damage: this is **defence in depth**, several cheap barriers instead of one perfect one.
+
+## What a default container hands over
+<StepMeta short="Default powers" kind="idea" />
+
+<Flow
+  label="A default container gives the attacker a writable file system, a set of capabilities, no limits and a shell, which the flags remove one at a time"
+  w={24}
+  h={10.5}
+  nodes={[
+    { id: 'att', label: 'attacker', sub: 'inside the process', x: 0.4, y: 4.2, w: 4, h: 2, kind: 'external' },
+    { id: 'c', label: 'default container', sub: 'shop-api', x: 8.2, y: 4.2, w: 5.2, h: 2, kind: 'server' },
+    { id: 'fl', label: 'hardening flags', sub: 'this lesson', x: 17.4, y: 4.2, w: 5.2, h: 2, kind: 'pattern' },
+  ]}
+  hops={[
+    { from: 'att', to: 'c', label: 'what can I do?', note: 'The attacker has a shell-like power now. Ask what each default allows.' },
+    { at: 'c', note: 'Writable root file system: drop a tool, edit the code under dist, plant a backdoor.', tag: { c: 'can write' } },
+    { at: 'c', note: 'Default capabilities: a short list of root-like powers stays. Unlimited memory, CPU and processes: one fork bomb can starve api-1.', tag: { c: 'too much power' } },
+    { from: 'fl', to: 'c', label: 'remove each', kind: 'event', note: 'Each flag takes one of these away. The shop API uses none of them, so nothing it needs is lost.', set: { c: 'active' } },
+    { at: 'c', note: 'You can check each removal from outside with docker inspect and from inside with a failing command.', tag: { c: 'smaller' }, set: { c: 'good' } },
+  ]}
+/>
+
+Which defaults are generous? Docker starts a container with sensible isolation, tuned so that almost any image runs. "Almost any" is the problem: the shop is not almost any image. Four defaults give an attacker more than the API ever needs:
+
+- The **root file system is writable**, so files can be changed and added.
+- A **set of Linux capabilities** stays (root's powers in small pieces), including changing file owners.
+- **No limits** on memory, CPU or process count.
+- The image may start as `root`, if its Dockerfile has no `USER`.
+
+The shop's image already fixes the last one, which is the next step. The rest are flags you add when you start the container. Docker also applies its default **seccomp** profile, a filter on system calls, and an AppArmor or SELinux profile where the host has one. Leave both on.
+
+## Run as a non-root user
+<StepMeta short="Non-root" kind="technique" />
+
+<Flow
+  label="The image's USER node line makes the process run as UID 1000, so a write to a root-owned path or a privileged action fails"
+  w={24}
+  h={10.5}
+  nodes={[
+    { id: 'df', label: 'Dockerfile', sub: 'USER node', x: 0.4, y: 4.2, w: 3.8, h: 2, kind: 'plain' },
+    { id: 'api', label: 'shop API', sub: 'uid 1000 node', x: 8, y: 4.2, w: 3.8, h: 2, kind: 'server' },
+    { id: 'fs', label: 'root-owned files', sub: '/etc, /usr', x: 16, y: 0.8, w: 4.6, h: 2, kind: 'plain' },
+    { id: 'att', label: 'attacker', sub: 'same uid', x: 16, y: 7.8, w: 4.6, h: 2, kind: 'external' },
+  ]}
+  hops={[
+    { from: 'df', to: 'api', label: 'run as node', kind: 'event', note: 'The runtime stage ends with USER node. Every process the container starts is UID 1000, not 0.', tag: { api: 'uid 1000' }, set: { api: 'good' } },
+    { from: 'att', to: 'api', label: 'take over', kind: 'error', note: 'A bug in a dependency gives the attacker whatever user the app has. Here, that is node.', set: { att: 'hot' } },
+    { from: 'api', to: 'fs', label: 'edit /etc/passwd', kind: 'error', note: 'Root owns those files and node is not root, so the kernel answers permission denied.', set: { fs: 'down' } },
+    { at: 'api', note: 'Same container, but an attacker who would have been root is now a plain user with a home folder.', tag: { api: 'contained' } },
+  ]}
+/>
+
+Why not just run as root? Root in a container is UID 0, the same number as root on the host. Capabilities trim its power, but a container escape (a kernel bug, a mounted socket, one wrong flag) then lands as root on `api-1`. A process running as UID 1000 who escapes lands as UID 1000.
+
+The official `node` images ship a user called `node` with UID 1000, and the canonical Dockerfile ends its `runtime` stage with `USER node`. You can also set the user when you start a container, which overrides the image: `docker run --user 1000:1000 shop-api:dev`. Prove it from outside with `docker exec shop-api id`, which prints `uid=1000(node) gid=1000(node)`. Files from the image are owned by root and not writable by `node`; that is a feature (see [Files, Users & Permissions](#/devops/ops-files-permissions)).
+
+One catch: files a user must write need the matching owner. A host folder mounted into the container keeps the host's numeric owner, so a root-owned folder is not writable by UID 1000. The shop API writes no files, so it needs nothing here.
+
+## A read-only file system with tmpfs
+<StepMeta short="Read-only" kind="technique" />
+
+<Flow
+  label="With read-only set, a write to the root file system fails, while a tmpfs mount on tmp still accepts scratch files that vanish on stop"
+  w={24}
+  h={10.5}
+  zones={[{ x: 5.6, y: 0.2, w: 18.2, h: 10.1, title: 'container shop-api' }]}
+  nodes={[
+    { id: 'att', label: 'attacker', sub: 'uid 1000', x: 0.2, y: 4.2, w: 3.2, h: 2, kind: 'external' },
+    { id: 'api', label: 'shop API', sub: 'process', x: 7, y: 4.2, w: 3.8, h: 2, kind: 'server' },
+    { id: 'root', label: 'root file system', sub: 'read-only', x: 16.5, y: 1.2, w: 5.2, h: 2, kind: 'plain' },
+    { id: 'tmp', label: '/tmp', sub: 'tmpfs, in memory', x: 16.5, y: 7.4, w: 5.2, h: 2, kind: 'cache' },
+  ]}
+  hops={[
+    { from: 'att', to: 'api', label: 'run commands', kind: 'error', note: 'Same break-in as before. The attacker wants to leave something behind.', set: { att: 'hot' } },
+    { from: 'api', to: 'root', label: 'write /app/dist', kind: 'error', note: 'The root file system is mounted read-only. The write fails with Read-only file system, so the code cannot be edited or a tool dropped.', set: { root: 'down' } },
+    { from: 'api', to: 'tmp', label: 'write /tmp/x', kind: 'data', note: 'Scratch space is a separate in-memory mount. It works, so programs that need a temp file still run.', set: { tmp: 'active' } },
+    { at: 'tmp', note: 'tmpfs lives in RAM and is empty again after docker stop. Anything planted there does not survive a restart.', tag: { tmp: 'gone on stop' } },
+  ]}
+/>
+
+Why make the file system read-only? Most attacks want to keep something: a script, a modified file, a downloaded tool. If the whole root file system rejects writes, that fails. `--read-only` does exactly this; `--tmpfs /tmp` adds the one place that is writable, in memory only.
+
+Before you turn it on, learn what the app writes. `docker diff` lists the files a running container changed in its writable layer (`A` added, `C` changed, `D` deleted). The shop logs to stdout and keeps no files, so the list stays empty. Then start the container read-only:
+
+```bash
+docker run -d --name shop-api -p 3000:3000 \
+  --env-file .env \
+  --read-only --tmpfs /tmp \
+  shop-api:dev
+docker diff shop-api
+docker exec shop-api touch /app/hacked
+```
+
+`docker diff` prints nothing, and the `touch` fails:
+
+```text
+touch: cannot touch '/app/hacked': Read-only file system
+```
+
+If an app does write somewhere, you have two good options: a `--tmpfs` for scratch data (add `--tmpfs /var/cache/app` for a second path), or a named volume for data that must stay (see [Volumes, Bind Mounts & tmpfs](#/devops/docker-volumes-mounts)). Never undo `--read-only` to make a start-up error go away.
+
+## Drop capabilities and block escalation
+<StepMeta short="Caps, no-new-privs" kind="technique" />
+
+<Flow
+  label="Dropping all capabilities and setting no-new-privileges leaves the shop API with no extra powers, and a setuid program gains nothing"
+  w={24}
+  h={10.5}
+  nodes={[
+    { id: 'cli', label: 'docker run', sub: 'cap-drop ALL', x: 0.4, y: 4.2, w: 3.8, h: 2, kind: 'client' },
+    { id: 'api', label: 'shop API', sub: 'no capabilities', x: 7.2, y: 4.2, w: 3.8, h: 2, kind: 'server' },
+    { id: 'suid', label: 'setuid program', sub: 'would give root', x: 16, y: 0.8, w: 4.4, h: 2, kind: 'plain' },
+    { id: 'k', label: 'kernel', sub: 'checks each call', x: 16, y: 7.8, w: 4.4, h: 2, kind: 'external' },
+  ]}
+  hops={[
+    { from: 'cli', to: 'api', label: 'start with flags', kind: 'event', note: 'cap-drop ALL empties the capability list. security-opt no-new-privileges sets a flag that no later exec can undo.', tag: { api: 'caps: none' }, set: { api: 'good' } },
+    { from: 'api', to: 'k', label: 'bind port 3000', kind: 'data', note: 'The API listens on 3000. Ports above 1023 need no capability, so it starts and serves as before.', set: { k: 'active' } },
+    { from: 'api', to: 'suid', label: 'run it', kind: 'error', note: 'An attacker runs a setuid-root program hoping to become root. With no-new-privileges the kernel ignores the setuid bit.', tag: { suid: 'still uid 1000' }, set: { suid: 'down' } },
+    { from: 'api', to: 'k', label: 'chown, mount', kind: 'error', note: 'Changing owners or mounting disks needs capabilities. There are none, so the kernel returns Operation not permitted.', set: { k: 'hot' } },
+    { at: 'api', note: 'Nothing the shop needs is gone. Add a single capability back only when something proven needs it.', set: { k: 'normal' } },
+  ]}
+/>
+
+What do the two flags remove? **Capabilities** are root's powers cut into pieces; Docker keeps a short default list. `--cap-drop ALL` removes every one. The shop API only listens on port 3000, which needs none, so `ALL` costs nothing. A service that binds port 80 inside the container would add back exactly one: `--cap-add NET_BIND_SERVICE`.
+
+**`no-new-privileges`** stops a process from gaining rights through a **setuid** binary, a program that runs with its owner's rights (often root) whatever user starts it. `passwd` is one. With the flag, the kernel ignores that bit, so an attacker cannot climb from `node` to root by running one.
+
+```bash
+docker run -d --name shop-api -p 3000:3000 \
+  --env-file .env \
+  --read-only --tmpfs /tmp \
+  --cap-drop ALL \
+  --security-opt no-new-privileges:true \
+  shop-api:dev
+docker exec shop-api grep -E 'CapEff|NoNewPrivs' /proc/1/status
+```
+
+```text
+CapEff:	0000000000000000
+NoNewPrivs:	1
+```
+
+An empty capability mask and `NoNewPrivs: 1` confirm both. Check the seccomp profile on `api-1` with `docker info`: a `seccomp` entry with `profile=builtin` means the default filter is active. Do not turn it off with `--security-opt seccomp=unconfined` to silence an error; find the system call and allow that one.
+
+## Limits: memory, CPU and processes
+<StepMeta short="Limits" kind="technique" />
+
+<Flow
+  label="A memory limit makes a leaking process die with exit 137 and OOMKilled true, a pids limit stops a fork bomb, and neighbours keep running"
+  w={24}
+  h={10.5}
+  nodes={[
+    { id: 'api', label: 'shop-api', sub: '512 MB, 200 pids', x: 0.4, y: 4.2, w: 4.6, h: 2, kind: 'server' },
+    { id: 'k', label: 'kernel', sub: 'enforces limits', x: 9.2, y: 4.2, w: 4.2, h: 2, kind: 'external' },
+    { id: 'db', label: 'shop-db', sub: 'neighbour', x: 17.6, y: 0.8, w: 4.4, h: 2, kind: 'db' },
+    { id: 'ops', label: 'Sam', sub: 'on call', x: 17.6, y: 7.8, w: 4.4, h: 2, kind: 'client' },
+  ]}
+  hops={[
+    { from: 'api', to: 'k', label: 'allocate 600 MB', kind: 'error', note: 'A leak, or an attacker mining coins, keeps asking for memory. The limit was set with --memory 512m.', set: { api: 'hot' } },
+    { from: 'k', to: 'api', label: 'SIGKILL', kind: 'error', note: 'Over the limit, the kernel kills the process. Only this container dies, and the host stays healthy.', tag: { api: 'exit 137' }, set: { api: 'down' } },
+    { at: 'db', note: 'Without the limit the leak would grow until the host ran out of memory, and the kernel could pick shop-db instead. The limit keeps the blast radius to one container.', tag: { db: 'untouched' }, set: { db: 'good' } },
+    { from: 'k', to: 'ops', label: 'OOMKilled true', kind: 'event', note: 'docker inspect shows the reason in State.OOMKilled. Sam raises the limit or fixes the leak.', set: { ops: 'active' } },
+  ]}
+/>
+
+What does a limit protect? The host and the other containers. Without one, a runaway container (a bug, a leak or an attacker) can take every byte of memory and every process slot on `api-1`, and `shop-db` suffers with it. Three flags cover the cases:
+
+- `--memory 512m`: the most memory. Over it, the kernel kills the process.
+- `--cpus 1.0`: one core's worth of CPU time. Over it, the process is slowed, not killed.
+- `--pids-limit 200`: the most processes and threads. A fork bomb hits it and stops.
+
+They write the cgroup files from [How Containers Work](#/devops/ops-container-internals). Inside a container started with `--memory 512m --pids-limit 200`, `/sys/fs/cgroup/memory.max` reads `536870912` (512 × 1024 × 1024) and `pids.max` reads `200`.
+
+A container that leaks past 512 MB ends with exit code `137` (128 + 9, `SIGKILL`), and `docker inspect --format '{{.State.OOMKilled}}' shop-api` prints `true`. A leaking Node script run with a 20 MB limit shows exactly that. Pick limits from what the API uses under load plus headroom, and watch for exit 137 after a deploy; [Debugging Containers](#/devops/docker-debugging) covers reading it.
+
+## Never --privileged, never the socket
+<StepMeta short="Two red lines" kind="idea" />
+
+<Flow
+  label="A privileged container or a mounted Docker socket gives an attacker control of the host, so every earlier flag stops mattering"
+  w={24}
+  h={10.5}
+  zones={[{ x: 0.2, y: 3.2, w: 11, h: 4.6, title: 'container' }]}
+  nodes={[
+    { id: 'att', label: 'attacker', sub: 'in the container', x: 0.4, y: 4.2, w: 3.4, h: 2, kind: 'external' },
+    { id: 'sock', label: 'docker.sock', sub: 'mounted in', x: 7, y: 4.2, w: 3.6, h: 2, kind: 'plain' },
+    { id: 'dd', label: 'dockerd', sub: 'runs as root', x: 13.8, y: 4.2, w: 3.8, h: 2, kind: 'worker' },
+    { id: 'host', label: 'host api-1', sub: 'root on the machine', x: 19.6, y: 4.2, w: 3.8, h: 2, kind: 'server' },
+  ]}
+  hops={[
+    { from: 'att', to: 'sock', label: 'open the socket', kind: 'error', note: 'Someone mounted /var/run/docker.sock so the app could list containers. The attacker finds the file.', set: { sock: 'hot' } },
+    { from: 'sock', to: 'dd', label: 'start a container', kind: 'error', note: 'The socket is the daemon API. Whoever can write to it can ask the daemon for anything.', set: { dd: 'hot' } },
+    { from: 'dd', to: 'host', label: 'mount host root', kind: 'error', note: 'The new container is privileged and mounts the host root directory. The daemon runs as root, so it obeys.', set: { host: 'down' } },
+    { at: 'host', note: 'Read-only, non-root, no capabilities: all bypassed. Access to the socket is root-equivalent on the host.', tag: { host: 'root' } },
+  ]}
+/>
+
+Which flags undo everything else? Two. `--privileged` gives a container almost all of the host's capabilities and access to its devices, and switches off most protections. It exists for tools that manage the host itself, never for an app. If something only works with `--privileged`, find which single capability or device it needs and grant only that.
+
+The **Docker socket** (`/var/run/docker.sock`) is the daemon's API. The daemon runs as root, so a process that can use the socket can ask for a privileged container with the host's `/` mounted. That is why the same rule applies to the `docker` group: its members are root-equivalent on that machine ([Docker Engine & Your First Container](#/devops/docker-engine-first-run) showed this). Never mount the socket into an application container. A tool that really needs container information (a monitoring agent, say) should get a read-only view through a narrow proxy, or the work belongs on the host.
+
+## Rootless mode, and the same in Compose
+<StepMeta short="Rootless, Compose" kind="solution" />
+
+<Flow
+  label="Compose applies the same flags to the api service as a single block of keys, and rootless Docker maps container root to an unprivileged host user"
+  w={24}
+  h={10.5}
+  nodes={[
+    { id: 'file', label: 'compose.yaml', sub: 'api service', x: 0.3, y: 4.2, w: 4.2, h: 2, kind: 'plain' },
+    { id: 'dd', label: 'dockerd', sub: 'rootless or not', x: 7.5, y: 4.2, w: 4, h: 2, kind: 'worker' },
+    { id: 'api', label: 'shop-api', sub: 'hardened', x: 14.6, y: 4.2, w: 3.8, h: 2, kind: 'server' },
+    { id: 'host', label: 'host user', sub: 'unprivileged', x: 21, y: 4.2, w: 2.8, h: 2, kind: 'external' },
+  ]}
+  hops={[
+    { from: 'file', to: 'dd', label: 'docker compose up', note: 'The flags move into the file, so every start, on every host, uses them. A run command typed from memory does not.' },
+    { from: 'dd', to: 'api', label: 'create', kind: 'event', note: 'The daemon applies user, read_only, tmpfs, cap_drop, security_opt and limits when it creates the container.', set: { api: 'good' } },
+    { at: 'api', note: 'docker inspect shows the result: ReadonlyRootfs true, CapDrop ALL, the limits.', tag: { api: 'hardened' } },
+    { from: 'api', to: 'host', label: 'uid 0 maps to 1000', kind: 'data', note: 'In rootless mode the whole daemon runs as an ordinary user, so even container root is that user on the host.', set: { host: 'good' } },
+  ]}
+/>
+
+How do you keep these flags from being forgotten? Put them in `compose.yaml`, in the `api` service, and review them like code:
+
+```yaml
+services:
+  api:
+    image: shop-api:dev
+    init: true
+    user: "1000:1000"
+    read_only: true
+    tmpfs:
+      - /tmp
+    cap_drop:
+      - ALL
+    security_opt:
+      - no-new-privileges:true
+    mem_limit: 512m
+    cpus: 1.0
+    pids_limit: 200
+```
+
+Each key matches a flag from this lesson. This block shows only the hardening keys; the full service is in [Compose: The Shop Stack in One File](#/devops/docker-compose-basics). `docker compose config` prints the merged result so you can check it.
+
+Two settings go further, at the daemon level. **Rootless mode** runs the Docker daemon and the containers as an unprivileged user (`dockerd-rootless-setuptool.sh install` sets it up), so a container escape lands as that user. The cost is some limits, such as binding ports below 1024 needing extra set-up. **`userns-remap`** in `daemon.json` keeps a root daemon but maps container root to a high, unused host UID. Both rely on the user namespace from the fundamentals lesson. Hardening is no one-off: set the flags in the file, and rebuild the image often ([Secure Images](#/devops/docker-image-security) is next).
+
+## Recap
+<StepMeta short="Recap" kind="recap" />
+
+<Flow
+  label="Each layer of hardening removes one power from a compromised container, so the attacker ends with a small, contained process"
+  w={24}
+  h={10}
+  nodes={[
+    { id: 'u', label: 'non-root', sub: 'USER node', x: 0.1, y: 3.9, w: 4, h: 2, kind: 'pattern' },
+    { id: 'r', label: 'read-only', sub: 'plus tmpfs', x: 6.7, y: 3.9, w: 4, h: 2, kind: 'pattern' },
+    { id: 'c', label: 'no caps', sub: 'no-new-privs', x: 13.3, y: 3.9, w: 4, h: 2, kind: 'pattern' },
+    { id: 'l', label: 'limits', sub: 'memory, cpu, pids', x: 19.9, y: 3.9, w: 4, h: 2, kind: 'pattern' },
+  ]}
+  hops={[
+    { from: 'u', to: 'r', label: 'plus no writes', note: 'A plain user cannot edit system files, and now no user can edit the image.' },
+    { from: 'r', to: 'c', label: 'plus no powers', note: 'Files are fixed. Next the process loses the rights that remain.' },
+    { from: 'c', to: 'l', label: 'plus a ceiling', note: 'What is left cannot take the host down.' },
+    { at: 'l', note: 'Four flags the shop API never notices, and a break-in is a lot less useful.', set: { l: 'good' } },
+  ]}
+/>
+
+What to remember:
+
+- **A compromised app is one process** with the rights you gave it. Remove the ones it never uses.
+- **Run as non-root** (`USER node`, UID 1000).
+- **`--read-only` with `--tmpfs /tmp`** blocks writes; `docker diff` shows what an app needs.
+- **`--cap-drop ALL` and `no-new-privileges:true`** cost the API nothing; leave the default seccomp profile on.
+- **`--memory`, `--cpus`, `--pids-limit`** make a runaway die alone: exit `137` and `OOMKilled true`.
+- **Never `--privileged`, never the Docker socket**, and keep the flags in `compose.yaml`. Rootless mode and `userns-remap` shrink the daemon's reach too.
+
+Next, [Secure Images: Bases, Scanning & Pinning](#/devops/docker-image-security) makes the image itself smaller and cleaner.
