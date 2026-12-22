@@ -33,4 +33,5 @@ export const MODULE_ICONS: Record<string, IconName> = {
   express: 'express',
   nestjs: 'nestjs',
   docker: 'docker',
+  kubernetes: 'kubernetes',
 };

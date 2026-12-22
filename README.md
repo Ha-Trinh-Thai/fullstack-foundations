@@ -12,7 +12,7 @@ A personal course site for full-stack fundamentals, organized in eleven tracks:
 - **Go**: the language's fundamentals, from the go command and the compiler to interfaces, errors, generics, goroutines, channels, testing, net/http and profiling
 - **Frameworks & Libraries**: React, Vue and Angular, building the same shop three times, then Express building the Backend shop API and NestJS rebuilding it
 - **Testing**: manual testing and test design, then automated tests from unit to end-to-end, load and CI
-- **DevOps**: shipping and running the shop API: culture and DORA metrics, Linux and networking, CI, release strategies, config and secrets, cloud, containers and IaC, observability, incidents and supply-chain security, plus a hands-on Docker module
+- **DevOps**: shipping and running the shop API: culture and DORA metrics, Linux and networking, CI, release strategies, config and secrets, cloud, containers and IaC, observability, incidents and supply-chain security, plus hands-on Docker and Kubernetes modules
 
 Each lesson is a short series of steps. A step pairs a little text with a diagram that animates
 from one step to the next, plus callout cards. Your progress and theme are saved in the browser.

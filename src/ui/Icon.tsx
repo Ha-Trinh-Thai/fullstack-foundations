@@ -6,7 +6,7 @@ import {
   SkipForward, Smartphone, Sparkles, Terminal, Timer, User, Zap,
   type LucideIcon,
 } from 'lucide-react';
-import { siAngular, siDocker, siExpress, siGo, siNestjs, siPython, siReact, siRust, siVuedotjs } from 'simple-icons';
+import { siAngular, siDocker, siExpress, siGo, siKubernetes, siNestjs, siPython, siReact, siRust, siVuedotjs } from 'simple-icons';
 
 /**
  * Curated icon set (imported individually to keep the bundle small).
@@ -73,6 +73,7 @@ const brands = {
   angular: siAngular,
   express: siExpress,
   docker: siDocker,
+  kubernetes: siKubernetes,
   nestjs: siNestjs,
 } satisfies Record<string, { path: string }>;
 

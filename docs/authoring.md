@@ -662,6 +662,9 @@ After:
 - The Docker module (`content/devops/docker/`, slugs `docker-`) is hands-on and links the container fundamentals
   instead of repeating them; commands in `bash`, output in `text`, `.dockerignore` in `text`, Compose in `yaml`,
   `daemon.json` in `json`.
+- The Kubernetes module (`content/devops/kubernetes/`, slugs `k8s-`) is hands-on on a local kind cluster and links the
+  Docker and fundamentals lessons instead of repeating them; manifests in `yaml`, commands in `bash`, output in `text`;
+  put JSONPath, Helm templates and cron schedules in backticks.
 
 ## Build errors
 
