@@ -1,7 +1,7 @@
 # Foundations
 
 A course site for full-stack fundamentals: Vite + React 18 + TypeScript, lessons in MDX, tests with vitest.
-Eleven tracks (Generic CS, Frontend, Backend, System Design, TypeScript, Python, Rust, Go, Frameworks & Libraries, Testing, DevOps). See `README.md` for the architecture and
+Eleven tracks (Generic CS, Frontend, Backend, Testing, DevOps, System Design, TypeScript, Frameworks & Libraries, Python, Rust, Go). See `README.md` for the architecture and
 `docs/authoring.md` for every lesson rule.
 
 ## Commands
