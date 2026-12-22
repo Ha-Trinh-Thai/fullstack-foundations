@@ -1,0 +1,376 @@
+---
+title: "StatefulSets: Running Postgres"
+order: 16
+group: "Configuration & Storage"
+summary: "Run the shop's development Postgres in the cluster: stable names like db-0, a headless Service, volumeClaimTemplates for per-Pod storage, ordered rollout, what happens to PVCs on delete, and why production data stays in a managed database."
+minutes: 16
+level: advanced
+status: ready
+learn:
+  - text: Why a Deployment is the wrong tool for a database
+    step: 2
+  - text: How a StatefulSet and a headless Service give db-0 a stable name
+    step: 3
+  - text: How volumeClaimTemplates give each Pod its own claim
+    step: 5
+  - text: In which order a StatefulSet starts and updates Pods
+    step: 6
+  - text: What stays behind when you delete or scale down
+    step: 7
+  - text: Why two replicas are not replication
+    step: 8
+---
+
+The shop API needs a database in the kind cluster, the same way Compose gave it one. This lesson runs `postgres:17`
+there as a **StatefulSet**, the workload for Pods that need a lasting name and their own disk. It builds on
+[Volumes, PersistentVolumes & StorageClasses](#/devops/k8s-volumes-pvcs) and on headless Services from
+[Cluster DNS & Service Discovery](#/devops/k8s-dns-discovery).
+
+The image, its variables and backups with `pg_dump` are in [Running Postgres in a Container](#/devops/docker-postgres).
+This setup is for development and CI. Production keeps its data on `db-1`, and step 8 says why.
+
+## The cluster needs a database
+<StepMeta short="Need a db" kind="problem" />
+
+<Flow
+  label="The shop API in kind connects to a host named db, and nothing in the cluster answers yet"
+  w={24}
+  h={10}
+  nodes={[
+    { id: 'api', label: 'shop-api Pod', sub: 'DATABASE_URL: db', x: 0.5, y: 3.8, w: 5.5, h: 2.4, kind: 'server' },
+    { id: 'dns', label: 'CoreDNS', x: 9.5, y: 3.8, w: 4.5, h: 2.4, kind: 'worker' },
+    { id: 'db', label: 'db', sub: 'does not exist', x: 18.5, y: 3.8, w: 5, h: 2.4, kind: 'db', tone: 'down' },
+  ]}
+  hops={[
+    { from: 'api', to: 'dns', label: 'where is db?', note: 'The connection string from the Secrets lesson names the host db.' },
+    { from: 'dns', to: 'api', label: 'no such name', kind: 'error', note: 'No Service named db exists in the namespace.', set: { api: 'hot' } },
+    { at: 'api', note: 'So readiness fails and no request that needs the database works.', tag: { api: 'not ready' } },
+    { at: 'db', note: 'The goal: a Postgres called db, with data that survives a Pod restart.', tag: { db: 'to build' } },
+    { from: 'api', to: 'dns', label: 'retry', kind: 'error', note: 'The API keeps trying, so it recovers by itself once the database exists.' },
+  ]}
+/>
+
+In Compose, the `db` service gave the name `db` and a volume. In Kubernetes you build both yourself: a Service for the
+name, and a workload with storage for the server.
+
+Keeping the name `db` means `DATABASE_URL=postgres://shop:shop-dev-password@db:5432/shop` is the same string in Compose
+and in kind. The password is a development value.
+
+## Two replicas in a Deployment
+<StepMeta short="Why not" kind="problem" />
+
+<Flow
+  label="Two Postgres Pods from one Deployment try to use the same claim, although each server expects to be the only writer"
+  w={24}
+  h={10.5}
+  nodes={[
+    { id: 'dep', label: 'Deployment', sub: 'replicas: 2', x: 0.5, y: 4, w: 5, h: 2.4, kind: 'pattern' },
+    { id: 'a', label: 'pg-7f9c…-aa', x: 9.5, y: 0.8, w: 5, h: 2.2, kind: 'server' },
+    { id: 'b', label: 'pg-7f9c…-bb', x: 9.5, y: 7.4, w: 5, h: 2.2, kind: 'server' },
+    { id: 'pvc', label: 'one PVC', sub: 'one data folder', x: 18.5, y: 4, w: 5, h: 2.4, kind: 'db' },
+  ]}
+  hops={[
+    { from: 'dep', to: ['a', 'b'], label: 'create', kind: 'event', note: 'Both Pods come from one template, so both point at the same claim.' },
+    { from: 'a', to: 'pvc', label: 'writes', kind: 'data', note: 'The first server initialises the data folder and works.', set: { a: 'good' } },
+    { from: 'b', to: 'pvc', label: 'writes too', kind: 'error', note: 'A second server on the same files can corrupt them. On another node it may not even attach the disk.', set: { b: 'hot', pvc: 'down' } },
+    { at: 'dep', note: 'A Deployment treats Pods as interchangeable, with random names and no storage of their own.', tag: { dep: 'wrong tool' } },
+    { at: 'pvc', note: 'The result is a broken database, not a faster or safer one.' },
+  ]}
+/>
+
+Why does this fail? Postgres expects to be the only program writing its data folder. A Deployment gives you identical,
+nameless copies, which suits a stateless API and not a database.
+
+A database needs three things: a name that stays the same after a restart, a disk that follows that name, and a
+controlled order of starting and stopping. A **StatefulSet** provides all three.
+
+## Stable names: db-0 and a headless Service
+<StepMeta short="Identity" kind="idea" />
+
+<Flow
+  label="A headless Service called db publishes the Pod addresses, so db-0 keeps one DNS name even when its Pod is replaced"
+  w={24}
+  h={10.5}
+  nodes={[
+    { id: 'api', label: 'shop-api', x: 0.5, y: 4, w: 4.5, h: 2.4, kind: 'server' },
+    { id: 'svc', label: 'Service db', sub: 'clusterIP: None', x: 8, y: 4, w: 5.5, h: 2.4, kind: 'pattern' },
+    { id: 'pod', label: 'db-0', sub: 'Pod', x: 18.5, y: 0.8, w: 5, h: 2.2, kind: 'server' },
+    { id: 'new', label: 'db-0', sub: 'replacement', x: 18.5, y: 7.4, w: 5, h: 2.2, kind: 'server' },
+  ]}
+  hops={[
+    { from: 'api', to: 'svc', label: 'resolve db', note: 'The API asks for db and gets the Pod address directly. There is no virtual IP in between.' },
+    { from: 'svc', to: 'pod', label: 'db-0 address', kind: 'response', note: 'db-0 also has its own name, db-0.db.shop.svc.cluster.local.', set: { pod: 'good' } },
+    { from: 'svc', to: 'new', label: 'same name', kind: 'event', note: 'The Pod is deleted and recreated. It is called db-0 again, with a new IP behind the same name.', set: { pod: 'down', new: 'good' } },
+    { at: 'new', note: 'Clients keep using the name and never need to learn the new address.', tag: { new: 'same name' } },
+    { at: 'svc', note: 'The number is the identity, and the disk in step 5 follows it.' },
+  ]}
+/>
+
+StatefulSet Pods are numbered. The first is `db-0`, the second `db-1`, and a replaced Pod gets its old number back.
+
+The StatefulSet needs a **headless** Service (one with `clusterIP: None`), so that DNS returns the Pod addresses and
+gives each Pod its own name:
+
+```yaml
+apiVersion: v1
+kind: Service
+metadata:
+  name: db
+  namespace: shop
+spec:
+  clusterIP: None
+  selector:
+    app: db
+  ports:
+    - port: 5432
+```
+
+The API still connects to `db:5432`. The full name `db-0.db.shop.svc.cluster.local` reaches that particular Pod.
+
+## The StatefulSet
+<StepMeta short="The spec" kind="technique" />
+
+<Flow
+  label="The StatefulSet reads the password from the db-credentials Secret and creates the Pod db-0 running postgres:17"
+  w={24}
+  h={11.2}
+  nodes={[
+    { id: 'sec', label: 'db-credentials', sub: 'key: password', x: 0.5, y: 0.8, w: 5, h: 2.2, kind: 'external' },
+    { id: 'sts', label: 'StatefulSet db', sub: 'replicas: 1', x: 9, y: 4, w: 5.5, h: 2.4, kind: 'pattern' },
+    { id: 'pod', label: 'db-0', sub: 'postgres:17', x: 18.5, y: 4, w: 5, h: 2.4, kind: 'server' },
+    { id: 'svc', label: 'Service db', x: 9, y: 8.8, w: 5.5, h: 2.2, kind: 'plain' },
+  ]}
+  hops={[
+    { from: 'sts', to: 'svc', label: 'serviceName', kind: 'data', note: 'serviceName points at the headless Service that gives the Pod its DNS name.' },
+    { from: 'sec', to: 'sts', label: 'password', kind: 'data', note: 'The template refers to the Secret key, so no password is in the manifest.' },
+    { from: 'sts', to: 'pod', label: 'create db-0', kind: 'event', note: 'The controller creates the Pod from the template.', set: { pod: 'active' } },
+    { at: 'pod', note: 'On an empty data folder, the image creates the shop user and database.', tag: { pod: 'initdb' }, set: { pod: 'good' } },
+    { at: 'svc', note: 'Now the name db resolves to db-0, and the API can connect.' },
+  ]}
+/>
+
+First create the Secret, with the same dev password as Compose:
+
+```bash
+kubectl create secret generic db-credentials --namespace shop \
+  --from-literal=password=shop-dev-password
+```
+
+Then the top of `k8s/db.yaml`. It continues in the next step.
+
+```yaml
+apiVersion: apps/v1
+kind: StatefulSet
+metadata: { name: db, namespace: shop }
+spec:
+  serviceName: db
+  replicas: 1
+  selector: { matchLabels: { app: db } }
+  template:
+    metadata: { labels: { app: db } }
+    spec:
+      containers:
+        - name: postgres
+          image: postgres:17
+          ports: [{ containerPort: 5432 }]
+          env:
+            - { name: POSTGRES_USER, value: shop }
+            - { name: POSTGRES_DB, value: shop }
+            - name: POSTGRES_PASSWORD
+              valueFrom:
+                secretKeyRef: { name: db-credentials, key: password }
+```
+
+The `selector` must match the template labels, and `serviceName` must match the Service. The `env` entries are the three
+variables you used with `docker run`, with the password from the Secret.
+
+## A claim per Pod
+<StepMeta short="Claim template" kind="technique" />
+
+<Flow
+  label="The claim template creates pgdata-db-0 for the Pod db-0, and a replacement Pod mounts the same claim again"
+  w={24}
+  h={10.5}
+  nodes={[
+    { id: 'tpl', label: 'claim template', sub: 'pgdata', x: 0.5, y: 4, w: 5, h: 2.4, kind: 'pattern' },
+    { id: 'pvc', label: 'pgdata-db-0', sub: 'PVC', x: 9.5, y: 4, w: 4.5, h: 2.4, kind: 'db' },
+    { id: 'pod', label: 'db-0', x: 18.5, y: 0.8, w: 5, h: 2.2, kind: 'server' },
+    { id: 'new', label: 'db-0', sub: 'replacement', x: 18.5, y: 7.4, w: 5, h: 2.2, kind: 'server' },
+  ]}
+  hops={[
+    { from: 'tpl', to: 'pvc', label: 'create claim', kind: 'event', note: 'The claim name is the template name, then the Pod name.', set: { pvc: 'good' } },
+    { from: 'pvc', to: 'pod', label: 'mounted', kind: 'data', note: 'db-0 writes its database into its own claim.', tag: { pod: '3 rows' }, set: { pod: 'good' } },
+    { at: 'pod', note: 'The Pod is deleted, for example by a node drain. The claim stays.', set: { pod: 'down' }, tag: { pod: 'deleted' } },
+    { from: 'pvc', to: 'new', label: 'same claim', kind: 'data', note: 'The new db-0 mounts pgdata-db-0 again and finds the data.', set: { new: 'good' }, tag: { new: '3 rows' } },
+    { at: 'pvc', note: 'Each replica would get its own claim, so no two Pods share a data folder.' },
+  ]}
+/>
+
+Where does the data go? A **`volumeClaimTemplates`** entry is a claim pattern: the StatefulSet makes one claim from it
+for every Pod. Add the rest to the manifest. The first block goes inside the `postgres` container, the second under `spec`:
+
+```yaml
+env:
+  - name: PGDATA
+    value: /var/lib/postgresql/data/pgdata
+volumeMounts:
+  - name: pgdata
+    mountPath: /var/lib/postgresql/data
+```
+
+```yaml
+  volumeClaimTemplates:
+    - metadata:
+        name: pgdata
+      spec:
+        accessModes: ["ReadWriteOnce"]
+        resources:
+          requests:
+            storage: 1Gi
+```
+
+The `env` entry joins the list from step 4. The claim is named `pgdata-db-0`. It uses
+the default StorageClass, because the template names none.
+
+`PGDATA` points at a **subfolder** of the mount. Some fresh disks contain a `lost+found` folder, and Postgres refuses to
+initialise a folder that is not empty. A subfolder avoids that. The path fits major 17; newer majors change the layout,
+so read the image docs before upgrading.
+
+## Order, and checking it works
+<StepMeta short="Ordering" kind="idea" />
+
+<Flow
+  label="Pods are created from db-0 upwards, each waiting for the one before, and updated from the highest number down"
+  w={24}
+  h={10.5}
+  nodes={[
+    { id: 'sts', label: 'StatefulSet', x: 0.5, y: 4, w: 5, h: 2.4, kind: 'pattern' },
+    { id: 'p0', label: 'db-0', x: 9.5, y: 0.8, w: 5, h: 2.2, kind: 'server' },
+    { id: 'p1', label: 'db-1', sub: 'if replicas: 2', x: 9.5, y: 7.4, w: 5, h: 2.2, kind: 'server' },
+  ]}
+  hops={[
+    { from: 'sts', to: 'p0', label: 'create first', kind: 'event', note: 'Pods are created one at a time, lowest number first.', set: { p0: 'active' } },
+    { from: 'p0', to: 'sts', label: 'Ready', kind: 'response', note: 'The next Pod starts only after this one is Running and Ready.', set: { p0: 'good' } },
+    { from: 'sts', to: 'p1', label: 'then next', kind: 'event', note: 'Only now is db-1 created.', set: { p1: 'good' } },
+    { from: 'sts', to: 'p1', label: 'update first', kind: 'event', note: 'A rolling update goes the other way, highest number first, so db-0 changes last.', set: { p1: 'hot' } },
+    { at: 'sts', note: 'The order gives a database time to be ready before the next Pod joins.' },
+  ]}
+/>
+
+By default the policy is `OrderedReady`: create `db-0`, then `db-1`, and delete in reverse. Set `podManagementPolicy:
+Parallel` when order does not matter. Here `replicas` is 1, so you see only `db-0`.
+
+```bash
+kubectl apply -f k8s/db-service.yaml -f k8s/db.yaml
+kubectl get pods,pvc -n shop
+kubectl exec -n shop db-0 -- pg_isready -U shop -d shop
+```
+
+```text
+NAME       READY   STATUS    RESTARTS   AGE
+pod/db-0   1/1     Running   0          40s
+NAME          STATUS   CAPACITY   STORAGECLASS
+pgdata-db-0   Bound    1Gi        standard
+/var/run/postgresql:5432 - accepting connections
+```
+
+The output is trimmed. `pg_isready` answers from inside the Pod. A `1/1` here only means the container runs, because
+this manifest has no readiness probe; [Probes & Graceful Termination](#/devops/k8s-probes-lifecycle) adds that idea.
+
+## Delete and scale down
+<StepMeta short="PVCs stay" kind="idea" />
+
+<Flow
+  label="Deleting the StatefulSet or scaling it down removes Pods but keeps the claims and the data by default"
+  w={24}
+  h={10.5}
+  nodes={[
+    { id: 'sam', label: 'Sam', x: 0.5, y: 4, w: 4.5, h: 2.4, kind: 'client' },
+    { id: 'sts', label: 'StatefulSet db', x: 8, y: 4, w: 5.5, h: 2.4, kind: 'pattern' },
+    { id: 'pod', label: 'db-0', x: 18.5, y: 0.8, w: 5, h: 2.2, kind: 'server' },
+    { id: 'pvc', label: 'pgdata-db-0', sub: 'PVC', x: 18.5, y: 7.4, w: 5, h: 2.2, kind: 'db' },
+  ]}
+  hops={[
+    { from: 'sam', to: 'sts', label: 'delete', note: 'Sam removes the StatefulSet.' },
+    { from: 'sts', to: 'pod', label: 'remove Pod', kind: 'event', note: 'The Pods go with it.', set: { pod: 'down' } },
+    { at: 'pvc', note: 'The claim is left alone on purpose, so a slip does not destroy a database.', set: { pvc: 'good' }, tag: { pvc: 'kept' } },
+    { from: 'sam', to: 'sts', label: 'apply again', note: 'A new StatefulSet with the same names finds the old claim.' },
+    { from: 'sts', to: 'pvc', label: 'reuses', kind: 'data', note: 'The new db-0 gets the old data back, including the old password.' },
+  ]}
+/>
+
+Why does the data survive a delete? Claims made from a template are kept by default, both when you delete the
+StatefulSet and when you scale it down. The field `persistentVolumeClaimRetentionPolicy` can change that, in recent
+Kubernetes releases, with separate settings for deletion and scale-down.
+
+This is safe, and it surprises people twice:
+
+- A **fresh start** needs the claim removed: `kubectl delete pvc pgdata-db-0 -n shop`. With the StorageClass reclaim
+  policy `Delete` (kind's `standard`), that destroys the data.
+- A **new password** in the Secret does nothing for an existing database. Postgres reads `POSTGRES_PASSWORD` only when it
+  initialises an empty folder. Change it with `ALTER ROLE`.
+
+## Replicas are not replication
+<StepMeta short="Production" kind="case" />
+
+<Flow
+  label="Two StatefulSet replicas are two unrelated empty databases, while production uses the separate db-1 server"
+  w={24}
+  h={10.5}
+  zones={[{ x: 0.2, y: 0.2, w: 15, h: 10.2, title: 'kind cluster' }]}
+  nodes={[
+    { id: 'p0', label: 'db-0', sub: 'has orders', x: 1, y: 1.4, w: 5, h: 2.2, kind: 'server' },
+    { id: 'p1', label: 'db-1 Pod', sub: 'empty', x: 1, y: 7, w: 5, h: 2.2, kind: 'server' },
+    { id: 'api', label: 'shop-api', sub: 'shop-prod', x: 9.5, y: 4, w: 5, h: 2.4, kind: 'server' },
+    { id: 'ext', label: 'db-1.internal', sub: 'production', x: 18.5, y: 4, w: 5, h: 2.4, kind: 'external' },
+  ]}
+  hops={[
+    { at: 'p0', note: 'Ana places an order, and it is written to db-0.', set: { p0: 'good' } },
+    { at: 'p1', note: 'A second replica gets its own empty claim. No row ever moves between the two.', set: { p1: 'hot' }, tag: { p1: 'no orders' } },
+    { from: 'api', to: 'ext', label: 'DATABASE_URL', kind: 'data', note: 'In production the API connects to db-1.internal, a database run outside the cluster.', set: { ext: 'good' } },
+    { at: 'ext', note: 'There the team, or a provider, handles replication, failover, backups and upgrades.', tag: { ext: 'backups' } },
+    { at: 'api', note: 'The only change from kind to production is the value of DATABASE_URL.' },
+  ]}
+/>
+
+Does `replicas: 2` give you a standby copy? No. A StatefulSet gives names and disks. It knows nothing about Postgres, so
+two replicas are two separate, empty databases.
+
+Real replication has to be set up in the database itself (see [Replication](#/system-design/replication)), with
+failover when the primary dies and [backups](#/devops/ops-backups-dr) you have restored. An **operator** (a controller
+that knows one application) such as CloudNativePG automates much of it, and a managed database hands it to a provider.
+
+The shop keeps production on `db-1`, in the same way the Docker module did: the database is too important to run on the
+development recipe. The StatefulSet serves kind, dev and CI, where data can be thrown away.
+
+## Recap
+<StepMeta short="Recap" kind="recap" />
+
+<Flow
+  label="A headless Service names the Pod db-0, a claim template gives it storage, and production uses a database outside the cluster"
+  w={24}
+  h={10.5}
+  nodes={[
+    { id: 'svc', label: 'Service db', sub: 'headless', x: 0.5, y: 4.8, w: 5, h: 2.4, kind: 'plain' },
+    { id: 'pod', label: 'db-0', sub: 'postgres:17', x: 9.5, y: 4.8, w: 5, h: 2.4, kind: 'server' },
+    { id: 'pvc', label: 'pgdata-db-0', sub: 'PVC', x: 18.5, y: 4.8, w: 5, h: 2.4, kind: 'db' },
+    { id: 'sts', label: 'StatefulSet', x: 9.5, y: 0.2, w: 5, h: 2, kind: 'pattern' },
+  ]}
+  hops={[
+    { from: 'sts', to: 'pod', label: 'manages', kind: 'event', note: 'The controller keeps the numbered Pod running, in order.' },
+    { from: 'svc', to: 'pod', label: 'DNS name', kind: 'data', note: 'The headless Service gives the Pod a name that does not change.' },
+    { from: 'pod', to: 'pvc', label: 'data', kind: 'data', note: 'The claim from the template holds the database and outlives the Pod.', set: { pvc: 'good' } },
+    { at: 'pod', note: 'Good for kind and CI. Production data stays on db-1.', tag: { pod: 'dev only' } },
+    { at: 'svc', note: 'The API keeps the same connection string as in Compose.' },
+  ]}
+/>
+
+What to remember:
+
+- Use a **StatefulSet** when each Pod needs a stable name and its own storage.
+- Pair it with a **headless** Service; Pods are `db-0`, `db-1` and so on.
+- **`volumeClaimTemplates`** make one claim per Pod, such as `pgdata-db-0`, and claims stay after a delete.
+- Start order goes up; rolling updates go down.
+- Replicas are not replication. Use `db-1` or a managed database for production.
+
+Next, [Requests, Limits & QoS](#/devops/k8s-resources-qos) tells the scheduler what each Pod needs.

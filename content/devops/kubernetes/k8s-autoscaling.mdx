@@ -1,0 +1,336 @@
+---
+title: "Horizontal Pod Autoscaling"
+order: 19
+group: "Scheduling & Reliability"
+summary: "Scale the shop API with traffic: metrics-server, a HorizontalPodAutoscaler on CPU, how utilization is measured against requests, the scaling formula with real numbers, stabilization windows, removing replicas from the manifest, and what scales nodes."
+minutes: 16
+level: intermediate
+status: ready
+learn:
+  - text: Why the autoscaler needs metrics-server
+    step: 3
+  - text: How to write an HPA for shop-api on CPU utilization
+    step: 4
+  - text: How the desired replica count is calculated
+    step: 5
+  - text: Why scale-down waits while scale-up is quick
+    step: 6
+  - text: Why replicas must leave the manifest once an HPA owns it
+    step: 7
+---
+
+A Deployment keeps the number of Pods you wrote. Traffic does not respect that number. This lesson adds a
+**HorizontalPodAutoscaler** (HPA), a controller that changes `replicas` for you: *horizontal* means more copies, not
+bigger ones. The idea is explained in [Vertical vs Horizontal Scaling](#/system-design/vertical-horizontal), and it
+works here because the API keeps no state in memory ([Stateless Services](#/system-design/stateless)).
+
+The shop API runs in `shop-prod` with three replicas, each requesting `250m` of CPU.
+
+## One number cannot fit every hour
+<StepMeta short="Fixed count" kind="problem" />
+
+<Flow
+  label="Three fixed replicas are wasted at night and too few at noon"
+  w={24}
+  h={10}
+  nodes={[
+    { id: 'night', label: 'night traffic', sub: 'a trickle', x: 0.5, y: 0.6, w: 5, h: 2.4, kind: 'client' },
+    { id: 'noon', label: 'noon sale', sub: 'a flood', x: 0.5, y: 7, w: 5, h: 2.4, kind: 'client' },
+    { id: 'dep', label: 'Deployment', sub: 'replicas: 3', x: 9.5, y: 3.8, w: 5, h: 2.4, kind: 'pattern' },
+    { id: 'pods', label: '3 Pods', sub: 'fixed', x: 18.5, y: 3.8, w: 5, h: 2.4, kind: 'server' },
+  ]}
+  hops={[
+    { from: 'night', to: 'dep', label: 'few requests', note: 'At 03:00 three copies mostly idle. You pay for room nobody uses.' },
+    { from: 'dep', to: 'pods', label: 'keeps 3', note: 'The controller does exactly what the file says.', tag: { pods: 'idle' } },
+    { from: 'noon', to: 'dep', label: 'many requests', kind: 'event', note: 'At noon the same three face many times the load.' },
+    { at: 'pods', note: 'Latency climbs and requests fail, because nothing changes the count.', set: { pods: 'hot' }, tag: { pods: 'overload' } },
+    { at: 'dep', note: 'Someone would have to watch and edit the number by hand, day and night.', tag: { dep: 'static' } },
+  ]}
+/>
+
+Why not set `replicas: 10` and stop worrying? You would pay for ten Pods all night to serve a sale that lasts an hour.
+Set 3 and the sale breaks the shop. The right number changes with the traffic.
+
+## A sale at 12:00
+<StepMeta short="The sale" kind="problem" />
+
+<Flow
+  label="A sale starts and the three Pods reach ninety five percent of their CPU request while the autoscaler does not exist yet"
+  w={24}
+  h={10}
+  nodes={[
+    { id: 'ana', label: 'customers', sub: 'sale at 12:00', x: 0.5, y: 3.8, w: 5, h: 2.4, kind: 'client' },
+    { id: 'svc', label: 'Service', sub: 'shop-api', x: 9.5, y: 3.8, w: 4.5, h: 2.4, kind: 'pattern' },
+    { id: 'pods', label: '3 Pods', sub: 'request 250m', x: 18.5, y: 3.8, w: 5, h: 2.4, kind: 'server' },
+  ]}
+  hops={[
+    { from: 'ana', to: 'svc', label: 'POST /orders', note: 'The sale opens and many customers check out at once.' },
+    { from: 'svc', to: 'pods', label: 'spread load', note: 'The Service shares the requests among the three ready Pods.', set: { pods: 'active' } },
+    { at: 'pods', note: 'Each uses about 238m of CPU, which is 95% of its 250m request.', set: { pods: 'hot' }, tag: { pods: '95% CPU' } },
+    { from: 'svc', to: 'ana', label: 'slow answers', kind: 'error', note: 'Queues build inside the Pods, so checkout feels slow.' },
+    { at: 'svc', note: 'More copies would share the load. Someone has to notice and add them.', tag: { svc: 'needs help' } },
+  ]}
+/>
+
+The sale pushes each Pod to about `238m`, **95%** of the `250m` it requested. That percentage, usage divided by
+request, is what the autoscaler watches. Pods have no CPU limit here, so they can use more than 100% of the request
+when the node has spare CPU.
+
+What you want: at noon the count grows on its own, and in the evening it shrinks again. To do that, the cluster first
+needs to **see** the CPU use.
+
+## metrics-server and kubectl top
+<StepMeta short="Metrics" kind="technique" />
+
+<Flow
+  label="metrics-server collects CPU and memory from every node and serves them to kubectl top and to the autoscaler"
+  w={24}
+  h={10.5}
+  nodes={[
+    { id: 'kl', label: 'kubelets', sub: 'on each node', x: 0.5, y: 4, w: 5, h: 2.4, kind: 'worker' },
+    { id: 'ms', label: 'metrics-server', sub: 'kube-system', x: 9.5, y: 4, w: 5.5, h: 2.4, kind: 'worker' },
+    { id: 'top', label: 'kubectl top', sub: 'CLI', x: 18.5, y: 0.6, w: 5, h: 2.4, kind: 'client' },
+    { id: 'hpa', label: 'HPA controller', x: 18.5, y: 7.4, w: 5, h: 2.4, kind: 'worker' },
+  ]}
+  hops={[
+    { from: 'kl', to: 'ms', label: 'usage', kind: 'data', note: 'Each kubelet knows what its containers use, and metrics-server collects it regularly.' },
+    { at: 'ms', note: 'It keeps only the latest values. It is not a monitoring system with history.', tag: { ms: 'latest only' } },
+    { from: 'ms', to: 'top', label: 'resource API', kind: 'response', note: 'kubectl top reads them for you.', set: { top: 'good' } },
+    { from: 'hpa', to: 'ms', label: 'ask CPU', note: 'The autoscaler reads the same API on a regular loop.' },
+    { from: 'ms', to: 'hpa', label: 'CPU per Pod', kind: 'data', note: 'Without this component the HPA has no number and cannot act.', set: { hpa: 'good' } },
+  ]}
+/>
+
+Where does the CPU figure come from? From **metrics-server**, a small add-on that kind does not include. Download its
+release manifest, `components.yaml`, from the metrics-server project (or install it with Helm). On kind it usually needs
+the `--kubelet-insecure-tls` argument, because the node certificates are self-signed; use that only on a local cluster.
+
+```bash
+kubectl apply -f components.yaml
+kubectl wait --for=condition=available deployment/metrics-server \
+  -n kube-system --timeout=120s
+kubectl top pods -n shop -l app=shop-api
+```
+
+```text
+NAME                        CPU(cores)   MEMORY(bytes)
+shop-api-7d9f8b6c5d-x2k4q   238m         221Mi
+shop-api-7d9f8b6c5d-m8vtn   235m         214Mi
+shop-api-7d9f8b6c5d-q7zd2   240m         226Mi
+```
+
+`wait` blocks until the add-on is running. `top` then shows each Pod's current use (illustrative figures from the sale).
+Managed clusters often ship metrics-server already. For graphs and alerts you still need monitoring, as in
+[Metrics & Alerting](#/devops/ops-metrics-alerting).
+
+## The HorizontalPodAutoscaler
+<StepMeta short="HPA YAML" kind="technique" />
+
+<Flow
+  label="The HPA shop-api targets the Deployment with a CPU utilization goal of seventy percent between three and ten replicas"
+  w={24}
+  h={10}
+  nodes={[
+    { id: 'file', label: 'hpa.yaml', sub: 'k8s/', x: 0.5, y: 3.8, w: 4.8, h: 2.4, kind: 'plain' },
+    { id: 'hpa', label: 'HPA shop-api', sub: '3 to 10, 70%', x: 9.5, y: 3.8, w: 5, h: 2.4, kind: 'pattern' },
+    { id: 'dep', label: 'Deployment', sub: 'shop-api', x: 18.5, y: 3.8, w: 5, h: 2.4, kind: 'pattern' },
+  ]}
+  hops={[
+    { from: 'file', to: 'hpa', label: 'kubectl apply', note: 'You state a goal and bounds, not a schedule.' },
+    { from: 'hpa', to: 'dep', label: 'watches', note: 'It reads the CPU of the Pods behind this Deployment.', tag: { dep: 'target' } },
+    { at: 'hpa', note: 'The goal is 70% of the request on average, so about 175m per Pod. The headroom absorbs a spike while new Pods start.', tag: { hpa: '175m each' } },
+    { from: 'hpa', to: 'dep', label: 'set replicas', kind: 'event', note: 'It changes only the replica count. The Deployment and ReplicaSet do the rest.', set: { dep: 'good' } },
+    { at: 'dep', note: 'Never below 3, so a quiet night keeps the shop available; never above 10, so a bug cannot run away.' },
+  ]}
+/>
+
+The HPA is its own object, `k8s/hpa.yaml`:
+
+```yaml
+apiVersion: autoscaling/v2
+kind: HorizontalPodAutoscaler
+metadata:
+  name: shop-api
+  namespace: shop
+spec:
+  scaleTargetRef:
+    apiVersion: apps/v1
+    kind: Deployment
+    name: shop-api
+  minReplicas: 3
+  maxReplicas: 10
+  metrics:
+    - type: Resource
+      resource:
+        name: cpu
+        target:
+          type: Utilization
+          averageUtilization: 70
+```
+
+`scaleTargetRef` names what to scale. `metrics` says: keep the average CPU of the Pods at 70% of their **request**.
+That is why requests matter: a Pod with no CPU request has no percentage, and the HPA cannot scale on CPU. The request
+values come from [Requests, Limits & QoS](#/devops/k8s-resources-qos).
+
+## The formula
+<StepMeta short="Formula" kind="idea" />
+
+<Flow
+  label="With three Pods at one hundred and forty percent of target seventy the formula asks for six replicas"
+  w={24}
+  h={10.5}
+  nodes={[
+    { id: 'now', label: '3 Pods', sub: 'at 140%', x: 0.5, y: 4, w: 5, h: 2.4, kind: 'server' },
+    { id: 'hpa', label: 'HPA', sub: 'target 70%', x: 9.5, y: 4, w: 4.5, h: 2.4, kind: 'pattern' },
+    { id: 'dep', label: 'Deployment', x: 18.5, y: 4, w: 5, h: 2.4, kind: 'pattern' },
+  ]}
+  hops={[
+    { from: 'now', to: 'hpa', label: 'avg 140%', kind: 'data', note: 'Each Pod uses 350m on a 250m request.', set: { now: 'hot' } },
+    { at: 'hpa', note: 'Current replicas times current over target: 3 times 140 divided by 70 is 6.', tag: { hpa: '6' } },
+    { from: 'hpa', to: 'dep', label: 'replicas: 6', kind: 'event', note: 'Twice the copies, so each carries half the load.', set: { dep: 'good' } },
+    { at: 'now', note: 'Six Pods near 175m each is 70% of the request, which is the goal.', set: { now: 'good' }, tag: { now: '6 Pods' } },
+    { at: 'hpa', note: 'The result is always rounded up, and a small gap from the target is ignored.' },
+  ]}
+/>
+
+How many Pods does it ask for? One line of arithmetic:
+
+`desired = ceil(current × currentMetric / target)`
+
+`ceil` rounds up. Three examples with a target of 70%:
+
+| Now | Average CPU | Calculation | Result |
+|---|---|---|---|
+| 3 Pods | 140% | ceil(3 × 140 / 70) | 6 |
+| 3 Pods | 95% | ceil(3 × 95 / 70) = ceil(4.07) | 5 |
+| 6 Pods | 30% | ceil(6 × 30 / 70) = ceil(2.57) | 3 |
+
+So the sale from step 2, at 95%, adds two Pods. There is also a **tolerance** of about 10%: at 75% the ratio is 1.07,
+close enough to 1, and nothing changes. Without it the count would jump up and down around the target. The result is
+always kept between `minReplicas` and `maxReplicas`.
+
+## Fast up, slow down
+<StepMeta short="Stabilization" kind="technique" />
+
+<Flow
+  label="After the sale the load drops, but the autoscaler waits out a five minute window before it removes Pods"
+  w={24}
+  h={10}
+  nodes={[
+    { id: 'load', label: 'load', sub: 'falls', x: 0.5, y: 3.8, w: 4.5, h: 2.4, kind: 'client' },
+    { id: 'hpa', label: 'HPA', sub: '300 s window', x: 9.5, y: 3.8, w: 5, h: 2.4, kind: 'pattern' },
+    { id: 'pods', label: 'Pods', sub: 'now 6', x: 18.5, y: 3.8, w: 5, h: 2.4, kind: 'server' },
+  ]}
+  hops={[
+    { from: 'load', to: 'hpa', label: 'CPU 30%', kind: 'data', note: 'The sale ends and the formula now says 3.' },
+    { at: 'hpa', note: 'It does not act yet. It looks back over the last 300 s and takes the highest recommendation.', tag: { hpa: 'waiting' } },
+    { from: 'load', to: 'hpa', label: 'spike again', kind: 'event', note: 'A second wave arrives a minute later. The Pods are still there.' },
+    { from: 'hpa', to: 'pods', label: 'keep 6', note: 'Starting Pods takes time, so keeping them avoids a second slow start.', set: { pods: 'good' } },
+    { from: 'hpa', to: 'pods', label: 'later: 3', kind: 'event', note: 'Only after a quiet window do the extra Pods go.', tag: { pods: 'now 3' } },
+  ]}
+/>
+
+Why not remove Pods the moment load falls? Traffic is jumpy. Removing and re-adding Pods costs startup time, and the
+next spike finds you short.
+
+The default **scale-down stabilization window** is 300 seconds: the HPA scales down only to the highest number it wanted
+during those five minutes. Scaling up happens at once. You tune both under `spec.behavior`, for example with
+`scaleDown.stabilizationWindowSeconds`, or with policies that cap how many Pods change per minute. Start with the
+defaults and change them only when you see a problem.
+
+## replicas fights the HPA
+<StepMeta short="replicas" kind="problem" />
+
+<Flow
+  label="The manifest says three replicas, so every apply undoes the count the autoscaler chose"
+  w={24}
+  h={10.5}
+  nodes={[
+    { id: 'file', label: 'deployment.yaml', sub: 'replicas: 3', x: 0.5, y: 0.6, w: 5.2, h: 2.4, kind: 'plain' },
+    { id: 'hpa', label: 'HPA', sub: 'wants 6', x: 0.5, y: 7.2, w: 5.2, h: 2.4, kind: 'pattern' },
+    { id: 'dep', label: 'Deployment', x: 10, y: 4, w: 5, h: 2.4, kind: 'pattern' },
+    { id: 'pods', label: 'Pods', x: 18.5, y: 4, w: 5, h: 2.4, kind: 'server' },
+  ]}
+  hops={[
+    { from: 'hpa', to: 'dep', label: 'replicas: 6', kind: 'event', note: 'During the sale the HPA raises the count.', tag: { pods: '6' } },
+    { from: 'file', to: 'dep', label: 'deploy: 3', kind: 'error', note: 'A deploy applies the file and writes 3 over it.', set: { dep: 'hot' } },
+    { from: 'dep', to: 'pods', label: 'remove 3', kind: 'error', note: 'Half the Pods are stopped in the middle of the sale.', set: { pods: 'down' }, tag: { pods: '3' } },
+    { from: 'hpa', to: 'dep', label: 'back to 6', kind: 'event', note: 'The HPA notices and raises it again, but the shop has already slowed.' },
+    { at: 'file', note: 'Two owners, one field. The file must stop mentioning it.', tag: { file: 'remove it' } },
+  ]}
+/>
+
+Who decides the count now? The HPA. A `replicas` line in the manifest is a second owner, and every apply wins for a
+moment. Once an HPA exists, **remove `replicas`** from the production manifest. The shop does this in the `prod` overlay
+in [Packaging with Kustomize & Helm](#/devops/k8s-helm-kustomize), while the kind cluster, with no HPA, keeps
+`replicas: 2`.
+
+<Callout kind="watch-out" title="Removing the line">
+If you applied `replicas: 3` earlier, simply deleting the line and applying again can drop the count to 1 for a moment,
+because `apply` removes a field it used to manage. First run `kubectl apply edit-last-applied deployment/shop-api`
+with `-n shop`, delete `replicas` there, then delete it from the file.
+</Callout>
+
+## Other metrics, bigger Pods, more nodes
+<StepMeta short="Beyond CPU" kind="idea" />
+
+<Flow
+  label="The HPA asks for more Pods, the node autoscaler adds a node when they do not fit, and other metrics can drive the HPA"
+  w={24}
+  h={10.5}
+  nodes={[
+    { id: 'q', label: 'custom metric', sub: 'queue length', x: 0.5, y: 4, w: 5, h: 2.4, kind: 'queue' },
+    { id: 'hpa', label: 'HPA', sub: 'more Pods', x: 9.5, y: 4, w: 5, h: 2.4, kind: 'pattern' },
+    { id: 'pend', label: 'Pending Pod', sub: 'no room', x: 18.5, y: 0.6, w: 5, h: 2.4, kind: 'server' },
+    { id: 'ca', label: 'node autoscaler', sub: 'adds nodes', x: 18.5, y: 7.4, w: 5, h: 2.4, kind: 'worker' },
+  ]}
+  hops={[
+    { from: 'q', to: 'hpa', label: 'via adapter', kind: 'data', note: 'CPU is not the only signal. An adapter can feed request rate or queue length to the HPA.' },
+    { from: 'hpa', to: 'pend', label: 'add Pods', kind: 'event', note: 'The HPA only raises a number. It never creates nodes.', set: { pend: 'hot' } },
+    { at: 'pend', note: 'If no node has room for the request, the new Pod stays Pending.', tag: { pend: 'unplaced' } },
+    { from: 'pend', to: 'ca', label: 'no capacity', kind: 'event', note: 'A node autoscaler sees the waiting Pod.' },
+    { at: 'ca', note: 'It adds a node, and the scheduler places the Pod there.', set: { ca: 'good', pend: 'good' } },
+  ]}
+/>
+
+Is CPU enough? Often not. A service that mostly waits on a database can be overloaded with low CPU. The HPA can use
+**custom** or **external** metrics, such as requests per second or queue length, through an adapter: Prometheus Adapter,
+or KEDA.
+
+Two other autoscalers solve different problems, and are only named here.
+
+- The **Vertical Pod Autoscaler** (VPA) changes a Pod's *requests*, not the number of Pods.
+- The **cluster autoscaler** or Karpenter changes the number of **nodes**, so new Pods have somewhere to run.
+
+The database is the usual real limit: ten API Pods open ten connection pools against one Postgres.
+
+## Recap
+<StepMeta short="Recap" kind="recap" />
+
+<Flow
+  label="metrics-server feeds the HPA, which sets the replica count of the Deployment"
+  w={24}
+  h={10}
+  nodes={[
+    { id: 'ms', label: 'metrics-server', sub: 'CPU use', x: 0.5, y: 3.8, w: 5.5, h: 2.4, kind: 'worker' },
+    { id: 'hpa', label: 'HPA shop-api', sub: '70%, 3 to 10', x: 9.8, y: 3.8, w: 5, h: 2.4, kind: 'pattern' },
+    { id: 'dep', label: 'Deployment', sub: 'no replicas', x: 18.5, y: 3.8, w: 5, h: 2.4, kind: 'pattern' },
+  ]}
+  hops={[
+    { from: 'ms', to: 'hpa', label: 'usage', kind: 'data', note: 'The controller compares use with the request.' },
+    { at: 'hpa', note: 'Multiply by the ratio, round up, clamp to the bounds.', tag: { hpa: 'ceil' } },
+    { from: 'hpa', to: 'dep', label: 'replicas', kind: 'event', note: 'Up quickly, down after a quiet window.', set: { dep: 'good' } },
+    { at: 'dep', note: 'The manifest no longer sets the count.', tag: { dep: 'HPA owns' } },
+    { at: 'ms', note: 'No metrics, no scaling.' },
+  ]}
+/>
+
+- The HPA needs **metrics-server**; `kubectl top` uses it too.
+- Utilization is usage divided by the **request**, so set requests first.
+- `desired = ceil(current × currentMetric / target)`, with a tolerance of about 10%.
+- Scale-down waits 300 s by default. Scale-up does not.
+- Remove `replicas` from the manifest once an HPA owns it.
+- Custom metrics, VPA and node autoscalers cover what CPU scaling cannot.
+
+Next, [Scheduling, Spreading & Disruption Budgets](#/devops/k8s-scheduling-disruptions) makes sure those Pods do not
+all sit on one node.

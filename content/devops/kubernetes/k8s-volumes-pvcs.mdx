@@ -1,0 +1,354 @@
+---
+title: "Volumes, PersistentVolumes & StorageClasses"
+order: 15
+group: "Configuration & Storage"
+summary: "Keep data when Pods come and go: emptyDir for scratch space, PersistentVolumeClaims and the PersistentVolumes that satisfy them, StorageClasses and dynamic provisioning, access modes, reclaim policies, and why node-local storage pins a Pod."
+minutes: 16
+level: intermediate
+status: ready
+learn:
+  - text: What happens to files when a Pod is replaced
+    step: 2
+  - text: When emptyDir is enough, and when it is not
+    step: 3
+  - text: How a PersistentVolumeClaim, a StorageClass and a PersistentVolume fit together
+    step: 4
+  - text: What the access modes allow
+    step: 6
+  - text: Why deleting a claim can delete the data
+    step: 7
+  - text: Why node-local and zonal storage pin a Pod to a place
+    step: 8
+---
+
+A Pod's file system is temporary. When the Pod is replaced, whatever the container wrote is gone. The shop API has been
+fine with that, because its data lives in Postgres. This lesson covers the other cases: scratch files, uploaded files,
+and the disk a database needs.
+
+The same problem on one Docker host is [Volumes, Bind Mounts & tmpfs](#/devops/docker-volumes-mounts). Protecting the
+data is [Backups & Disaster Recovery](#/devops/ops-backups-dr). Running Postgres on these volumes is the next lesson.
+
+## Files live and die with a Pod
+<StepMeta short="Lost files" kind="problem" />
+
+<Flow
+  label="A container writes a file to its own file system, and the replacement Pod starts from a clean image without it"
+  w={24}
+  h={10}
+  nodes={[
+    { id: 'dep', label: 'Deployment', sub: 'shop-api', x: 0.5, y: 3.8, w: 5, h: 2.4, kind: 'pattern' },
+    { id: 'old', label: 'Pod A', sub: 'writes /app/tmp', x: 9.5, y: 0.8, w: 5, h: 2.2, kind: 'server' },
+    { id: 'new', label: 'Pod B', sub: 'clean image', x: 9.5, y: 7, w: 5, h: 2.2, kind: 'server' },
+    { id: 'layer', label: 'writable layer', sub: 'a file', x: 18.5, y: 0.8, w: 5, h: 2.2, kind: 'db' },
+  ]}
+  hops={[
+    { from: 'old', to: 'layer', label: 'write file', kind: 'data', note: 'Files the container writes go to a thin layer on top of the image.', tag: { layer: '1 file' } },
+    { from: 'dep', to: 'old', label: 'replace', kind: 'event', note: 'A rollout, a node failure or an eviction removes the Pod.', set: { old: 'down', layer: 'down' }, tag: { layer: 'deleted' } },
+    { from: 'dep', to: 'new', label: 'create', kind: 'event', note: 'The replacement is a new Pod built from the same image.', set: { new: 'good' } },
+    { at: 'new', note: 'It has no file. Nothing was copied over, because Pods are disposable by design.', tag: { new: 'empty' } },
+    { at: 'dep', note: 'So anything worth keeping has to live outside the Pod, in a volume or another service.' },
+  ]}
+/>
+
+Kubernetes treats Pods as replaceable. That is what makes rollouts and self-healing work, and it is also why anything
+you want to keep must live **outside** the Pod's own file system.
+
+A **volume** is a directory that Kubernetes adds to a container. Different volume types live for different lengths of
+time, and picking one is picking that lifetime.
+
+## A restarted Pod with empty uploads
+<StepMeta short="Uploads" kind="problem" />
+
+<Flow
+  label="Ana uploads a photo to one replica, but a later request reaches another replica that never had the file"
+  w={24}
+  h={10.5}
+  nodes={[
+    { id: 'ana', label: 'Ana', x: 0.5, y: 4, w: 4.5, h: 2.4, kind: 'client' },
+    { id: 'svc', label: 'Service', sub: 'shop-api', x: 8, y: 4, w: 4.5, h: 2.4, kind: 'pattern' },
+    { id: 'a', label: 'Pod A', sub: '/app/uploads', x: 17.5, y: 0.8, w: 6, h: 2.2, kind: 'server' },
+    { id: 'b', label: 'Pod B', sub: '/app/uploads', x: 17.5, y: 7.4, w: 6, h: 2.2, kind: 'server' },
+  ]}
+  hops={[
+    { from: 'ana', to: 'svc', label: 'upload photo', note: 'Suppose the team adds photo uploads that save files to a local folder.' },
+    { from: 'svc', to: 'a', label: 'POST', note: 'The Service picks Pod A, which writes the file to its own disk.', tag: { a: 'mug.jpg' }, set: { a: 'active' } },
+    { from: 'ana', to: 'svc', label: 'view photo', note: 'The next request is a different connection.' },
+    { from: 'svc', to: 'b', label: 'GET', kind: 'error', note: 'Pod B has no such file and returns 404. A restart of Pod A would lose it altogether.', tag: { b: '404' }, set: { b: 'hot' } },
+    { at: ['a', 'b'], note: 'Every replica needs to see the same files, and a local folder cannot give that.' },
+  ]}
+/>
+
+The code worked on one laptop with one process. On a cluster it breaks twice: two replicas do not share a disk, and a
+replaced Pod loses its own.
+
+The usual answer for uploads is **object storage** (see [Cloud Building Blocks](#/devops/ops-cloud-basics)), which
+keeps the API stateless. Kubernetes volumes cover the cases that need a real file system, such as scratch space and a
+database. The rest of this lesson is about those.
+
+## emptyDir: scratch space
+<StepMeta short="emptyDir" kind="technique" />
+
+<Flow
+  label="An emptyDir survives a container restart inside the Pod but is deleted together with the Pod"
+  w={24}
+  h={10}
+  nodes={[
+    { id: 'pod', label: 'Pod', x: 9.5, y: 0.5, w: 5, h: 2.4, kind: 'server' },
+    { id: 'c', label: 'api container', x: 0.5, y: 6.5, w: 5, h: 2.4, kind: 'server' },
+    { id: 'dir', label: 'emptyDir', sub: '/app/tmp', x: 18.5, y: 6.5, w: 5, h: 2.4, kind: 'db' },
+  ]}
+  hops={[
+    { from: 'pod', to: 'dir', label: 'create', kind: 'event', note: 'The directory is created empty when the Pod is placed on a node.' },
+    { from: 'c', to: 'dir', label: 'write', kind: 'data', note: 'The container writes a temporary file.', tag: { dir: 'report.csv' } },
+    { at: 'c', note: 'The container crashes and restarts in the same Pod. The directory and file are still there.', tag: { c: 'restarted' }, set: { c: 'hot' } },
+    { from: 'pod', to: 'dir', label: 'delete Pod', kind: 'error', note: 'Removing the Pod removes the directory and its contents for good.', set: { dir: 'down' }, tag: { dir: 'gone' } },
+    { at: 'dir', note: 'So use it only for data you can afford to lose or rebuild.' },
+  ]}
+/>
+
+An **`emptyDir`** is a directory created with the Pod and deleted with it. It fits caches, temporary exports and files
+shared between containers of one Pod. These fields go in `spec.template.spec`:
+
+```yaml
+volumes:
+  - name: scratch
+    emptyDir: {}
+  - name: fast
+    emptyDir:
+      medium: Memory
+containers:
+  - name: api
+    volumeMounts:
+      - name: scratch
+        mountPath: /app/tmp
+      - name: fast
+        mountPath: /app/cache
+```
+
+The first volume uses the node's disk. The second, `medium: Memory`, is a tmpfs: fast, held in RAM, and counted against
+the container's memory. Other volume types include `configMap` and `secret`, which you have seen. `hostPath` mounts a
+folder of the node into the Pod; avoid it, because it ties the Pod to one node and exposes the host.
+
+## Claims, classes and volumes
+<StepMeta short="PVC and PV" kind="idea" />
+
+<Flow
+  label="A claim asks for storage, the StorageClass provisions a PersistentVolume that satisfies it, and the two are bound"
+  w={24}
+  h={10.5}
+  nodes={[
+    { id: 'pvc', label: 'PVC', sub: 'I need 1Gi', x: 0.5, y: 6.5, w: 5, h: 2.4, kind: 'db' },
+    { id: 'sc', label: 'StorageClass', sub: 'provisioner', x: 9.5, y: 0.5, w: 5, h: 2.4, kind: 'pattern' },
+    { id: 'pv', label: 'PV', sub: 'a real disk, 1Gi', x: 18.5, y: 6.5, w: 5, h: 2.4, kind: 'db' },
+  ]}
+  hops={[
+    { from: 'pvc', to: 'sc', label: 'class name', note: 'The claim states a size and an access mode, and names a class. It does not say where the disk is.' },
+    { from: 'sc', to: 'pv', label: 'provision', kind: 'event', note: 'The class runs a provisioner that creates real storage.' },
+    { from: 'pv', to: 'pvc', label: 'bound', kind: 'response', note: 'The volume and claim are tied together, one to one.', set: { pvc: 'good', pv: 'good' } },
+    { at: 'pvc', note: 'A Pod mounts the claim by name. The Pod never needs to know which disk is behind it.', tag: { pvc: 'Bound' } },
+    { at: 'pv', note: 'Delete the Pod and the claim and volume stay, ready for the next Pod.' },
+  ]}
+/>
+
+Three objects split the job:
+
+- A **PersistentVolume** (PV) is a piece of storage that exists in the cluster. It is not inside any namespace.
+- A **PersistentVolumeClaim** (PVC) is a namespaced request: how much, how it is accessed, which class.
+- A **StorageClass** names a provisioner and its settings. With **dynamic provisioning**, the PV is created when a PVC
+  needs it.
+
+```yaml
+apiVersion: v1
+kind: PersistentVolumeClaim
+metadata:
+  name: uploads
+  namespace: shop
+spec:
+  accessModes: ["ReadWriteOnce"]
+  storageClassName: standard
+  resources:
+    requests:
+      storage: 1Gi
+```
+
+A Pod then uses it as a volume: `persistentVolumeClaim` with `claimName: uploads`. The claim stays when the Pod goes, so
+the next Pod that mounts it sees the same files. If no class can provision the claim, it stays `Pending`.
+
+## Dynamic provisioning in kind
+<StepMeta short="In kind" kind="technique" />
+
+<Flow
+  label="In kind the claim waits in Pending until a Pod uses it, then the local-path provisioner creates a volume on that node"
+  w={24}
+  h={10.5}
+  nodes={[
+    { id: 'pvc', label: 'PVC uploads', sub: 'Pending', x: 0.5, y: 4, w: 5, h: 2.4, kind: 'db' },
+    { id: 'pod', label: 'Pod', sub: 'mounts uploads', x: 9.5, y: 0.8, w: 5, h: 2.2, kind: 'server' },
+    { id: 'prov', label: 'local-path', sub: 'provisioner', x: 9.5, y: 7.4, w: 5, h: 2.2, kind: 'worker' },
+    { id: 'pv', label: 'PV', sub: 'on one node', x: 18.5, y: 4, w: 5, h: 2.4, kind: 'db' },
+  ]}
+  hops={[
+    { at: 'pvc', note: 'You apply the claim. No Pod uses it yet, so nothing is created.', tag: { pvc: 'Pending' } },
+    { from: 'pod', to: 'pvc', label: 'first use', note: 'A Pod that mounts it is scheduled to a node.' },
+    { from: 'pvc', to: 'prov', label: 'provision', kind: 'event', note: 'Now the provisioner knows which node to build the volume on.' },
+    { from: 'prov', to: 'pv', label: 'create', kind: 'data', note: 'It creates a volume on the disk of that node.', set: { pv: 'good' } },
+    { from: 'pv', to: 'pvc', label: 'bound', kind: 'response', note: 'The claim turns Bound, and the Pod starts.', set: { pvc: 'good' }, tag: { pvc: 'Bound' } },
+  ]}
+/>
+
+kind ships one StorageClass called `standard`, so a claim works with no setup.
+
+```bash
+kubectl get storageclass
+kubectl apply -f k8s/uploads-pvc.yaml
+kubectl get pvc -n shop
+```
+
+```text
+NAME                 PROVISIONER             RECLAIMPOLICY   VOLUMEBINDINGMODE
+standard (default)   rancher.io/local-path   Delete          WaitForFirstConsumer
+NAME      STATUS    VOLUME   CAPACITY   STORAGECLASS   AGE
+uploads   Pending                       standard       5s
+```
+
+The output is trimmed to the columns that matter. `Pending` is not an error here: `WaitForFirstConsumer` means the
+volume is created only when a Pod uses the claim. The local-path provisioner stores it on one node's disk, so it is
+for development. A managed cluster has classes backed by network disks, through **CSI drivers** (the plug-ins that
+connect storage systems to Kubernetes).
+
+## Access modes
+<StepMeta short="Access modes" kind="idea" />
+
+<Flow
+  label="A ReadWriteOnce volume can be used by Pods on one node only, so a Pod on a second node cannot attach it"
+  w={24}
+  h={10.5}
+  zones={[
+    { x: 0.2, y: 0.2, w: 11, h: 4.4, title: 'shop-worker' },
+    { x: 0.2, y: 6, w: 11, h: 4.4, title: 'shop-worker2' },
+  ]}
+  nodes={[
+    { id: 'a', label: 'Pod A', x: 3, y: 1.4, w: 5, h: 2.2, kind: 'server' },
+    { id: 'b', label: 'Pod B', x: 3, y: 7.2, w: 5, h: 2.2, kind: 'server' },
+    { id: 'pv', label: 'PV', sub: 'ReadWriteOnce', x: 17.5, y: 4, w: 6, h: 2.4, kind: 'db' },
+  ]}
+  hops={[
+    { from: 'a', to: 'pv', label: 'mount', kind: 'data', note: 'Pod A on shop-worker attaches the volume.', set: { a: 'good' }, tag: { pv: 'in use' } },
+    { from: 'b', to: 'pv', label: 'mount', kind: 'error', note: 'Pod B on another node asks for the same volume, which is allowed on one node only.', set: { b: 'down' }, tag: { b: 'stuck' } },
+    { at: 'b', note: 'Two Pods on the same node could share it. That surprises people who read Once as one Pod.' },
+    { at: 'pv', note: 'ReadWriteOncePod limits it to a single Pod, when the storage driver supports that.' },
+    { at: 'a', note: 'A shared claim therefore limits where replicas can run.' },
+  ]}
+/>
+
+An **access mode** says how many nodes or Pods may use a volume at once.
+
+| Mode | Meaning |
+|---|---|
+| `ReadWriteOnce` | read and write by Pods on **one node** |
+| `ReadOnlyMany` | read by many nodes |
+| `ReadWriteMany` | read and write by many nodes |
+| `ReadWriteOncePod` | read and write by **one Pod** (stable since 1.29) |
+
+Not every storage system supports every mode. Network file systems can offer `ReadWriteMany`; a block disk usually
+offers only `ReadWriteOnce`. So a Deployment with three replicas sharing one claim often fails to start the second and
+third Pod. For a database, `ReadWriteOncePod` is a useful guard against two writers.
+
+## Reclaim policy
+<StepMeta short="Reclaim" kind="idea" />
+
+<Flow
+  label="With the Delete policy, removing the claim removes the volume and its data, while Retain keeps the volume for manual recovery"
+  w={24}
+  h={10.5}
+  nodes={[
+    { id: 'sam', label: 'Sam', x: 0.5, y: 4, w: 4.5, h: 2.4, kind: 'client' },
+    { id: 'pvc', label: 'PVC', x: 8, y: 4, w: 4.5, h: 2.4, kind: 'db' },
+    { id: 'del', label: 'PV', sub: 'Delete', x: 17.5, y: 0.8, w: 6, h: 2.2, kind: 'db' },
+    { id: 'ret', label: 'PV', sub: 'Retain', x: 17.5, y: 7.4, w: 6, h: 2.2, kind: 'db' },
+  ]}
+  hops={[
+    { from: 'sam', to: 'pvc', label: 'delete PVC', note: 'Sam cleans up a namespace and removes the claim.', set: { pvc: 'down' } },
+    { from: 'pvc', to: 'del', label: 'Delete', kind: 'error', note: 'With this policy the volume and the real disk go too. The data is gone.', set: { del: 'down' }, tag: { del: 'data lost' } },
+    { from: 'pvc', to: 'ret', label: 'Retain', kind: 'data', note: 'With this policy the volume stays, marked Released, until a person handles it.', set: { ret: 'good' }, tag: { ret: 'data kept' } },
+    { at: 'ret', note: 'Retain is not a backup, and it leaves a disk you still pay for and must clean up.' },
+    { at: 'sam', note: 'So check the reclaim policy before deleting any claim that holds real data.' },
+  ]}
+/>
+
+What happens to the data when a claim is deleted? The volume's **`reclaimPolicy`** decides.
+
+- **`Delete`** (the default for dynamically created volumes): deleting the PVC deletes the PV and the storage behind it.
+- **`Retain`**: the PV and its data stay. A person must clean up or re-use it.
+
+kind's `standard` class uses `Delete`, which is fine for throwaway data. Deleting a namespace deletes its claims too,
+so the data goes with it. For anything that matters, choose `Retain` in the class or on the volume, and take
+[backups](#/devops/ops-backups-dr) anyway: a `Retain` policy does not help against a bad `DELETE` statement.
+
+## Zones, waiting and growing
+<StepMeta short="Placement" kind="idea" />
+
+<Flow
+  label="A disk created in one zone cannot follow a Pod to another zone, so provisioning waits for the Pod to be placed first"
+  w={24}
+  h={10.5}
+  zones={[
+    { x: 9, y: 0.2, w: 14.8, h: 4.4, title: 'zone-a' },
+    { x: 9, y: 6, w: 14.8, h: 4.4, title: 'zone-b' },
+  ]}
+  nodes={[
+    { id: 'sch', label: 'scheduler', x: 0.5, y: 4, w: 5, h: 2.4, kind: 'worker' },
+    { id: 'pod', label: 'Pod', x: 10, y: 1.4, w: 4.5, h: 2.2, kind: 'server' },
+    { id: 'disk', label: 'disk', sub: 'in zone-a', x: 18, y: 1.4, w: 4.5, h: 2.2, kind: 'db' },
+    { id: 'other', label: 'node-2', x: 10, y: 7.2, w: 4.5, h: 2.2, kind: 'server' },
+  ]}
+  hops={[
+    { from: 'sch', to: 'pod', label: 'place first', note: 'With WaitForFirstConsumer the scheduler chooses the node before any disk exists.' },
+    { from: 'pod', to: 'disk', label: 'provision', kind: 'data', note: 'The disk is then created in the same zone as that node.', set: { disk: 'good' }, tag: { disk: 'zone-a' } },
+    { from: 'disk', to: 'other', label: 'cannot attach', kind: 'error', note: 'A zonal disk cannot be attached to a node in another zone.', set: { other: 'hot' } },
+    { at: 'sch', note: 'So the Pod can only run again in zone-a, or it stays Pending.', tag: { sch: 'pinned' } },
+    { at: 'pod', note: 'Plan where data lives first, because the Pod has to follow it.' },
+  ]}
+/>
+
+A volume has a place. A node-local volume (like kind's) exists on one node, and a cloud block disk usually exists in one
+**zone**. Once a Pod's data is there, the scheduler can only run it where the data is.
+
+- **`volumeBindingMode: WaitForFirstConsumer`** delays creating the disk until the Pod has a node, so the disk lands in
+  the right zone.
+- **`allowVolumeExpansion: true`** on a class lets you raise a claim's `storage` value later. Without it, the size is
+  fixed. Shrinking is not supported.
+- **VolumeSnapshots** take a point-in-time copy, and **CSI drivers** supply most storage types.
+
+## Recap
+<StepMeta short="Recap" kind="recap" />
+
+<Flow
+  label="Scratch data goes in an emptyDir, data that must survive goes in a claim backed by a volume from a StorageClass"
+  w={24}
+  h={10}
+  nodes={[
+    { id: 'pod', label: 'Pod', x: 0.5, y: 3.8, w: 4.5, h: 2.4, kind: 'server' },
+    { id: 'tmp', label: 'emptyDir', sub: 'dies with Pod', x: 9, y: 0.5, w: 5, h: 2.2, kind: 'plain' },
+    { id: 'pvc', label: 'PVC', sub: 'survives', x: 9, y: 7.2, w: 5, h: 2.2, kind: 'db' },
+    { id: 'pv', label: 'PV', sub: 'real disk', x: 18.5, y: 7.2, w: 5, h: 2.2, kind: 'db' },
+  ]}
+  hops={[
+    { from: 'pod', to: 'tmp', label: 'scratch', kind: 'data', note: 'Temporary files need no more than this.' },
+    { from: 'pod', to: 'pvc', label: 'keep', kind: 'data', note: 'Data that must outlive the Pod goes through a claim.' },
+    { from: 'pvc', to: 'pv', label: 'bound', kind: 'response', note: 'A StorageClass provisions the volume behind the claim.', set: { pv: 'good' } },
+    { at: 'pv', note: 'The reclaim policy decides what happens when the claim is deleted.', tag: { pv: 'check policy' } },
+    { at: 'tmp', note: 'Uploads are a third case: put them in object storage and keep the API stateless.' },
+  ]}
+/>
+
+What to remember:
+
+- A Pod's own files disappear with it. Put lasting data in a volume or an external service.
+- **`emptyDir`** lives as long as the Pod; avoid `hostPath`.
+- A **PVC** requests, a **StorageClass** provisions, a **PV** stores.
+- **`ReadWriteOnce`** means one node, not one Pod.
+- With `reclaimPolicy` `Delete`, removing the claim removes the data.
+- Node-local and zonal disks decide where the Pod can run.
+
+Next, [StatefulSets: Running Postgres](#/devops/k8s-statefulsets) puts a database on top of these volumes.

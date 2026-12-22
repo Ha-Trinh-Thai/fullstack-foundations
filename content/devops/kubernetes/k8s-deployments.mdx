@@ -1,0 +1,378 @@
+---
+title: "Deployments & ReplicaSets"
+order: 5
+group: "Workloads"
+summary: "Keep the shop API running without watching it: a Deployment that owns a ReplicaSet that owns Pods, selectors and template labels, self-healing when a Pod dies, scaling replicas, and reading the ownership chain."
+minutes: 15
+level: beginner
+status: ready
+learn:
+  - text: Why bare Pods do not survive a node restart or a deletion
+    step: 2
+  - text: How a Deployment manifest describes the Pods you want
+    step: 3
+  - text: How a Deployment owns a ReplicaSet that owns Pods
+    step: 4
+  - text: Why the selector must match the template labels and never changes
+    step: 5
+  - text: How self-healing and scaling follow from one desired count
+    step: 6
+---
+
+In [Pods: The Smallest Unit](#/devops/k8s-pods) you created a Pod by hand, deleted it, and nothing came back. That is
+fine for a throwaway shell. It is not how you run a shop. This lesson hands the job to a **controller**: you say "two
+copies of the shop API", and the cluster keeps that true.
+
+You work in the kind cluster `shop`, in the namespace `shop`, with the ConfigMap `shop-api-config` already applied. The
+image is `shop-api:dev`, loaded with `kind load docker-image`. Running several identical copies only works because the
+shop keeps no state in its memory, which [Stateless Services](#/system-design/stateless) explains.
+
+## Who keeps two copies running?
+<StepMeta short="Keep it up" kind="problem" />
+
+<Flow
+  label="A Pod crashes away at night and nobody notices until a customer request fails"
+  w={24}
+  h={10}
+  nodes={[
+    { id: 'pod', label: 'shop-api Pod', sub: 'created by hand', x: 0.5, y: 3.8, w: 5, h: 2.4, kind: 'server' },
+    { id: 'ana', label: 'Ana', sub: 'customer', x: 10, y: 3.8, w: 4.5, h: 2.4, kind: 'client' },
+    { id: 'sam', label: 'Sam', sub: 'asleep', x: 19, y: 3.8, w: 4.5, h: 2.4, kind: 'client' },
+  ]}
+  hops={[
+    { at: 'pod', note: 'At 03:00 someone, or something, removes the only Pod.', set: { pod: 'down' }, tag: { pod: 'gone' } },
+    { from: 'ana', to: 'pod', label: 'GET /products', kind: 'error', note: 'Nothing answers. The cluster was never told that this Pod matters.' },
+    { from: 'ana', to: 'sam', label: 'complaint', kind: 'event', note: 'The first alarm is a person. Repair waits until Sam wakes up.', set: { sam: 'hot' } },
+    { at: 'sam', note: 'A shop needs something that watches the count and repairs it at any hour.', tag: { sam: 'by hand' } },
+  ]}
+/>
+
+A shop is open at night. What happens when the Pod that serves it disappears and nobody is looking? With a Pod made by
+hand, nothing happens. The cluster did what you asked, once, and has no memory that you wanted it to stay.
+
+You want to state the goal, "keep the shop API running", and let the cluster hold you to it. The rest of the lesson
+builds that, one object at a time.
+
+## Two bare Pods and a restart
+<StepMeta short="Bare Pods" kind="problem" />
+
+<Flow
+  label="Sam creates two bare shop API Pods on two worker nodes, one node is lost and nothing replaces the Pod that was on it"
+  w={24}
+  h={10.5}
+  zones={[
+    { x: 8.5, y: 0.3, w: 7, h: 9.9, title: 'cluster shop' },
+  ]}
+  nodes={[
+    { id: 'sam', label: 'Sam', x: 0.5, y: 4, w: 4, h: 2.2, kind: 'client' },
+    { id: 'p1', label: 'shop-api-1', sub: 'shop-worker', x: 9.5, y: 1, w: 5, h: 2.2, kind: 'server' },
+    { id: 'p2', label: 'shop-api-2', sub: 'shop-worker2', x: 9.5, y: 7.2, w: 5, h: 2.2, kind: 'server' },
+    { id: 'ana', label: 'Ana', sub: 'customer', x: 19, y: 4, w: 4.5, h: 2.2, kind: 'client' },
+  ]}
+  hops={[
+    { from: 'sam', to: ['p1', 'p2'], label: 'apply Pod', note: 'Sam writes two Pod manifests by hand, one per copy, so that one can fail and the other still serves.', set: { p1: 'good', p2: 'good' } },
+    { at: 'p2', note: 'The node under shop-api-2 goes down. Its Pod is gone with it, and after a few minutes the cluster evicts the record.', set: { p2: 'down' }, tag: { p2: 'lost' } },
+    { from: 'ana', to: 'p1', label: 'GET /products', note: 'The surviving copy takes all the traffic. One more failure and the shop is down.', set: { p1: 'hot' } },
+    { at: 'sam', note: 'No object in the cluster says "there should be two". Nobody replaces the lost Pod until Sam notices.', tag: { sam: 'by hand' } },
+  ]}
+/>
+
+What does a bare Pod promise? Only that the kubelet on its node restarts its **containers** if they exit. It does not
+promise that the Pod itself exists. A Pod belongs to one node. If that node dies, or someone runs `kubectl delete pod`,
+the Pod is gone and nothing creates another.
+
+The missing piece is a statement of intent: "two copies of this Pod, always". Then something has to compare that number
+with reality and act on the difference. That is the reconciliation loop from
+[Cluster Architecture](#/devops/k8s-cluster-architecture), and Kubernetes ships a controller for exactly this.
+
+## The Deployment manifest
+<StepMeta short="Deployment YAML" kind="technique" />
+
+<Flow
+  label="The deployment.yaml file is applied through kubectl to the API server, which stores it in etcd for the controller to read"
+  w={24}
+  h={10}
+  nodes={[
+    { id: 'file', label: 'deployment.yaml', sub: 'k8s/', x: 0.5, y: 3.8, w: 4.8, h: 2.2, kind: 'plain' },
+    { id: 'api', label: 'API server', x: 9.5, y: 3.8, w: 4.5, h: 2.2, kind: 'worker' },
+    { id: 'etcd', label: 'etcd', x: 18.5, y: 0.5, w: 4.5, h: 2.2, kind: 'db' },
+    { id: 'ctl', label: 'Deployment controller', x: 17.5, y: 7.2, w: 6, h: 2.2, kind: 'worker' },
+  ]}
+  hops={[
+    { from: 'file', to: 'api', label: 'kubectl apply', note: 'You send the desired state. You do not send a list of steps.', tag: { file: 'replicas: 2' } },
+    { from: 'api', to: 'etcd', label: 'store', kind: 'data', note: 'The API server checks the object and saves it. From now on the wish outlives your terminal.', set: { etcd: 'good' } },
+    { from: 'api', to: 'ctl', label: 'new object', kind: 'event', note: 'The controller watches Deployments, so it hears about this one at once.', set: { ctl: 'active' } },
+    { at: 'ctl', note: 'It sees two wanted and none running, and it starts to close the gap.', tag: { ctl: 'have 0' } },
+  ]}
+/>
+
+A **Deployment** is an object that says which Pods you want and how many. Its file has two parts that matter. The first
+names it and says how many copies (`replicas`) and which Pods count as its own (`selector`). Here it is, the start of
+`k8s/deployment.yaml`:
+
+```yaml
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: shop-api
+  namespace: shop
+  labels:
+    app: shop-api
+spec:
+  replicas: 2
+  selector:
+    matchLabels:
+      app: shop-api
+```
+
+The rest of the file is the **template**: the Pod to stamp out. It is the Pod spec from the last lesson, without a
+`name`, because the controller names each copy.
+
+```yaml
+  template:
+    metadata:
+      labels:
+        app: shop-api
+    spec:
+      containers:
+        - name: api
+          image: shop-api:dev
+          ports:
+            - name: http
+              containerPort: 3000
+          envFrom:
+            - configMapRef:
+                name: shop-api-config
+```
+
+The template sits under `spec`, at the same indent as `replicas`. Because the tag is `dev` and not `latest`, the
+kubelet's default pull policy is `IfNotPresent`, so it uses the image you loaded into kind. `envFrom` gives the
+container `NODE_ENV`, `PORT` and `LOG_LEVEL`. Secrets such as the database URL are still missing, and step 8 deals with
+that.
+
+## Deployment, ReplicaSet, Pods
+<StepMeta short="Ownership" kind="idea" />
+
+<Flow
+  label="The Deployment creates a ReplicaSet, and the ReplicaSet creates two Pods that carry the pod template hash label"
+  w={24}
+  h={10.5}
+  nodes={[
+    { id: 'dep', label: 'Deployment', sub: 'shop-api', x: 0.5, y: 4, w: 4.5, h: 2.4, kind: 'pattern' },
+    { id: 'rs', label: 'ReplicaSet', sub: 'shop-api-7d9f8b6c5d', x: 9, y: 4, w: 5.8, h: 2.4, kind: 'pattern' },
+    { id: 'a', label: 'shop-api-…-x2k4q', sub: 'shop-worker', x: 18.5, y: 0.6, w: 5.2, h: 2.2, kind: 'server' },
+    { id: 'b', label: 'shop-api-…-m8vtn', sub: 'shop-worker2', x: 18.5, y: 7.6, w: 5.2, h: 2.2, kind: 'server' },
+  ]}
+  hops={[
+    { from: 'dep', to: 'rs', label: 'create', kind: 'event', note: 'The Deployment does not create Pods itself. It creates a ReplicaSet for this exact template.', tag: { rs: 'replicas 2' } },
+    { from: 'rs', to: ['a', 'b'], label: 'create Pod', kind: 'event', note: 'The ReplicaSet has one job: keep this many matching Pods alive.', set: { a: 'active', b: 'active' } },
+    { at: ['a', 'b'], note: 'Each Pod carries a pod-template-hash label, so Pods from different templates never mix.', tag: { a: 'hash 7d9f8b6c5d', b: 'hash 7d9f8b6c5d' } },
+    { from: 'a', to: 'rs', label: 'owner', kind: 'response', note: 'Every Pod records its owner, and the ReplicaSet records the Deployment. Deleting the top deletes the chain.' },
+  ]}
+/>
+
+Why the middle object? A **ReplicaSet** keeps a number of Pods alive for one template. A Deployment manages ReplicaSets,
+so that a new template can get a new ReplicaSet while the old one still exists. That is how updates work in the
+[next lesson](#/devops/k8s-rolling-updates). Apply the file and read the chain.
+
+```bash
+kubectl apply -f k8s/deployment.yaml
+kubectl get deploy,rs,pods -l app=shop-api -n shop
+```
+
+```text
+NAME                       READY   UP-TO-DATE   AVAILABLE   AGE
+deployment.apps/shop-api   0/2     2            0           20s
+
+NAME                                  DESIRED   CURRENT   READY   AGE
+replicaset.apps/shop-api-7d9f8b6c5d   2         2         0       20s
+
+NAME                            READY   STATUS             RESTARTS     AGE
+pod/shop-api-7d9f8b6c5d-x2k4q   0/1     CrashLoopBackOff   1 (8s ago)   20s
+pod/shop-api-7d9f8b6c5d-m8vtn   0/1     CrashLoopBackOff   1 (7s ago)   20s
+```
+
+The names tell the chain: Deployment `shop-api`, ReplicaSet `shop-api-` plus a hash of the template, then a random
+suffix per Pod. `-l app=shop-api` selects by label. The Pods crash because the shop needs `DATABASE_URL` and
+`JWT_SECRET` to start. The controllers do their job anyway: two Pods exist, as asked. The output is illustrative and
+your hash differs.
+
+## The selector must match
+<StepMeta short="Selector" kind="technique" />
+
+<Flow
+  label="The selector app shop-api matches the labels of the template and the two Pods, but not a Pod with another label"
+  w={24}
+  h={10.5}
+  nodes={[
+    { id: 'sel', label: 'selector', sub: 'app: shop-api', x: 0.5, y: 4, w: 5, h: 2.4, kind: 'pattern' },
+    { id: 'tpl', label: 'template labels', sub: 'app: shop-api', x: 9.5, y: 0.5, w: 5.5, h: 2.2, kind: 'plain' },
+    { id: 'pods', label: 'two Pods', sub: 'app: shop-api', x: 9.5, y: 4.2, w: 5.5, h: 2.2, kind: 'server' },
+    { id: 'other', label: 'db-0', sub: 'app: db', x: 9.5, y: 7.9, w: 5.5, h: 2.2, kind: 'db' },
+  ]}
+  hops={[
+    { from: 'sel', to: 'tpl', label: 'must match', note: 'The API server rejects a Deployment whose selector does not match its own template.', set: { tpl: 'good' } },
+    { from: 'sel', to: 'pods', label: 'counts', kind: 'data', note: 'The ReplicaSet counts the Pods that match. This count is compared with replicas.', set: { pods: 'good' }, tag: { pods: '2 of 2' } },
+    { from: 'sel', to: 'other', label: 'no match', kind: 'error', note: 'A Pod with another label is invisible to this controller, so a database Pod is never touched.', set: { other: 'normal' } },
+    { at: 'sel', note: 'The selector is fixed after creation. Changing it would silently orphan the old Pods.', tag: { sel: 'immutable' } },
+  ]}
+/>
+
+How does a controller know which Pods are its own? Not by name. It uses a **selector**, a label query. Here
+`matchLabels` with `app: shop-api` picks every Pod in the namespace with that label (the ReplicaSet adds its
+`pod-template-hash` to the query as well).
+
+Two rules follow.
+
+- **Template labels must match the selector.** With `app: shop-api` in the selector and `app: shop` in the template, the
+  apply fails with a message saying the selector does not match the template labels. Otherwise the controller would
+  create Pods it cannot see and keep creating more.
+- **`spec.selector` is immutable.** Editing it on an existing Deployment fails with `field is immutable`. To change it
+  you delete the Deployment and create a new one.
+
+So choose a short, stable label and leave it alone. Version labels do not belong in the selector.
+
+## Delete a Pod and get a new one
+<StepMeta short="Self-healing" kind="solution" />
+
+<Flow
+  label="Sam deletes one Pod, the ReplicaSet sees one of two running and creates a replacement with a new name"
+  w={24}
+  h={10.5}
+  nodes={[
+    { id: 'sam', label: 'Sam', x: 0.5, y: 4, w: 4, h: 2.2, kind: 'client' },
+    { id: 'old', label: 'shop-api-…-x2k4q', sub: 'shop-worker', x: 9, y: 0.5, w: 5.5, h: 2.2, kind: 'server' },
+    { id: 'rs', label: 'ReplicaSet', sub: 'wants 2', x: 9, y: 7.8, w: 5.5, h: 2.2, kind: 'pattern' },
+    { id: 'new', label: 'shop-api-…-q7zd2', sub: 'new Pod', x: 18.5, y: 4, w: 5.2, h: 2.2, kind: 'server' },
+  ]}
+  hops={[
+    { from: 'sam', to: 'old', label: 'delete pod', kind: 'error', note: 'Sam removes a Pod. A crashed node would look much the same to the controller.', set: { old: 'down' } },
+    { from: 'old', to: 'rs', label: 'one is gone', kind: 'event', note: 'The ReplicaSet watches its Pods, so it learns at once that only one is left.', tag: { rs: 'have 1' } },
+    { from: 'rs', to: 'new', label: 'create', note: 'It does not revive the old Pod. It makes a new one from the template, with a new name and IP.', set: { new: 'active' } },
+    { at: 'new', note: 'Within seconds the count is 2 again. Nobody was paged.', set: { new: 'good' }, tag: { rs: 'have 2' } },
+  ]}
+/>
+
+Try it with the Pod name from your own output:
+
+```bash
+kubectl delete pod shop-api-7d9f8b6c5d-x2k4q -n shop
+kubectl get pods -l app=shop-api -n shop -w
+```
+
+The list shows the old Pod terminating and a new name appearing almost at once, without waiting for the old one to
+finish. `-w` keeps watching until you press Ctrl-C. The ReplicaSet does not care **which** Pods exist, only how many
+match. This is why your app must not keep anything important inside one Pod: the replacement starts empty.
+
+In plain words: you do not repair Pods. You state a number, and the cluster replaces whatever is missing.
+
+## Scaling replicas
+<StepMeta short="Scaling" kind="technique" />
+
+<Flow
+  label="Scaling to three changes only the replica count, so the same ReplicaSet creates one more Pod"
+  w={24}
+  h={10.5}
+  nodes={[
+    { id: 'cli', label: 'kubectl scale', sub: 'CLI', x: 0.5, y: 4, w: 4.5, h: 2.2, kind: 'client' },
+    { id: 'dep', label: 'Deployment', sub: 'replicas: 3', x: 9, y: 4, w: 4.5, h: 2.2, kind: 'pattern' },
+    { id: 'rs', label: 'ReplicaSet', sub: 'same hash', x: 17.5, y: 4, w: 4.5, h: 2.2, kind: 'pattern' },
+    { id: 'file', label: 'deployment.yaml', sub: 'replicas: 2', x: 0.5, y: 8, w: 4.8, h: 2.2, kind: 'plain' },
+  ]}
+  hops={[
+    { from: 'cli', to: 'dep', label: '--replicas=3', note: 'Only the count changes, not the template.', tag: { dep: 'wants 3' } },
+    { from: 'dep', to: 'rs', label: 'scale to 3', kind: 'event', note: 'The template is unchanged, so no new ReplicaSet is needed. The same one grows.', set: { rs: 'good' }, tag: { rs: '3 Pods' } },
+    { from: 'file', to: 'dep', label: 'next apply', kind: 'error', note: 'The file still says 2. The next apply puts the count back to 2 and removes a Pod.', set: { dep: 'hot' }, tag: { dep: 'wants 2' } },
+    { at: 'file', note: 'So the file is the record. Change the number there and apply it, so git and the cluster agree.', set: { file: 'active' } },
+  ]}
+/>
+
+Need a third copy?
+
+```bash
+kubectl scale deployment shop-api --replicas=3 -n shop
+kubectl get pods -l app=shop-api -n shop
+```
+
+You now see three Pods with the same hash. The ReplicaSet is the same one, because `replicas` is not part of the
+template. Use `scale` to experiment. For anything you want to keep, edit `replicas` in `k8s/deployment.yaml` and apply
+it: a later `kubectl apply` of the old file would otherwise undo your change.
+
+That rule changes in [Horizontal Pod Autoscaling](#/devops/k8s-autoscaling), where an autoscaler owns the number and
+you remove `replicas` from the file.
+
+## Temporary settings, then port-forward
+<StepMeta short="See it run" kind="case" />
+
+<Flow
+  label="Temporary environment values let the Pods start, then port-forward sends a request from the laptop to one Pod on port 3000"
+  w={24}
+  h={11}
+  nodes={[
+    { id: 'lap', label: 'your laptop', sub: 'localhost:8080', x: 0.5, y: 4, w: 4.8, h: 2.2, kind: 'client' },
+    { id: 'pf', label: 'kubectl', sub: 'port-forward', x: 9, y: 4, w: 4.5, h: 2.2, kind: 'client' },
+    { id: 'pod', label: 'shop-api-…-k3n8p', sub: 'port 3000', x: 18.5, y: 4, w: 5.2, h: 2.2, kind: 'server' },
+    { id: 'db', label: 'db:5432', sub: 'not there yet', x: 18.5, y: 8.8, w: 5.2, h: 2.2, kind: 'db' },
+  ]}
+  hops={[
+    { from: 'lap', to: 'pf', label: 'GET /healthz', note: 'Your request goes to a local port that kubectl is listening on.' },
+    { from: 'pf', to: 'pod', label: 'tunnel :3000', kind: 'data', note: 'kubectl tunnels it through the API server to the Pod, so no Service is needed.', set: { pod: 'active' } },
+    { from: 'pod', to: 'pf', label: '200 OK', kind: 'response', note: 'The healthz route checks only the process, so it answers although there is no database.', set: { pod: 'good' } },
+    { from: 'pf', to: 'lap', label: '200 OK', kind: 'response', note: 'The answer returns through the same tunnel.' },
+    { from: 'pod', to: 'db', label: 'query fails', kind: 'error', note: 'Anything that needs Postgres would fail. The database arrives in the storage group.', set: { db: 'down' } },
+  ]}
+/>
+
+For this lesson, give the container placeholder values. Add this to the `api` container
+(`spec.template.spec.containers[0]`):
+
+```yaml
+          env:
+            - name: DATABASE_URL
+              value: postgres://shop:shop-dev-password@db:5432/shop
+            - name: JWT_SECRET
+              value: dev-only-secret-change-me-at-least-32-chars
+```
+
+These are dev-only values in plain text, so do not commit them.
+[Secrets](#/devops/k8s-secrets) replaces them with a Secret. Apply, then call the API:
+
+```bash
+kubectl apply -f k8s/deployment.yaml
+kubectl rollout status deployment/shop-api -n shop
+kubectl port-forward deploy/shop-api 8080:3000 -n shop
+# in a second terminal
+curl -i http://localhost:8080/healthz
+```
+
+The template changed, so the Deployment made a new ReplicaSet and replaced the crashing Pods. `rollout status` returns
+when the new ones are up. `curl` prints `HTTP/1.1 200 OK`. `port-forward` picks one Pod and lasts as long as the
+command runs. A stable address for all copies is [Services](#/devops/k8s-services).
+
+## Recap
+<StepMeta short="Recap" kind="recap" />
+
+<Flow
+  label="A Deployment owns a ReplicaSet, which owns Pods and replaces them when they are lost"
+  w={24}
+  h={10}
+  nodes={[
+    { id: 'dep', label: 'Deployment', sub: 'template, count', x: 0.5, y: 3.8, w: 5, h: 2.4, kind: 'pattern' },
+    { id: 'rs', label: 'ReplicaSet', sub: 'keeps N alive', x: 9.5, y: 3.8, w: 5, h: 2.4, kind: 'pattern' },
+    { id: 'pods', label: 'Pods', sub: 'replaceable', x: 18.5, y: 3.8, w: 5, h: 2.4, kind: 'server' },
+  ]}
+  hops={[
+    { from: 'dep', to: 'rs', label: 'per template', kind: 'event', note: 'A new template means a new ReplicaSet.', set: { rs: 'good' } },
+    { from: 'rs', to: 'pods', label: 'keeps count', note: 'Missing Pods are replaced, extra ones removed.', set: { pods: 'good' } },
+    { from: 'pods', to: 'rs', label: 'matched by label', kind: 'data', note: 'The selector is how they find each other, so keep it stable.' },
+    { at: 'dep', note: 'You change the Deployment. Everything below follows.', set: { dep: 'good' } },
+  ]}
+/>
+
+- A bare Pod is not replaced. A **Deployment** states how many copies you want and the controllers keep it true.
+- Deployment owns **ReplicaSet** owns **Pods**. The `pod-template-hash` label separates templates.
+- The **selector** matches the template labels and cannot change.
+- A deleted Pod is replaced by a new one with a new name and IP.
+- Changing `replicas` reuses the ReplicaSet; changing the template makes a new one. Keep the number in the file.
+
+Next, [Rolling Updates & Rollbacks](#/devops/k8s-rolling-updates) ships a new image without dropping requests.

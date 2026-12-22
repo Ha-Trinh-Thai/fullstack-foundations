@@ -1,0 +1,357 @@
+---
+title: "Jobs & CronJobs"
+order: 7
+group: "Workloads"
+summary: "Run work that finishes: a Job for the shop's database migration, completions, retries and deadlines, waiting for it before a rollout, cleaning up finished Jobs, and a CronJob that deletes expired carts every night."
+minutes: 15
+level: intermediate
+status: ready
+learn:
+  - text: Why migrations must not run when every replica starts
+    step: 2
+  - text: How a Job runs a Pod until it succeeds
+    step: 3
+  - text: How retries, deadlines and restart policy bound a failing Job
+    step: 4
+  - text: How to migrate, wait, then roll out
+    step: 5
+  - text: How a CronJob starts Jobs on a schedule
+    step: 7
+---
+
+A [Deployment](#/devops/k8s-deployments) restarts a container that exits, because a server should never stop. A database
+migration is the opposite: it should run once, finish, and stay finished. Kubernetes has two objects for that, the
+**Job** and the **CronJob**.
+
+The Compose version of this idea is in [Startup Order, Healthchecks & Migrations](#/devops/docker-compose-startup). A
+migration is an *admin process* in the sense of [The Twelve-Factor App](#/devops/ops-twelve-factor). How to write one
+safely belongs to [Rollbacks & Database Migrations](#/devops/ops-rollbacks-migrations).
+
+## Work that ends, run forever
+<StepMeta short="Run once" kind="problem" />
+
+<Flow
+  label="A migration run as a Deployment exits successfully and is restarted again and again"
+  w={24}
+  h={10}
+  nodes={[
+    { id: 'dep', label: 'Deployment', sub: 'migration', x: 0.5, y: 3.8, w: 5, h: 2.4, kind: 'pattern' },
+    { id: 'pod', label: 'migration Pod', x: 10, y: 3.8, w: 5, h: 2.4, kind: 'server' },
+    { id: 'db', label: 'Postgres', x: 19, y: 3.8, w: 4.5, h: 2.4, kind: 'db' },
+  ]}
+  hops={[
+    { from: 'dep', to: 'pod', label: 'start', kind: 'event', note: 'A Deployment wants its containers to run for good.', set: { pod: 'active' } },
+    { from: 'pod', to: 'db', label: 'migrate', kind: 'data', note: 'The migration does its work.' },
+    { at: 'pod', note: 'It finishes with exit code 0, which is success.', set: { pod: 'good' }, tag: { pod: 'exit 0' } },
+    { from: 'dep', to: 'pod', label: 'restart', kind: 'error', note: 'The Deployment treats any exit as a failure to repair, so it runs again.', set: { pod: 'hot' } },
+    { at: 'pod', note: 'The result is a restart loop with a growing delay, and no record of done.', tag: { pod: 'CrashLoop' } },
+  ]}
+/>
+
+What happens if you put the migration in a Deployment? It runs, succeeds, exits, and is started again, because the
+`restartPolicy` of a Deployment's Pods is always `Always`. After a few rounds the status shows `CrashLoopBackOff` for a
+program that never failed.
+
+You need an object that knows the difference between "stopped" and "finished".
+
+## Three replicas, three migrations
+<StepMeta short="Migrate race" kind="problem" />
+
+<Flow
+  label="Three API replicas start at once and each runs the migration against the same database"
+  w={24}
+  h={10.5}
+  nodes={[
+    { id: 'p1', label: 'replica 1', sub: 'migrates', x: 0.5, y: 0.5, w: 4.5, h: 2.2, kind: 'server' },
+    { id: 'p2', label: 'replica 2', sub: 'migrates', x: 0.5, y: 4.1, w: 4.5, h: 2.2, kind: 'server' },
+    { id: 'p3', label: 'replica 3', sub: 'migrates', x: 0.5, y: 7.7, w: 4.5, h: 2.2, kind: 'server' },
+    { id: 'db', label: 'Postgres', x: 16, y: 4.1, w: 4.8, h: 2.2, kind: 'db' },
+  ]}
+  hops={[
+    { from: 'p1', to: 'db', label: 'ALTER TABLE', kind: 'data', note: 'The API migrates when it starts. The first replica takes a lock.', set: { db: 'active' } },
+    { from: 'p2', to: 'db', label: 'ALTER TABLE', kind: 'data', note: 'The second runs the same change at the same moment and waits on the lock.', set: { db: 'hot' } },
+    { from: 'p3', to: 'db', label: 'ALTER TABLE', kind: 'error', note: 'The third can fail because the column now exists. Its Pod crashes and restarts.', set: { p3: 'down' }, tag: { p3: 'crash' } },
+    { at: 'db', note: 'The result depends on timing. A rolling update repeats this every release.', tag: { db: 'race' } },
+  ]}
+/>
+
+It is tempting to run migrations when the server starts: one less step. With one container it works. With three
+replicas, three processes change the same schema at once. Some tools lock, others fail halfway.
+
+What the shop needs is a thing that runs the migration **once per release**, waits until it succeeds, and only then
+rolls out the new code.
+
+## A Job for the migration
+<StepMeta short="Job YAML" kind="technique" />
+
+<Flow
+  label="The Job controller creates one Pod that runs the migration against Postgres and exits with code 0"
+  w={24}
+  h={10.5}
+  nodes={[
+    { id: 'file', label: 'migrate-job.yaml', sub: 'k8s/', x: 0.5, y: 4, w: 4.8, h: 2.2, kind: 'plain' },
+    { id: 'job', label: 'Job', sub: 'shop-migrate-3f9c2a1', x: 9, y: 4, w: 6, h: 2.2, kind: 'pattern' },
+    { id: 'pod', label: 'migration Pod', sub: 'node dist/migrate.js', x: 18.5, y: 0.6, w: 5.2, h: 2.2, kind: 'server' },
+    { id: 'db', label: 'Postgres', sub: 'db', x: 18.5, y: 7.4, w: 5.2, h: 2.2, kind: 'db' },
+  ]}
+  hops={[
+    { from: 'file', to: 'job', label: 'apply', note: 'You declare a task that must finish.' },
+    { from: 'job', to: 'pod', label: 'create', kind: 'event', note: 'The Job controller makes a Pod and watches how it ends.', set: { pod: 'active' } },
+    { from: 'pod', to: 'db', label: 'migrate', kind: 'data', note: 'The same image as the API runs a different command.' },
+    { from: 'pod', to: 'job', label: 'exit 0', kind: 'response', note: 'Exit code 0 means success. The Job is complete and nothing restarts it.', set: { job: 'good', pod: 'good' }, tag: { job: 'Complete' } },
+  ]}
+/>
+
+A **Job** runs Pods until a set number of them succeed (`completions`, 1 by default). The script path
+`dist/migrate.js` is illustrative: use your own migration runner. Save this as `k8s/migrate-job.yaml`:
+
+```yaml
+apiVersion: batch/v1
+kind: Job
+metadata:
+  name: shop-migrate-3f9c2a1
+  namespace: shop
+spec:
+  backoffLimit: 3
+  activeDeadlineSeconds: 300
+  ttlSecondsAfterFinished: 86400
+  template:
+    spec:
+      restartPolicy: Never
+      containers:
+        - name: migrate
+          image: shop-api:dev
+          command: ["node", "dist/migrate.js"]
+          env:
+            - name: DATABASE_URL
+              value: postgres://shop:shop-dev-password@db:5432/shop
+            - name: JWT_SECRET
+              value: dev-only-secret-change-me-at-least-32-chars
+```
+
+The name carries the commit, `3f9c2a1`. The two `env` values are the temporary dev-only placeholders from the
+Deployment lesson, until [Secrets](#/devops/k8s-secrets). The script reads the same config as the API, so it needs both.
+The host `db` is the in-cluster Postgres that [StatefulSets](#/devops/k8s-statefulsets) builds, and the Job can only
+succeed once it exists.
+
+## Retries and deadlines
+<StepMeta short="Retry limits" kind="idea" />
+
+<Flow
+  label="A failing migration Pod is retried as a new Pod until backoffLimit is reached and the Job fails"
+  w={24}
+  h={10.5}
+  nodes={[
+    { id: 'job', label: 'Job', sub: 'backoffLimit: 3', x: 0.5, y: 4, w: 5, h: 2.4, kind: 'pattern' },
+    { id: 'p1', label: 'attempt 1', x: 10, y: 0.6, w: 4.5, h: 2.2, kind: 'server' },
+    { id: 'p4', label: 'attempts 2 to 4', x: 10, y: 7.4, w: 4.5, h: 2.2, kind: 'server' },
+    { id: 'log', label: 'failed Pods', sub: 'logs kept', x: 18.5, y: 4, w: 5, h: 2.4, kind: 'plain' },
+  ]}
+  hops={[
+    { from: 'job', to: 'p1', label: 'create', note: 'The first attempt runs.' },
+    { from: 'p1', to: 'job', label: 'exit 1', kind: 'error', note: 'The migration fails, perhaps because the database is not up yet.', set: { p1: 'down' } },
+    { from: 'job', to: 'p4', label: 'retry', kind: 'event', note: 'With restartPolicy Never, each retry is a new Pod, after a growing delay.', set: { p4: 'active' } },
+    { from: 'p4', to: 'log', label: 'all failed', kind: 'error', note: 'The old Pods stay, so you can read why each one failed.', set: { p4: 'down', log: 'hot' } },
+    { at: 'job', note: 'Past the limit the Job is Failed and stops trying. A person has to look.', set: { job: 'down' }, tag: { job: 'Failed' } },
+  ]}
+/>
+
+What stops a broken migration from retrying forever? Three settings.
+
+- **`backoffLimit`** (default 6): how many failures before the Job is marked failed. Here 3.
+- **`activeDeadlineSeconds`**: a time limit for the whole Job. At 300 seconds the running Pod is stopped and the Job
+  fails, even if retries are left.
+- **`restartPolicy`**: a Job allows only `Never` or `OnFailure`. `Never` makes a new Pod for each try and keeps the old
+  one, with its logs. `OnFailure` restarts the container in the same Pod.
+
+A Job can also run several Pods at once with `parallelism`, for work that splits into pieces. A migration must not, so
+leave it at 1. Read a failed attempt with `kubectl logs job/shop-migrate-3f9c2a1 -n shop`.
+
+## Migrate, wait, roll out
+<StepMeta short="Release order" kind="technique" />
+
+<Flow
+  label="The pipeline applies the Job, waits for it to complete, and only then applies the Deployment"
+  w={24}
+  h={10.5}
+  nodes={[
+    { id: 'ci', label: 'release script', x: 0.5, y: 4, w: 4.8, h: 2.4, kind: 'client' },
+    { id: 'job', label: 'migration Job', x: 10, y: 0.6, w: 5, h: 2.2, kind: 'pattern' },
+    { id: 'dep', label: 'Deployment', sub: 'shop-api', x: 10, y: 7.4, w: 5, h: 2.2, kind: 'pattern' },
+    { id: 'db', label: 'Postgres', x: 18.5, y: 0.6, w: 4.5, h: 2.2, kind: 'db' },
+  ]}
+  hops={[
+    { from: 'ci', to: 'job', label: '1. apply', note: 'Migrate first, so the new code finds the schema it expects.', set: { job: 'active' } },
+    { from: 'job', to: 'db', label: 'migrate', kind: 'data', note: 'The change must still work with the old Pods, which are serving right now.' },
+    { from: 'job', to: 'ci', label: '2. complete', kind: 'response', note: 'kubectl wait blocks until the Job reports complete.', set: { job: 'good' } },
+    { from: 'ci', to: 'dep', label: '3. roll out', note: 'Only after that does the rolling update start. If the Job fails, the old version keeps running.', set: { dep: 'good' } },
+  ]}
+/>
+
+The order is three commands:
+
+```bash
+set -euo pipefail
+kubectl apply -f k8s/migrate-job.yaml
+kubectl wait --for=condition=complete \
+  job/shop-migrate-3f9c2a1 -n shop --timeout=120s
+kubectl apply -f k8s/deployment.yaml
+kubectl rollout status deployment/shop-api -n shop
+```
+
+`wait` exits non-zero if the Job is not complete within 120 seconds, and `set -e` stops the script there. It watches
+only for success: a Job that has already failed still makes it wait out the timeout. So keep the timeout tight and check
+the Job's status when it expires.
+
+Because the old Pods keep serving while the migration runs, a migration must be compatible with them: **expand** first,
+**contract** in a later release
+([Rollbacks & Database Migrations](#/devops/ops-rollbacks-migrations)). A `kubectl apply -f k8s/` of the whole folder
+gives no such order, so run the steps.
+
+## One Job per release
+<StepMeta short="Cleanup, naming" kind="technique" />
+
+<Flow
+  label="Each release creates a new named Job, and finished Jobs are deleted after a time to live"
+  w={24}
+  h={10.5}
+  nodes={[
+    { id: 'r1', label: 'release 3f9c2a1', x: 0.5, y: 0.6, w: 5, h: 2.2, kind: 'client' },
+    { id: 'r2', label: 'release 4a7d0e2', x: 0.5, y: 7.4, w: 5, h: 2.2, kind: 'client' },
+    { id: 'j1', label: 'shop-migrate-3f9c2a1', x: 10, y: 0.6, w: 6, h: 2.2, kind: 'pattern' },
+    { id: 'j2', label: 'shop-migrate-4a7d0e2', x: 10, y: 7.4, w: 6, h: 2.2, kind: 'pattern' },
+    { id: 'gc', label: 'TTL cleanup', sub: '86400 s', x: 19, y: 4, w: 4.5, h: 2.4, kind: 'worker' },
+  ]}
+  hops={[
+    { from: 'r1', to: 'j1', label: 'create', note: 'The release creates a Job named after its commit.', set: { j1: 'good' } },
+    { from: 'r2', to: 'j2', label: 'create', note: 'The next release gets its own Job. A Job template cannot be edited.', set: { j2: 'active' } },
+    { from: 'gc', to: 'j1', label: 'delete', kind: 'event', note: 'A day after it finished, the Job and its Pods are removed.', set: { j1: 'down' }, tag: { j1: 'deleted' } },
+    { at: 'j2', note: 'Migration tools record what has run, so a repeated run does nothing.', set: { j2: 'good' } },
+  ]}
+/>
+
+Try to re-apply `migrate-job.yaml` with a new image and the same name. The API server refuses: a Job's Pod template is
+**immutable**. So the release pipeline writes the commit into the name, and each release creates a new object.
+
+Finished Jobs pile up unless something deletes them. `ttlSecondsAfterFinished: 86400` removes a Job and its Pods one
+day after it completes or fails. That leaves time to read the logs.
+
+One trap: if the TTL has removed a Job and you apply the same file again, it runs again. Make the migration tool skip
+what already ran, so a second run is harmless.
+
+## A CronJob for old carts
+<StepMeta short="CronJob" kind="technique" />
+
+<Flow
+  label="At 03:00 UTC the CronJob creates a Job whose Pod deletes expired carts in Postgres"
+  w={24}
+  h={10.5}
+  nodes={[
+    { id: 'cron', label: 'CronJob', sub: 'shop-cleanup', x: 0.5, y: 4, w: 4.8, h: 2.4, kind: 'pattern' },
+    { id: 'job', label: 'Job', sub: 'one per night', x: 9.5, y: 4, w: 4.5, h: 2.4, kind: 'pattern' },
+    { id: 'pod', label: 'cleanup Pod', sub: 'node', x: 18.5, y: 0.6, w: 5, h: 2.2, kind: 'server' },
+    { id: 'db', label: 'Postgres', x: 18.5, y: 7.4, w: 5, h: 2.2, kind: 'db' },
+  ]}
+  hops={[
+    { from: 'cron', to: 'job', label: '03:00 UTC', kind: 'event', note: 'The controller watches the clock. At the scheduled time it creates a Job.', set: { job: 'active' } },
+    { from: 'job', to: 'pod', label: 'create', note: 'From here it is an ordinary Job, with retries and limits.', set: { pod: 'active' } },
+    { from: 'pod', to: 'db', label: 'DELETE carts', kind: 'data', note: 'Expired carts are removed. Running twice deletes nothing extra.', set: { db: 'good' } },
+    { from: 'pod', to: 'job', label: 'exit 0', kind: 'response', note: 'The Job completes and stays in the history.', set: { job: 'good', pod: 'good' } },
+  ]}
+/>
+
+Carts that nobody checked out should not live forever. A **CronJob** creates a Job on a schedule. The script
+`dist/cleanup-carts.js` is illustrative, the shop's own code to write.
+
+```yaml
+apiVersion: batch/v1
+kind: CronJob
+metadata:
+  name: shop-cleanup
+  namespace: shop
+spec:
+  schedule: "0 3 * * *"
+  timeZone: "Etc/UTC"
+  concurrencyPolicy: Forbid
+  jobTemplate:
+    spec:
+      backoffLimit: 2
+      template:
+        spec:
+          restartPolicy: Never
+          containers:
+            - name: cleanup
+              image: shop-api:dev
+              command: ["node", "dist/cleanup-carts.js"]
+              env:
+                - name: DATABASE_URL
+                  value: postgres://shop:shop-dev-password@db:5432/shop
+                - name: JWT_SECRET
+                  value: dev-only-secret-change-me-at-least-32-chars
+```
+
+`schedule` is cron syntax: `0 3 * * *` means 03:00 every day. `jobTemplate` holds a Job spec, the same fields as before.
+
+## Overlaps and missed runs
+<StepMeta short="Schedule rules" kind="solution" />
+
+<Flow
+  label="With concurrencyPolicy Forbid the next run is skipped while the previous one is still working"
+  w={24}
+  h={10.5}
+  nodes={[
+    { id: 'cron', label: 'CronJob', sub: 'Forbid', x: 0.5, y: 4, w: 4.8, h: 2.4, kind: 'pattern' },
+    { id: 'run1', label: 'last night run', sub: 'still working', x: 10, y: 0.6, w: 5.5, h: 2.2, kind: 'server' },
+    { id: 'run2', label: 'tonight run', x: 10, y: 7.4, w: 5.5, h: 2.2, kind: 'server' },
+    { id: 'you', label: 'Priya', x: 19.5, y: 4, w: 4, h: 2.4, kind: 'client' },
+  ]}
+  hops={[
+    { from: 'cron', to: 'run1', label: 'start', note: 'A slow run is still busy a day later.', set: { run1: 'hot' } },
+    { from: 'cron', to: 'run2', label: 'skip', kind: 'error', note: 'Forbid skips the new run rather than let two delete at once.', set: { run2: 'down' }, tag: { run2: 'skipped' } },
+    { from: 'you', to: 'run2', label: 'run now', note: 'Priya starts one by hand from the same template.', set: { run2: 'active' }, tag: { run2: 'manual' } },
+    { at: 'run2', note: 'Because the script is idempotent, an extra or repeated run is safe.', set: { run2: 'good', run1: 'good' } },
+  ]}
+/>
+
+Three settings decide what happens when the clock and the work disagree.
+
+- **`concurrencyPolicy`**: `Allow` (default) starts the new run anyway, `Forbid` skips it, `Replace` stops the old one.
+- **`timeZone`**: without it, the controller manager's zone applies. Write it down.
+- **`startingDeadlineSeconds`**: how late a run may still start if the controller missed its time.
+
+The last three successful and one failed Job are kept by default, and `suspend: true` pauses the schedule. A CronJob may
+occasionally start a Job twice or skip one, so **make jobs idempotent**: running twice has the same result as once. To
+test without waiting for 03:00:
+
+```bash
+kubectl create job manual-cleanup --from=cronjob/shop-cleanup -n shop
+kubectl logs job/manual-cleanup -n shop
+```
+
+## Recap
+<StepMeta short="Recap" kind="recap" />
+
+<Flow
+  label="A Job runs to completion, a CronJob creates Jobs on a schedule, and the release waits for the migration Job"
+  w={24}
+  h={10}
+  nodes={[
+    { id: 'cron', label: 'CronJob', sub: 'schedule', x: 0.5, y: 3.8, w: 4.5, h: 2.4, kind: 'pattern' },
+    { id: 'job', label: 'Job', sub: 'runs to success', x: 9.5, y: 3.8, w: 4.8, h: 2.4, kind: 'pattern' },
+    { id: 'dep', label: 'rollout', sub: 'after migrate', x: 18.5, y: 3.8, w: 4.8, h: 2.4, kind: 'server' },
+  ]}
+  hops={[
+    { from: 'cron', to: 'job', label: 'creates', kind: 'event', note: 'A schedule is just a Job factory.', set: { job: 'active' } },
+    { from: 'job', to: 'dep', label: 'complete', kind: 'response', note: 'The release continues only after success.', set: { job: 'good', dep: 'good' } },
+    { at: 'job', note: 'Retries and deadlines stop a broken task from looping forever.' },
+  ]}
+/>
+
+- A **Job** runs Pods until they succeed. A Deployment keeps them running forever.
+- Migrate **once** per release in a Job named after the commit, wait for it, then roll out.
+- `backoffLimit`, `activeDeadlineSeconds` and `restartPolicy: Never` bound failures and keep logs.
+- `ttlSecondsAfterFinished` cleans up. A Job template is immutable.
+- A **CronJob** creates Jobs on a schedule; set `timeZone` and `concurrencyPolicy`, and make the work idempotent.
+
+Next, [Init Containers, Sidecars & DaemonSets](#/devops/k8s-init-sidecars-daemonsets) runs helpers before, beside and
+under your app.

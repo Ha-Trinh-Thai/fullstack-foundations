@@ -1,0 +1,384 @@
+---
+title: "Ingress & the Gateway API"
+order: 11
+group: "Services & Networking"
+summary: "Let customers reach api.shop.example.com: why every LoadBalancer Service costs an address, Ingress rules and controllers, the Gateway API's GatewayClass, Gateway and HTTPRoute with split roles, TLS certificates, and weighted routes."
+minutes: 16
+level: intermediate
+status: ready
+learn:
+  - text: Why one load balancer per Service does not scale
+    step: 2
+  - text: How an Ingress routes a host and path to a Service, and why it needs a controller
+    step: 3
+  - text: How GatewayClass, Gateway and HTTPRoute split the roles
+    step: 5
+  - text: How a Gateway listener terminates TLS and limits which routes may attach
+    step: 6
+  - text: How an HTTPRoute sends a hostname to the shop-api Service
+    step: 7
+  - text: How a weighted backend sends a small share of traffic to a canary
+    step: 8
+---
+
+The `shop-api` [Service](#/devops/k8s-services) is reachable only inside the cluster. Customers such as Ana need
+`https://api.shop.example.com`: one public address, a certificate, and a rule that says which Service handles the
+request.
+
+This traffic from outside to inside is often called **north-south**. The job of a reverse proxy, TLS included, is
+[Reverse Proxies, Load Balancers & TLS](#/devops/ops-proxies-tls), and [Published Ports, Firewalls & Proxies](#/devops/docker-exposure-firewall)
+did it with one proxy container. Here the cluster runs that proxy, and you describe the rules as objects.
+
+Every step has a **flow** on the stage. Boxes are clients, proxies and Kubernetes objects; messages are requests and
+configuration updates.
+
+## Customers cannot reach a ClusterIP
+<StepMeta short="No way in" kind="problem" />
+
+<Flow
+  label='A customer on the internet cannot reach the shop API, because its Service address exists only inside the cluster'
+  w={24}
+  h={10.5}
+  zones={[{ x: 12, y: 0.2, w: 11.8, h: 10, title: 'cluster' }]}
+  nodes={[
+    { id: 'ana', label: 'Ana', sub: 'on the internet', x: 0.5, y: 4.2, w: 4.6, h: 2, kind: 'client' },
+    { id: 's', label: 'Service shop-api', sub: 'ClusterIP, port 80', x: 13, y: 1.4, w: 5.4, h: 2, kind: 'pattern' },
+    { id: 'p', label: 'shop-api Pods', sub: ':3000', x: 18.6, y: 6.6, w: 4.8, h: 2, kind: 'server' },
+  ]}
+  hops={[
+    { from: 's', to: 'p', label: 'works inside', kind: 'data', note: 'Inside the cluster the Service spreads requests over the ready Pods.', set: { p: 'good' } },
+    { from: 'ana', to: 's', label: 'GET /products', kind: 'error', note: 'The virtual IP means nothing outside the cluster nodes. Her request has no route to it.', tag: { ana: 'no route' }, set: { ana: 'hot' } },
+    { at: 'ana', note: 'She needs a public address, HTTPS and a name. A ClusterIP offers none of them.' },
+  ]}
+/>
+
+What is missing? Three things: an **address** reachable from the internet, **TLS** so the connection is encrypted, and
+**routing** that maps `api.shop.example.com` to the `shop-api` Service.
+
+A port-forward is for your laptop only. The next step tries the obvious tool, a LoadBalancer Service, and shows why it
+is not the whole answer.
+
+## One load balancer per Service
+<StepMeta short="Many balancers" kind="problem" />
+
+<Flow
+  label='Three LoadBalancer Services each create their own cloud load balancer and public address, while a single HTTP proxy could serve all of them'
+  w={24}
+  h={10.5}
+  nodes={[
+    { id: 'l1', label: 'balancer 1', sub: 'own public IP', x: 0.5, y: 0.6, w: 5, h: 2, kind: 'external' },
+    { id: 'l2', label: 'balancer 2', sub: 'own public IP', x: 0.5, y: 4.2, w: 5, h: 2, kind: 'external' },
+    { id: 'l3', label: 'balancer 3', sub: 'own public IP', x: 0.5, y: 7.8, w: 5, h: 2, kind: 'external' },
+    { id: 's1', label: 'shop-api', sub: 'Service', x: 18.5, y: 0.6, w: 4.8, h: 2, kind: 'pattern' },
+    { id: 's2', label: 'web shop', sub: 'Service', x: 18.5, y: 4.2, w: 4.8, h: 2, kind: 'pattern' },
+    { id: 's3', label: 'admin', sub: 'Service', x: 18.5, y: 7.8, w: 4.8, h: 2, kind: 'pattern' },
+  ]}
+  hops={[
+    { from: 'l1', to: 's1', label: 'TCP', kind: 'data', note: 'type: LoadBalancer on shop-api creates a balancer and a public address.' },
+    { from: 'l2', to: 's2', label: 'TCP', kind: 'data', note: 'The web shop needs another one.' },
+    { from: 'l3', to: 's3', label: 'TCP', kind: 'data', note: 'So does every further Service: more addresses, more DNS records, more certificates.', set: { l1: 'hot', l2: 'hot', l3: 'hot' } },
+    { at: ['l1', 'l2', 'l3'], note: 'A plain balancer forwards connections. It does not read the Host header or the path.' },
+  ]}
+/>
+
+Why not give every Service its own balancer? Each LoadBalancer Service typically gets its **own external balancer and
+address**, and a cloud charges for them as separate resources. Three services mean three addresses to manage, and TLS
+has to be solved three times.
+
+What you want is **one** entry point that reads HTTP: look at the host and path, then choose a Service. That is an
+**HTTP reverse proxy**, and it needs a single balancer in front of it. Kubernetes has two APIs to configure it:
+Ingress and the newer Gateway API.
+
+## An Ingress for api.shop.example.com
+<StepMeta short="Ingress" kind="solution" />
+
+<Flow
+  label='An Ingress object holds a rule that maps a host and path to the shop-api Service, and a controller turns it into proxy configuration'
+  w={24}
+  h={10.5}
+  nodes={[
+    { id: 'ana', label: 'Ana', x: 0.5, y: 5.4, w: 4.2, h: 2, kind: 'client' },
+    { id: 'c', label: 'controller', sub: 'HTTP proxy', x: 9.5, y: 5.4, w: 5, h: 2, kind: 'worker' },
+    { id: 'ing', label: 'Ingress', sub: 'shop-api', x: 9.5, y: 0.4, w: 5, h: 2, kind: 'pattern' },
+    { id: 's', label: 'Service shop-api', sub: 'port 80', x: 18.2, y: 5.4, w: 5.2, h: 2, kind: 'pattern' },
+  ]}
+  hops={[
+    { from: 'ing', to: 'c', label: 'rules', kind: 'event', note: 'The controller watches Ingress objects and configures its proxy from them.', set: { ing: 'active' } },
+    { from: 'ana', to: 'c', label: 'HTTPS /products', note: 'The request arrives for api.shop.example.com. The proxy ends TLS.' },
+    { at: 'c', note: 'Host api.shop.example.com and path prefix / match the rule.', tag: { c: 'match' } },
+    { from: 'c', to: 's', label: 'HTTP :80', kind: 'data', note: 'It forwards to the backend named in the rule.', set: { s: 'good' } },
+  ]}
+/>
+
+How do you write the routing rule? As an **Ingress**, an object with host and path rules that point at Services.
+
+```yaml
+apiVersion: networking.k8s.io/v1
+kind: Ingress
+metadata:
+  name: shop-api
+  namespace: shop
+spec:
+  ingressClassName: traefik
+  tls:
+    - hosts: [api.shop.example.com]
+      secretName: shop-tls
+  rules:
+    - host: api.shop.example.com
+      http:
+        paths:
+          - path: /
+            pathType: Prefix
+            backend:
+              service:
+                name: shop-api
+                port:
+                  number: 80
+```
+
+`ingressClassName` chooses the controller; use the class yours registered (`traefik` is one example). `pathType:
+Prefix` with `/` matches every path (`Exact` matches one path only). `tls` names a Secret of type
+`kubernetes.io/tls`, in the same namespace, that holds the certificate and key.
+
+## Controllers do the work
+<StepMeta short="Controllers" kind="idea" />
+
+<Flow
+  label='Without a controller an Ingress is only a stored object, and with one installed it becomes working proxy configuration'
+  w={24}
+  h={10.5}
+  nodes={[
+    { id: 'ing', label: 'Ingress', sub: 'only stored', x: 0.5, y: 4.2, w: 4.6, h: 2, kind: 'pattern' },
+    { id: 'api', label: 'API server', x: 9.5, y: 4.2, w: 5, h: 2, kind: 'worker' },
+    { id: 'c', label: 'controller', sub: 'you install it', x: 18.4, y: 4.2, w: 5, h: 2, kind: 'worker' },
+  ]}
+  hops={[
+    { from: 'ing', to: 'api', label: 'apply', note: 'The API server validates and stores the object. That is all it does.' },
+    { at: 'api', note: 'With no controller installed, nothing reads it. There is no error and no traffic.', tag: { api: 'nothing runs' }, set: { ing: 'hot' } },
+    { from: 'api', to: 'c', label: 'watch', kind: 'event', note: 'An installed controller sees the object and builds its proxy configuration.', set: { c: 'good', ing: 'good' } },
+    { at: 'c', note: 'Features beyond host and path are set in annotations that only that controller understands.' },
+  ]}
+/>
+
+Who reads the Ingress? An **Ingress controller**: a proxy plus a program that watches Ingress objects. Kubernetes does
+not ship one. Traefik, HAProxy and others implement it.
+
+The Ingress API is stable but **frozen**: it gets no new features. Anything beyond host and path rules, such as
+timeouts or rewrites, lives in controller-specific annotations, so manifests rarely move between controllers.
+
+<Callout kind="watch-out" title="ingress-nginx is retired">
+The community **ingress-nginx** controller, which many old tutorials install, ended maintenance in March 2026: no more
+releases or security fixes. Do not start with it, and plan a move if a cluster runs it. Whatever you run, check its
+support status.
+</Callout>
+
+## Gateway API: three objects, three roles
+<StepMeta short="Gateway roles" kind="idea" />
+
+<Flow
+  label='The platform team provides a GatewayClass, the cluster operator a Gateway, and the application team an HTTPRoute that attaches to it'
+  w={24}
+  h={10.5}
+  nodes={[
+    { id: 'gc', label: 'GatewayClass', sub: 'platform team', x: 0.5, y: 4.2, w: 5, h: 2, kind: 'pattern' },
+    { id: 'gw', label: 'Gateway', sub: 'cluster operator', x: 9.5, y: 4.2, w: 5, h: 2, kind: 'pattern' },
+    { id: 'hr', label: 'HTTPRoute', sub: 'app team', x: 18.4, y: 4.2, w: 5, h: 2, kind: 'pattern' },
+  ]}
+  hops={[
+    { at: 'gc', note: 'A GatewayClass names the controller that implements gateways. It is set up once per cluster.', set: { gc: 'active' } },
+    { from: 'gw', to: 'gc', label: 'uses class', kind: 'event', note: 'A Gateway asks that controller for an entry point: ports, protocols, hostnames, certificates.', set: { gw: 'active' } },
+    { from: 'hr', to: 'gw', label: 'attaches to', kind: 'event', note: 'An HTTPRoute says which requests go to which Services, and names the Gateway it uses.', set: { hr: 'active' } },
+    { at: 'hr', note: 'The app team changes routes without permission to touch the entry point or its certificates.', set: { gc: 'good', gw: 'good', hr: 'good' } },
+  ]}
+/>
+
+What replaces the frozen API? The **Gateway API**, stable since its 1.0 release in 2023. It splits one Ingress into
+three objects, so different people own different parts:
+
+| Object | Says | Owner |
+|---|---|---|
+| `GatewayClass` | which controller implements gateways | platform team |
+| `Gateway` | listeners: port, protocol, hostname, TLS | cluster operator |
+| `HTTPRoute` | which requests go to which Service | app team |
+
+It is not built into the cluster: you install its CRDs (**CustomResourceDefinitions**, which add new object kinds)
+and a controller. Envoy Gateway, Cilium, Istio, NGINX Gateway Fabric and Traefik implement it. In a small team one
+person may hold all three roles.
+
+## The Gateway with an HTTPS listener
+<StepMeta short="Gateway" kind="technique" />
+
+<Flow
+  label='The Gateway shop-gateway listens on port 443, ends TLS with the certificate from the Secret shop-tls and accepts routes only from the shop namespace'
+  w={24}
+  h={10.5}
+  zones={[{ x: 8, y: 0.2, w: 7.6, h: 10, title: 'gateway-system' }]}
+  nodes={[
+    { id: 'ana', label: 'Ana', x: 0.5, y: 5.2, w: 4.2, h: 2, kind: 'client' },
+    { id: 'sec', label: 'Secret shop-tls', sub: 'certificate, key', x: 9.3, y: 0.8, w: 5, h: 2, kind: 'db' },
+    { id: 'gw', label: 'shop-gateway', sub: 'HTTPS :443', x: 9.3, y: 5.2, w: 5, h: 2, kind: 'worker' },
+    { id: 'hr', label: 'HTTPRoute', sub: 'from shop', x: 18.4, y: 5.2, w: 5, h: 2, kind: 'pattern' },
+    { id: 'x', label: 'HTTPRoute', sub: 'from another ns', x: 18.4, y: 8.2, w: 5, h: 2, kind: 'pattern' },
+  ]}
+  hops={[
+    { from: 'sec', to: 'gw', label: 'certificate', kind: 'data', note: 'The listener reads the certificate from a Secret in its own namespace.', set: { gw: 'active' } },
+    { from: 'ana', to: 'gw', label: 'TLS :443', note: 'TLS ends at the gateway. Inside the cluster the request continues as HTTP.' },
+    { from: 'hr', to: 'gw', label: 'attach', kind: 'event', note: 'The listener allows routes from namespaces that match its selector.', set: { hr: 'good' } },
+    { from: 'x', to: 'gw', label: 'attach', kind: 'error', note: 'A route from any other namespace is refused, so no one can claim your hostname.', set: { x: 'down' } },
+  ]}
+/>
+
+What does the operator write? The **Gateway**, in its own namespace, `gateway-system`. The class name is whatever the
+installed controller provides.
+
+```yaml
+apiVersion: gateway.networking.k8s.io/v1
+kind: Gateway
+metadata:
+  name: shop-gateway
+  namespace: gateway-system
+spec:
+  gatewayClassName: shop-gateway-class
+  listeners:
+    - name: https
+      protocol: HTTPS
+      port: 443
+      hostname: api.shop.example.com
+      tls:
+        mode: Terminate
+        certificateRefs:
+          - name: shop-tls
+      allowedRoutes:
+        namespaces:
+          from: Selector
+          selector:
+            matchLabels:
+              kubernetes.io/metadata.name: shop
+```
+
+A **listener** is one port and protocol the gateway accepts. `mode: Terminate` decrypts there. `allowedRoutes` is the
+gate for other namespaces: every namespace carries the label `kubernetes.io/metadata.name`, set automatically. The
+public address, usually from a cloud load balancer, appears in `kubectl get gateway -n gateway-system`.
+
+## The HTTPRoute for shop-api
+<StepMeta short="HTTPRoute" kind="technique" />
+
+<Flow
+  label='The HTTPRoute shop-api attaches to shop-gateway and sends requests for api.shop.example.com to port 80 of the shop-api Service'
+  w={24}
+  h={10.5}
+  nodes={[
+    { id: 'ana', label: 'Ana', x: 0.5, y: 5.4, w: 4.2, h: 2, kind: 'client' },
+    { id: 'gw', label: 'shop-gateway', sub: 'api.shop.example.com', x: 8.8, y: 5.4, w: 5.8, h: 2, kind: 'worker' },
+    { id: 'hr', label: 'HTTPRoute shop-api', sub: 'PathPrefix /', x: 8.8, y: 0.4, w: 5.8, h: 2, kind: 'pattern' },
+    { id: 's', label: 'Service shop-api', sub: 'port 80', x: 18.2, y: 5.4, w: 5.2, h: 2, kind: 'pattern' },
+  ]}
+  hops={[
+    { from: 'hr', to: 'gw', label: 'parentRefs', kind: 'event', note: 'The route names its Gateway, and the Gateway allows it in.', set: { hr: 'active' } },
+    { from: 'ana', to: 'gw', label: 'GET /products', note: 'The hostname and path match the route.' },
+    { from: 'gw', to: 's', label: 'to :80', kind: 'data', note: 'The gateway picks the Service from backendRefs, then a ready Pod.', set: { s: 'good' } },
+    { from: 's', to: 'gw', label: '200 JSON', kind: 'response', note: 'The Pod answers with the product list: Mug 800, Cap 1200, Tote 2000 cents.' },
+    { from: 'gw', to: 'ana', label: '200 JSON', kind: 'response', note: 'The gateway sends it back to Ana over TLS.', set: { ana: 'good' } },
+  ]}
+/>
+
+What does the app team write? An **HTTPRoute** in namespace `shop`, next to the Service:
+
+```yaml
+apiVersion: gateway.networking.k8s.io/v1
+kind: HTTPRoute
+metadata:
+  name: shop-api
+  namespace: shop
+spec:
+  parentRefs:
+    - name: shop-gateway
+      namespace: gateway-system
+  hostnames:
+    - api.shop.example.com
+  rules:
+    - matches:
+        - path:
+            type: PathPrefix
+            value: /
+      backendRefs:
+        - name: shop-api
+          port: 80
+```
+
+`parentRefs` attaches the route to the Gateway. `rules` pair `matches` with `backendRefs`, which name Services in the
+same namespace. A backend in another namespace needs a `ReferenceGrant` there, a permission object. If nothing answers,
+`kubectl describe httproute shop-api -n shop` shows whether the route was accepted.
+
+## The certificate and a weighted split
+<StepMeta short="TLS, canary" kind="case" />
+
+<Flow
+  label='cert-manager writes the certificate into the Secret shop-tls, and the route sends 90 percent of requests to shop-api and 10 percent to a canary'
+  w={24}
+  h={10.5}
+  nodes={[
+    { id: 'cm', label: 'cert-manager', x: 0.5, y: 0.4, w: 4.6, h: 2, kind: 'worker' },
+    { id: 'sec', label: 'Secret shop-tls', x: 9.3, y: 0.4, w: 5, h: 2, kind: 'db' },
+    { id: 'gw', label: 'shop-gateway', x: 9.3, y: 5.4, w: 5, h: 2, kind: 'worker' },
+    { id: 'a', label: 'shop-api', sub: 'weight 90', x: 18.4, y: 3.2, w: 5, h: 2, kind: 'pattern' },
+    { id: 'b', label: 'shop-api-canary', sub: 'weight 10', x: 18.4, y: 7.8, w: 5, h: 2, kind: 'pattern' },
+  ]}
+  hops={[
+    { from: 'cm', to: 'sec', label: 'issue, renew', kind: 'data', note: 'cert-manager obtains the certificate and renews it before it expires.', set: { sec: 'good' } },
+    { from: 'sec', to: 'gw', label: 'certificate', kind: 'data', note: 'The gateway picks up the Secret and serves the current certificate.' },
+    { from: 'gw', to: 'a', label: '90 of 100', note: 'Most requests stay on the released version.', set: { a: 'good' } },
+    { from: 'gw', to: 'b', label: '10 of 100', note: 'A small share tries the new one. Watch its errors before raising the weight.', set: { b: 'active' } },
+  ]}
+/>
+
+Where does `shop-tls` come from? You could create it from certificate files, but certificates expire. **cert-manager**
+(a separate install) issues them into the Secret named in the Gateway and renews them. The Secret lives where the
+Gateway is, `gateway-system`.
+
+Weights in `backendRefs` split traffic, which is the routing half of a [canary release](#/devops/ops-canary). Change
+only this part of the route:
+
+```yaml
+      backendRefs:
+        - name: shop-api
+          port: 80
+          weight: 90
+        - name: shop-api-canary
+          port: 80
+          weight: 10
+```
+
+`shop-api-canary` is a second Deployment and Service you run with the new image. Out of 100 requests, about 10 reach
+it. Set its weight to 0 to stop the trial.
+
+## Recap
+<StepMeta short="Recap" kind="recap" />
+
+<Flow
+  label='One entry point ends TLS, matches host and path, and forwards to a Service'
+  w={24}
+  h={10}
+  nodes={[
+    { id: 'gw', label: 'Gateway', sub: 'address and TLS', x: 0.6, y: 3.9, w: 5.4, h: 2, kind: 'pattern' },
+    { id: 'hr', label: 'HTTPRoute', sub: 'host and path', x: 9.3, y: 3.9, w: 5.4, h: 2, kind: 'pattern' },
+    { id: 's', label: 'Service', sub: 'ready Pods', x: 18, y: 3.9, w: 5.4, h: 2, kind: 'pattern' },
+  ]}
+  hops={[
+    { at: 'gw', note: 'One public address and certificate, instead of one balancer for each Service.', set: { gw: 'good' } },
+    { from: 'gw', to: 'hr', label: 'matching route', kind: 'event', note: 'Routes attach to the gateway and say which requests go where.', set: { hr: 'good' } },
+    { from: 'hr', to: 's', label: 'backendRefs', kind: 'data', note: 'The request lands on a Service, then on a ready Pod.', set: { s: 'good' } },
+    { at: 'hr', note: 'Ingress does a smaller version of this, and you will meet it in existing clusters.' },
+  ]}
+/>
+
+What to remember:
+
+- **One entry point**, not one LoadBalancer Service per app.
+- **Ingress** maps host and path to Services; it needs a controller and is frozen.
+- **ingress-nginx is retired**; check the support status of your controller.
+- **Gateway API**: `GatewayClass`, `Gateway`, `HTTPRoute`, each with its own owner.
+- **The Gateway** ends TLS with `shop-tls` and limits which namespaces attach routes.
+- **Weights** in `backendRefs` send a small share to a canary.
+
+Next, [Network Policies](#/devops/k8s-network-policies) limits which Pods may talk to each other.

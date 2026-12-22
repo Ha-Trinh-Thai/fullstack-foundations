@@ -1,0 +1,345 @@
+---
+title: "Debugging & Observing Workloads"
+order: 24
+group: "Security & Operations"
+summary: "Find out why the shop API is not serving: reading Pod status and events, logs of crashed containers, ImagePullBackOff, CrashLoopBackOff, Pending and OOMKilled, Services without endpoints, ephemeral debug containers, and the metrics and logs to watch every day."
+minutes: 16
+level: advanced
+status: ready
+learn:
+  - text: What each Pod status says about where the failure is
+    step: 3
+  - text: How describe and events explain why a Pod does not run
+    step: 4
+  - text: How to read a crashed container and recognise OOMKilled
+    step: 5
+  - text: How to find a Service with no endpoints
+    step: 6
+  - text: How to debug a Pod or node with a temporary container
+    step: 7
+  - text: Which logs and metrics to watch every day
+    step: 8
+---
+
+The shop runs on `shop-prod`. One afternoon a release goes out, and `api.shop.example.com` starts answering `503`.
+Restarting things at random wastes time. You need a route from the symptom to the cause.
+
+Docker's version of this route is [Debugging Containers](#/devops/docker-debugging), and the reading of logs and metrics
+is in [Logs](#/devops/ops-logs) and [Metrics & Alerting](#/devops/ops-metrics-alerting). This lesson does it on a
+cluster. The outputs are illustrative.
+
+## Start from the outside
+<StepMeta short="The ladder" kind="idea" />
+
+<Flow
+  label="Debugging walks from the request path down: Pod status, events, logs, endpoints and finally a shell"
+  w={24}
+  h={10}
+  nodes={[
+    { id: 'st', label: 'status', sub: 'get pods', x: 0.2, y: 3.9, w: 3.8, h: 2.2, kind: 'client' },
+    { id: 'ev', label: 'events', sub: 'describe', x: 6.7, y: 3.9, w: 3.8, h: 2.2, kind: 'client' },
+    { id: 'lg', label: 'logs', sub: '--previous', x: 13.2, y: 3.9, w: 3.8, h: 2.2, kind: 'client' },
+    { id: 'in', label: 'inside', sub: 'debug', x: 19.8, y: 3.9, w: 3.8, h: 2.2, kind: 'client' },
+  ]}
+  hops={[
+    { from: 'st', to: 'ev', label: 'why?', note: 'The status names the kind of failure. The events say what the cluster tried.' },
+    { from: 'ev', to: 'lg', label: 'app crash?', note: 'If the container ran and died, its own words are in the log.' },
+    { from: 'lg', to: 'in', label: 'still unclear', note: 'Only then go inside. It costs the most and teaches the least at first.' },
+    { at: 'st', note: 'Also check the Service: healthy Pods can still be unreachable.', tag: { st: 'cheap first' } },
+  ]}
+/>
+
+In what order should you look? Cheapest first, and from the outside in: `kubectl get pods` shows status and restarts,
+`describe` shows events, `logs` shows what the app said, and the Service's endpoints show whether traffic can arrive.
+Write down what each check shows, and change one thing at a time.
+
+First, confirm which cluster you are talking to with `kubectl config current-context`. The answer should be
+`shop-prod`.
+
+## A 503 after the deploy
+<StepMeta short="503" kind="problem" />
+
+<Flow
+  label="The gateway has no ready backend for the shop Service after the release, so customers receive 503"
+  w={24}
+  h={11.5}
+  nodes={[
+    { id: 'ana', label: 'Ana', sub: 'customer', x: 0.5, y: 4.2, w: 4.2, h: 2.2, kind: 'client' },
+    { id: 'gw', label: 'shop-gateway', x: 8, y: 4.2, w: 4.6, h: 2.2, kind: 'worker' },
+    { id: 'svc', label: 'Service', sub: 'shop-api', x: 15.6, y: 4.2, w: 4, h: 2.2, kind: 'pattern' },
+    { id: 'pod', label: 'new Pods', sub: '0/1 ready', x: 15.3, y: 9, w: 4.6, h: 2.2, kind: 'server' },
+  ]}
+  hops={[
+    { from: 'ana', to: 'gw', label: 'GET /products', note: 'The request reaches the gateway, so DNS and TLS work.' },
+    { from: 'gw', to: 'svc', label: 'any backend?', note: 'The gateway forwards to the Service that the HTTPRoute names.' },
+    { from: 'svc', to: 'pod', label: 'none ready', kind: 'error', note: 'A Service sends traffic only to Ready Pods, and there are none.', set: { pod: 'down', svc: 'hot' } },
+    { from: 'gw', to: 'ana', label: '503', kind: 'error', note: 'With nothing to forward to, the gateway answers 503.', set: { ana: 'down' } },
+    { at: 'pod', note: 'So the question moves down: why are the new Pods not ready?', tag: { pod: 'look here' } },
+  ]}
+/>
+
+What does a `503` tell you? The front door is working, but nothing behind it can take the request. A healthy rolling
+update keeps old Pods serving until new ones are ready, so a full outage means more than one thing went wrong, such as a
+Service that no longer matches, or a config change that broke every Pod.
+
+Look at the Pods first: `kubectl get pods -n shop -l app=shop-api`. Read the `STATUS`, `READY` and `RESTARTS` columns.
+The next step decodes them.
+
+## What the status says
+<StepMeta short="Status" kind="technique" />
+
+<Flow
+  label="Each Pod status points to a stage: scheduling, pulling the image, creating the container or running the app"
+  w={24}
+  h={10}
+  nodes={[
+    { id: 'sch', label: 'schedule', sub: 'Pending', x: 0.1, y: 3.9, w: 3.6, h: 2.2, kind: 'worker' },
+    { id: 'pull', label: 'pull image', sub: 'ImagePullBackOff', x: 6.6, y: 3.9, w: 4.4, h: 2.2, kind: 'db' },
+    { id: 'create', label: 'create', sub: 'config error', x: 13.8, y: 3.9, w: 3.6, h: 2.2, kind: 'worker' },
+    { id: 'run', label: 'run', sub: 'CrashLoopBackOff', x: 20, y: 3.9, w: 3.9, h: 2.2, kind: 'server' },
+  ]}
+  hops={[
+    { from: 'sch', to: 'pull', label: 'placed', note: 'A Pod that stays Pending never got this far: no node fits, or a volume is not bound.' },
+    { from: 'pull', to: 'create', label: 'pulled', note: 'A wrong tag or a missing registry login stops here.' },
+    { from: 'create', to: 'run', label: 'started', note: 'A missing Secret key or a non-numeric user stops here.' },
+    { at: 'run', note: 'Now the app itself runs. If it exits or is killed, it restarts with a growing delay.', tag: { run: 'your code' } },
+  ]}
+/>
+
+The status is the fastest clue, because it names the stage that failed:
+
+```text
+STATUS                       Usually means
+Pending                      no node fits, or a PVC is not bound
+ImagePullBackOff             wrong tag, or no imagePullSecrets
+CreateContainerConfigError   missing key, or non-numeric user
+CrashLoopBackOff             the app starts and exits, again and again
+OOMKilled                    over the memory limit, exit code 137
+Running, READY 0/1           the readiness probe is failing
+```
+
+`ErrImagePull` is the first pull failure. `ImagePullBackOff` means Kubernetes is now waiting longer between tries.
+A Pod that is `Running` with `READY 0/1` is alive but does not receive traffic, which is different from a crash. For
+`Pending`, [Scheduling](#/devops/k8s-scheduling-disruptions) explains the messages.
+
+## Describe and events
+<StepMeta short="describe" kind="technique" />
+
+<Flow
+  label="kubectl describe asks the API server for the Pod and its recent events, which record what the kubelet and scheduler tried"
+  w={24}
+  h={10}
+  nodes={[
+    { id: 'sam', label: 'Sam', sub: 'describe pod', x: 0.5, y: 3.8, w: 4.8, h: 2.4, kind: 'client' },
+    { id: 'api', label: 'API server', x: 10, y: 3.8, w: 4.5, h: 2.4, kind: 'worker' },
+    { id: 'kubelet', label: 'kubelet', sub: 'writes events', x: 18.5, y: 3.8, w: 5, h: 2.4, kind: 'worker' },
+  ]}
+  hops={[
+    { from: 'kubelet', to: 'api', label: 'events', kind: 'event', note: 'The scheduler and kubelet record what they did and why something failed.' },
+    { from: 'sam', to: 'api', label: 'describe', note: 'Sam asks for the Pod and its events together.' },
+    { from: 'api', to: 'sam', label: 'Events', kind: 'response', note: 'The last few events usually hold the answer in one sentence.', set: { sam: 'good' } },
+    { at: 'api', note: 'Events are kept only briefly, so read them soon.', tag: { api: 'short-lived' } },
+  ]}
+/>
+
+What did the cluster try to do? `describe` shows the spec, the state and the **Events** at the bottom. An **event** is a
+short note from a component about an object.
+
+```bash
+kubectl describe pod shop-api-6b8d9f7c4b-q2mzt -n shop
+kubectl get events -n shop --sort-by=.lastTimestamp
+```
+
+```text
+State:          Waiting
+  Reason:       CreateContainerConfigError
+Events:
+  Type     Reason     Age   Message
+  Normal   Scheduled  2m    Successfully assigned shop/... to node-2
+  Normal   Pulled     2m    Container image already present on machine
+  Warning  Failed     9s    Error: couldn't find key database-url in
+                            Secret shop/shop-api-secrets
+```
+
+The release renamed the key, or the Secret was never updated in this cluster. The first command shows one Pod. The
+second lists recent events for the whole namespace, newest last. Events are kept for a short time, about an hour by
+default, so look before they are gone.
+
+## Logs of a crashed container
+<StepMeta short="Logs, OOM" kind="technique" />
+
+<Flow
+  label="The crashed container is replaced, so logs --previous reads the output of the last dead one, and describe shows whether memory killed it"
+  w={24}
+  h={10.5}
+  nodes={[
+    { id: 'old', label: 'previous', sub: 'exited 1', x: 9.5, y: 0.6, w: 5, h: 2.2, kind: 'server' },
+    { id: 'new', label: 'current', sub: 'just started', x: 9.5, y: 7.6, w: 5, h: 2.2, kind: 'server' },
+    { id: 'sam', label: 'Sam', sub: 'terminal', x: 0.5, y: 4.2, w: 4.5, h: 2.2, kind: 'client' },
+    { id: 'k', label: 'kubelet', sub: 'restarts it', x: 18.5, y: 4.2, w: 5, h: 2.2, kind: 'worker' },
+  ]}
+  hops={[
+    { from: 'k', to: 'new', label: 'restart', kind: 'event', note: 'The kubelet starts a new container in the same Pod. Its log is almost empty.' },
+    { from: 'sam', to: 'new', label: 'logs', note: 'A plain logs call reads the current one and often shows nothing useful.' },
+    { from: 'sam', to: 'old', label: 'logs --previous', note: 'The flag reads the container that crashed.' },
+    { from: 'old', to: 'sam', label: 'last words', kind: 'response', note: 'The final lines say why the app gave up.', set: { sam: 'good' } },
+    { at: 'k', note: 'If the kernel killed it for memory, there may be no message. Read the recorded reason.', tag: { k: 'OOMKilled' } },
+  ]}
+/>
+
+How do you read a container that is already dead? `kubectl logs <pod> -n shop --previous` shows the output of the last
+terminated container. With several replicas, `kubectl logs -l app=shop-api --prefix -n shop` reads them all and marks
+which Pod said what. Add `--since=10m` or `--tail=50` to cut it down.
+
+For a bad configuration the app prints a line such as `DATABASE_URL is required` and exits with `1`, since the shop
+validates its settings at start. The status is `CrashLoopBackOff` and the restart delay grows.
+
+A memory kill looks different. `describe` shows `Last State: Terminated`, `Reason: OOMKilled`, `Exit Code: 137`. The
+process received `SIGKILL` and wrote nothing. Raise the `512Mi` limit if the API needs more, or find the leak. See
+[Requests, Limits & QoS](#/devops/k8s-resources-qos).
+
+## A Service with no endpoints
+<StepMeta short="Endpoints" kind="technique" />
+
+<Flow
+  label="The release changed the Pod label, so the Service selector matches nothing and the EndpointSlice is empty while the Pods are healthy"
+  w={24}
+  h={10.5}
+  nodes={[
+    { id: 'svc', label: 'Service', sub: 'app=shop-api', x: 0.5, y: 4.2, w: 5, h: 2.2, kind: 'pattern' },
+    { id: 'es', label: 'EndpointSlice', sub: 'empty', x: 9.5, y: 0.6, w: 5, h: 2.2, kind: 'plain' },
+    { id: 'pods', label: 'Pods', sub: 'app=shop, Ready', x: 18.3, y: 4.2, w: 5.3, h: 2.2, kind: 'server' },
+  ]}
+  hops={[
+    { from: 'svc', to: 'pods', label: 'match?', note: 'The selector asks for one label, and the new Pods carry another.', set: { svc: 'hot' } },
+    { from: 'svc', to: 'es', label: 'nothing', kind: 'error', note: 'So the list of backends is empty.', set: { es: 'down' } },
+    { at: 'pods', note: 'The Pods are Ready, which is why looking only at them misleads you.', set: { pods: 'good' } },
+    { at: 'es', note: 'An empty slice means: check labels, readiness and targetPort.', tag: { es: 'no backends' } },
+  ]}
+/>
+
+When Pods look fine but requests still fail, look at the endpoints:
+
+```bash
+kubectl get endpointslices -n shop \
+  -l kubernetes.io/service-name=shop-api
+kubectl get pods -n shop --show-labels
+kubectl describe service shop-api -n shop
+```
+
+```text
+NAME             ADDRESSTYPE   PORTS     ENDPOINTS   AGE
+shop-api-4xk2p   IPv4          <unset>   <unset>     12d
+```
+
+No endpoints has three usual causes: the selector does not match the Pod labels, no matching Pod is Ready, or
+`targetPort` names a port the container does not declare. Compare `describe service` with `--show-labels`. A wrong
+`targetPort` **number** is different: endpoints exist, and the connection is refused. The mechanics are in
+[Services](#/devops/k8s-services).
+
+## Debug containers and nodes
+<StepMeta short="kubectl debug" kind="technique" />
+
+<Flow
+  label="An ephemeral busybox container joins the running shop API Pod and shares its processes, while a node debug Pod shows the node file system at /host"
+  w={24}
+  h={11}
+  zones={[{ x: 8, y: 0.1, w: 8, h: 8, title: 'shop-api Pod' }]}
+  nodes={[
+    { id: 'sam', label: 'Sam', sub: 'kubectl debug', x: 0.5, y: 8.4, w: 4.6, h: 2.2, kind: 'client' },
+    { id: 'dbg', label: 'debugger', sub: 'ephemeral', x: 9.5, y: 0.8, w: 5, h: 2.2, kind: 'worker' },
+    { id: 'api', label: 'api', sub: 'node process', x: 9.5, y: 5.6, w: 5, h: 2.2, kind: 'server' },
+    { id: 'node', label: 'node-2', sub: 'files at /host', x: 18.5, y: 8.4, w: 5, h: 2.2, kind: 'external' },
+  ]}
+  hops={[
+    { from: 'sam', to: 'dbg', label: 'add container', kind: 'event', note: 'The Pod is not restarted. A new, temporary container joins it.' },
+    { from: 'dbg', to: 'api', label: 'ps, wget', note: 'It shares the process namespace of api and the Pod network, so it sees what the app sees.', set: { dbg: 'active' } },
+    { from: 'sam', to: 'node', label: 'debug node', note: 'For node problems, a helper Pod runs on the node with its disk mounted.' },
+    { at: 'node', note: 'This is powerful access. Delete the helper afterwards.', tag: { node: 'root view' }, set: { node: 'hot' } },
+  ]}
+/>
+
+How do you look inside when the image lacks tools, or the app is hanging? An **ephemeral container** (stable since
+1.25) is added to a running Pod for debugging and is never restarted.
+
+```bash
+kubectl debug -it shop-api-6b8d9f7c4b-q2mzt -n shop \
+  --image=busybox:1.36 --target=api --profile=restricted
+kubectl debug node/node-2 -n default -it --image=busybox:1.36
+```
+
+`--target=api` shares that container's process namespace, so `ps` lists the Node process. `--profile=restricted` makes
+the temporary container satisfy the [Pod Security](#/devops/k8s-pod-security-namespaces) level of `shop`. The second
+command starts a Pod on `node-2` with the node's files at `/host`. It runs in `default`, because `shop` would refuse it.
+Remove that Pod when you are done.
+
+Two lighter tools: `kubectl exec -it deploy/shop-api -n shop -- sh` opens a shell in the running container, and
+`kubectl port-forward` reaches a Pod from your laptop, bypassing the gateway. For DNS, run
+`kubectl run tmp --rm -it --image=busybox:1.36 --restart=Never -- nslookup db.shop` in a namespace that allows it.
+
+## What to watch every day
+<StepMeta short="Day two" kind="case" />
+
+<Flow
+  label="The log agent ships container logs off the node, metrics feed Prometheus, and an alert on the shop error rate pages Sam"
+  w={24}
+  h={11}
+  nodes={[
+    { id: 'pod', label: 'shop-api Pods', x: 0.5, y: 4.2, w: 4.8, h: 2.2, kind: 'server' },
+    { id: 'agent', label: 'log-agent', sub: 'DaemonSet', x: 9.5, y: 0.8, w: 5, h: 2.2, kind: 'worker' },
+    { id: 'prom', label: 'Prometheus', sub: 'metrics', x: 9.5, y: 7.8, w: 5, h: 2.2, kind: 'db' },
+    { id: 'sam', label: 'Sam', sub: 'on call', x: 18.5, y: 7.8, w: 5, h: 2.2, kind: 'client' },
+  ]}
+  hops={[
+    { from: 'pod', to: 'agent', label: 'stdout lines', kind: 'data', note: 'Logs on the node vanish with the Pod, so an agent ships them away.', set: { agent: 'good' } },
+    { from: 'prom', to: 'pod', label: 'scrape', note: 'A metrics store collects numbers from Pods and cluster components on a schedule.' },
+    { from: 'prom', to: 'sam', label: 'alert', kind: 'event', note: 'An alert on what customers feel, such as the error rate, pages a person.', set: { sam: 'hot' } },
+    { at: 'sam', note: 'The history is there even when the failing Pod is gone.' },
+  ]}
+/>
+
+What if the problem happened an hour ago? `kubectl logs` reads files on the node under `/var/log/pods`, which are rotated
+and disappear with the Pod. Ship them off the node with the `log-agent`
+[DaemonSet](#/devops/k8s-init-sidecars-daemonsets), and search them as in [Logs](#/devops/ops-logs). The shop's JSON
+request logs carry a request id, which helps you follow one request.
+
+For numbers, `kubectl top pods -n shop` shows current CPU and memory from **metrics-server**. It keeps no history.
+**Prometheus** (often installed as kube-prometheus-stack) stores history. **kube-state-metrics** adds object state, such
+as restarts and unavailable replicas, and Grafana draws it.
+
+Alert on what users feel, not on every blip: an [error budget](#/devops/ops-slos-error-budgets) says how much failure is
+acceptable. When an alert fires, follow [Incidents & Postmortems](#/devops/ops-incidents-postmortems). The whole module
+is now the map: cluster and `kubectl`, workloads, networking, configuration and storage, scheduling and reliability,
+security and operations.
+
+## Recap
+<StepMeta short="Recap" kind="recap" />
+
+<Flow
+  label="Status, events, logs, endpoints and a debug container lead from a symptom to a cause"
+  w={24}
+  h={10}
+  nodes={[
+    { id: 'st', label: 'status', sub: 'which stage', x: 0.1, y: 3.9, w: 4, h: 2.2, kind: 'pattern' },
+    { id: 'ev', label: 'events', sub: 'why', x: 6.7, y: 3.9, w: 4, h: 2.2, kind: 'pattern' },
+    { id: 'lg', label: 'logs', sub: 'what it said', x: 13.3, y: 3.9, w: 4, h: 2.2, kind: 'pattern' },
+    { id: 'es', label: 'endpoints', sub: 'can it arrive', x: 19.9, y: 3.9, w: 4, h: 2.2, kind: 'pattern' },
+  ]}
+  hops={[
+    { at: 'st', note: 'Pending, image pull, config, crash or not ready.', tag: { st: 'first' } },
+    { at: 'ev', note: 'describe tells you what the cluster tried.', tag: { ev: 'second' } },
+    { at: 'lg', note: 'Use --previous for a dead container.', tag: { lg: 'third' } },
+    { at: 'es', note: 'Healthy Pods with an empty slice point at labels or ports.', tag: { es: 'fourth' }, set: { es: 'good' } },
+  ]}
+/>
+
+What to remember:
+
+- **Status, events, logs, endpoints**: in that order.
+- **`logs --previous`** reads the crashed container. **`OOMKilled`** with exit `137` is the memory limit.
+- **No endpoints** means a label, readiness or port problem.
+- **`kubectl debug`** adds a temporary container. Node debugging is powerful, so clean up.
+- **Ship logs** off the node, keep **metric history**, and alert on the [error budget](#/devops/ops-slos-error-budgets).
+
+This is the last lesson of the Kubernetes module. The same shop image you built with Docker now runs on a cluster you can
+read, secure and repair.

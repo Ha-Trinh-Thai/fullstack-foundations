@@ -1,0 +1,354 @@
+---
+title: "Scheduling, Spreading & Disruption Budgets"
+order: 20
+group: "Scheduling & Reliability"
+summary: "Keep the shop API up when nodes fail or drain: how the scheduler picks a node, node selectors and affinity, spreading replicas across zones, taints and tolerations for dedicated nodes, PodDisruptionBudgets, and draining a node for maintenance."
+minutes: 16
+level: advanced
+status: ready
+learn:
+  - text: How the scheduler filters and scores nodes, and why a Pod stays Pending
+    step: 3
+  - text: How nodeSelector and affinity steer Pods to nodes
+    step: 4
+  - text: How to spread shop-api replicas across zones
+    step: 5
+  - text: How taints keep Pods off a node and tolerations let them on
+    step: 6
+  - text: What a PodDisruptionBudget protects, and what it does not
+    step: 7
+  - text: How to drain a node, and why a budget can block it forever
+    step: 8
+---
+
+Three replicas look safe. They are safe only if they are not on the same machine, and if maintenance does not remove
+them all at once. This lesson controls **where** Pods run and **how many** may be taken away together.
+
+The production cluster `shop-prod` has `node-1`, `node-2` and `node-3`, one in each of `zone-a`, `zone-b` and `zone-c`
+(a *zone* is a separate failure area in a cloud). The arithmetic of surviving failures is in
+[Redundancy](#/system-design/redundancy).
+
+## Where should three Pods go?
+<StepMeta short="Placement" kind="problem" />
+
+<Flow
+  label="The scheduler may put all three shop API replicas on one node unless it is told to spread them"
+  w={24}
+  h={10.5}
+  nodes={[
+    { id: 'rs', label: 'ReplicaSet', sub: 'wants 3', x: 0.5, y: 4, w: 4.5, h: 2.4, kind: 'pattern' },
+    { id: 'sch', label: 'scheduler', x: 9.5, y: 4, w: 4.5, h: 2.4, kind: 'worker' },
+    { id: 'n1', label: 'node-1', sub: 'zone-a', x: 18.5, y: 0.4, w: 5, h: 2.4, kind: 'server' },
+    { id: 'n2', label: 'node-2', sub: 'zone-b', x: 18.5, y: 4, w: 5, h: 2.4, kind: 'server' },
+    { id: 'n3', label: 'node-3', sub: 'zone-c', x: 18.5, y: 7.6, w: 5, h: 2.4, kind: 'server' },
+  ]}
+  hops={[
+    { from: 'rs', to: 'sch', label: '3 new Pods', kind: 'event', note: 'The ReplicaSet creates Pods without a node.' },
+    { at: 'sch', note: 'It only has to find a node that can hold each one. Nothing yet asks for different nodes.', tag: { sch: 'any fit' } },
+    { from: 'sch', to: 'n2', label: 'bind 3', note: 'node-2 has the most free room, so it can receive all three.', set: { n2: 'hot' }, tag: { n2: '3 Pods' } },
+    { at: 'n1', note: 'node-1 stays empty.', tag: { n1: '0 Pods' } },
+    { at: 'n3', note: 'node-3 too. Three replicas now share one machine.', tag: { n3: '0 Pods' } },
+  ]}
+/>
+
+What is a replica worth if all of them die together? Little. The scheduler already tries to spread Pods of one
+workload a bit, but that is a preference you do not control. To rely on it, you have to say what you mean.
+
+## A reboot takes all three
+<StepMeta short="Node reboot" kind="problem" />
+
+<Flow
+  label="All three replicas sit on node-2, which reboots, so the shop is down until the node returns or the Pods move"
+  w={24}
+  h={10}
+  nodes={[
+    { id: 'ana', label: 'Ana', sub: 'customer', x: 0.5, y: 3.8, w: 4.5, h: 2.4, kind: 'client' },
+    { id: 'svc', label: 'Service', sub: 'shop-api', x: 9.5, y: 3.8, w: 4.5, h: 2.4, kind: 'pattern' },
+    { id: 'n2', label: 'node-2', sub: '3 Pods', x: 18.5, y: 3.8, w: 5, h: 2.4, kind: 'server' },
+  ]}
+  hops={[
+    { from: 'ana', to: 'svc', label: 'GET /products', note: 'The shop works, served by three Pods on one machine.' },
+    { at: 'n2', note: 'node-2 reboots for a kernel update.', set: { n2: 'down' }, tag: { n2: 'rebooting' } },
+    { from: 'svc', to: 'n2', label: 'no backends', kind: 'error', note: 'All endpoints are gone at the same moment.' },
+    { from: 'svc', to: 'ana', label: 'error', kind: 'error', note: 'The shop is down, although three replicas were configured.', tag: { ana: 'error' } },
+    { at: 'svc', note: 'Pods on a node that stays unreachable are evicted only after 300 s by default, so recovery is slow.', tag: { svc: 'waiting' } },
+  ]}
+/>
+
+How bad is it? Total. A node that goes `NotReady` gets a taint, and Pods tolerate it for 300 seconds before they are
+evicted and recreated elsewhere. For those five minutes nothing replaces them.
+
+Two tools fix this. **Spreading** keeps replicas apart, and a **disruption budget** limits how many you remove on
+purpose.
+
+## Filter, score, or Pending
+<StepMeta short="Filter, score" kind="idea" />
+
+<Flow
+  label="The scheduler filters out nodes that cannot hold the Pod, scores the rest and binds it to the best, or leaves it Pending"
+  w={24}
+  h={10.5}
+  nodes={[
+    { id: 'pod', label: 'new Pod', sub: 'asks 250m', x: 0.5, y: 4, w: 4.5, h: 2.4, kind: 'server' },
+    { id: 'f', label: 'filter', sub: 'can it run?', x: 8, y: 4, w: 4, h: 2.4, kind: 'worker' },
+    { id: 's', label: 'score', sub: 'which is best?', x: 15, y: 4, w: 4, h: 2.4, kind: 'worker' },
+    { id: 'n', label: 'node', x: 21.5, y: 4, w: 2, h: 2.4, kind: 'server' },
+    { id: 'pend', label: 'Pending', sub: 'no node fits', x: 8, y: 8, w: 4, h: 2.4, kind: 'plain' },
+  ]}
+  hops={[
+    { from: 'pod', to: 'f', label: 'unscheduled', kind: 'event', note: 'The scheduler picks up Pods that have no node.' },
+    { at: 'f', note: 'Filtering drops nodes that lack requested CPU or memory, have an untolerated taint or fail a selector.' },
+    { from: 'f', to: 's', label: 'survivors', kind: 'data', note: 'Scoring ranks the rest, for example by free room and spreading.' },
+    { from: 's', to: 'n', label: 'bind', kind: 'data', note: 'The winner is written on the Pod, and its kubelet starts it.', set: { n: 'good' } },
+    { from: 'f', to: 'pend', label: 'none left', kind: 'error', note: 'If filtering leaves no node, the Pod waits, and the reason is recorded in its events.', set: { pend: 'hot' } },
+  ]}
+/>
+
+Scheduling is two passes. **Filter** removes nodes that cannot run the Pod. **Score** picks the best of the rest. A
+Pod that no node passes stays **Pending**, and `kubectl describe pod` says why (illustrative):
+
+```text
+Events:
+  Type     Reason            From               Message
+  Warning  FailedScheduling  default-scheduler  0/3 nodes are
+    available: 3 Insufficient cpu.
+```
+
+`Insufficient cpu` means the requests already on every node leave less than the Pod asks for. It does not mean the CPUs
+are busy. Fix it by freeing requests, shrinking the request or adding a node. Other messages name an untolerated
+taint or a volume that cannot follow the Pod.
+
+## nodeSelector and node affinity
+<StepMeta short="Affinity" kind="technique" />
+
+<Flow
+  label="A required rule limits a Pod to nodes with a label, and a preferred rule only ranks them"
+  w={24}
+  h={10.5}
+  nodes={[
+    { id: 'pod', label: 'Pod', sub: 'wants disk=ssd', x: 0.5, y: 4, w: 5, h: 2.4, kind: 'server' },
+    { id: 'n1', label: 'node-1', sub: 'disk=ssd', x: 18.5, y: 0.4, w: 5, h: 2.4, kind: 'server' },
+    { id: 'n2', label: 'node-2', sub: 'no label', x: 18.5, y: 7.6, w: 5, h: 2.4, kind: 'server' },
+    { id: 'sch', label: 'scheduler', x: 9.5, y: 4, w: 4.5, h: 2.4, kind: 'worker' },
+  ]}
+  hops={[
+    { from: 'pod', to: 'sch', label: 'required rule', kind: 'data', note: 'A required rule is a filter: nodes that do not match are out.' },
+    { from: 'sch', to: 'n2', label: 'rejected', kind: 'error', note: 'node-2 lacks the label, so it cannot be chosen.', set: { n2: 'down' } },
+    { from: 'sch', to: 'n1', label: 'chosen', note: 'node-1 matches.', set: { n1: 'good' } },
+    { from: 'pod', to: 'sch', label: 'preferred rule', kind: 'data', note: 'A preferred rule only adds points to matching nodes.' },
+    { at: 'sch', note: 'If no node matches a preference, the Pod still runs somewhere. A required rule would leave it Pending.', tag: { sch: 'soft' } },
+  ]}
+/>
+
+How do you steer a Pod? Nodes carry labels, and the Pod asks for them.
+
+- **`nodeSelector`** is the simple form: exact labels, all required. For example `disk: ssd` (an illustrative label).
+- **Node affinity** is richer. `requiredDuringSchedulingIgnoredDuringExecution` must match.
+  `preferredDuringSchedulingIgnoredDuringExecution` has a `weight` and only ranks. "Ignored during execution" means a
+  running Pod is not moved if labels change.
+- **Pod affinity** and **anti-affinity** place Pods near or away from other Pods, within a `topologyKey` such as
+  `kubernetes.io/hostname`.
+
+The shop API has no special hardware needs, so it uses none of these. For keeping copies apart, the next tool is
+simpler.
+
+## Spread across zones
+<StepMeta short="Spread" kind="solution" />
+
+<Flow
+  label="A spread constraint with a maximum skew of one places one replica in each zone"
+  w={24}
+  h={10.5}
+  nodes={[
+    { id: 'sch', label: 'scheduler', sub: 'maxSkew: 1', x: 0.5, y: 4, w: 5, h: 2.4, kind: 'worker' },
+    { id: 'za', label: 'zone-a', sub: 'node-1', x: 18.5, y: 0.4, w: 5, h: 2.4, kind: 'server' },
+    { id: 'zb', label: 'zone-b', sub: 'node-2', x: 18.5, y: 4, w: 5, h: 2.4, kind: 'server' },
+    { id: 'zc', label: 'zone-c', sub: 'node-3', x: 18.5, y: 7.6, w: 5, h: 2.4, kind: 'server' },
+  ]}
+  hops={[
+    { from: 'sch', to: 'za', label: 'Pod 1', note: 'The first replica can go anywhere. It goes to zone-a.', set: { za: 'good' }, tag: { za: '1' } },
+    { from: 'sch', to: 'zb', label: 'Pod 2', note: 'zone-a has one and the others none. Another there would make the difference 2, so the next zone is used.', set: { zb: 'good' }, tag: { zb: '1' } },
+    { from: 'sch', to: 'zc', label: 'Pod 3', note: 'The same rule sends the third to zone-c.', set: { zc: 'good' }, tag: { zc: '1' } },
+    { at: 'zb', note: 'Now losing one zone takes one replica of three.', set: { zb: 'down' }, tag: { zb: 'lost' } },
+    { at: 'sch', note: 'Spreading applies when a Pod is placed. It does not move running Pods later.' },
+  ]}
+/>
+
+A **topology spread constraint** says how unevenly Pods may be divided. `maxSkew: 1` means the busiest and emptiest
+zone may differ by at most one Pod. Add to `spec.template.spec`:
+
+```yaml
+topologySpreadConstraints:
+  - maxSkew: 1
+    topologyKey: topology.kubernetes.io/zone
+    whenUnsatisfiable: ScheduleAnyway
+    labelSelector:
+      matchLabels:
+        app: shop-api
+```
+
+`topologyKey` is the node label that defines the groups. `labelSelector` says which Pods to count.
+`ScheduleAnyway` makes it a preference: if a zone is full, the Pod still runs. `DoNotSchedule` makes it strict, and the
+Pod would wait instead. The shop prefers a lopsided shop over a missing replica.
+
+## Taints and tolerations
+<StepMeta short="Taints" kind="technique" />
+
+<Flow
+  label="A taint on node-3 repels the shop API, while a batch Pod with a matching toleration is allowed there"
+  w={24}
+  h={10.5}
+  nodes={[
+    { id: 'api', label: 'shop-api Pod', sub: 'no toleration', x: 0.5, y: 0.6, w: 5.5, h: 2.4, kind: 'server' },
+    { id: 'bat', label: 'batch Pod', sub: 'tolerates batch', x: 0.5, y: 7.4, w: 5.5, h: 2.4, kind: 'server' },
+    { id: 'n3', label: 'node-3', sub: 'dedicated=batch', x: 10, y: 4, w: 5.5, h: 2.4, kind: 'server' },
+    { id: 'other', label: 'node-1', sub: 'no taint', x: 18.5, y: 0.6, w: 5, h: 2.4, kind: 'server' },
+  ]}
+  hops={[
+    { from: 'api', to: 'n3', label: 'repelled', kind: 'error', note: 'The taint blocks every Pod that does not tolerate it.', tag: { n3: 'NoSchedule' } },
+    { from: 'api', to: 'other', label: 'goes here', note: 'The API Pod is scheduled on an untainted node.', set: { other: 'good' } },
+    { from: 'bat', to: 'n3', label: 'allowed', kind: 'response', note: 'The batch Pod tolerates the taint, so node-3 passes the filter.', set: { n3: 'good' } },
+    { at: 'bat', note: 'A toleration only permits. It does not pull the Pod to node-3.', tag: { bat: 'may go' } },
+    { from: 'bat', to: 'n3', label: '+ affinity', kind: 'data', note: 'Add a selector or affinity as well to keep batch work on that node.' },
+  ]}
+/>
+
+A **taint** on a node repels Pods. A **toleration** on a Pod lets it through. Say `node-3` is to run batch work only:
+
+```bash
+kubectl taint nodes node-3 dedicated=batch:NoSchedule
+kubectl label nodes node-3 dedicated=batch
+```
+
+The batch Pod needs both lines below, one to pass the taint and one to be drawn to the node:
+
+```yaml
+tolerations:
+  - key: dedicated
+    operator: Equal
+    value: batch
+    effect: NoSchedule
+nodeSelector:
+  dedicated: batch
+```
+
+Effects are `NoSchedule`, `PreferNoSchedule` (soft) and `NoExecute`, which also evicts running Pods. Control-plane
+nodes are tainted this way, which is why a [DaemonSet](#/devops/k8s-init-sidecars-daemonsets) needs a toleration to run
+there. With only three nodes, dedicating one takes `zone-c` from the API, so add a node first. The rest of this lesson
+assumes the taint is removed (`kubectl taint nodes node-3 dedicated=batch:NoSchedule-`).
+
+## The PodDisruptionBudget
+<StepMeta short="PDB" kind="technique" />
+
+<Flow
+  label="The budget allows one shop API Pod to be evicted, refuses a second until the first is replaced, and has no say over a node crash"
+  w={24}
+  h={10.5}
+  nodes={[
+    { id: 'ev', label: 'eviction request', sub: 'drain, upgrade', x: 0.5, y: 0.6, w: 5.5, h: 2.4, kind: 'worker' },
+    { id: 'pdb', label: 'PDB shop-api', sub: 'max 1 down', x: 9.5, y: 4, w: 5, h: 2.4, kind: 'pattern' },
+    { id: 'pods', label: '3 Pods', sub: 'shop-api', x: 18.5, y: 4, w: 5, h: 2.4, kind: 'server' },
+    { id: 'crash', label: 'node crash', sub: 'involuntary', x: 9.5, y: 8, w: 5, h: 2.2, kind: 'external' },
+  ]}
+  hops={[
+    { from: 'ev', to: 'pdb', label: 'evict Pod 1', note: 'Voluntary removals ask through the Eviction API, which checks the budget.' },
+    { from: 'pdb', to: 'pods', label: 'allowed', kind: 'response', note: 'All three are healthy, so one may go.', tag: { pods: '2 ready' } },
+    { from: 'ev', to: 'pdb', label: 'evict Pod 2', note: 'A second request comes before the replacement is ready.' },
+    { from: 'pdb', to: 'ev', label: 'refused', kind: 'error', note: 'Two missing would break the budget. The caller retries later.', set: { ev: 'hot' } },
+    { from: 'crash', to: 'pods', label: 'ignores PDB', kind: 'error', note: 'A crash or an OOM kill cannot be asked for permission.', set: { pods: 'hot' } },
+  ]}
+/>
+
+A **voluntary** disruption is one someone chooses: a node drain, an upgrade, an autoscaler removing a node. An
+**involuntary** one is a crash or a kernel panic. A **PodDisruptionBudget** (PDB) limits only the first kind.
+
+```yaml
+apiVersion: policy/v1
+kind: PodDisruptionBudget
+metadata:
+  name: shop-api
+  namespace: shop
+spec:
+  maxUnavailable: 1
+  selector:
+    matchLabels:
+      app: shop-api
+```
+
+`maxUnavailable: 1` lets at most one of these Pods be down because of an eviction. `minAvailable` states the same limit
+from the other side. `kubectl delete pod` does not go through the Eviction API, so a PDB does not stop it.
+
+## Cordon, drain, uncordon
+<StepMeta short="Drain a node" kind="case" />
+
+<Flow
+  label="Sam cordons node-2, drains it so the Pod moves to another node, patches the machine and uncordons it"
+  w={24}
+  h={10.5}
+  nodes={[
+    { id: 'sam', label: 'Sam', sub: 'kubectl', x: 0.5, y: 4, w: 4.5, h: 2.4, kind: 'client' },
+    { id: 'n2', label: 'node-2', sub: 'to patch', x: 10, y: 0.6, w: 5, h: 2.4, kind: 'server' },
+    { id: 'pdb', label: 'PDB shop-api', x: 10, y: 7.4, w: 5, h: 2.4, kind: 'pattern' },
+    { id: 'n1', label: 'node-1', sub: 'takes over', x: 18.5, y: 4, w: 5, h: 2.4, kind: 'server' },
+  ]}
+  hops={[
+    { from: 'sam', to: 'n2', label: 'cordon', note: 'No new Pods land there. Existing ones keep running.', tag: { n2: 'cordoned' } },
+    { from: 'sam', to: 'pdb', label: 'drain', kind: 'event', note: 'The drain evicts Pods one by one, asking the budget each time.' },
+    { from: 'pdb', to: 'n1', label: 'new Pod', note: 'One Pod goes and its replacement starts on another node.', set: { n1: 'active' } },
+    { from: 'n1', to: 'pdb', label: 'Ready', kind: 'response', note: 'Only now may the next one be evicted.', set: { n1: 'good' } },
+    { from: 'sam', to: 'n2', label: 'uncordon', note: 'After the patch and reboot, the node accepts Pods again.', set: { n2: 'good' }, tag: { n2: 'ready' } },
+  ]}
+/>
+
+How do you patch a node without an outage? **Cordon** it, **drain** it, fix it, **uncordon** it.
+
+```bash
+kubectl cordon node-2
+kubectl drain node-2 --ignore-daemonsets --delete-emptydir-data
+# patch and reboot node-2, then
+kubectl uncordon node-2
+```
+
+`drain` cordons too and then evicts. `--ignore-daemonsets` leaves per-node agents alone, and
+`--delete-emptydir-data` accepts that Pods lose their scratch volumes. Now make the budget impossible:
+`minAvailable: 3` with 3 replicas.
+
+```text
+NAME       MIN AVAILABLE   MAX UNAVAILABLE   ALLOWED DISRUPTIONS
+shop-api   3               N/A               0
+error when evicting pods/"shop-api-7d9f8b6c5d-x2k4q" -n "shop"
+(will retry after 5s): Cannot evict pod as it would violate the
+pod's disruption budget.
+```
+
+The first lines are from `kubectl get pdb` (age column trimmed), the rest from the drain. With zero disruptions allowed
+it retries **forever**. Use `maxUnavailable: 1`, and check `ALLOWED DISRUPTIONS` before maintenance.
+
+## Recap
+<StepMeta short="Recap" kind="recap" />
+
+<Flow
+  label="Spreading keeps replicas apart and the budget keeps maintenance from removing too many at once"
+  w={24}
+  h={10}
+  nodes={[
+    { id: 'sp', label: 'spread', sub: 'across zones', x: 0.5, y: 3.8, w: 5, h: 2.4, kind: 'pattern' },
+    { id: 'pods', label: '3 replicas', sub: 'one per zone', x: 9.5, y: 3.8, w: 5, h: 2.4, kind: 'server' },
+    { id: 'pdb', label: 'PDB', sub: 'max 1 down', x: 18.5, y: 3.8, w: 5, h: 2.4, kind: 'pattern' },
+  ]}
+  hops={[
+    { from: 'sp', to: 'pods', label: 'places', note: 'A zone failure costs one replica.', set: { pods: 'good' } },
+    { from: 'pdb', to: 'pods', label: 'protects', note: 'Maintenance takes one at a time.', tag: { pods: '2+ ready' } },
+    { at: 'pdb', note: 'A crash is not covered, which is why spreading still matters.', tag: { pdb: 'voluntary' } },
+    { at: 'sp', note: 'Taints and affinity decide which nodes are eligible at all.' },
+    { at: 'pods', note: 'Together they keep the shop answering during maintenance.', set: { pods: 'good' } },
+  ]}
+/>
+
+- The scheduler **filters** then **scores**. No survivor means `Pending`, with the reason in the events.
+- `nodeSelector` and **affinity** attract Pods; **taints** repel them; **tolerations** only permit.
+- **Topology spread** keeps replicas in different zones. `ScheduleAnyway` is a preference.
+- A **PDB** limits voluntary disruptions only, and `kubectl delete pod` bypasses it.
+- `drain` evicts politely; a budget allowing zero disruptions blocks it forever.
+
+Next, [RBAC & ServiceAccounts](#/devops/k8s-rbac-serviceaccounts) decides who may do all this to the cluster.

@@ -1,0 +1,355 @@
+---
+title: "Services & EndpointSlices"
+order: 9
+group: "Services & Networking"
+summary: "Give the shop API one stable address: why Pod IPs change, a ClusterIP Service with port and targetPort, selectors and EndpointSlices, ready Pods only, how kube-proxy routes, NodePort and LoadBalancer, and port-forward for local testing."
+minutes: 15
+level: beginner
+status: ready
+learn:
+  - text: Why a caller cannot rely on a Pod IP
+    step: 2
+  - text: How a ClusterIP Service maps port 80 to the container port named http
+    step: 3
+  - text: How a selector turns into the list of Pod addresses in an EndpointSlice
+    step: 4
+  - text: Why only Ready Pods receive traffic
+    step: 5
+  - text: When to use NodePort, LoadBalancer or port-forward
+    step: 7
+  - text: How to diagnose a Service that has no endpoints
+    step: 8
+---
+
+The shop API runs as a [Deployment](#/devops/k8s-deployments) with 2 replicas in your kind cluster. Each Pod has its
+own IP, and those IPs do not last. A **Service** is the object that puts one stable address in front of them.
+
+In [Container Networks & DNS](#/devops/docker-networks) you connected containers by name on one host. Kubernetes does
+the same job across many nodes. Spreading requests over several copies is
+[Load Balancing](#/system-design/load-balancing); here you see the version built into the cluster. Names for Services
+come in the next lesson, and HTTP traffic from outside the cluster in the one after.
+
+Every step has a **flow** on the stage. Boxes are Pods, objects and Kubernetes components; messages are connections
+and updates.
+
+## Which address should the web shop call?
+<StepMeta short="Two Pods" kind="problem" />
+
+<Flow
+  label='A caller inside the cluster knows two Pod addresses for the shop API and has no good way to choose between them or to keep them current'
+  w={24}
+  h={10.5}
+  zones={[{ x: 8.6, y: 0.2, w: 15.2, h: 10, title: 'namespace shop' }]}
+  nodes={[
+    { id: 'c', label: 'a caller', sub: 'inside the cluster', x: 0.5, y: 4.2, w: 4.6, h: 2, kind: 'client' },
+    { id: 'a', label: 'shop-api-…-x2k', sub: '10.244.1.5:3000', x: 18, y: 1.2, w: 5.4, h: 2, kind: 'server' },
+    { id: 'b', label: 'shop-api-…-m9q', sub: '10.244.2.7:3000', x: 18, y: 7.2, w: 5.4, h: 2, kind: 'server' },
+  ]}
+  hops={[
+    { at: ['a', 'b'], note: 'The Deployment keeps 2 Pods running. Each one got its own IP when it was created.' },
+    { from: 'c', to: 'a', label: 'GET /products', note: 'The caller copies one Pod IP into its configuration. The request works today.', set: { a: 'good' }, tag: { c: 'hard-coded' } },
+    { at: 'b', note: 'The second Pod gets nothing. One Pod does all the work, although you pay for two.', set: { b: 'hot' } },
+    { at: 'c', note: 'A list of both IPs would need code to pick one, and to notice when the list changes. Every caller would repeat that work.', set: { c: 'hot' } },
+  ]}
+/>
+
+What does a caller need? One address that stays the same while the Pods behind it come and go. It also needs someone
+else to keep track of which Pods exist.
+
+Each **Pod IP** here comes from the cluster's Pod network (in kind, addresses like `10.244.x.x`). Any Pod can reach it
+directly, but it belongs to that one Pod. The diagram shows the trap: the caller works until the Pod it copied is
+replaced, and it never uses the second one.
+
+## Pod IPs change with every replacement
+<StepMeta short="IPs change" kind="problem" />
+
+<Flow
+  label='A Pod is deleted, the Deployment creates a replacement with a new IP, and the caller that kept the old address fails'
+  w={24}
+  h={10.5}
+  nodes={[
+    { id: 'rs', label: 'ReplicaSet', sub: 'wants 2 Pods', x: 0.5, y: 0.8, w: 4.6, h: 2, kind: 'worker' },
+    { id: 'old', label: 'shop-api-…-x2k', sub: '10.244.1.5', x: 9.5, y: 0.8, w: 5, h: 2, kind: 'server' },
+    { id: 'new', label: 'shop-api-…-p4t', sub: '10.244.1.9', x: 18, y: 4.2, w: 5.4, h: 2, kind: 'server' },
+    { id: 'c', label: 'a caller', sub: 'has 10.244.1.5', x: 0.5, y: 7.6, w: 4.6, h: 2, kind: 'client' },
+  ]}
+  hops={[
+    { at: 'old', note: 'The Pod is deleted: a rollout, a node drain or a failed node. Pods are not repaired in place.', tag: { old: 'deleted' }, set: { old: 'down' } },
+    { from: 'rs', to: 'new', label: 'create Pod', kind: 'event', note: 'The controller sees 1 Pod instead of 2 and makes a new one, with a new name and a new IP.', set: { new: 'good' } },
+    { from: 'c', to: 'old', label: 'connect :3000', kind: 'error', note: 'The caller still uses the old address. Nothing listens there any more.', set: { c: 'down' } },
+    { at: 'new', note: 'The healthy replacement is waiting, but the caller has no way to learn its address.' },
+  ]}
+/>
+
+Why not keep the IP? A Pod is **ephemeral**: once deleted it is never brought back, and its replacement is a different
+Pod. A container restart inside the same Pod keeps the IP. A replaced Pod does not.
+
+Replacement is routine. Every new image tag in a [rolling update](#/devops/k8s-rolling-updates) replaces all the Pods,
+so their addresses change several times a week for a busy team. In plain words: treat a Pod IP like a seat number for
+one show, not a home address.
+
+## A Service gives one stable address
+<StepMeta short="Service" kind="solution" />
+
+<Flow
+  label='The Service shop-api has one fixed address and port 80, and forwards each connection to port 3000 of one of the two Pods'
+  w={24}
+  h={10.5}
+  nodes={[
+    { id: 'c', label: 'a caller', x: 0.5, y: 4.2, w: 4.6, h: 2, kind: 'client' },
+    { id: 's', label: 'Service shop-api', sub: '10.96.41.12:80', x: 9, y: 4.2, w: 5.6, h: 2, kind: 'pattern' },
+    { id: 'a', label: 'shop-api-…-m9q', sub: ':3000, port http', x: 18, y: 1.2, w: 5.4, h: 2, kind: 'server' },
+    { id: 'b', label: 'shop-api-…-p4t', sub: ':3000, port http', x: 18, y: 7.2, w: 5.4, h: 2, kind: 'server' },
+  ]}
+  hops={[
+    { at: 's', note: 'You create a Service once. The cluster gives it a virtual IP that stays until the Service is deleted.', set: { s: 'active' } },
+    { from: 'c', to: 's', label: 'GET /products :80', note: 'The caller only knows the Service. Port 80 is the port the Service offers.' },
+    { from: 's', to: 'a', label: 'to :3000', kind: 'data', note: 'The connection goes on to targetPort, here the container port named http, which is 3000.', set: { a: 'good' } },
+    { from: 'c', to: 's', label: 'GET /products :80', note: 'A second connection uses the same address.' },
+    { from: 's', to: 'b', label: 'to :3000', kind: 'data', note: 'It can land on the other Pod, so both do work. The caller cannot tell and does not need to.', set: { b: 'good' } },
+  ]}
+/>
+
+How do you get a fixed address? Write a Service. Save this as `k8s/service.yaml`:
+
+```yaml
+apiVersion: v1
+kind: Service
+metadata:
+  name: shop-api
+  namespace: shop
+spec:
+  type: ClusterIP
+  selector:
+    app: shop-api
+  ports:
+    - name: http
+      port: 80
+      targetPort: http
+```
+
+`selector` says which Pods are behind the Service: those labelled `app: shop-api`. `port` is where the Service
+listens. `targetPort` is where the Pod listens, here by name: the Deployment declares `containerPort: 3000` as `http`.
+`protocol` defaults to TCP.
+
+The type `ClusterIP` is the default and reachable only inside the cluster. Apply it with
+`kubectl apply -f k8s/service.yaml`, and `kubectl get svc -n shop` shows the assigned address.
+
+## The selector becomes an EndpointSlice
+<StepMeta short="EndpointSlice" kind="technique" />
+
+<Flow
+  label='The EndpointSlice controller watches the Service and the Pods and writes the addresses of the matching Pods into an EndpointSlice object'
+  w={24}
+  h={10.5}
+  nodes={[
+    { id: 'svc', label: 'Service shop-api', sub: 'app=shop-api', x: 0.5, y: 1, w: 5.4, h: 2, kind: 'pattern' },
+    { id: 'pods', label: 'two Pods', sub: 'app=shop-api', x: 0.5, y: 7.4, w: 5.4, h: 2, kind: 'server' },
+    { id: 'ctl', label: 'controller', sub: 'EndpointSlice', x: 9.5, y: 4.2, w: 5, h: 2, kind: 'worker' },
+    { id: 'es', label: 'EndpointSlice', sub: 'shop-api-7xq2p', x: 18.5, y: 4.2, w: 5, h: 2, kind: 'plain' },
+  ]}
+  hops={[
+    { from: 'svc', to: 'ctl', label: 'selector', kind: 'event', note: 'A controller in the control plane watches Services. This one has a selector to follow.' },
+    { from: 'pods', to: 'ctl', label: 'IPs, labels', kind: 'data', note: 'It watches Pods too, and keeps those whose labels match the selector.' },
+    { from: 'ctl', to: 'es', label: 'write addresses', kind: 'data', note: 'It stores IP and port for each match. This object is the current list of backends.', tag: { es: '2 endpoints' }, set: { es: 'good' } },
+    { at: 'ctl', note: 'A Pod is added or removed, and the list is rewritten within moments. No person edits it.' },
+  ]}
+/>
+
+Where does the Service keep its list of Pods? Not in the Service itself. A controller writes it into an
+**EndpointSlice**, an object that holds the backend addresses and ports of one Service. A large Service has several
+slices, each a part of the list.
+
+```bash
+kubectl get endpointslices -n shop \
+  -l kubernetes.io/service-name=shop-api
+```
+
+```text
+NAME             ADDRESSTYPE   PORTS   ENDPOINTS               AGE
+shop-api-7xq2p   IPv4          3000    10.244.1.5,10.244.2.7   2m
+```
+
+The output is illustrative. `PORTS` shows 3000, the target port, not 80. The two addresses are the Pods of the
+Deployment. Older guides use an object called `Endpoints`: it is deprecated since Kubernetes 1.33, so read
+EndpointSlices.
+
+## Only Ready Pods receive traffic
+<StepMeta short="Ready only" kind="idea" />
+
+<Flow
+  label='A new Pod that is not yet ready is left out of the list of usable endpoints, and is added once it reports ready'
+  w={24}
+  h={10.5}
+  nodes={[
+    { id: 'c', label: 'a caller', x: 0.5, y: 4.2, w: 4.6, h: 2, kind: 'client' },
+    { id: 's', label: 'Service shop-api', x: 9, y: 4.2, w: 5.6, h: 2, kind: 'pattern' },
+    { id: 'a', label: 'shop-api-…-m9q', sub: 'ready', x: 18, y: 1.2, w: 5.4, h: 2, kind: 'server' },
+    { id: 'n', label: 'shop-api-…-p4t', sub: 'still starting', x: 18, y: 7.2, w: 5.4, h: 2, kind: 'server' },
+  ]}
+  hops={[
+    { at: 'n', note: 'The new Pod matches the selector, but it is not Ready: the app has not finished starting.', tag: { n: 'not ready' }, set: { n: 'hot' } },
+    { from: 'c', to: 's', label: 'GET /products', note: 'A request arrives while the new Pod is starting.' },
+    { from: 's', to: 'a', label: 'ready Pod only', kind: 'data', note: 'The Service skips the Pod that is not ready, so the caller never sees a half-started app.', set: { a: 'good' } },
+    { at: 'n', note: 'The Pod reports Ready. Its address joins the usable endpoints.', tag: { n: 'ready' }, set: { n: 'good' } },
+    { from: 's', to: 'n', label: 'now included', kind: 'data', note: 'New connections can go to it too.' },
+  ]}
+/>
+
+What if a Pod exists but cannot serve yet? A Service sends traffic only to **Ready** Pods. A Pod is Ready when all its
+containers report ready, and `kubectl get pods` shows that as `READY 1/1`.
+
+By default a running container counts as ready, even while the app is still opening its database pool. A **readiness
+probe**, a check the kubelet repeats, makes "ready" mean something. The shop API has `/readyz`, and
+[Probes & Graceful Termination](#/devops/k8s-probes-lifecycle) wires it in.
+
+The same rule helps on the way out. When a Pod is being deleted, or its probe fails, it is taken out of the list. The
+EndpointSlice still records it, marked as not ready.
+
+## kube-proxy programs the virtual IP
+<StepMeta short="kube-proxy" kind="technique" />
+
+<Flow
+  label='kube-proxy on each node watches Services and EndpointSlices and programs rules in the node kernel, which rewrite the virtual address to a Pod address'
+  w={24}
+  h={10.5}
+  zones={[{ x: 8, y: 0.2, w: 7.6, h: 10, title: 'shop-worker' }]}
+  nodes={[
+    { id: 'api', label: 'API server', x: 0.5, y: 0.8, w: 4.6, h: 2, kind: 'worker' },
+    { id: 'kp', label: 'kube-proxy', sub: 'one per node', x: 9.3, y: 0.8, w: 5, h: 2, kind: 'worker' },
+    { id: 'c', label: 'caller Pod', x: 0.5, y: 7.4, w: 4.6, h: 2, kind: 'client' },
+    { id: 'k', label: 'kernel rules', sub: 'NAT', x: 9.3, y: 7.4, w: 5, h: 2, kind: 'plain' },
+    { id: 'p', label: 'shop-api-…-p4t', sub: 'on shop-worker2', x: 18.2, y: 7.4, w: 5.2, h: 2, kind: 'server' },
+  ]}
+  hops={[
+    { from: 'api', to: 'kp', label: 'watch', kind: 'event', note: 'kube-proxy on every node learns each Service address and its current endpoints.' },
+    { from: 'kp', to: 'k', label: 'write rules', kind: 'data', note: 'It writes them as packet rules in the node kernel. Its job is to program, not to carry the traffic.', set: { k: 'active' } },
+    { from: 'c', to: 'k', label: 'to 10.96.41.12:80', note: 'The caller sends to the virtual IP. No network card anywhere owns that address.' },
+    { at: 'k', note: 'A rule matches, picks one endpoint and rewrites the destination address and port.', tag: { k: 'pick + rewrite' } },
+    { from: 'k', to: 'p', label: 'to 10.244.2.9:3000', kind: 'data', note: 'The packet travels the Pod network, to another node if needed. Replies are translated back.', set: { p: 'good' } },
+  ]}
+/>
+
+Which process listens on `10.96.41.12`? None. The Service IP is **virtual**: it exists only as rules on each node.
+**kube-proxy** is the node component that keeps those rules in step with Services and EndpointSlices.
+
+On Linux it uses `iptables` rules by default, and an `nftables` mode exists as the newer option. The older `ipvs`
+mode is deprecated since Kubernetes 1.35. Some network plugins, such as Cilium, can replace kube-proxy entirely.
+
+Two consequences matter. The choice of Pod happens **per connection**, not per HTTP request, so a client that keeps
+one connection open stays on one Pod. And `ping` to a Service IP often gets no answer, because the rules match TCP or
+UDP ports.
+
+## NodePort, LoadBalancer and port-forward
+<StepMeta short="Outside access" kind="technique" />
+
+<Flow
+  label='NodePort opens a port on every node, LoadBalancer adds a cloud load balancer in front, and port-forward tunnels from a laptop through the API server to a Pod'
+  w={24}
+  h={10.5}
+  nodes={[
+    { id: 'lb', label: 'cloud balancer', sub: 'LoadBalancer', x: 0.5, y: 0.8, w: 5, h: 2, kind: 'external' },
+    { id: 'np', label: 'node port', sub: 'NodePort, every node', x: 9.3, y: 0.8, w: 5.4, h: 2, kind: 'plain' },
+    { id: 'p', label: 'shop-api Pod', sub: ':3000', x: 18.5, y: 4.2, w: 4.8, h: 2, kind: 'server' },
+    { id: 'you', label: 'your laptop', sub: 'localhost:8080', x: 0.5, y: 7.6, w: 5, h: 2, kind: 'client' },
+    { id: 'api', label: 'API server', x: 9.3, y: 7.6, w: 5.4, h: 2, kind: 'worker' },
+  ]}
+  hops={[
+    { from: 'lb', to: 'np', label: 'to a node', note: 'A LoadBalancer Service asks the cloud for a balancer with an outside address. It usually sends to a node port.' },
+    { from: 'np', to: 'p', label: 'forward', kind: 'data', note: 'A NodePort opens the same high port on every node and forwards to a ready Pod, wherever it runs.', set: { p: 'good' } },
+    { from: 'you', to: 'api', label: 'port-forward', note: 'For local testing you do not need either. kubectl opens a tunnel through the API server.' },
+    { from: 'api', to: 'p', label: 'to one Pod', kind: 'data', note: 'The tunnel ends in a single Pod. It tests the app, not the load spreading.', set: { you: 'good' } },
+  ]}
+/>
+
+How do requests from outside the cluster get in? The Service type decides:
+
+- **ClusterIP**: inside only. The default.
+- **NodePort**: also opens a port (30000-32767 by default) on every node.
+- **LoadBalancer**: also asks the cloud provider for an external load balancer.
+- **ExternalName**: a DNS alias for an outside name, covered in the next lesson.
+
+A kind cluster has no cloud, so a LoadBalancer Service stays `<pending>` unless you add a tool such as
+cloud-provider-kind. Its nodes are containers, so node ports are not on your laptop's `localhost` by default. Use
+**port-forward**:
+
+```bash
+kubectl port-forward -n shop svc/shop-api 8080:80
+# in a second terminal
+curl http://127.0.0.1:8080/healthz
+```
+
+The first command keeps running and tunnels your port 8080 to the Service's port 80. `curl` prints the health
+response of the one Pod it was given.
+
+## A typo in the selector: no endpoints
+<StepMeta short="No endpoints" kind="case" />
+
+<Flow
+  label='A Service whose selector matches no Pod has an empty endpoint list, so connections to it are refused while the Pods are healthy'
+  w={24}
+  h={10.5}
+  nodes={[
+    { id: 'c', label: 'a caller', x: 0.5, y: 5.4, w: 4.6, h: 2, kind: 'client' },
+    { id: 's', label: 'Service shop-api', sub: 'app=shopapi', x: 9, y: 5.4, w: 5.6, h: 2, kind: 'pattern' },
+    { id: 'es', label: 'EndpointSlice', sub: 'empty', x: 9.3, y: 0.4, w: 5, h: 2, kind: 'plain' },
+    { id: 'p', label: 'two Pods', sub: 'app=shop-api, ready', x: 18.2, y: 5.4, w: 5.2, h: 2, kind: 'server' },
+  ]}
+  hops={[
+    { at: 's', note: 'Someone typed app: shopapi in the selector. The API server accepts it: any label is valid.', tag: { s: 'typo' }, set: { s: 'hot' } },
+    { from: 's', to: 'es', label: 'match 0 Pods', kind: 'event', note: 'The controller finds no Pod with that label, so the slice has no addresses.', set: { es: 'down' } },
+    { from: 'c', to: 's', label: 'GET /products :80', note: 'The Service and its IP exist, so the caller has no reason to suspect anything.' },
+    { from: 's', to: 'c', label: 'ECONNREFUSED', kind: 'error', note: 'With no backend the connection is refused.', set: { c: 'down' } },
+    { at: 'p', note: 'Both Pods are Running and Ready. Looking only at Pods would never find the problem.', set: { p: 'good' } },
+  ]}
+/>
+
+The Pods look healthy but callers get `connect ECONNREFUSED`. Where do you look? At the endpoints.
+
+```bash
+kubectl get endpointslices -n shop \
+  -l kubernetes.io/service-name=shop-api
+kubectl describe service shop-api -n shop
+kubectl get pods -n shop -l app=shopapi
+```
+
+With the typo, the slice lists no endpoints, `describe` shows an empty `Endpoints:` line next to
+`Selector: app=shopapi`, and the last command finds no Pods. Fix the label in `k8s/service.yaml` and apply again.
+
+<Callout kind="watch-out" title="Two more causes">
+No endpoints can also mean that no Pod is Ready. A wrong `targetPort` number is different: endpoints exist, but the
+connection is refused by the Pod.
+</Callout>
+
+## Recap
+<StepMeta short="Recap" kind="recap" />
+
+<Flow
+  label='A Service selects Pods, an EndpointSlice lists the ready ones, and kube-proxy programs each node to route to them'
+  w={24}
+  h={10}
+  nodes={[
+    { id: 's', label: 'Service', sub: 'stable IP, port 80', x: 0.6, y: 3.9, w: 5.6, h: 2, kind: 'pattern' },
+    { id: 'e', label: 'EndpointSlice', sub: 'ready Pod addresses', x: 9.2, y: 3.9, w: 5.6, h: 2, kind: 'pattern' },
+    { id: 'k', label: 'kube-proxy', sub: 'rules on every node', x: 17.8, y: 3.9, w: 5.6, h: 2, kind: 'pattern' },
+  ]}
+  hops={[
+    { at: 's', note: 'A selector picks Pods by label. The address stays while the Pods change.', set: { s: 'good' } },
+    { from: 's', to: 'e', label: 'selector matches', kind: 'event', note: 'A controller keeps the list of matching, ready addresses current.', set: { e: 'good' } },
+    { from: 'e', to: 'k', label: 'watched by', kind: 'data', note: 'Each node turns the list into routing rules.', set: { k: 'good' } },
+    { at: 'e', note: 'An empty list is the first thing to check when a Service refuses connections.' },
+  ]}
+/>
+
+What to remember:
+
+- **Pod IPs do not last.** A replaced Pod gets a new one.
+- **A Service** gives a stable virtual IP: `port: 80` to `targetPort: http` (3000).
+- **`selector`** picks the Pods; **EndpointSlices** list their addresses.
+- **Only Ready Pods** receive traffic.
+- **kube-proxy** programs the routing on each node; balancing is per connection.
+- **ClusterIP** inside, **NodePort** and **LoadBalancer** for outside, **port-forward** for your laptop.
+- **No endpoints** means: check the selector, then readiness.
+
+Next, [Cluster DNS & Service Discovery](#/devops/k8s-dns-discovery) lets callers use the name `shop-api` instead of
+the IP.

@@ -1,0 +1,354 @@
+---
+title: "Cluster DNS & Service Discovery"
+order: 10
+group: "Services & Networking"
+summary: "Find services by name inside the cluster: CoreDNS, the service.namespace.svc.cluster.local pattern, search domains and ndots, headless Services that return Pod IPs, and an ExternalName that points the shop at db-1 in production."
+minutes: 15
+level: intermediate
+status: ready
+learn:
+  - text: How CoreDNS builds a name from a Service and its namespace
+    step: 3
+  - text: How the search list and ndots turn a short name into several lookups
+    step: 4
+  - text: How to check a name from inside the cluster
+    step: 5
+  - text: Which form of a name works across namespaces
+    step: 6
+  - text: What a headless Service returns and why a database needs it
+    step: 7
+  - text: How an ExternalName lets the same host name reach db-1 in production
+    step: 8
+---
+
+A [Service](#/devops/k8s-services) gives the shop API one stable IP. Nobody wants to copy `10.96.41.12` into a config
+file, and that IP changes if the Service is deleted and created again. Callers should use a **name**.
+
+Finding a service by name is [Service Discovery](#/system-design/service-discovery); this lesson is how a cluster does
+it. [DNS, IPs & Ports for Ops](#/devops/ops-dns-ports) covered lookups in general, and Docker's embedded DNS in
+[Container Networks & DNS](#/devops/docker-networks) does a smaller version of the same job on one host.
+
+Every step has a **flow** on the stage. Boxes are Pods, objects and Kubernetes components; messages are lookups and
+connections.
+
+## An IP in a config file goes stale
+<StepMeta short="Copied IP" kind="problem" />
+
+<Flow
+  label='The shop API keeps the IP of the database Service in its configuration, the Service is recreated with a new IP, and the connection fails'
+  w={24}
+  h={10.5}
+  nodes={[
+    { id: 'api', label: 'shop-api', sub: 'DATABASE_URL has an IP', x: 0.5, y: 4.2, w: 5.4, h: 2, kind: 'server' },
+    { id: 'old', label: 'Service db', sub: '10.96.12.30, deleted', x: 10, y: 1, w: 5.4, h: 2, kind: 'pattern' },
+    { id: 'new', label: 'Service db', sub: '10.96.77.8, new', x: 10, y: 7.4, w: 5.4, h: 2, kind: 'pattern' },
+    { id: 'pg', label: 'db-0', sub: 'Postgres', x: 19.2, y: 4.2, w: 4.2, h: 2, kind: 'db' },
+  ]}
+  hops={[
+    { at: 'api', note: 'Someone read the Service IP from kubectl and pasted it into DATABASE_URL.', tag: { api: 'IP pasted' } },
+    { at: 'old', note: 'The Service is deleted and applied again, for example in a fresh environment. The cluster picks another IP.', set: { old: 'down', new: 'active' } },
+    { from: 'api', to: 'old', label: 'connect :5432', kind: 'error', note: 'The old address is gone, so the pool cannot connect.', set: { api: 'down' } },
+    { from: 'new', to: 'pg', label: 'healthy', kind: 'data', note: 'The database was fine all along. Only the address in the config was wrong.', set: { pg: 'good' } },
+  ]}
+/>
+
+Why does the same manifest give different IPs? A ClusterIP is assigned from a range when the Service is created,
+unless you pin it yourself. Another cluster, or a recreated Service, hands out a different one.
+
+So the address is not something to write down. The **name** of a Service is something you choose, and it is the same
+in kind, in CI and in `shop-prod`.
+
+## One host name for every environment
+<StepMeta short="db:5432" kind="idea" />
+
+<Flow
+  label='The same DATABASE_URL with host db is used with Compose and in a kind cluster, and in each place db resolves to the local database'
+  w={24}
+  h={10.5}
+  nodes={[
+    { id: 'url', label: 'DATABASE_URL', sub: 'host is db', x: 0.5, y: 4.2, w: 5, h: 2, kind: 'plain' },
+    { id: 'compose', label: 'Compose', sub: 'service db', x: 10, y: 0.8, w: 5, h: 2, kind: 'worker' },
+    { id: 'kind', label: 'kind cluster', sub: 'Service db', x: 10, y: 7.6, w: 5, h: 2, kind: 'worker' },
+    { id: 'pg', label: 'Postgres', sub: 'dev data', x: 19, y: 4.2, w: 4.4, h: 2, kind: 'db' },
+  ]}
+  hops={[
+    { from: 'url', to: 'compose', label: 'look up db', note: 'With Compose, db is the name of the database service on the project network.' },
+    { from: 'compose', to: 'pg', label: ':5432', kind: 'data', note: 'The connection reaches Postgres.', set: { pg: 'good' } },
+    { from: 'url', to: 'kind', label: 'look up db', note: 'In kind, db is the name of a Service in namespace shop. The URL is not edited.' },
+    { from: 'kind', to: 'pg', label: ':5432', kind: 'data', note: 'The same string works, because the name is what each environment provides.', set: { url: 'good' } },
+  ]}
+/>
+
+What should the URL contain? Only a name that each environment knows how to answer:
+
+```text
+postgres://shop:shop-dev-password@db:5432/shop
+```
+
+That is the development URL from [Compose](#/devops/docker-compose-basics), with its dev-only password. The host part
+is `db` in Compose and in kind, so the app and its config stay identical. The shop keeps this value in the Secret
+`shop-api-secrets`, which [Secrets](#/devops/k8s-secrets) covers.
+
+The next steps show who answers `db` in a cluster, and how production answers it with a database outside the cluster.
+
+## CoreDNS and the name pattern
+<StepMeta short="CoreDNS" kind="solution" />
+
+<Flow
+  label='A Pod asks CoreDNS for the shop-api service name and gets the Service virtual IP back'
+  w={24}
+  h={10.5}
+  nodes={[
+    { id: 'api', label: 'API server', x: 0.5, y: 0.8, w: 4.6, h: 2, kind: 'worker' },
+    { id: 'dns', label: 'CoreDNS', sub: 'in kube-system', x: 9.5, y: 0.8, w: 5, h: 2, kind: 'worker' },
+    { id: 'pod', label: 'a Pod', sub: 'in shop', x: 0.5, y: 7.4, w: 4.6, h: 2, kind: 'client' },
+    { id: 'svc', label: 'Service shop-api', sub: '10.96.41.12', x: 18, y: 7.4, w: 5.4, h: 2, kind: 'pattern' },
+  ]}
+  hops={[
+    { from: 'api', to: 'dns', label: 'Services', kind: 'event', note: 'CoreDNS watches the API, so a new Service has a name as soon as it exists.', set: { dns: 'active' } },
+    { from: 'pod', to: 'dns', label: 'shop-api.shop…?', note: 'Every Pod is configured to ask CoreDNS.' },
+    { from: 'dns', to: 'pod', label: '10.96.41.12', kind: 'response', note: 'The answer is the Service IP, not a Pod IP.' },
+    { from: 'pod', to: 'svc', label: 'connect :80', kind: 'data', note: 'The Service takes over and picks a ready Pod.', set: { svc: 'good' } },
+  ]}
+/>
+
+Who turns a name into an address? **CoreDNS**, the DNS server that runs inside the cluster as ordinary Pods. Each
+Service gets a name built from its parts:
+
+```text
+<service>.<namespace>.svc.cluster.local
+shop-api.shop.svc.cluster.local
+db.shop.svc.cluster.local
+```
+
+Read `shop-api.shop.svc.cluster.local` from left to right: the Service `shop-api`, in namespace `shop`, a Service
+(`svc`), in the cluster domain `cluster.local`. That last part is the default and can be configured.
+
+The long form always works. Most code uses the short form `shop-api`, which works because of the next step.
+
+## The search list and ndots
+<StepMeta short="ndots:5" kind="technique" />
+
+<Flow
+  label='The resolver in a Pod adds the search domains to a short name and tries each until one answers'
+  w={24}
+  h={10.5}
+  nodes={[
+    { id: 'pod', label: 'resolver', sub: 'resolv.conf', x: 0.5, y: 4.2, w: 4.6, h: 2, kind: 'client' },
+    { id: 'dns', label: 'CoreDNS', sub: '10.96.0.10', x: 17.5, y: 4.2, w: 5.4, h: 2, kind: 'worker' },
+  ]}
+  hops={[
+    { from: 'pod', to: 'dns', label: 'db.shop.svc.…?', note: 'The name db has no dot, fewer than 5, so the first search domain is added.' },
+    { from: 'dns', to: 'pod', label: 'found', kind: 'response', note: 'The Service is in the same namespace, so the first try succeeds.', set: { pod: 'good' } },
+    { from: 'pod', to: 'dns', label: 'api.example.com.shop…', kind: 'request', note: 'An outside name with 2 dots also has fewer than 5, so the resolver tries the search list first.', set: { pod: 'normal' } },
+    { from: 'dns', to: 'pod', label: 'NXDOMAIN x3', kind: 'error', note: 'Three search domains give three misses. Each lookup may ask for IPv4 and IPv6.', set: { pod: 'hot' } },
+    { from: 'pod', to: 'dns', label: 'api.example.com?', note: 'Only then is the name tried as written.' },
+    { from: 'dns', to: 'pod', label: 'address', kind: 'response', note: 'It works, after some wasted traffic.', set: { pod: 'good' } },
+  ]}
+/>
+
+Why does `db` work when the real name is much longer? Each Pod gets a `/etc/resolv.conf` that the resolver reads. In a
+Pod in namespace `shop`:
+
+```text
+search shop.svc.cluster.local svc.cluster.local cluster.local
+nameserver 10.96.0.10
+options ndots:5
+```
+
+The nameserver address is illustrative. The **search list** is a set of suffixes to try. **`ndots:5`** means: a name
+with fewer than 5 dots is tried with each suffix first, and as written last.
+
+Count it for `api.example.com`: it has 2 dots, so 3 suffixed lookups fail before the real one. A name ending in a
+dot, `api.example.com.`, is taken as complete and skips the list. That helps only where lookups are frequent enough to
+matter.
+
+## Check a name from a throwaway Pod
+<StepMeta short="Test lookup" kind="technique" />
+
+<Flow
+  label='A temporary Pod in the shop namespace resolves two names and is deleted when the command ends'
+  w={24}
+  h={10.5}
+  nodes={[
+    { id: 'you', label: 'kubectl', sub: 'CLI', x: 0.5, y: 4.2, w: 4.6, h: 2, kind: 'client' },
+    { id: 'tmp', label: 'tmp Pod', sub: 'postgres:17', x: 9.5, y: 4.2, w: 5, h: 2, kind: 'server' },
+    { id: 'dns', label: 'CoreDNS', x: 18.5, y: 4.2, w: 4.8, h: 2, kind: 'worker' },
+  ]}
+  hops={[
+    { from: 'you', to: 'tmp', label: 'run --rm', kind: 'event', note: 'A short-lived Pod gives you the same resolver settings your app has.' },
+    { from: 'tmp', to: 'dns', label: 'db?', note: 'getent asks the system resolver, so search list and ndots apply.' },
+    { from: 'dns', to: 'tmp', label: 'address + full name', kind: 'response', note: 'The reply shows which full name matched.' },
+    { from: 'tmp', to: 'you', label: 'output', kind: 'response', note: 'The output is printed and --rm removes the Pod.', set: { you: 'good' } },
+  ]}
+/>
+
+How do you test a name the way the app sees it? Ask from inside the cluster. This starts a Pod, resolves two names and
+deletes the Pod:
+
+```bash
+kubectl run tmp -n shop --rm -i --restart=Never \
+  --image=postgres:17 -- getent hosts shop-api db
+```
+
+```text
+10.96.41.12     shop-api.shop.svc.cluster.local
+10.244.1.14     db.shop.svc.cluster.local
+```
+
+The addresses are illustrative, and this assumes the `db` Service of step 7 exists. `postgres:17` is used because it is
+Debian-based and has `getent`, the same resolver path most programs use. `shop-api` answers with the Service IP. `db`
+answers with a Pod IP, for the reason step 7 explains. A name that does not exist prints nothing and the command exits
+with an error.
+
+## Across namespaces
+<StepMeta short="Namespaces" kind="idea" />
+
+<Flow
+  label='A Pod in the logging namespace cannot find shop-api by its short name but can with the name plus namespace'
+  w={24}
+  h={10.5}
+  zones={[
+    { x: 0.1, y: 3, w: 6.2, h: 4.4, title: 'namespace logging' },
+    { x: 16.8, y: 3, w: 7, h: 4.4, title: 'namespace shop' },
+  ]}
+  nodes={[
+    { id: 'p', label: 'a Pod', sub: 'in logging', x: 0.8, y: 4.2, w: 4.6, h: 2, kind: 'client' },
+    { id: 'dns', label: 'CoreDNS', x: 9.3, y: 0.4, w: 5, h: 2, kind: 'worker' },
+    { id: 's', label: 'Service shop-api', sub: 'in shop', x: 17.6, y: 4.2, w: 5.6, h: 2, kind: 'pattern' },
+  ]}
+  hops={[
+    { from: 'p', to: 'dns', label: 'shop-api?', note: 'The search list of this Pod starts with logging.svc.cluster.local.' },
+    { from: 'dns', to: 'p', label: 'NXDOMAIN', kind: 'error', note: 'There is no shop-api in logging, and none of the other suffixes match.', set: { p: 'hot' } },
+    { from: 'p', to: 'dns', label: 'shop-api.shop?', note: 'With the namespace added, the second search domain completes the name.' },
+    { from: 'dns', to: 'p', label: '10.96.41.12', kind: 'response', note: 'The lookup finds the Service in shop.', set: { p: 'good' } },
+    { from: 'p', to: 's', label: 'connect :80', kind: 'data', note: 'Names cross namespaces. Whether traffic may cross is a separate question.', set: { s: 'good' } },
+  ]}
+/>
+
+Why does a name work in one Pod and not another? A short name is completed with **the caller's** namespace. From
+namespace `shop`, `shop-api` is enough. From `logging`, use `shop-api.shop`.
+
+| Caller in | `shop-api` | `shop-api.shop` | full name |
+|---|---|---|---|
+| `shop` | works | works | works |
+| `logging` | fails | works | works |
+
+A name is not a permission. By default any Pod can also connect to what it can resolve;
+[Network Policies](#/devops/k8s-network-policies) closes that.
+
+## Headless Services return Pod IPs
+<StepMeta short="Headless" kind="technique" />
+
+<Flow
+  label='A headless Service has no virtual IP, so DNS answers with the addresses of the Pods themselves'
+  w={24}
+  h={10.5}
+  nodes={[
+    { id: 'c', label: 'client Pod', x: 0.5, y: 4.2, w: 4.6, h: 2, kind: 'client' },
+    { id: 'dns', label: 'CoreDNS', x: 9.5, y: 0.6, w: 5, h: 2, kind: 'worker' },
+    { id: 'db', label: 'db-0', sub: '10.244.1.14', x: 18.5, y: 4.2, w: 4.8, h: 2, kind: 'db' },
+  ]}
+  hops={[
+    { from: 'c', to: 'dns', label: 'db?', note: 'The Service db says clusterIP: None, so there is no virtual IP to hand out.' },
+    { from: 'dns', to: 'c', label: '10.244.1.14', kind: 'response', note: 'The answer lists the ready Pods directly. With 3 Pods there would be 3 addresses.' },
+    { from: 'c', to: 'db', label: 'connect :5432', kind: 'data', note: 'The client connects straight to the Pod. No kube-proxy rule is involved.', set: { db: 'good' } },
+    { at: 'db', note: 'A StatefulSet also gives each Pod its own stable name, such as db-0.db.shop.svc.cluster.local.', tag: { db: 'own name' } },
+  ]}
+/>
+
+When do you want the Pods instead of one shared IP? When each Pod is different, as database replicas are. A
+**headless Service** sets `clusterIP: None`, and DNS returns the Pod IPs.
+
+```yaml
+apiVersion: v1
+kind: Service
+metadata:
+  name: db
+  namespace: shop
+spec:
+  clusterIP: None
+  selector:
+    app: db
+  ports:
+    - port: 5432
+```
+
+Paired with a **StatefulSet**, a workload whose Pods keep fixed names, each Pod also gets a DNS name:
+`db-0.db.shop.svc.cluster.local`. [StatefulSets](#/devops/k8s-statefulsets) builds the `db` Postgres that this Service
+fronts. With one Pod, `db` simply resolves to `db-0`.
+
+## ExternalName: db means db-1 in production
+<StepMeta short="ExternalName" kind="case" />
+
+<Flow
+  label='In production the Service db is an ExternalName, so CoreDNS answers with a CNAME to db-1.internal and the API connects to that machine'
+  w={24}
+  h={10.5}
+  zones={[{ x: 0.1, y: 3, w: 6.6, h: 4.4, title: 'shop-prod' }]}
+  nodes={[
+    { id: 'api', label: 'shop-api', sub: 'host is db', x: 0.8, y: 4.2, w: 4.8, h: 2, kind: 'server' },
+    { id: 'dns', label: 'CoreDNS', x: 9.5, y: 0.6, w: 5, h: 2, kind: 'worker' },
+    { id: 'pg', label: 'db-1.internal', sub: '10.0.2.21:5432', x: 18.2, y: 4.2, w: 5.2, h: 2, kind: 'external' },
+  ]}
+  hops={[
+    { from: 'api', to: 'dns', label: 'db?', note: 'The code and URL look the same as in kind.' },
+    { from: 'dns', to: 'api', label: 'CNAME db-1.internal', kind: 'response', note: 'The answer is an alias, so the resolver goes on to look up db-1.internal.' },
+    { from: 'api', to: 'dns', label: 'db-1.internal?', note: 'CoreDNS forwards names it does not own to the upstream DNS of the network.' },
+    { from: 'dns', to: 'api', label: '10.0.2.21', kind: 'response', note: 'That is the address of the database machine.' },
+    { from: 'api', to: 'pg', label: 'connect :5432', kind: 'data', note: 'The connection goes straight there. The cluster does not proxy it.', set: { pg: 'good', api: 'good' } },
+  ]}
+/>
+
+Production Postgres runs outside the cluster on `db-1.internal`. How does the URL with `db` still work? An
+**ExternalName** Service is a DNS alias (a **CNAME**) and nothing more.
+
+```yaml
+apiVersion: v1
+kind: Service
+metadata:
+  name: db
+  namespace: shop
+spec:
+  type: ExternalName
+  externalName: db-1.internal
+```
+
+This goes in `shop-prod` only; kind uses the headless `db` instead. There is no selector, no endpoints and no proxying,
+so no port mapping either: the app must use the real port, 5432.
+
+<Callout kind="watch-out" title="TLS checks the name you typed">
+If the app verifies the database certificate, it compares it with `db`, not `db-1.internal`. Put `db-1.internal` in the
+URL in that case.
+</Callout>
+
+## Recap
+<StepMeta short="Recap" kind="recap" />
+
+<Flow
+  label='A name can point to a Service IP, to Pod IPs through a headless Service, or to an outside host through ExternalName'
+  w={24}
+  h={10}
+  nodes={[
+    { id: 'c', label: 'ClusterIP', sub: 'one virtual IP', x: 0.6, y: 3.9, w: 5.4, h: 2, kind: 'pattern' },
+    { id: 'h', label: 'headless', sub: 'Pod IPs', x: 9.3, y: 3.9, w: 5.4, h: 2, kind: 'pattern' },
+    { id: 'e', label: 'ExternalName', sub: 'alias to outside', x: 18, y: 3.9, w: 5.4, h: 2, kind: 'pattern' },
+  ]}
+  hops={[
+    { at: 'c', note: 'shop-api answers with one IP that spreads connections across ready Pods.', set: { c: 'good' } },
+    { from: 'c', to: 'h', label: 'need each Pod', kind: 'event', note: 'db in kind answers with the Pod IP, and db-0 has a name of its own.', set: { h: 'good' } },
+    { from: 'h', to: 'e', label: 'outside', kind: 'event', note: 'db in production is an alias for db-1.internal.', set: { e: 'good' } },
+    { at: 'e', note: 'The application sees the same host name, db, in every environment.' },
+  ]}
+/>
+
+What to remember:
+
+- **Use names, not Service IPs.** The pattern is `<service>.<namespace>.svc.cluster.local`.
+- **Short names** are completed with the caller's namespace; across namespaces use `shop-api.shop`.
+- **`ndots:5`** makes outside names try the search list first; a trailing dot skips it.
+- **Test from a Pod** with `getent hosts`.
+- **Headless** (`clusterIP: None`) returns Pod IPs, and a StatefulSet adds `db-0.db`.
+- **ExternalName** is a CNAME: `db` in `shop-prod` means `db-1.internal`.
+
+Next, [Ingress & the Gateway API](#/devops/k8s-ingress-gateway) lets customers outside the cluster reach the shop.

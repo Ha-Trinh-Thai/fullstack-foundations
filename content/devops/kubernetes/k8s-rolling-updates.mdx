@@ -1,0 +1,331 @@
+---
+title: "Rolling Updates & Rollbacks"
+order: 6
+group: "Workloads"
+summary: "Ship a new image with no downtime: how a rolling update swaps ReplicaSets, maxSurge and maxUnavailable, why readiness gates the rollout, watching and pausing it, the progress deadline, Recreate, and rolling back with rollout undo."
+minutes: 16
+level: intermediate
+status: ready
+learn:
+  - text: How a new Pod template starts a new ReplicaSet
+    step: 3
+  - text: What maxSurge and maxUnavailable allow during a rollout
+    step: 4
+  - text: How to change the image and watch the rollout
+    step: 5
+  - text: Why a bad image stalls a rollout and nothing rolls back by itself
+    step: 6
+  - text: How to read the history and undo a release
+    step: 7
+---
+
+The shop team builds a new image for commit `4a7d0e2` ([Registries & CI](#/devops/docker-registries-ci)). How do the
+running Pods switch to it without a gap in service? You edit one field, and the Deployment from
+[the last lesson](#/devops/k8s-deployments) does the rest.
+
+The ideas behind releasing gradually belong to
+[Rolling & Blue/Green Deployments](#/devops/ops-rolling-blue-green). This lesson is about the knobs Kubernetes gives
+you. In the examples the shop runs 4 replicas, so the numbers are easy to follow.
+
+## Swapping the image with a gap
+<StepMeta short="Downtime" kind="problem" />
+
+<Flow
+  label="Deleting all old Pods before the new ones are ready leaves customer requests with nothing to answer them"
+  w={24}
+  h={10}
+  nodes={[
+    { id: 'old', label: 'old Pods', sub: '3f9c2a1', x: 0.5, y: 0.6, w: 5, h: 2.2, kind: 'server' },
+    { id: 'new', label: 'new Pods', sub: '4a7d0e2', x: 0.5, y: 7.2, w: 5, h: 2.2, kind: 'server' },
+    { id: 'ana', label: 'Ana', sub: 'customer', x: 17, y: 3.8, w: 5, h: 2.4, kind: 'client' },
+  ]}
+  hops={[
+    { at: 'old', note: 'The simplest swap: remove everything that runs the old image.', set: { old: 'down' }, tag: { old: 'deleted' } },
+    { at: 'new', note: 'New Pods need time to pull the image and start.', set: { new: 'hot' }, tag: { new: 'starting' } },
+    { from: 'ana', to: 'new', label: 'POST /orders', kind: 'error', note: 'For that whole time nothing can take Ana\'s order.' },
+    { at: 'new', note: 'It ends well only if the new version starts. If it crashes, the shop stays down.', tag: { new: 'and if not?' } },
+  ]}
+/>
+
+You have new code and running Pods with the old code. The quick way is to stop the old ones and start new ones. Between
+the two, no Pod answers, and a release that does not start leaves you with nothing to fall back on.
+
+A good release keeps some old Pods serving until new ones prove they are ready.
+
+## An hour of hand deploys
+<StepMeta short="Hand deploy" kind="problem" />
+
+<Flow
+  label="On the Compose hosts Sam drains api-1, pulls and restarts it, then repeats everything for api-2"
+  w={24}
+  h={10.5}
+  nodes={[
+    { id: 'sam', label: 'Sam', x: 0.5, y: 4, w: 4, h: 2.2, kind: 'client' },
+    { id: 'h1', label: 'api-1', sub: '10.0.1.11', x: 9.5, y: 0.6, w: 4.5, h: 2.2, kind: 'server' },
+    { id: 'h2', label: 'api-2', sub: '10.0.1.12', x: 9.5, y: 7.4, w: 4.5, h: 2.2, kind: 'server' },
+    { id: 'lb', label: 'load balancer', x: 18.5, y: 4, w: 4.8, h: 2.2, kind: 'external' },
+  ]}
+  hops={[
+    { from: 'sam', to: 'h1', label: 'drain, pull, up', note: 'Sam takes api-1 out of the balancer, pulls 4a7d0e2 and restarts it.', set: { h1: 'active' }, tag: { h1: '4a7d0e2' } },
+    { from: 'h1', to: 'lb', label: 'healthy?', kind: 'response', note: 'Sam waits and checks, then puts the host back. Skipping the wait is how outages happen.', set: { h1: 'good' } },
+    { from: 'sam', to: 'h2', label: 'same again', note: 'The same steps for api-2, from memory.', set: { h2: 'active' }, tag: { h2: '4a7d0e2' } },
+    { at: 'sam', note: 'In this example it takes about an hour, and a rollback is another hour. The steps live in one head.', tag: { sam: '1 hour' } },
+  ]}
+/>
+
+The [Docker host setup](#/devops/docker-production-host) deploys one host at a time. Every step is a command a person
+types: drain, pull, restart, wait, put back. It works for two hosts. It does not scale, and nothing checks that the new
+version is healthy unless the person does.
+
+In Kubernetes you declare the new image. A controller replaces Pods in small batches and waits for each new one to be
+ready before it goes further.
+
+## New template, new ReplicaSet
+<StepMeta short="Two ReplicaSets" kind="idea" />
+
+<Flow
+  label="Changing the image makes the Deployment create a second ReplicaSet and move Pods from the old one to the new one"
+  w={24}
+  h={10.5}
+  nodes={[
+    { id: 'dep', label: 'Deployment', sub: 'image changed', x: 0.5, y: 4, w: 4.8, h: 2.4, kind: 'pattern' },
+    { id: 'old', label: 'old ReplicaSet', sub: '3f9c2a1', x: 10, y: 0.6, w: 5, h: 2.2, kind: 'pattern' },
+    { id: 'new', label: 'new ReplicaSet', sub: '4a7d0e2', x: 10, y: 7.4, w: 5, h: 2.2, kind: 'pattern' },
+    { id: 'pods', label: 'Pods', x: 19, y: 4, w: 4.5, h: 2.4, kind: 'server' },
+  ]}
+  hops={[
+    { from: 'dep', to: 'new', label: 'create', kind: 'event', note: 'The template changed, so the hash changed, so a new ReplicaSet is needed.', set: { new: 'active' }, tag: { new: '0 Pods', old: '4 Pods' } },
+    { from: 'new', to: 'pods', label: 'add one', note: 'The new ReplicaSet grows a little.', tag: { new: '1 Pod' } },
+    { from: 'old', to: 'pods', label: 'remove one', kind: 'event', note: 'The old one shrinks. Both versions serve requests during the change.', tag: { old: '3 Pods' } },
+    { at: 'dep', note: 'The old ReplicaSet ends at 0 but stays. It is the rollback.', tag: { old: '0 Pods', new: '4 Pods' }, set: { new: 'good' } },
+  ]}
+/>
+
+A rollout starts when the Pod **template** changes: the image, an env value, a label. Changing only `replicas` does not
+start one. The Deployment creates a new ReplicaSet for the new template and then moves the count across, a few Pods at a
+time.
+
+Both versions run together for a while. So a new version must work with the old one: the same database schema, the same
+message formats. The database side is in [Rollbacks & Database Migrations](#/devops/ops-rollbacks-migrations).
+
+The Deployment keeps old ReplicaSets at zero replicas. `revisionHistoryLimit` says how many (10 by default).
+
+## maxSurge and maxUnavailable
+<StepMeta short="Surge limits" kind="technique" />
+
+<Flow
+  label="With 4 replicas, surge 1 and unavailable 1, the total never exceeds 5 and at least 3 Pods stay available"
+  w={24}
+  h={10.5}
+  nodes={[
+    { id: 'old', label: 'old ReplicaSet', x: 0.5, y: 4, w: 5, h: 2.4, kind: 'pattern' },
+    { id: 'ctl', label: 'Deployment controller', x: 9, y: 4, w: 6, h: 2.4, kind: 'worker' },
+    { id: 'new', label: 'new ReplicaSet', x: 18.5, y: 4, w: 5, h: 2.4, kind: 'pattern' },
+  ]}
+  hops={[
+    { from: 'ctl', to: 'new', label: 'scale to 1', kind: 'event', note: 'Surge 1 allows one extra Pod, so a new one starts at once. Total: 5.', tag: { old: '4', new: '1' } },
+    { from: 'ctl', to: 'old', label: 'scale to 3', kind: 'event', note: 'Unavailable 1 lets one old Pod go now. Available stays at 3 or more.', tag: { old: '3', new: '1' } },
+    { from: 'ctl', to: 'new', label: 'scale to 2', note: 'The free slot gets a second new Pod. Total is 5 again.', tag: { new: '2' } },
+    { at: 'new', note: 'The controller now waits. Only when new Pods are Ready may it remove more old ones.', set: { new: 'active' }, tag: { new: '2 starting' } },
+    { from: 'ctl', to: 'old', label: 'scale to 1, 0', kind: 'event', note: 'Each Ready Pod buys the next step, until the old set is empty.', set: { old: 'good', new: 'good' }, tag: { old: '0', new: '4' } },
+  ]}
+/>
+
+Two settings limit how fast the change goes. **`maxSurge`** is how many Pods above the wanted count may exist.
+**`maxUnavailable`** is how many below the wanted count may be unavailable. Both default to 25%, and surge rounds up
+while unavailable rounds down. For 4 replicas that is 1 and 1. Written out, under `spec` in `k8s/deployment.yaml`:
+
+```yaml
+  strategy:
+    type: RollingUpdate
+    rollingUpdate:
+      maxSurge: 1
+      maxUnavailable: 1
+  minReadySeconds: 5
+  progressDeadlineSeconds: 600
+```
+
+With these, there are never more than 5 Pods and never fewer than 3 available. **Available** means Ready for at least
+`minReadySeconds` (0 by default; the 5 here is this example's choice). Set `maxUnavailable: 0` to keep all 4 serving, at
+the price of needing room for the extra Pod first. `progressDeadlineSeconds` is the default, and step 6 shows what it
+does.
+
+## Set the image and watch
+<StepMeta short="set image" kind="technique" />
+
+<Flow
+  label="Sam sets the new image, the API server stores it, the controller rolls Pods and rollout status reports progress"
+  w={24}
+  h={10.5}
+  nodes={[
+    { id: 'sam', label: 'kubectl', sub: 'CLI', x: 0.5, y: 4, w: 4.2, h: 2.2, kind: 'client' },
+    { id: 'api', label: 'API server', x: 9, y: 4, w: 4.5, h: 2.2, kind: 'worker' },
+    { id: 'ctl', label: 'Deployment controller', x: 17.5, y: 0.6, w: 6, h: 2.2, kind: 'worker' },
+    { id: 'pods', label: 'new Pods', sub: '4a7d0e2', x: 18, y: 7.6, w: 5.2, h: 2.2, kind: 'server' },
+  ]}
+  hops={[
+    { from: 'sam', to: 'api', label: 'set image', note: 'One field changes: the image of the container named api.' },
+    { from: 'api', to: 'ctl', label: 'new template', kind: 'event', note: 'The controller sees the template changed and begins the rollout.', set: { ctl: 'active' } },
+    { from: 'ctl', to: 'pods', label: 'create', note: 'New Pods start in batches, within the limits of step 4.', set: { pods: 'active' } },
+    { from: 'pods', to: 'ctl', label: 'Ready', kind: 'response', note: 'Readiness reports let the controller remove the next old Pods.', set: { pods: 'good' } },
+    { from: 'ctl', to: 'api', label: 'status', kind: 'response', note: 'The controller records that the rollout finished.', set: { ctl: 'good' } },
+    { from: 'api', to: 'sam', label: 'rolled out', kind: 'response', note: 'rollout status returns with exit code 0, so a script knows it worked.' },
+  ]}
+/>
+
+Change the image and follow along:
+
+```bash
+kubectl set image deployment/shop-api \
+  api=registry.example.com/shop/shop-api:4a7d0e2 -n shop
+kubectl rollout status deployment/shop-api -n shop
+```
+
+```text
+Waiting for deployment "shop-api" rollout to finish: 2 out of 4 new replicas have been updated...
+Waiting for deployment "shop-api" rollout to finish: 1 old replicas are pending termination...
+deployment "shop-api" successfully rolled out
+```
+
+`api=` names the container. The output is trimmed and illustrative. In kind you would use a `shop-api` tag that you have
+loaded. Production pins images by digest, not by tag
+([Registries & CI](#/devops/docker-registries-ci)). `kubectl rollout pause` stops further changes and `resume`
+continues, which helps when you want to look at a half-rolled state.
+
+`set image` changes the cluster, not your file. Put the same image in `k8s/deployment.yaml`, or the next apply reverts
+it.
+
+## A bad image stalls
+<StepMeta short="Bad release" kind="case" />
+
+<Flow
+  label="A release that crashes on start never becomes Ready, so the rollout stops with 3 old Pods still serving"
+  w={24}
+  h={10.5}
+  nodes={[
+    { id: 'ctl', label: 'Deployment controller', x: 0.5, y: 4, w: 6, h: 2.4, kind: 'worker' },
+    { id: 'old', label: '3 old Pods', sub: '4a7d0e2', x: 11, y: 0.6, w: 4.8, h: 2.2, kind: 'server' },
+    { id: 'new', label: '2 new Pods', sub: '9c1b4f7', x: 11, y: 7.4, w: 4.8, h: 2.2, kind: 'server' },
+    { id: 'ana', label: 'Ana', sub: 'customer', x: 19.5, y: 4, w: 4, h: 2.4, kind: 'client' },
+  ]}
+  hops={[
+    { from: 'ctl', to: 'new', label: 'create', note: 'The next release, 9c1b4f7, crashes on start.', set: { new: 'active' } },
+    { at: 'new', note: 'Its containers exit and restart. The Pods never become Ready.', set: { new: 'down' }, tag: { new: 'CrashLoop' } },
+    { from: 'ana', to: 'old', label: 'GET /products', note: 'The old Pods stay, because removing more would break maxUnavailable.', set: { old: 'good' } },
+    { at: 'ctl', note: 'After 600 seconds without progress the Deployment reports ProgressDeadlineExceeded. It does not roll back.', set: { ctl: 'hot' }, tag: { ctl: 'stalled' } },
+  ]}
+/>
+
+Why does a broken release not take the shop down? The controller only removes more old Pods when new ones become Ready.
+A crashing Pod never does. With surge 1 and unavailable 1, the rollout stops at 3 old Pods serving and 2 new Pods
+failing.
+
+After `progressDeadlineSeconds` (600 by default) `rollout status` ends with
+`error: deployment "shop-api" exceeded its progress deadline` and exits non-zero. The condition `Progressing` turns
+`False`. Kubernetes does **not** undo anything. A pipeline or a person has to react.
+
+A crash is easy to detect. An app that starts but answers every request with an error still looks Ready. A
+**readiness probe** tells Kubernetes what "able to serve" means, and it is added in
+[Probes & Graceful Termination](#/devops/k8s-probes-lifecycle).
+
+## History and undo
+<StepMeta short="rollout undo" kind="technique" />
+
+<Flow
+  label="rollout undo makes the previous ReplicaSet grow again and the broken one shrink to zero"
+  w={24}
+  h={10.5}
+  nodes={[
+    { id: 'sam', label: 'kubectl', sub: 'rollout undo', x: 0.5, y: 4, w: 4.5, h: 2.4, kind: 'client' },
+    { id: 'dep', label: 'Deployment', x: 9, y: 4, w: 4.5, h: 2.4, kind: 'pattern' },
+    { id: 'good', label: 'revision 2', sub: '4a7d0e2', x: 18.5, y: 0.6, w: 5, h: 2.2, kind: 'pattern' },
+    { id: 'bad', label: 'revision 3', sub: '9c1b4f7', x: 18.5, y: 7.4, w: 5, h: 2.2, kind: 'pattern' },
+  ]}
+  hops={[
+    { from: 'sam', to: 'dep', label: 'undo', note: 'Undo copies the previous template back into the Deployment.' },
+    { from: 'dep', to: 'good', label: 'scale up', note: 'The ReplicaSet for that template still exists, so it grows again.', set: { good: 'good' }, tag: { good: '4 Pods' } },
+    { from: 'dep', to: 'bad', label: 'scale to 0', kind: 'event', note: 'The broken one empties under the same surge limits.', set: { bad: 'down' }, tag: { bad: '0 Pods' } },
+    { at: 'good', note: 'The history now lists it as revision 4: an undo is a new rollout of an old template.', tag: { good: 'revision 4' } },
+  ]}
+/>
+
+Each template change is a **revision**. The annotation `kubernetes.io/change-cause` records why. Set it right after the
+change you want to label:
+
+```bash
+kubectl annotate deployment/shop-api -n shop \
+  kubernetes.io/change-cause="deploy 9c1b4f7"
+kubectl rollout history deployment/shop-api -n shop
+kubectl rollout undo deployment/shop-api -n shop
+```
+
+```text
+REVISION  CHANGE-CAUSE
+1         deploy 3f9c2a1
+2         deploy 4a7d0e2
+3         deploy 9c1b4f7
+```
+
+The list assumes each release was annotated the same way. `undo` goes back to the previous revision, and
+`--to-revision=1` picks another. The old image returns, but **data does not**: a migration that already ran stays run.
+After an undo, fix the image in your file too.
+
+## Recreate and restart
+<StepMeta short="Other moves" kind="idea" />
+
+<Flow
+  label="Recreate stops every old Pod before starting new ones, while restart rolls fresh Pods from the same template"
+  w={24}
+  h={11}
+  nodes={[
+    { id: 'rec', label: 'Recreate', sub: 'strategy.type', x: 0.5, y: 1, w: 5, h: 2.2, kind: 'pattern' },
+    { id: 'gap', label: 'no Pods', sub: 'downtime', x: 9.5, y: 1, w: 4.5, h: 2.2, kind: 'server' },
+    { id: 'res', label: 'rollout restart', sub: 'same spec', x: 0.5, y: 7.5, w: 5, h: 2.2, kind: 'pattern' },
+    { id: 'fresh', label: 'fresh Pods', sub: 'rolling', x: 9.5, y: 7.5, w: 4.5, h: 2.2, kind: 'server' },
+    { id: 'can', label: 'Argo Rollouts', sub: 'canary tools', x: 18, y: 4.2, w: 5.2, h: 2.2, kind: 'external' },
+  ]}
+  hops={[
+    { from: 'rec', to: 'gap', label: 'stop all first', kind: 'event', note: 'Old Pods stop before new ones start. You accept downtime.', set: { gap: 'down' } },
+    { at: 'can', note: 'Traffic percentages and metric checks are beyond a plain Deployment.', set: { can: 'active' } },
+    { from: 'res', to: 'fresh', label: 'replace all', note: 'The same image, new Pods. A way to reread config that only loads at start.', set: { fresh: 'good' } },
+  ]}
+/>
+
+Some apps cannot run two versions at once, for example a worker that must be the only consumer. For them set
+`strategy.type: Recreate`, which stops all old Pods before it creates new ones. The shop API does not need it.
+
+`kubectl rollout restart deployment/shop-api -n shop` changes a template annotation, so every Pod is replaced by the
+same rolling rules. Use it when the config changed but the image did not.
+
+A Deployment splits traffic only by how many Pods each version has, so it cannot send exactly 5% to a new release or
+judge it by error rate. That is a **canary**, covered in
+[Canary Releases](#/devops/ops-canary). Tools such as Argo Rollouts and Flagger add it on top.
+
+## Recap
+<StepMeta short="Recap" kind="recap" />
+
+<Flow
+  label="A template change rolls Pods between ReplicaSets, readiness gates it, and undo returns to the previous template"
+  w={24}
+  h={10}
+  nodes={[
+    { id: 'img', label: 'new template', x: 0.5, y: 3.8, w: 4.5, h: 2.4, kind: 'plain' },
+    { id: 'roll', label: 'rolling update', sub: 'surge, unavailable', x: 9, y: 3.8, w: 5.5, h: 2.4, kind: 'pattern' },
+    { id: 'ready', label: 'Ready Pods', x: 18.5, y: 3.8, w: 4.8, h: 2.4, kind: 'server' },
+  ]}
+  hops={[
+    { from: 'img', to: 'roll', label: 'starts', kind: 'event', note: 'Only a template change starts a rollout.', set: { roll: 'active' } },
+    { from: 'roll', to: 'ready', label: 'in batches', note: 'Each step waits for readiness.', set: { ready: 'good' } },
+    { from: 'ready', to: 'roll', label: 'not ready: wait', kind: 'error', note: 'A bad release stalls with old Pods serving, and nothing rolls back on its own.', set: { roll: 'hot' } },
+    { from: 'roll', to: 'img', label: 'rollout undo', kind: 'event', note: 'You go back to the previous template.', set: { roll: 'good' } },
+  ]}
+/>
+
+- A template change creates a new ReplicaSet. Old ones stay at zero for rollback.
+- `maxSurge` and `maxUnavailable` (25% each by default) limit the size of each step.
+- A Pod that never becomes Ready stalls the rollout; after 600 s it reports `ProgressDeadlineExceeded`.
+- `rollout undo` restores the previous template, not your data.
+- `Recreate` trades downtime for one version at a time. Canaries need more tooling.
+
+Next, [Jobs & CronJobs](#/devops/k8s-jobs-cronjobs) runs work that is meant to finish, starting with the database
+migration.

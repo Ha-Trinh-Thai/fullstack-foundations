@@ -1,0 +1,292 @@
+---
+title: "Cluster Architecture: Control Plane & Nodes"
+order: 1
+group: "Cluster & kubectl"
+summary: "Why one Docker host stops being enough and what Kubernetes does instead: desired state and reconciliation loops, the API server, etcd, scheduler and controllers, the kubelet, container runtime and kube-proxy on each node, and managed clusters."
+minutes: 15
+level: beginner
+status: ready
+learn:
+  - text: How a reconciliation loop turns desired state into actions
+    step: 3
+  - text: Why every change goes through the API server into etcd
+    step: 4
+  - text: What the scheduler and the controller manager decide
+    step: 5
+  - text: What the kubelet, runtime, kube-proxy and CNI plugin do on a node
+    step: 6
+  - text: What happens between kubectl apply and a running container
+    step: 7
+  - text: What a managed cluster runs for you and what stays yours
+    step: 8
+---
+
+This is the first lesson of the Kubernetes module. It assumes the Docker module, especially [Docker Engine & Your First Container](#/devops/docker-engine-first-run), [Registries & CI](#/devops/docker-registries-ci) and [A Production Docker Host](#/devops/docker-production-host). It also assumes the image and probes from [Production-Ready Express](#/frameworks/ex-production). The running example stays the same: the shop API (Express + `pg`) and its Postgres.
+
+The module has six groups: the cluster and `kubectl`, workloads, Services and networking, configuration and storage, scheduling and reliability, then security and operations. You practise on a small cluster on your laptop, and the shop's production cluster is called `shop-prod`. Each step has a flow on the stage; **Pause**, **Step** and **Replay** sit next to the note.
+
+## Two hosts and a checklist
+<StepMeta short="Checklist" kind="problem" />
+
+<Flow
+  label="The on-call engineer deploys the shop by hand on api-1 and then on api-2, following a checklist"
+  w={24}
+  h={10.5}
+  nodes={[
+    { id: 'eng', label: 'on-call engineer', sub: 'runs the checklist', x: 0.5, y: 4, w: 5, h: 2, kind: 'client' },
+    { id: 'api1', label: 'api-1', sub: 'Compose, shop API', x: 17.5, y: 0.8, w: 5.5, h: 2, kind: 'server' },
+    { id: 'api2', label: 'api-2', sub: 'Compose, shop API', x: 17.5, y: 7.2, w: 5.5, h: 2, kind: 'server' },
+  ]}
+  hops={[
+    { from: 'eng', to: 'api1', label: 'drain, pull, up', note: 'The engineer takes api-1 out of the balancer, pulls the new image and starts it. A person chooses the order.', set: { api1: 'active' } },
+    { at: 'api1', note: 'The engineer checks /readyz by eye before putting the host back. Nothing else will check for them.', set: { api1: 'good' }, tag: { api1: 'ready' } },
+    { from: 'eng', to: 'api2', label: 'drain, pull, up', note: 'Then the same steps on api-2, one host at a time, so the shop stays up.', set: { api2: 'good' } },
+    { at: 'eng', note: 'Two hosts make this fine. Ten hosts and many services make the checklist the slowest part of every release.', tag: { eng: 'manual' } },
+  ]}
+/>
+
+What does the shop still do by hand? In [A Production Docker Host](#/devops/docker-production-host), each host runs its own Compose file, and a person decides which host runs what, restarts a container that stays unhealthy and rolls out a release host by host.
+
+That works well for two hosts. It stops working when you have more machines, more services and more releases, because every decision still waits for a person. An **orchestrator** is software that makes those decisions across many machines. **Kubernetes** is the most widely used one. It began from Google's experience running its Borg system, and it is now a project of the Cloud Native Computing Foundation (CNCF).
+
+## api-2 dies at 03:00
+<StepMeta short="03:00" kind="problem" />
+
+<Flow
+  label="api-2 loses power at 03:00, its containers vanish, and nothing restarts them elsewhere until a person wakes up"
+  w={24}
+  h={10.5}
+  nodes={[
+    { id: 'lb', label: 'load balancer', sub: 'api.shop.example.com', x: 0.5, y: 4, w: 5.5, h: 2, kind: 'external' },
+    { id: 'api1', label: 'api-1', sub: '10.0.1.11', x: 10, y: 0.8, w: 4.5, h: 2, kind: 'server' },
+    { id: 'api2', label: 'api-2', sub: '10.0.1.12', x: 10, y: 7.2, w: 4.5, h: 2, kind: 'server' },
+    { id: 'eng', label: 'on-call engineer', sub: 'asleep', x: 18.5, y: 4, w: 5, h: 2, kind: 'client' },
+  ]}
+  hops={[
+    { at: 'api2', note: 'At 03:00 the power supply in api-2 fails. Every container on it is gone with the machine.', set: { api2: 'down' }, tag: { api2: 'dead' } },
+    { from: 'lb', to: 'api1', label: 'all traffic', note: 'The health check removes api-2, so api-1 now carries the whole load alone.', set: { api1: 'hot' } },
+    { from: 'lb', to: 'eng', label: 'page', kind: 'error', note: 'Restart policies only restart on the same host. A dead host restarts nothing, so the alarm wakes a person.' },
+    { from: 'eng', to: 'api1', label: 'start a 2nd copy', note: 'They work out which containers ran where and start them by hand, half asleep.', set: { api1: 'good' } },
+  ]}
+/>
+
+What happens to the containers when a whole machine dies? They stop, and they stay stopped. `restart: unless-stopped` restarts a container on the **same** Docker host, after that host is back. It cannot move anything to another machine.
+
+You want the system to notice "there should be two copies of the shop API, and there is one", then start the missing one on a healthy machine, with no person involved. The rest of this lesson is how Kubernetes does that.
+
+## Desired state, not a script
+<StepMeta short="Reconcile" kind="idea" />
+
+<Flow
+  label="A controller reads the desired three copies, counts the two that exist, creates one more and reads again"
+  w={24}
+  h={10.5}
+  nodes={[
+    { id: 'want', label: 'desired state', sub: '3 shop-api copies', x: 0.5, y: 1, w: 5.5, h: 2, kind: 'db' },
+    { id: 'ctl', label: 'a controller', sub: 'loops forever', x: 9.5, y: 4.2, w: 5, h: 2, kind: 'pattern' },
+    { id: 'have', label: 'actual state', sub: 'what is running', x: 18, y: 1, w: 5.5, h: 2, kind: 'server' },
+    { id: 'new', label: 'new copy', sub: 'on a healthy node', x: 18, y: 7.6, w: 5.5, h: 2, kind: 'server' },
+  ]}
+  hops={[
+    { from: 'want', to: 'ctl', label: 'want 3', kind: 'data', note: 'You declare the result you want once. You do not write the steps to get there.' },
+    { from: 'have', to: 'ctl', label: 'have 2', kind: 'data', note: 'The controller observes what really exists. A machine has died, so one copy is missing.', set: { have: 'hot' } },
+    { at: 'ctl', note: 'It compares the two numbers: 3 wanted, 2 found. The difference is 1, and that is the only thing to fix.', tag: { ctl: 'one short' } },
+    { from: 'ctl', to: 'new', label: 'create 1', note: 'It acts on the difference. It does not care why the copy is gone.', set: { new: 'good' } },
+    { from: 'have', to: 'ctl', label: 'have 3', kind: 'response', note: 'The next pass of the loop finds nothing to do, and the loop keeps watching.', set: { have: 'good' } },
+  ]}
+/>
+
+How is this different from a deploy script? A script runs its steps once and stops. If a copy dies an hour later, the script is long gone. Kubernetes stores your **desired state** (what should exist, such as three copies of the shop API) and runs **controllers**, programs that loop forever.
+
+Each pass of a **reconciliation loop** does the same three things: read the desired state, observe the actual state, act on the difference. With 3 wanted and 2 running it creates 1. With 3 wanted and 4 running it removes 1. With 3 and 3 it does nothing.
+
+The thing that runs your containers is a **Pod**: Kubernetes' wrapper around one or more containers, and the smallest unit it starts. [Pods: The Smallest Unit](#/devops/k8s-pods) covers it. The declarative idea is the same one as in [Infrastructure as Code](#/devops/ops-iac-basics), only here the loop never stops.
+
+## The API server and etcd
+<StepMeta short="Front door" kind="idea" />
+
+<Flow
+  label="Every client and component talks to the API server, which checks the request and stores the object in etcd"
+  w={24}
+  h={11.5}
+  zones={[{ x: 8, y: 0.4, w: 15.6, h: 10.6, title: 'control plane' }]}
+  nodes={[
+    { id: 'sam', label: 'Sam', sub: 'kubectl', x: 0.5, y: 4.6, w: 4, h: 2, kind: 'client' },
+    { id: 'api', label: 'kube-apiserver', sub: 'the only front door', x: 9, y: 4.6, w: 5.5, h: 2, kind: 'worker' },
+    { id: 'etcd', label: 'etcd', sub: 'key-value store', x: 18.5, y: 4.6, w: 4.5, h: 2, kind: 'db' },
+    { id: 'kubelet', label: 'kubelet', sub: 'on a node', x: 9, y: 8.6, w: 5.5, h: 2, kind: 'worker' },
+  ]}
+  hops={[
+    { from: 'sam', to: 'api', label: 'HTTPS request', note: 'Sam sends the desired state to the API server. REST over HTTPS, no other way in.' },
+    { at: 'api', note: 'It checks who you are (authentication), what you may do (authorization) and whether the object is acceptable (admission).', tag: { api: 'checked' } },
+    { from: 'api', to: 'etcd', label: 'store', kind: 'data', note: 'Only the API server talks to etcd. One gatekeeper means one place to enforce the rules.', set: { etcd: 'good' } },
+    { from: 'kubelet', to: 'api', label: 'watch', kind: 'event', note: 'Nodes never read etcd. They ask the API server and get told about changes.' },
+    { from: 'api', to: 'sam', label: 'created', kind: 'response', note: 'The answer only says the object is stored. It does not say that anything is running yet.' },
+  ]}
+/>
+
+Where does the desired state live? In **etcd**, a consistent key-value store that holds every object in the cluster. "Consistent" means all readers see the same latest value.
+
+The **kube-apiserver** (the API server) is the only component that talks to etcd. `kubectl`, the controllers, the scheduler and the node agents all go through it. Each request passes authentication, then authorization, then **admission** (a last check that can reject or change the object), and only then is stored.
+
+In plain words: the cluster has one front door and one memory behind it. If you lose etcd without a backup, you lose the desired state.
+
+## Scheduler and controllers
+<StepMeta short="Scheduler" kind="idea" />
+
+<Flow
+  label="A controller creates a missing Pod object, the scheduler picks a node for it by filtering and then scoring"
+  w={24}
+  h={11.5}
+  zones={[{ x: 7, y: 0.4, w: 16.6, h: 10.6, title: 'control plane' }]}
+  nodes={[
+    { id: 'api', label: 'kube-apiserver', sub: 'reads and writes', x: 9, y: 4.6, w: 5.5, h: 2, kind: 'worker' },
+    { id: 'cm', label: 'controller manager', sub: 'many loops', x: 8, y: 0.8, w: 6.5, h: 2, kind: 'pattern' },
+    { id: 'sched', label: 'kube-scheduler', sub: 'picks a node', x: 17.5, y: 4.6, w: 5.5, h: 2, kind: 'pattern' },
+    { id: 'pod', label: 'Pod', sub: 'no node yet', x: 0.5, y: 4.6, w: 4, h: 2, kind: 'plain' },
+  ]}
+  hops={[
+    { from: 'cm', to: 'api', label: 'create Pod', note: 'A controller saw one copy missing, so it writes a new Pod object. It does not start any container.' },
+    { from: 'api', to: 'pod', label: 'stored, unplaced', note: 'The Pod exists only as an object. It has no node, so nothing runs it.', set: { pod: 'hot' } },
+    { from: 'sched', to: 'api', label: 'watch', kind: 'event', note: 'The scheduler looks for Pods with no node assigned.' },
+    { at: 'sched', note: 'First it filters out nodes that cannot take the Pod, for example too little free memory. Then it scores the rest.', tag: { sched: 'filter, score' } },
+    { from: 'sched', to: 'api', label: 'bind to node-2', note: 'It only writes the choice onto the Pod. The node acts on it next.' },
+    { from: 'api', to: 'pod', label: 'node-2', kind: 'data', note: 'The Pod now says where it should run.', set: { pod: 'good' }, tag: { pod: 'node-2' } },
+  ]}
+/>
+
+Who decides what, once an object is stored? Two programs in the control plane.
+
+The **kube-controller-manager** runs the built-in controllers: each is one reconciliation loop for one kind of object, such as Deployments, Jobs or node health. The **kube-scheduler** has one job: give every unassigned Pod a node. It **filters** (which nodes can hold it?) and then **scores** (which of those is best?).
+
+In a cloud, a third program, the **cloud-controller-manager**, talks to the provider for things such as load balancers and removed machines. Together with the API server and etcd, these form the **control plane**: the part that decides. The **nodes**, the machines that run your containers, are the part that does.
+
+## What runs on a node
+<StepMeta short="The node" kind="idea" />
+
+<Flow
+  label="The kubelet watches the API server, asks the container runtime to start a Pod, and the CNI plugin gives it an IP"
+  w={24}
+  h={11.5}
+  zones={[{ x: 8, y: 0.4, w: 15.6, h: 10.6, title: 'node-2' }]}
+  nodes={[
+    { id: 'api', label: 'kube-apiserver', sub: 'control plane', x: 0.3, y: 4.6, w: 5, h: 2, kind: 'worker' },
+    { id: 'kubelet', label: 'kubelet', sub: 'node agent', x: 9, y: 4.6, w: 4, h: 2, kind: 'worker' },
+    { id: 'rt', label: 'containerd', sub: 'via CRI', x: 9, y: 8.4, w: 4, h: 2, kind: 'worker' },
+    { id: 'proxy', label: 'kube-proxy', sub: 'Service routing', x: 9, y: 0.8, w: 4, h: 2, kind: 'worker' },
+    { id: 'pod', label: 'shop-api', sub: 'a Pod with an IP', x: 18, y: 8.4, w: 5, h: 2, kind: 'server' },
+    { id: 'cni', label: 'CNI plugin', sub: 'pod network', x: 18, y: 4.6, w: 5, h: 2, kind: 'worker' },
+  ]}
+  hops={[
+    { from: 'kubelet', to: 'api', label: 'watch my Pods', kind: 'event', note: 'The kubelet asks only for Pods bound to its own node. It never touches etcd.' },
+    { from: 'kubelet', to: 'rt', label: 'run the Pod', note: 'It talks to the runtime through the CRI, the Container Runtime Interface, so runtimes are swappable.', set: { rt: 'active' } },
+    { from: 'rt', to: 'pod', label: 'start', note: 'containerd pulls the image if needed and starts the process, using the kernel features you know.', set: { pod: 'good' } },
+    { from: 'cni', to: 'pod', label: 'give it an IP', kind: 'data', note: 'The network plugin gives each Pod its own address, so Pods reach each other directly.' },
+    { at: 'proxy', note: 'kube-proxy programs the routing for Services, the stable addresses in front of Pods. Lesson 9 covers them.' },
+    { from: 'kubelet', to: 'api', label: 'status: Running', kind: 'response', note: 'The kubelet reports back, which closes the loop: actual state is now known.' },
+  ]}
+/>
+
+What does each machine need in order to do what the control plane says? Four parts.
+
+- The **kubelet** is the node agent. It watches the API server, starts the Pods bound to this node, runs health checks and reports status.
+- A **container runtime**, usually containerd or CRI-O, does the starting. The kubelet talks to it through the **CRI**.
+- **kube-proxy** programs how traffic for a Service reaches Pods. Some network plugins, such as Cilium, take over this job.
+- A **CNI** (Container Network Interface) plugin gives every Pod an IP address on one flat network.
+
+A separate add-on, **CoreDNS**, serves names inside the cluster.
+
+And Docker? The part called dockershim, which let Kubernetes use Docker Engine as its runtime, was removed in 1.24. Images built with Docker still run unchanged, because they are standard OCI images ([Images, Layers & Registries](#/devops/ops-images-layers)). `crictl` is the tool that inspects containers on a node.
+
+## One kubectl apply, end to end
+<StepMeta short="End to end" kind="case" />
+
+<Flow
+  label="kubectl sends a Pod to the API server, etcd stores it, the scheduler picks a node, the kubelet asks containerd to start the container"
+  w={24}
+  h={12}
+  zones={[
+    { x: 6.5, y: 0.4, w: 9, h: 11.2, title: 'control plane' },
+    { x: 16.5, y: 0.4, w: 7.2, h: 11.2, title: 'shop-worker' },
+  ]}
+  nodes={[
+    { id: 'ktl', label: 'kubectl', sub: 'CLI', x: 0.5, y: 4.8, w: 3.8, h: 2, kind: 'client' },
+    { id: 'api', label: 'kube-apiserver', sub: 'front door', x: 8, y: 4.8, w: 5.5, h: 2, kind: 'worker' },
+    { id: 'etcd', label: 'etcd', sub: 'stored objects', x: 8, y: 1, w: 5.5, h: 2, kind: 'db' },
+    { id: 'sched', label: 'kube-scheduler', sub: 'picks a node', x: 8, y: 9, w: 5.5, h: 2, kind: 'worker' },
+    { id: 'kubelet', label: 'kubelet', sub: 'node agent', x: 17.5, y: 4.8, w: 5, h: 2, kind: 'worker' },
+    { id: 'rt', label: 'containerd', sub: 'runtime', x: 17.5, y: 9, w: 5, h: 2, kind: 'worker' },
+  ]}
+  hops={[
+    { from: 'ktl', to: 'api', label: 'apply a Pod', note: 'You declare one Pod of the shop API. The command returns once the object is accepted, not once it runs.' },
+    { from: 'api', to: 'etcd', label: 'store', kind: 'data', note: 'The Pod is saved with no node and the phase Pending.', tag: { etcd: 'Pending' } },
+    { from: 'sched', to: 'api', label: 'bind it', note: 'The scheduler sees an unplaced Pod, filters and scores, then records shop-worker.', tag: { api: 'shop-worker' } },
+    { from: 'kubelet', to: 'api', label: 'watch', kind: 'event', note: 'The kubelet on shop-worker notices a Pod that is now its own.' },
+    { from: 'kubelet', to: 'rt', label: 'start', note: 'Through the CRI it asks containerd to pull the image and start the container.', set: { rt: 'good' } },
+    { from: 'kubelet', to: 'api', label: 'Running', kind: 'response', note: 'The status goes back through the front door into etcd, where kubectl can read it.', tag: { etcd: 'Running' }, set: { kubelet: 'good' } },
+  ]}
+/>
+
+What happens between pressing Enter and a running container? Follow the hops. `kubectl`, the command-line client, sends your object to the API server. The API server checks it and stores it in etcd. The scheduler picks a node. The kubelet on that node starts the container and reports back.
+
+Notice that no component calls the next one directly. Each one **watches** the API server and reacts when something it cares about changes. That is why the cluster recovers well: if a kubelet restarts, it reads the current state again and carries on.
+
+A Deployment adds two controllers before the scheduler, which turn "three copies" into three Pods. [Deployments & ReplicaSets](#/devops/k8s-deployments) covers that.
+
+## Managed or your own
+<StepMeta short="Managed" kind="idea" />
+
+<Flow
+  label="In the managed cluster shop-prod the provider runs the control plane, while the team deploys workloads to three nodes and Postgres stays outside"
+  w={24}
+  h={11.5}
+  zones={[
+    { x: 0.3, y: 0.4, w: 8, h: 10.6, title: 'provider runs' },
+    { x: 9.3, y: 0.4, w: 14.4, h: 10.6, title: 'your team runs' },
+  ]}
+  nodes={[
+    { id: 'cp', label: 'control plane', sub: 'API, etcd, controllers', x: 1.3, y: 4.6, w: 6, h: 2, kind: 'external' },
+    { id: 'n1', label: 'node-1', sub: 'zone-a, shop-api', x: 10.5, y: 0.9, w: 5, h: 2, kind: 'server' },
+    { id: 'n2', label: 'node-2', sub: 'zone-b, shop-api', x: 10.5, y: 4.6, w: 5, h: 2, kind: 'server' },
+    { id: 'n3', label: 'node-3', sub: 'zone-c, shop-api', x: 10.5, y: 8.3, w: 5, h: 2, kind: 'server' },
+    { id: 'db', label: 'db-1', sub: 'Postgres, outside', x: 18.8, y: 4.6, w: 4.4, h: 2, kind: 'external' },
+  ]}
+  hops={[
+    { from: 'cp', to: ['n1', 'n2', 'n3'], label: 'place Pods', note: 'The provider keeps the control plane alive and backs up etcd. You see only the API and your nodes.' },
+    { from: 'n1', to: 'db', label: 'SQL', kind: 'data', note: 'Production Postgres stays on db-1.internal. Backups and replication are handled there.', set: { db: 'good' } },
+    { at: ['n1', 'n2', 'n3'], note: 'Three nodes in three zones. Your manifests, images and permissions decide what runs on them.', set: { n1: 'good', n2: 'good', n3: 'good' } },
+  ]}
+/>
+
+Do you run the control plane yourself? Usually not. A **managed cluster** (Amazon EKS, Google GKE and Azure AKS are examples) runs the API server, etcd, scheduler and controllers for you. You can also install a cluster yourself, which means you own those parts and their upgrades. This module does not cover that.
+
+`shop-prod` is managed, with three nodes, `node-1` to `node-3`, at 10.0.3.11 to 10.0.3.13, each in its own zone. The line is the one from [Shared Responsibility, IAM & Cost](#/devops/ops-shared-responsibility) and [Cloud Building Blocks](#/devops/ops-cloud-basics): the provider runs the platform, and you stay responsible for your images, manifests, access rules and data. How much of node upkeep the provider takes on differs between offerings, so check yours.
+
+## Recap
+<StepMeta short="Recap" kind="recap" />
+
+<Flow
+  label="Desired state goes through the API server into etcd, controllers and the scheduler act on it, and kubelets run it"
+  w={24}
+  h={10}
+  nodes={[
+    { id: 'you', label: 'you', sub: 'desired state', x: 0.3, y: 4, w: 3.8, h: 2, kind: 'client' },
+    { id: 'api', label: 'API server', sub: 'plus etcd', x: 7, y: 4, w: 4, h: 2, kind: 'worker' },
+    { id: 'ctl', label: 'controllers', sub: 'and scheduler', x: 13.8, y: 4, w: 4, h: 2, kind: 'pattern' },
+    { id: 'node', label: 'kubelets', sub: 'run the Pods', x: 20, y: 4, w: 3.8, h: 2, kind: 'server' },
+  ]}
+  hops={[
+    { from: 'you', to: 'api', label: 'declare', note: 'You say what should exist.', set: { api: 'good' } },
+    { from: 'ctl', to: 'api', label: 'compare', kind: 'event', note: 'Loops compare desired with actual and write the changes back.', set: { ctl: 'good' } },
+    { at: 'node', note: 'Kubelets watch the API server and start what belongs to them.', set: { node: 'good' } },
+  ]}
+/>
+
+- Kubernetes stores **desired state** and runs **reconciliation loops** that act on the difference from reality.
+- The **API server** is the only component that talks to **etcd**. Every request is authenticated, authorized and admitted first.
+- The **controller manager** runs the built-in loops, and the **scheduler** assigns Pods to nodes by filtering and scoring.
+- On each node, the **kubelet** starts Pods through a CRI runtime, **kube-proxy** routes Service traffic and a **CNI** plugin gives Pods IPs.
+- Docker-built images still run, although Kubernetes no longer uses Docker Engine as a runtime.
+- A managed cluster runs the control plane for you; your workloads and data stay your job.
+
+Next, [A Local Cluster & kubectl](#/devops/k8s-local-cluster-kubectl) puts a three-node cluster on your laptop.

@@ -1,0 +1,374 @@
+---
+title: "Pod Security, Namespaces & Quotas"
+order: 22
+group: "Security & Operations"
+summary: "Put guard rails around the shop namespace: Pod Security Admission and its privileged, baseline and restricted levels, a securityContext that passes restricted, the non-numeric user trap, namespaces as boundaries, and ResourceQuotas with LimitRange defaults."
+minutes: 16
+level: advanced
+status: ready
+learn:
+  - text: How Pod Security Admission levels and modes guard a namespace
+    step: 3
+  - text: Which securityContext fields let the shop API pass restricted
+    step: 4
+  - text: Why USER node needs runAsUser 1000 as well as runAsNonRoot
+    step: 5
+  - text: What a namespace separates and what it does not
+    step: 7
+  - text: How a ResourceQuota and a LimitRange cap and default resources
+    step: 8
+---
+
+[RBAC](#/devops/k8s-rbac-serviceaccounts) decides who may create a Pod. It says nothing about what that Pod may do. A
+person allowed to create Deployments can still ask for a Pod that takes over its node. This lesson puts rules on the Pod
+itself and on the namespace around it.
+
+What the kernel does underneath is in [How Containers Work](#/devops/ops-container-internals). The same powers as Docker
+flags are in [Hardening Containers at Run Time](#/devops/docker-runtime-hardening). Here you write them as Kubernetes
+fields. The namespace is `shop`, and the numbers are the shop team's own, illustrative.
+
+## What may a Pod ask for?
+<StepMeta short="Pod powers" kind="problem" />
+
+<Flow
+  label="A permitted engineer sends a Pod manifest, the API server accepts it and the kubelet runs whatever powers it asks for"
+  w={24}
+  h={10}
+  nodes={[
+    { id: 'dev', label: 'engineer', sub: 'may create Pods', x: 0.5, y: 3.8, w: 5, h: 2.4, kind: 'client' },
+    { id: 'api', label: 'API server', x: 9.5, y: 3.8, w: 4.5, h: 2.4, kind: 'worker' },
+    { id: 'node', label: 'node', sub: 'kubelet', x: 18.5, y: 3.8, w: 5, h: 2.4, kind: 'server' },
+  ]}
+  hops={[
+    { from: 'dev', to: 'api', label: 'apply Pod', note: 'RBAC says this person may create Pods in shop. It does not look inside the manifest.' },
+    { from: 'api', to: 'node', label: 'run it', kind: 'data', note: 'The Pod is scheduled and the kubelet starts it with whatever it requested.', tag: { node: 'as asked' } },
+    { at: 'node', note: 'The request may include root, host folders and host networking. Something must check the content.', set: { node: 'hot' } },
+    { at: 'api', note: 'That check belongs at admission, after authorization and before the object is stored.', tag: { api: 'admission' } },
+  ]}
+/>
+
+Why is "who may create" not enough? A Pod manifest is a list of requests: run as this user, mount this folder, share the
+host's network. The permission to create Pods covers all of them equally. A mistake copied from a forum post is as
+dangerous as an attacker.
+
+So the cluster needs a second check, on the Pod's **content**. It runs at **admission**, the stage that inspects an
+object before the API server saves it.
+
+## A privileged Pod gets in
+<StepMeta short="Privileged" kind="problem" />
+
+<Flow
+  label="A Pod with privileged true and a hostPath of the node root is accepted, so it can read and change everything on the node"
+  w={24}
+  h={10.5}
+  zones={[{ x: 8.5, y: 0.3, w: 15.2, h: 10, title: 'node shop-worker' }]}
+  nodes={[
+    { id: 'yaml', label: 'debug-pod.yaml', sub: 'privileged: true', x: 0.5, y: 4.2, w: 5, h: 2.2, kind: 'plain' },
+    { id: 'pod', label: 'debug Pod', x: 9.5, y: 4.2, w: 4.8, h: 2.2, kind: 'server' },
+    { id: 'fs', label: 'node disk', sub: 'mounted at /', x: 18, y: 0.8, w: 5.2, h: 2.2, kind: 'db' },
+    { id: 'other', label: 'other Pods', sub: 'and their Secrets', x: 18, y: 7.6, w: 5.2, h: 2.2, kind: 'server' },
+  ]}
+  hops={[
+    { from: 'yaml', to: 'pod', label: 'accepted', kind: 'event', note: 'Nothing objects. The namespace has no policy, so the Pod starts.' },
+    { from: 'pod', to: 'fs', label: 'read, write', kind: 'error', note: 'hostPath of / mounts the node file system inside the container.', set: { fs: 'down' } },
+    { from: 'pod', to: 'other', label: 'take over', kind: 'error', note: 'From the node, the Pod reaches the files and processes of every Pod scheduled there.', set: { other: 'down' } },
+    { at: 'pod', note: 'One manifest turned create Pods into control of a node.', tag: { pod: 'node root' }, set: { pod: 'hot' } },
+  ]}
+/>
+
+What does the dangerous manifest ask for? `securityContext.privileged: true` removes most of the isolation between the
+container and the host. A `hostPath` volume with `path: /` shows the node's whole disk inside the container. Together
+they make the container a root shell on the node.
+
+A namespace with no policy accepts this. Secrets of other Pods on the node, the kubelet's credentials and the
+container runtime are all in reach.
+
+## Pod Security Admission
+<StepMeta short="PSA" kind="solution" />
+
+<Flow
+  label="The namespace carries a restricted label, so the admission step rejects a privileged Pod and lets a hardened one through"
+  w={24}
+  h={10.5}
+  nodes={[
+    { id: 'bad', label: 'privileged Pod', x: 0.5, y: 1, w: 5, h: 2.2, kind: 'plain' },
+    { id: 'good', label: 'hardened Pod', x: 0.5, y: 7.4, w: 5, h: 2.2, kind: 'plain' },
+    { id: 'adm', label: 'Pod Security', sub: 'admission', x: 9.5, y: 4.2, w: 5, h: 2.2, kind: 'pattern' },
+    { id: 'ns', label: 'namespace shop', sub: 'enforce restricted', x: 18.2, y: 4.2, w: 5.4, h: 2.2, kind: 'db' },
+  ]}
+  hops={[
+    { from: 'bad', to: 'adm', label: 'create', note: 'The request passes authentication and RBAC, then reaches admission.' },
+    { from: 'adm', to: 'bad', label: '403 violates', kind: 'error', note: 'The label says restricted, so the Pod is refused with the list of violations.', set: { bad: 'down' } },
+    { from: 'good', to: 'adm', label: 'create', note: 'A Pod that meets every rule.' },
+    { from: 'adm', to: 'ns', label: 'admitted', kind: 'data', note: 'It is stored and scheduled as usual.', set: { ns: 'good', good: 'good' } },
+  ]}
+/>
+
+What replaced the old mechanism? **PodSecurityPolicy was removed in 1.25.** **Pod Security Admission**, built in and
+stable since 1.25, applies three fixed **Pod Security Standards** per namespace:
+
+- **`privileged`**: no restrictions, for system components.
+- **`baseline`**: blocks known escalations, such as `privileged`, `hostPath`, `hostPID` and `hostNetwork`.
+- **`restricted`**: also requires non-root, no privilege escalation, dropped capabilities and a seccomp profile.
+
+Each level can run in three modes. **`enforce`** rejects Pods, **`warn`** prints a warning to the client, and **`audit`**
+records it in the audit log. You switch them on with namespace labels, in `k8s/namespace.yaml`:
+
+```yaml
+apiVersion: v1
+kind: Namespace
+metadata:
+  name: shop
+  labels:
+    pod-security.kubernetes.io/enforce: restricted
+    pod-security.kubernetes.io/warn: restricted
+    pod-security.kubernetes.io/audit: restricted
+```
+
+Enforce applies to **Pods**. A Deployment that breaks the rules is still created, but its ReplicaSet cannot create Pods,
+and the reason appears in its events. So on a busy namespace, start with `warn` and `audit` only, fix the warnings, then
+add `enforce`. Running Pods are not evicted. A `-version` label, such as
+`pod-security.kubernetes.io/enforce-version: v1.33`, pins the rules to one release.
+
+## A securityContext that passes
+<StepMeta short="securityContext" kind="technique" />
+
+<Flow
+  label="The shop Deployment adds pod and container securityContext fields, and the admission step checks them and admits the Pod"
+  w={24}
+  h={10}
+  nodes={[
+    { id: 'yaml', label: 'deployment.yaml', sub: 'securityContext', x: 0.5, y: 3.8, w: 5.5, h: 2.4, kind: 'plain' },
+    { id: 'adm', label: 'Pod Security', sub: 'restricted', x: 10, y: 3.8, w: 5, h: 2.4, kind: 'pattern' },
+    { id: 'pod', label: 'shop-api Pod', sub: 'uid 1000', x: 18.5, y: 3.8, w: 5, h: 2.4, kind: 'server' },
+  ]}
+  hops={[
+    { from: 'yaml', to: 'adm', label: 'new Pod', note: 'The ReplicaSet creates a Pod from the template with the new fields.' },
+    { at: 'adm', note: 'It checks user, escalation, capabilities, seccomp and volume types.', tag: { adm: 'all pass' } },
+    { from: 'adm', to: 'pod', label: 'admitted', kind: 'data', note: 'The Pod runs as UID 1000 with no capabilities and a read-only root.', set: { pod: 'good' } },
+    { at: 'pod', note: 'The API uses none of the removed powers, so it behaves as before.' },
+  ]}
+/>
+
+Which fields does `restricted` want? Some are set for the whole Pod, some per container. Add these under
+`spec.template.spec`, merged with the `volumes` and `volumeMounts` you already have for `jwt`:
+
+```yaml
+securityContext:
+  runAsNonRoot: true
+  runAsUser: 1000
+  runAsGroup: 1000
+  seccompProfile:
+    type: RuntimeDefault
+containers:
+  - name: api
+    securityContext:
+      allowPrivilegeEscalation: false
+      readOnlyRootFilesystem: true
+      capabilities:
+        drop: ["ALL"]
+    volumeMounts:
+      - name: tmp
+        mountPath: /tmp
+volumes:
+  - name: tmp
+    emptyDir: {}
+```
+
+`runAsNonRoot` refuses UID 0. `seccompProfile: RuntimeDefault` applies the runtime's filter on system calls.
+`allowPrivilegeEscalation: false` stops a process gaining rights through a setuid program. `drop: ["ALL"]` removes every
+capability, which the API does not need on port 3000. `restricted` allows adding back only `NET_BIND_SERVICE`.
+
+`readOnlyRootFilesystem` is not required by `restricted`. It is extra hardening that the team chooses to keep.
+
+The rules apply to **every** container in the namespace, including init containers and sidecars. The `wait-for-db` init
+container, the `otel-collector` sidecar, the migration Job, `shop-cleanup` and the dev `db` StatefulSet need their
+own `securityContext` before you enforce. Each container gets the same block as the API (`allowPrivilegeEscalation:
+false`, drop `ALL`); the Job and CronJob reuse the `shop-api` image, so their Pod block also sets `runAsUser: 1000`.
+Postgres runs as `runAsUser: 999`, `runAsGroup: 999` and `fsGroup: 999`, and the official image starts without root
+when its data folder is writable. The log agent stays in the `logging` namespace, because it needs `hostPath`.
+
+## The non-numeric user trap
+<StepMeta short="USER node" kind="case" />
+
+<Flow
+  label="With runAsNonRoot alone, the kubelet cannot tell whether the user name node is root, so the container never starts until runAsUser 1000 is set"
+  w={24}
+  h={10.5}
+  nodes={[
+    { id: 'img', label: 'image', sub: 'USER node', x: 0.5, y: 5.6, w: 4.6, h: 2.2, kind: 'db' },
+    { id: 'kubelet', label: 'kubelet', sub: 'runAsNonRoot', x: 9.5, y: 5.6, w: 5, h: 2.2, kind: 'worker' },
+    { id: 'pod', label: 'api container', x: 18.5, y: 5.6, w: 5, h: 2.2, kind: 'server' },
+    { id: 'fix', label: 'runAsUser: 1000', sub: 'in the manifest', x: 9.5, y: 0.5, w: 5, h: 2.2, kind: 'plain' },
+  ]}
+  hops={[
+    { from: 'img', to: 'kubelet', label: 'user: node', note: 'The image records the user as a name, not a number.' },
+    { from: 'kubelet', to: 'pod', label: 'refuse', kind: 'error', note: 'A name could map to UID 0 inside the image, and the kubelet cannot check. So it does not start the container.', set: { pod: 'down' }, tag: { pod: 'config error' } },
+    { from: 'fix', to: 'kubelet', label: 'uid 1000', kind: 'data', note: 'With a number in the manifest, the kubelet can see that it is not root.' },
+    { from: 'kubelet', to: 'pod', label: 'start', kind: 'data', note: 'The container starts, running as the same user the image meant.', set: { pod: 'good' }, tag: { pod: 'running' } },
+  ]}
+/>
+
+Why does a correct image still fail? The canonical Dockerfile ends with `USER node`. With `runAsNonRoot: true`, the
+kubelet must prove the user is not root, and a name alone cannot prove it. The Pod shows `CreateContainerConfigError`,
+and its events say:
+
+```text
+Error: container has runAsNonRoot and image has non-numeric user (node),
+cannot verify user is non-root
+```
+
+The fix is the line `runAsUser: 1000`, the UID of `node` in the official images. It is already in the block above. You
+can also write `USER 1000` in the Dockerfile. This trap appears only after the admission check passed, because
+admission reads the manifest and the kubelet reads the image.
+
+## Read-only root and /tmp
+<StepMeta short="Read-only" kind="technique" />
+
+<Flow
+  label="A write to the read-only root file system fails, while the emptyDir at tmp accepts scratch files that disappear with the Pod"
+  w={24}
+  h={10.5}
+  zones={[{ x: 8, y: 0.3, w: 15.7, h: 10, title: 'api container' }]}
+  nodes={[
+    { id: 'att', label: 'attacker', sub: 'uid 1000', x: 0.5, y: 4.2, w: 4.6, h: 2.2, kind: 'external' },
+    { id: 'api', label: 'node process', x: 9, y: 4.2, w: 4.8, h: 2.2, kind: 'server' },
+    { id: 'root', label: 'root file system', sub: 'read-only', x: 18, y: 1, w: 5.2, h: 2.2, kind: 'plain' },
+    { id: 'tmp', label: '/tmp', sub: 'emptyDir', x: 18, y: 7.4, w: 5.2, h: 2.2, kind: 'cache' },
+  ]}
+  hops={[
+    { from: 'att', to: 'api', label: 'run commands', kind: 'error', note: 'Suppose a bug in a dependency lets an attacker run code.', set: { att: 'hot' } },
+    { from: 'api', to: 'root', label: 'edit /app/dist', kind: 'error', note: 'The write fails with a read-only file system error, so the code cannot be changed.', set: { root: 'down' } },
+    { from: 'api', to: 'tmp', label: 'write /tmp', kind: 'data', note: 'Programs that need scratch space still work.', set: { tmp: 'active' } },
+    { at: 'tmp', note: 'An emptyDir is removed with the Pod, so nothing planted there outlives it.', tag: { tmp: 'gone with Pod' } },
+  ]}
+/>
+
+Why give the container a writable `/tmp` at all? Node and some libraries write temporary files. Without a writable
+folder they fail at odd moments. An `emptyDir` gives one folder that lives as long as the Pod. The shop writes nothing
+else: it logs to stdout.
+
+Check it from outside:
+
+- `kubectl exec deploy/shop-api -n shop -- touch /app/hacked` fails with `Read-only file system`.
+- `kubectl exec deploy/shop-api -n shop -- id` prints `uid=1000`.
+
+What if your rules go beyond the three levels, such as "images only from `registry.example.com`"? The built-in
+**ValidatingAdmissionPolicy** (stable since 1.30) writes them in CEL, a small expression language. Kyverno and OPA
+Gatekeeper are add-ons that do the same job.
+
+## What a namespace separates
+<StepMeta short="Namespaces" kind="idea" />
+
+<Flow
+  label="Names, RBAC, quotas and policies stop at the namespace edge, but Pods in other namespaces can still reach the shop over the network and share nodes"
+  w={24}
+  h={11}
+  zones={[
+    { x: 0.3, y: 0.3, w: 9, h: 7.4, title: 'namespace shop' },
+    { x: 14.7, y: 0.3, w: 9, h: 7.4, title: 'namespace logging' },
+  ]}
+  nodes={[
+    { id: 'api', label: 'shop-api', x: 2, y: 4, w: 5, h: 2.2, kind: 'server' },
+    { id: 'quota', label: 'quota, RBAC', sub: 'stop at the edge', x: 2, y: 1, w: 5.6, h: 2.2, kind: 'pattern' },
+    { id: 'agent', label: 'log-agent', x: 17, y: 4, w: 5, h: 2.2, kind: 'server' },
+    { id: 'node', label: 'node', sub: 'shared kernel', x: 9.5, y: 8.4, w: 5, h: 2.2, kind: 'external' },
+  ]}
+  hops={[
+    { at: 'quota', note: 'Names, RoleBindings, quotas, Pod Security and NetworkPolicies are all set per namespace.', set: { quota: 'good' } },
+    { from: 'agent', to: 'api', label: 'connect', note: 'With no NetworkPolicy, a Pod in another namespace reaches this one freely.', set: { api: 'hot' } },
+    { from: 'node', to: ['api', 'agent'], label: 'hosts both', kind: 'data', note: 'Pods from different namespaces share nodes and a kernel.' },
+    { at: 'node', note: 'A namespace organises and limits. It is not a wall by itself.', tag: { node: 'shared' } },
+  ]}
+/>
+
+What does a namespace give you? A scope for names, so `shop-api` can exist in both `shop` and `staging`. A unit for
+RBAC, quotas, Pod Security labels and NetworkPolicies. Deleting a namespace deletes everything in it, so guard that
+permission.
+
+What does it not give? Isolation by default. Traffic crosses namespaces until
+[NetworkPolicies](#/devops/k8s-network-policies) block it, and nodes are shared. Some objects belong to no namespace:
+Nodes, PersistentVolumes, StorageClasses, ClusterRoles and Namespaces themselves. For tenants who do not trust each
+other, separate clusters are the stronger boundary.
+
+## ResourceQuota and LimitRange
+<StepMeta short="Quota, limits" kind="technique" />
+
+<Flow
+  label="A Pod without resources receives LimitRange defaults, then the ResourceQuota counts it and rejects a request that would pass the cap"
+  w={24}
+  h={10.5}
+  nodes={[
+    { id: 'pod', label: 'new Pod', sub: 'no resources', x: 0.5, y: 4.2, w: 4.8, h: 2.2, kind: 'server' },
+    { id: 'lr', label: 'LimitRange', sub: 'shop-defaults', x: 9.3, y: 0.6, w: 5, h: 2.2, kind: 'pattern' },
+    { id: 'rq', label: 'ResourceQuota', sub: 'shop-quota', x: 18.4, y: 4.2, w: 5.2, h: 2.2, kind: 'pattern' },
+  ]}
+  hops={[
+    { from: 'pod', to: 'lr', label: 'admit', note: 'The Pod arrives with no requests or limits.' },
+    { at: 'lr', note: 'The LimitRange fills in the defaults and checks the maximum.', tag: { lr: '100m, 256Mi' } },
+    { from: 'lr', to: 'rq', label: 'count it', kind: 'data', note: 'The quota adds its values to what the namespace already uses.' },
+    { from: 'rq', to: 'pod', label: 'over: 403', kind: 'error', note: 'A request that would exceed a hard limit is refused, so one runaway cannot fill the cluster.', set: { rq: 'hot' }, tag: { pod: 'rejected' } },
+  ]}
+/>
+
+How do you stop one namespace eating the cluster? A **ResourceQuota** caps totals. A **LimitRange** gives Pods
+defaults and per-container maximums. Once a quota covers CPU or memory, every Pod must declare those values, and the
+defaults supply them.
+
+```yaml
+apiVersion: v1
+kind: ResourceQuota
+metadata: {name: shop-quota, namespace: shop}
+spec:
+  hard:
+    requests.cpu: "4"
+    requests.memory: 6Gi
+    limits.memory: 10Gi
+    pods: "30"
+---
+apiVersion: v1
+kind: LimitRange
+metadata: {name: shop-defaults, namespace: shop}
+spec:
+  limits:
+    - type: Container
+      defaultRequest: {cpu: 100m, memory: 128Mi}
+      default: {memory: 256Mi}
+      max: {memory: 1Gi}
+```
+
+Do the sum before you apply. Ten shop Pods, the autoscaler's maximum, request `2500m` CPU and `2560Mi` of memory, with
+`5120Mi` of limits. All fit, with room for a rollout surge and the Jobs. `kubectl describe quota shop-quota -n shop`
+shows used against hard. Sizing each Pod is [Requests, Limits & QoS](#/devops/k8s-resources-qos).
+
+## Recap
+<StepMeta short="Recap" kind="recap" />
+
+<Flow
+  label="Admission checks the Pod, the quota checks the namespace totals, and only a Pod that passes both is stored"
+  w={24}
+  h={10}
+  nodes={[
+    { id: 'psa', label: 'Pod Security', sub: 'what a Pod may be', x: 0.5, y: 3.8, w: 5.2, h: 2.4, kind: 'pattern' },
+    { id: 'q', label: 'quota', sub: 'how much in total', x: 9.5, y: 3.8, w: 5, h: 2.4, kind: 'pattern' },
+    { id: 'ok', label: 'stored Pod', x: 18.5, y: 3.8, w: 5, h: 2.4, kind: 'server' },
+  ]}
+  hops={[
+    { from: 'psa', to: 'q', label: 'content ok', note: 'The Pod is non-root and unprivileged.' },
+    { from: 'q', to: 'ok', label: 'within cap', kind: 'data', note: 'The namespace still has room.', set: { ok: 'good' } },
+    { at: 'ok', note: 'RBAC decided who. These two decide what and how much.', tag: { ok: 'guarded' } },
+    { at: 'psa', note: 'Start with warn, then enforce.' },
+  ]}
+/>
+
+What to remember:
+
+- **PodSecurityPolicy was removed in 1.25.** Label namespaces for **Pod Security Admission** instead.
+- **`restricted`** needs non-root, no escalation, `drop: ["ALL"]` and a seccomp profile, on every container.
+- **`runAsNonRoot` with `USER node` fails.** Add `runAsUser: 1000`.
+- **Read-only root** plus an `emptyDir` at `/tmp` blocks tampering.
+- A **namespace** is a scope, not a security wall by itself.
+- **ResourceQuota** caps totals, **LimitRange** supplies defaults.
+
+Next, [Packaging: Kustomize & Helm](#/devops/k8s-helm-kustomize) stops you from copying all of this between
+environments.

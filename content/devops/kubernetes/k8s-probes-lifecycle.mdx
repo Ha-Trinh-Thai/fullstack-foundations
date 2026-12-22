@@ -1,0 +1,342 @@
+---
+title: "Probes & Graceful Termination"
+order: 18
+group: "Scheduling & Reliability"
+summary: "Let Kubernetes know when the shop API is alive, ready and starting: liveness, readiness and startup probes on /healthz and /readyz, probe timing, the termination sequence, the endpoint race and preStop, and matching the grace period to the drain."
+minutes: 16
+level: intermediate
+status: ready
+learn:
+  - text: What liveness, readiness and startup probes each do on failure
+    step: 3
+  - text: How to wire /healthz and /readyz into the shop Deployment
+    step: 4
+  - text: Why a liveness check on the database restarts everything
+    step: 5
+  - text: Why a stopping Pod can still receive traffic for a moment
+    step: 6
+  - text: When a preStop sleep is needed, and why the shop does without
+    step: 7
+  - text: How the grace period and the app drain timer fit together
+    step: 8
+---
+
+The shop API already answers two questions. `/healthz` says the process is alive, and `/readyz` says it can serve. Both
+come from [Production-Ready Express](#/frameworks/ex-production), which also built the `SIGTERM` drain. Docker's side of
+that story is [PID 1, Signals & HEALTHCHECK](#/devops/docker-pid1-healthcheck). This lesson connects both to
+Kubernetes, which acts on the answers.
+
+## Is a running Pod a working Pod?
+<StepMeta short="Running?" kind="problem" />
+
+<Flow
+  label="A Pod shows Running while the process is stuck, so the Service keeps sending customers to it and they get errors"
+  w={24}
+  h={10}
+  nodes={[
+    { id: 'ana', label: 'Ana', sub: 'customer', x: 0.5, y: 3.8, w: 4.5, h: 2.4, kind: 'client' },
+    { id: 'svc', label: 'Service', sub: 'shop-api', x: 9.5, y: 3.8, w: 4.5, h: 2.4, kind: 'pattern' },
+    { id: 'pod', label: 'shop-api Pod', sub: 'status: Running', x: 18.5, y: 3.8, w: 5, h: 2.4, kind: 'server' },
+  ]}
+  hops={[
+    { at: 'pod', note: 'The event loop is stuck in a slow loop. The process has not exited.', set: { pod: 'hot' }, tag: { pod: 'stuck' } },
+    { from: 'ana', to: 'svc', label: 'GET /products', note: 'Ana calls the shop as usual.' },
+    { from: 'svc', to: 'pod', label: 'forward', note: 'The Service only knows that the Pod runs, so it sends her request there.' },
+    { from: 'svc', to: 'ana', label: 'timeout', kind: 'error', note: 'No answer comes. The kubelet restarts a container that exits, but this one did not.', set: { pod: 'down' } },
+    { at: 'svc', note: 'The cluster needs a way to ask the app how it is, not only whether it runs.', tag: { svc: 'blind' } },
+  ]}
+/>
+
+What does `Running` promise? Only that the container started and has not exited. A Node process can be alive and still
+answer nothing: a deadlock, an endless loop, an exhausted pool.
+
+A **probe** is a check the kubelet runs against a container on a schedule. Its answer tells Kubernetes something the
+process state cannot.
+
+## Kubernetes acts on health
+<StepMeta short="Who acts" kind="idea" />
+
+<Flow
+  label="Docker only records an unhealthy container, while the Kubernetes kubelet runs the probe itself and restarts the container"
+  w={24}
+  h={10.5}
+  nodes={[
+    { id: 'd', label: 'Docker', sub: 'records status', x: 0.5, y: 0.6, w: 5, h: 2.4, kind: 'worker' },
+    { id: 'c1', label: 'container', sub: 'unhealthy', x: 9.5, y: 0.6, w: 5, h: 2.4, kind: 'server' },
+    { id: 'kl', label: 'kubelet', sub: 'runs probes', x: 0.5, y: 7.2, w: 5, h: 2.4, kind: 'worker' },
+    { id: 'c2', label: 'api container', sub: 'in a Pod', x: 9.5, y: 7.2, w: 5, h: 2.4, kind: 'server' },
+  ]}
+  hops={[
+    { from: 'd', to: 'c1', label: 'HEALTHCHECK', note: 'Docker runs the command from the image and notes the result.' },
+    { at: 'c1', note: 'It becomes unhealthy and stays running. Plain Docker does not restart it.', set: { c1: 'hot' }, tag: { c1: 'left alone' } },
+    { from: 'kl', to: 'c2', label: 'GET /healthz', note: 'Kubernetes ignores the Dockerfile HEALTHCHECK. You declare probes in the Pod spec, and the kubelet calls them.' },
+    { at: 'c2', note: 'Three failures in a row and the kubelet acts.', set: { c2: 'down' }, tag: { c2: '3 fails' } },
+    { from: 'kl', to: 'c2', label: 'restart', kind: 'event', note: 'The container is killed and started again, with a rising delay if it keeps failing.', set: { c2: 'good' }, tag: { c2: 'restarted' } },
+  ]}
+/>
+
+Docker's `HEALTHCHECK` marked a container unhealthy and then did nothing. Kubernetes closes that gap: a failed probe
+has a consequence. The kubelet calls the endpoint itself, so the image needs no `curl` and no `healthcheck.js` for
+this.
+
+The Dockerfile's `HEALTHCHECK` can stay for people who run the image with Docker. Kubernetes does not read it.
+
+## Three probes, three consequences
+<StepMeta short="Three probes" kind="idea" />
+
+<Flow
+  label="The startup probe gates the others, a failed liveness probe restarts the container and a failed readiness probe removes the Pod from the Service"
+  w={24}
+  h={11}
+  nodes={[
+    { id: 'st', label: 'startup', sub: 'still booting?', x: 0.5, y: 0.4, w: 5, h: 2.4, kind: 'pattern' },
+    { id: 'lv', label: 'liveness', sub: 'broken?', x: 9.5, y: 0.4, w: 5, h: 2.4, kind: 'pattern' },
+    { id: 'rd', label: 'readiness', sub: 'can it serve?', x: 9.5, y: 8.2, w: 5, h: 2.4, kind: 'pattern' },
+    { id: 'ctr', label: 'api container', x: 18.5, y: 0.4, w: 5, h: 2.4, kind: 'server' },
+    { id: 'svc', label: 'Service', sub: 'endpoints', x: 18.5, y: 8.2, w: 5, h: 2.4, kind: 'pattern' },
+  ]}
+  hops={[
+    { from: 'st', to: 'lv', label: 'gate', kind: 'event', note: 'Until the startup probe succeeds, liveness and readiness do not run. A slow start is not punished.', tag: { st: 'passed' } },
+    { from: 'lv', to: 'ctr', label: 'fail: restart', kind: 'error', note: 'A failed liveness probe means restarting is the cure, so the kubelet restarts the container.', set: { ctr: 'down' } },
+    { at: 'ctr', note: 'The container starts again, and the startup probe runs first once more.', set: { ctr: 'active' } },
+    { from: 'rd', to: 'svc', label: 'fail: remove', kind: 'event', note: 'A failed readiness probe takes the Pod out of the Service endpoints. Nothing is restarted.', set: { svc: 'hot' } },
+    { from: 'rd', to: 'svc', label: 'pass: add back', kind: 'response', note: 'When it passes again, traffic returns.', set: { svc: 'good' } },
+  ]}
+/>
+
+Each probe answers a different question, so it has a different effect.
+
+| Probe | Question | On failure |
+|---|---|---|
+| **startup** | has the app finished booting? | keeps trying, then restart |
+| **liveness** | is it stuck beyond repair? | restart the container |
+| **readiness** | can it take requests now? | remove from the Service |
+
+A probe can be `httpGet` (a status from 200 to 399 passes), `tcpSocket`, `exec` (a command, exit 0 passes) or `grpc`.
+The shop uses `httpGet`, because it already has the routes.
+
+## The shop's probes
+<StepMeta short="Probe YAML" kind="technique" />
+
+<Flow
+  label="The kubelet calls /healthz for startup and liveness and /readyz for readiness on the port named http"
+  w={24}
+  h={10.5}
+  nodes={[
+    { id: 'kl', label: 'kubelet', x: 0.5, y: 4, w: 4.5, h: 2.4, kind: 'worker' },
+    { id: 'h', label: '/healthz', sub: 'alive', x: 9.5, y: 0.6, w: 5, h: 2.4, kind: 'server' },
+    { id: 'r', label: '/readyz', sub: 'SELECT 1', x: 9.5, y: 7.4, w: 5, h: 2.4, kind: 'server' },
+    { id: 'db', label: 'Postgres', sub: 'db', x: 18.5, y: 7.4, w: 5, h: 2.4, kind: 'db' },
+  ]}
+  hops={[
+    { from: 'kl', to: 'h', label: 'every 2 s', note: 'First the startup probe calls /healthz often, so a fast boot is noticed quickly.', tag: { h: 'startup' } },
+    { from: 'h', to: 'kl', label: '200', kind: 'response', note: 'One success ends the startup phase.', set: { h: 'good' } },
+    { from: 'kl', to: 'h', label: 'every 10 s', note: 'From now on liveness uses the same shallow route.', tag: { h: 'liveness' } },
+    { from: 'kl', to: 'r', label: 'every 5 s', note: 'Readiness asks the deeper question.' },
+    { from: 'r', to: 'db', label: 'SELECT 1', kind: 'data', note: 'Only this route touches the database, so only readiness reacts to a database problem.', set: { r: 'good' } },
+  ]}
+/>
+
+Add this to the `api` container, `spec.template.spec.containers[0]`:
+
+```yaml
+startupProbe:
+  httpGet:
+    path: /healthz
+    port: http
+  periodSeconds: 2
+  failureThreshold: 30
+livenessProbe:
+  httpGet:
+    path: /healthz
+    port: http
+  periodSeconds: 10
+readinessProbe:
+  httpGet:
+    path: /readyz
+    port: http
+  periodSeconds: 5
+```
+
+`port: http` is the name of container port 3000, so the number lives in one place. Liveness and readiness keep the
+default `failureThreshold` of 3 and `timeoutSeconds` of 1. Because the startup probe has its own budget, the other two
+need no `initialDelaySeconds`.
+
+Readiness also gates a rollout: a new Pod that never becomes ready stalls it while old Pods keep serving. See
+[Rolling Updates & Rollbacks](#/devops/k8s-rolling-updates).
+
+## Timing, and what not to check
+<StepMeta short="Timing" kind="technique" />
+
+<Flow
+  label="With a database in the liveness probe, one database outage makes every replica fail and restart, although restarting cannot help"
+  w={24}
+  h={10.5}
+  nodes={[
+    { id: 'db', label: 'Postgres', sub: 'unreachable', x: 0.5, y: 4, w: 4.8, h: 2.4, kind: 'db' },
+    { id: 'p1', label: 'shop-api-1', sub: 'liveness hits db', x: 9.5, y: 0.6, w: 5, h: 2.4, kind: 'server' },
+    { id: 'p2', label: 'shop-api-2', sub: 'liveness hits db', x: 9.5, y: 7.4, w: 5, h: 2.4, kind: 'server' },
+    { id: 'kl', label: 'kubelet', sub: 'bad config', x: 18.5, y: 4, w: 5, h: 2.4, kind: 'worker' },
+  ]}
+  hops={[
+    { at: 'db', note: 'Postgres has a bad minute.', set: { db: 'down' } },
+    { from: 'db', to: ['p1', 'p2'], label: 'check fails', kind: 'error', note: 'Every replica depends on the same database, so every one fails at the same time.', set: { p1: 'hot', p2: 'hot' } },
+    { from: 'kl', to: 'p1', label: 'restart', kind: 'error', note: 'Three failures 10 s apart, and the kubelet restarts the container.', set: { p1: 'down' } },
+    { from: 'kl', to: 'p2', label: 'restart', kind: 'error', note: 'And the second. Both come back to a database that is still down.', set: { p2: 'down' } },
+    { at: 'kl', note: 'A restart cannot fix another service. It only adds cold starts to the outage.', tag: { kl: 'restart loop' } },
+  ]}
+/>
+
+How long until Kubernetes reacts? Multiply `periodSeconds` by `failureThreshold`.
+
+- **Startup**: 2 s × 30 = 60 s to boot before the kubelet gives up and restarts.
+- **Liveness**: 10 s × 3 = about 30 s of failure before a restart.
+- **Readiness**: 5 s × 3 = about 15 s before traffic stops.
+
+A response slower than `timeoutSeconds` (1 s) counts as a failure. Too short a timeout restarts a busy but healthy app.
+
+Keep liveness **shallow**. Never check the database, a cache or another service in it, or an outage elsewhere restarts
+all your Pods. Readiness may check a dependency, and the shop's `/readyz` does. The trade-off: when Postgres is down,
+all replicas turn unready at once and the Service has no endpoints, so clients see connection errors instead of the
+app's own error page.
+
+## Termination and the endpoint race
+<StepMeta short="Termination" kind="idea" />
+
+<Flow
+  label="When a Pod is deleted, removing it from the endpoints and sending SIGTERM happen in parallel, so a proxy can still send it a request"
+  w={24}
+  h={10.5}
+  nodes={[
+    { id: 'api', label: 'API server', sub: 'Pod deleted', x: 0.5, y: 4, w: 5, h: 2.4, kind: 'worker' },
+    { id: 'es', label: 'endpoints', sub: 'and proxies', x: 9.5, y: 0.6, w: 5, h: 2.4, kind: 'pattern' },
+    { id: 'kl', label: 'kubelet', x: 9.5, y: 7.4, w: 5, h: 2.4, kind: 'worker' },
+    { id: 'pod', label: 'shop-api Pod', sub: 'terminating', x: 18.5, y: 4, w: 5, h: 2.4, kind: 'server' },
+  ]}
+  hops={[
+    { from: 'api', to: ['es', 'kl'], label: 'terminating', kind: 'event', note: 'One change, two watchers. Both start at once and neither waits for the other.' },
+    { at: 'es', note: 'The Pod is removed from the EndpointSlices, then every node has to update its routing. That takes a moment.', tag: { es: 'updating' } },
+    { from: 'kl', to: 'pod', label: 'SIGTERM', kind: 'event', note: 'Meanwhile the kubelet runs any preStop hook, then signals PID 1.', set: { pod: 'active' } },
+    { from: 'es', to: 'pod', label: 'late request', kind: 'error', note: 'A node with old routing can still send a request to the Pod.', tag: { pod: 'may refuse' } },
+    { at: 'pod', note: 'If the app closed its port at once, that request would fail. It has to keep listening briefly.' },
+  ]}
+/>
+
+What happens when you delete a Pod, or a rollout replaces it? Two things run in parallel.
+
+1. The Pod is marked terminating and removed from the Service's **EndpointSlices**, the lists of ready backends.
+2. The kubelet runs the `preStop` hook (if any), sends `SIGTERM` to PID 1, and waits.
+
+After `terminationGracePeriodSeconds` (default 30, counting the hook) it sends `SIGKILL`. Signals and PID 1 work as in
+[Linux Processes](#/devops/ops-linux-processes).
+
+The race: the routing update can lag the signal by a few seconds. An app that exits the instant it is signalled drops
+those requests.
+
+## Drain in the app, or preStop
+<StepMeta short="preStop" kind="solution" />
+
+<Flow
+  label="The shop API waits five seconds after SIGTERM before it closes, while another app delays the signal with a preStop sleep"
+  w={24}
+  h={10.5}
+  nodes={[
+    { id: 'kl', label: 'kubelet', x: 0.5, y: 4, w: 4.5, h: 2.4, kind: 'worker' },
+    { id: 'shop', label: 'shop-api', sub: 'drains itself', x: 9.5, y: 0.6, w: 5.2, h: 2.4, kind: 'server' },
+    { id: 'other', label: 'other app', sub: 'exits at once', x: 9.5, y: 7.4, w: 5.2, h: 2.4, kind: 'server' },
+    { id: 'lb', label: 'late requests', sub: 'old routing', x: 18.5, y: 4, w: 5, h: 2.4, kind: 'external' },
+  ]}
+  hops={[
+    { from: 'kl', to: 'shop', label: 'SIGTERM', kind: 'event', note: 'The shop handler flips /readyz to 503 and waits 5 s before server.close().' },
+    { from: 'lb', to: 'shop', label: 'served', kind: 'response', note: 'Requests arriving in that window are answered, so the race is covered.', set: { shop: 'good' } },
+    { from: 'kl', to: 'other', label: 'preStop sleep', kind: 'event', note: 'An app without a drain gets the same window from the hook: the signal is held back.', tag: { other: 'sleeping 5s' } },
+    { from: 'lb', to: 'other', label: 'served', kind: 'response', note: 'The app is still listening while the endpoints update.', set: { other: 'good' } },
+    { from: 'kl', to: 'other', label: 'then SIGTERM', kind: 'event', note: 'Only after the sleep does the signal arrive. The sleep counts against the grace period.' },
+  ]}
+/>
+
+The shop needs **no** `preStop` hook. Its handler from the Express lesson already keeps serving for 5 s after
+`SIGTERM`, then closes, so the routing has time to catch up.
+
+For an app that cannot be changed, delay the signal instead. This goes on its container:
+
+```yaml
+lifecycle:
+  preStop:
+    exec:
+      command: ["sleep", "5"]
+```
+
+The kubelet runs `sleep 5` inside the container and only then sends `SIGTERM`. The image must contain a `sleep`
+command. Recent releases also offer a built-in `sleep` action that needs no binary. Do not add this to the shop: it
+would stack a second wait on the first.
+
+## Grace periods and reading events
+<StepMeta short="Grace period" kind="case" />
+
+<Flow
+  label="The 30 second grace period comfortably covers the shop drain, whose hard timer ends the process at 10 seconds"
+  w={24}
+  h={10}
+  nodes={[
+    { id: 'kl', label: 'kubelet', sub: '30 s budget', x: 0.5, y: 3.8, w: 5, h: 2.4, kind: 'worker' },
+    { id: 'pod', label: 'shop-api', sub: 'drain', x: 9.5, y: 3.8, w: 5, h: 2.4, kind: 'server' },
+    { id: 'tm', label: 'hard timer', sub: '10 s', x: 18.5, y: 3.8, w: 5, h: 2.4, kind: 'pattern' },
+  ]}
+  hops={[
+    { from: 'kl', to: 'pod', label: 'SIGTERM', kind: 'event', note: 'The clock starts: 30 s until SIGKILL.', tag: { kl: '0 s' } },
+    { from: 'pod', to: 'tm', label: 'arm 10 s', kind: 'data', note: 'The app sets its own safety net first.' },
+    { at: 'pod', note: 'After 5 s it closes the server, finishes requests in flight and ends the database pool.', tag: { pod: 'closing' } },
+    { from: 'pod', to: 'kl', label: 'exit 0', kind: 'response', note: 'A clean exit ends the wait early. The unused budget costs nothing.', set: { pod: 'good' } },
+    { at: 'tm', note: 'If something hangs, the timer exits at 10 s, still far below 30 s, so SIGKILL is not needed.', tag: { tm: 'backstop' } },
+  ]}
+/>
+
+Is 30 s enough? The shop's handler waits 5 s, then has until its 10 s hard timer to finish. Both fit well inside the
+default, so the Deployment leaves `terminationGracePeriodSeconds` alone. Raise it only if your own drain needs more,
+and keep the app's timer below it.
+
+When a probe fails, `kubectl describe pod` shows it under Events (illustrative):
+
+```text
+Events:
+  Type     Reason     Message
+  Warning  Unhealthy  Readiness probe failed: HTTP probe failed with
+                      statuscode: 503
+  Warning  Unhealthy  Liveness probe failed: context deadline exceeded
+  Normal   Killing    Container api failed liveness probe, will be
+                      restarted
+```
+
+The `503` line means readiness: the Pod leaves the Service and keeps running. The liveness lines end in `Killing`, which
+means a restart. A rising `RESTARTS` count in `kubectl get pods` is the same story.
+
+## Recap
+<StepMeta short="Recap" kind="recap" />
+
+<Flow
+  label="Probes tell the kubelet how the API is doing, and the drain lets a stopping Pod finish its requests"
+  w={24}
+  h={10}
+  nodes={[
+    { id: 'st', label: 'startup', sub: '60 s budget', x: 0.5, y: 3.8, w: 5, h: 2.4, kind: 'pattern' },
+    { id: 'run', label: 'serving', sub: 'live and ready', x: 9.5, y: 3.8, w: 5, h: 2.4, kind: 'server' },
+    { id: 'stop', label: 'stopping', sub: 'drain, exit', x: 18.5, y: 3.8, w: 5, h: 2.4, kind: 'worker' },
+  ]}
+  hops={[
+    { from: 'st', to: 'run', label: 'passes', kind: 'response', note: 'Startup ends, liveness and readiness begin.', set: { run: 'good' } },
+    { at: 'run', note: 'Readiness controls traffic. Liveness controls restarts.', tag: { run: 'probed' } },
+    { from: 'run', to: 'stop', label: 'SIGTERM', kind: 'event', note: 'A deploy or a drain stops the Pod while endpoints update.' },
+    { at: 'stop', note: 'The 5 s wait covers the race, and 30 s is plenty.', set: { stop: 'good' } },
+    { at: 'st', note: 'The next start goes through the same gate.' },
+  ]}
+/>
+
+- **Startup** gates the others, **liveness** restarts, **readiness** removes from the Service.
+- The shop uses `/healthz` for startup and liveness, `/readyz` for readiness.
+- Keep liveness shallow. A dependency in it turns one outage into restarts everywhere.
+- Endpoint removal and `SIGTERM` happen in parallel. Keep serving for a few seconds.
+- The shop drains itself; other apps can use a `preStop` sleep.
+- The grace period (30 s) must exceed the app's own drain timer (10 s).
+
+Next, [Horizontal Pod Autoscaling](#/devops/k8s-autoscaling) changes the number of replicas as traffic changes.

@@ -1,0 +1,357 @@
+---
+title: "Requests, Limits & QoS"
+order: 17
+group: "Scheduling & Reliability"
+summary: "Tell the scheduler what the shop API needs: CPU and memory units, requests for placement, limits for enforcement, CPU throttling versus OOMKilled, QoS classes and eviction, and setting values from real usage."
+minutes: 16
+level: intermediate
+status: ready
+learn:
+  - text: How millicores and Mi measure CPU and memory
+    step: 3
+  - text: How requests decide which node a Pod fits on
+    step: 4
+  - text: Why a CPU limit throttles and a memory limit kills
+    step: 5
+  - text: Which Pods the kubelet evicts first under node pressure
+    step: 6
+  - text: How to size requests from measured usage
+    step: 8
+---
+
+So far the shop's Pods have asked the cluster for nothing. The scheduler places them without knowing what they need,
+and nothing stops one Pod from taking what its neighbours need. This lesson adds two numbers per resource, a
+**request** and a **limit**, to the `api` container.
+
+You already met limits on a single host in [Container Runtime Hardening](#/devops/docker-runtime-hardening), and the
+kernel mechanism behind them, cgroups, in [How Containers Work](#/devops/ops-container-internals). Here the same idea
+also drives where a Pod runs.
+
+## What does the scheduler know?
+<StepMeta short="No numbers" kind="problem" />
+
+<Flow
+  label="The scheduler places a new shop API Pod with no resource numbers, so it cannot tell whether the node has room for it"
+  w={24}
+  h={10}
+  nodes={[
+    { id: 'pod', label: 'shop-api Pod', sub: 'no requests', x: 0.5, y: 3.8, w: 5, h: 2.4, kind: 'server' },
+    { id: 'sch', label: 'scheduler', sub: 'picks a node', x: 9.5, y: 3.8, w: 5, h: 2.4, kind: 'worker' },
+    { id: 'n1', label: 'shop-worker', sub: 'already busy', x: 18.5, y: 0.6, w: 5, h: 2.4, kind: 'server' },
+    { id: 'n2', label: 'shop-worker2', sub: 'mostly idle', x: 18.5, y: 7, w: 5, h: 2.4, kind: 'server' },
+  ]}
+  hops={[
+    { from: 'pod', to: 'sch', label: 'unscheduled', kind: 'event', note: 'A new Pod has no node yet. The scheduler has to choose one.' },
+    { at: 'sch', note: 'The Pod declares no needs, so it counts as needing nothing.', tag: { sch: 'needs 0' } },
+    { from: 'sch', to: 'n1', label: 'fits?', note: 'Anything fits a request of zero, even on a node that is already full of work.', set: { n1: 'hot' } },
+    { from: 'sch', to: 'n2', label: 'fits?', note: 'The idle node fits too. The scheduler has no promise from the Pod to weigh.', set: { n2: 'good' } },
+    { at: 'sch', note: 'To place Pods well, the cluster needs a number from each one.', tag: { sch: 'guesses' } },
+  ]}
+/>
+
+How can the cluster share a node fairly if no Pod says how much it needs? It cannot. A Kubernetes node is one machine
+with a fixed amount of CPU and memory, and several Pods share it. Without numbers, the scheduler may stack many hungry
+Pods on one node while another sits idle.
+
+The fix is a declaration on each container. A **request** is the amount the scheduler sets aside for it. A **limit** is
+the most it may use while running.
+
+## A noisy Pod starves the API
+<StepMeta short="Noisy neighbour" kind="problem" />
+
+<Flow
+  label="A report Pod with no limits takes the memory and CPU of shop-worker and the shop API on the same node slows down and fails"
+  w={24}
+  h={11}
+  zones={[
+    { x: 8.5, y: 0.2, w: 7.5, h: 10.6, title: 'shop-worker' },
+  ]}
+  nodes={[
+    { id: 'ana', label: 'Ana', sub: 'customer', x: 0.5, y: 4.2, w: 4.5, h: 2.4, kind: 'client' },
+    { id: 'api', label: 'shop-api', sub: 'no requests', x: 9.7, y: 1, w: 5.2, h: 2.4, kind: 'server' },
+    { id: 'rep', label: 'sales-report', sub: 'no limits', x: 9.7, y: 7.6, w: 5.2, h: 2.4, kind: 'server' },
+    { id: 'kl', label: 'kubelet', sub: 'watches node', x: 18.5, y: 4.2, w: 5, h: 2.4, kind: 'worker' },
+  ]}
+  hops={[
+    { at: 'rep', note: 'Someone runs a report that loads a month of orders into memory. Nothing caps it.', set: { rep: 'hot' }, tag: { rep: 'eats RAM' } },
+    { from: 'ana', to: 'api', label: 'GET /products', note: 'Ana browses as usual, but the API now competes for CPU on the same machine.' },
+    { at: 'api', note: 'Requests queue up. The shop slows although its own code did not change.', set: { api: 'hot' }, tag: { api: 'slow' } },
+    { from: 'kl', to: 'api', label: 'evict', kind: 'error', note: 'When memory runs short the kubelet removes Pods, and a Pod with no requests is a candidate, even the API.', set: { api: 'down' } },
+    { from: 'api', to: 'ana', label: '502 error', kind: 'error', note: 'The customer pays for a neighbour.', tag: { ana: 'error' } },
+  ]}
+/>
+
+What goes wrong on a shared node? One Pod takes more than its share and the others feel it. Here `sales-report` (an
+illustrative job, not part of the shop) holds the memory of `shop-worker`, and the API, which did nothing wrong,
+slows down or is removed.
+
+Two protections are needed. A **request** reserves room for the API. A **limit** stops the report from spreading
+without end.
+
+## CPU and memory units
+<StepMeta short="Units" kind="idea" />
+
+<Flow
+  label="The shop team translates 250m of CPU into a quarter of a core and 256Mi of memory into 256 times 1024 times 1024 bytes"
+  w={24}
+  h={10}
+  nodes={[
+    { id: 'core', label: '1 CPU core', sub: '1000m', x: 0.5, y: 0.6, w: 5, h: 2.4, kind: 'plain' },
+    { id: 'cpu', label: 'cpu: 250m', sub: 'quarter core', x: 9.5, y: 0.6, w: 5, h: 2.4, kind: 'pattern' },
+    { id: 'gib', label: '1Gi', sub: '1024 Mi', x: 0.5, y: 7, w: 5, h: 2.4, kind: 'plain' },
+    { id: 'mem', label: 'memory: 256Mi', sub: 'quarter of 1Gi', x: 9.5, y: 7, w: 5, h: 2.4, kind: 'pattern' },
+    { id: 'box', label: 'api container', sub: 'shop-api', x: 18.5, y: 3.8, w: 5, h: 2.4, kind: 'server' },
+  ]}
+  hops={[
+    { from: 'core', to: 'cpu', label: 'divide by 4', note: 'CPU is counted in cores. The suffix m means a thousandth of a core.' },
+    { from: 'gib', to: 'mem', label: 'divide by 4', note: 'Memory is counted in bytes. Mi is 1024 times 1024 bytes, and Gi is 1024 Mi.' },
+    { from: 'cpu', to: 'box', label: '250m', kind: 'data', note: 'Over any second, the container may count on a quarter of one core.', tag: { box: 'cpu set' } },
+    { from: 'mem', to: 'box', label: '256Mi', kind: 'data', note: 'And on 256 Mi of memory, about 268 million bytes.', set: { box: 'good' } },
+    { at: 'box', note: 'The unit matters: 256M would be decimal megabytes, slightly less than 256Mi.' },
+  ]}
+/>
+
+What does `250m` mean? CPU is measured in **cores**, and `m` (*millicores*) is one thousandth of a core. So `250m` is a
+quarter of a core, `1000m` or `1` is one core, and `1500m` is one and a half.
+
+Memory is measured in bytes. `Mi` and `Gi` are powers of two: `256Mi` is 256 × 1024 × 1024 bytes. `M` and `G` are
+powers of ten, so `256M` is about 4.6% less. Use `Mi` and `Gi` and you avoid the surprise.
+
+CPU is *compressible*: a container that gets less simply runs slower. Memory is not: a process that needs a byte it
+cannot have must fail. That difference shapes step 5.
+
+## Requests decide placement
+<StepMeta short="Requests" kind="technique" />
+
+<Flow
+  label="The scheduler adds up the requests on shop-worker, finds 200 millicores free and places the new Pod on shop-worker2"
+  w={24}
+  h={10.5}
+  nodes={[
+    { id: 'pod', label: 'new Pod', sub: 'asks 250m', x: 0.5, y: 4, w: 4.5, h: 2.4, kind: 'server' },
+    { id: 'sch', label: 'scheduler', sub: 'sums requests', x: 9, y: 4, w: 5, h: 2.4, kind: 'worker' },
+    { id: 'n1', label: 'shop-worker', sub: '1800m of 2000m', x: 18.5, y: 0.6, w: 5.2, h: 2.4, kind: 'server' },
+    { id: 'n2', label: 'shop-worker2', sub: '900m of 2000m', x: 18.5, y: 7.4, w: 5.2, h: 2.4, kind: 'server' },
+  ]}
+  hops={[
+    { from: 'pod', to: 'sch', label: 'place me', kind: 'event', note: 'The Pod states what it needs: 250m of CPU and 256Mi of memory.' },
+    { from: 'sch', to: 'n1', label: 'fits 250m?', note: 'Only 200m is unreserved there, so the answer is no.', set: { n1: 'down' }, tag: { n1: '200m free' } },
+    { from: 'sch', to: 'n2', label: 'fits 250m?', note: 'Here 1100m is unreserved, so the Pod fits.', set: { n2: 'good' }, tag: { n2: '1100m free' } },
+    { from: 'sch', to: 'n2', label: 'bind Pod', kind: 'data', note: 'The scheduler records the node, and the kubelet there starts the Pod.', tag: { n2: '850m free' } },
+    { at: 'sch', note: 'It counts reservations, not real use. An idle node that is fully reserved still rejects Pods.' },
+  ]}
+/>
+
+A node advertises its **allocatable** capacity: what is left after the system takes its part. A Pod fits only if the
+requests already there, plus its own, stay within it. Say each worker offers `2000m`. `shop-worker` has `1800m`
+reserved, so a Pod asking for `250m` does not fit. `shop-worker2` has `900m` reserved, so it does.
+
+The request also matters at run time: when a node's CPU is contested, containers share it in proportion to their
+requests. Here is the shop's block, at `spec.template.spec.containers[0]`:
+
+```yaml
+resources:
+  requests:
+    cpu: 250m
+    memory: 256Mi
+  limits:
+    memory: 512Mi
+```
+
+The `requests` block is what the scheduler reserves. The `limits` block caps memory only; step 7 says why. The figures
+are the shop team's own, not a rule.
+
+## Limits: throttled or killed
+<StepMeta short="Limits" kind="idea" />
+
+<Flow
+  label="A container over its CPU limit is slowed down, but a container over its memory limit is killed with exit code 137 and restarted"
+  w={24}
+  h={10.5}
+  nodes={[
+    { id: 'c1', label: 'uses too much CPU', sub: 'has cpu limit', x: 0.5, y: 0.6, w: 5.5, h: 2.4, kind: 'server' },
+    { id: 'thr', label: 'throttled', sub: 'still running', x: 10, y: 0.6, w: 5, h: 2.4, kind: 'plain' },
+    { id: 'c2', label: 'uses too much RAM', sub: 'limit 512Mi', x: 0.5, y: 7.2, w: 5.5, h: 2.4, kind: 'server' },
+    { id: 'oom', label: 'OOM killer', sub: 'kernel', x: 10, y: 7.2, w: 5, h: 2.4, kind: 'worker' },
+    { id: 'kl', label: 'kubelet', sub: 'restarts it', x: 18.5, y: 7.2, w: 5, h: 2.4, kind: 'worker' },
+  ]}
+  hops={[
+    { from: 'c1', to: 'thr', label: 'over CPU limit', note: 'CPU is compressible. The kernel gives the container less time, so it runs slower.', set: { c1: 'hot' } },
+    { at: 'thr', note: 'Nothing crashes, so the sign is latency, not an error.', tag: { thr: 'slow' } },
+    { from: 'c2', to: 'oom', label: 'past 512Mi', kind: 'error', note: 'Memory cannot be slowed down. The kernel kills the process.', set: { c2: 'down' } },
+    { from: 'oom', to: 'kl', label: 'exit 137', kind: 'error', note: 'The container ends with 137, which is 128 plus 9, the number of SIGKILL.', tag: { kl: 'OOMKilled' } },
+    { at: ['kl', 'c2'], note: 'The kubelet starts it again. If it keeps happening, the Pod shows CrashLoopBackOff.', set: { c2: 'active' } },
+  ]}
+/>
+
+What happens at the limit? It depends on the resource. Past a **CPU** limit the container is *throttled*: it is given
+no more CPU until the next time slice. Past a **memory** limit it is *OOM-killed* (out of memory), and the kubelet
+restarts it.
+
+You see it with `kubectl describe pod` (output trimmed and illustrative):
+
+```text
+    State:          Running
+    Last State:     Terminated
+      Reason:       OOMKilled
+      Exit Code:    137
+    Restart Count:  3
+    Limits:
+      memory:  512Mi
+    Requests:
+      cpu:     250m
+      memory:  256Mi
+```
+
+`Last State` is the previous run: it was `OOMKilled` with exit code 137. `Restart Count` 3 says it has happened three
+times. Node has its own heap limit, so the heap, buffers and native code together must fit under the container limit.
+
+<Callout kind="watch-out">
+An OOM kill gives the app no chance to clean up: no `SIGTERM`, no drain. Requests in flight are lost.
+</Callout>
+
+## QoS classes and eviction
+<StepMeta short="QoS classes" kind="idea" />
+
+<Flow
+  label="Under memory pressure the kubelet evicts a BestEffort Pod first, then a Burstable Pod over its request, and a Guaranteed Pod last"
+  w={24}
+  h={10.5}
+  nodes={[
+    { id: 'kl', label: 'kubelet', sub: 'node low on RAM', x: 0.5, y: 4, w: 5, h: 2.4, kind: 'worker' },
+    { id: 'be', label: 'BestEffort', sub: 'sales-report', x: 18.5, y: 0.4, w: 5, h: 2.4, kind: 'server' },
+    { id: 'bu', label: 'Burstable', sub: 'shop-api', x: 18.5, y: 4, w: 5, h: 2.4, kind: 'server' },
+    { id: 'gu', label: 'Guaranteed', sub: 'requests = limits', x: 18.5, y: 7.6, w: 5, h: 2.4, kind: 'server' },
+  ]}
+  hops={[
+    { at: 'kl', note: 'The node is running out of memory. Before the whole machine fails, the kubelet frees some.', set: { kl: 'hot' } },
+    { from: 'kl', to: 'be', label: 'evict first', kind: 'error', note: 'A Pod with no requests or limits reserved nothing, so it goes first.', set: { be: 'down' } },
+    { from: 'kl', to: 'bu', label: 'next, if over', kind: 'event', note: 'A Burstable Pod using more than it requested is the next candidate.', set: { bu: 'hot' } },
+    { from: 'kl', to: 'gu', label: 'last', kind: 'event', note: 'A Guaranteed Pod stays within its reservation, so it is removed only as a last resort.', set: { gu: 'good' } },
+    { at: 'bu', note: 'This is why requests should be honest: a request below real use makes the Pod a target.' },
+  ]}
+/>
+
+Who is removed when a whole node runs short? Kubernetes sorts Pods into three **QoS** (*quality of service*) classes,
+from the numbers you wrote.
+
+```text
+class        rule                                      under pressure
+Guaranteed   requests = limits, CPU and memory, all    evicted last
+Burstable    at least one request or limit set         in between
+BestEffort   no requests and no limits                 evicted first
+```
+
+An **eviction** is different from an OOM kill: the kubelet removes the whole Pod to protect the node, and a controller
+creates a new one, possibly elsewhere. The shop API has a request and a memory limit, so it is `Burstable`. Check with
+`kubectl get pod` and `-o yaml`: the field is `status.qosClass`.
+
+## The shop's choice, and the others
+<StepMeta short="Trade-offs" kind="solution" />
+
+<Flow
+  label="The shop team keeps a memory limit and no CPU limit, so the API can use spare CPU, while other choices add a CPU cap or make the Pod Guaranteed"
+  w={24}
+  h={10.5}
+  nodes={[
+    { id: 'api', label: 'shop-api', sub: 'request 250m', x: 0.5, y: 4, w: 5, h: 2.4, kind: 'server' },
+    { id: 'free', label: 'spare CPU', sub: 'idle on node', x: 10, y: 0.6, w: 5, h: 2.4, kind: 'plain' },
+    { id: 'cap', label: 'CPU limit', sub: 'alternative', x: 10, y: 7.4, w: 5, h: 2.4, kind: 'pattern' },
+    { id: 'lat', label: 'latency', sub: 'at peak', x: 18.5, y: 4, w: 5, h: 2.4, kind: 'external' },
+  ]}
+  hops={[
+    { from: 'api', to: 'free', label: 'borrow', kind: 'data', note: 'With no CPU limit, a busy moment uses idle cores on the node.', set: { free: 'good' } },
+    { from: 'free', to: 'lat', label: 'stays low', kind: 'response', note: 'The answer comes fast, and nothing was lost by lending idle CPU.', set: { lat: 'good' } },
+    { from: 'api', to: 'cap', label: 'add limit', note: 'The other choice caps CPU: more predictable, and neighbours are safer.' },
+    { from: 'cap', to: 'lat', label: 'throttled', kind: 'error', note: 'But the API is slowed at the cap even when the node is idle.', set: { lat: 'hot' } },
+    { at: 'api', note: 'Requests still protect the neighbours, because contested CPU is shared by request.' },
+  ]}
+/>
+
+Why no CPU limit? The request already guarantees the API its quarter core when the node is busy. Above that, spare CPU
+costs nothing to lend. A CPU limit would slow the API at peak time even with idle cores next to it.
+
+The alternatives are real choices, not mistakes.
+
+- **Add a CPU limit** for predictable behaviour and strict sharing between teams. You accept throttling.
+- **Make it Guaranteed**: set CPU and memory limits equal to the requests. It is evicted last and behaves the same
+  every time, but it cannot use spare capacity.
+- **Set nothing** (BestEffort): fine for a throwaway Pod, risky for anything customers use.
+
+The memory limit stays, because a leak should kill one container and not the node. A namespace can set defaults and
+caps with a LimitRange and a ResourceQuota, covered in
+[Pod Security & Namespaces](#/devops/k8s-pod-security-namespaces). Newer releases can also resize a running Pod in place
+(beta and on by default since 1.33); check your version before you rely on it.
+
+## Size from real usage
+<StepMeta short="Measure" kind="case" />
+
+<Flow
+  label="Sam reads usage with kubectl top through metrics-server, compares it with the request and adjusts the manifest"
+  w={24}
+  h={10}
+  nodes={[
+    { id: 'pods', label: 'shop-api Pods', sub: 'real use', x: 0.5, y: 3.8, w: 5, h: 2.4, kind: 'server' },
+    { id: 'ms', label: 'metrics-server', sub: 'collects usage', x: 9.5, y: 3.8, w: 5, h: 2.4, kind: 'worker' },
+    { id: 'sam', label: 'Sam', sub: 'kubectl top', x: 18.5, y: 3.8, w: 5, h: 2.4, kind: 'client' },
+  ]}
+  hops={[
+    { from: 'pods', to: 'ms', label: 'CPU, memory', kind: 'data', note: 'Each node reports what its containers use right now.' },
+    { from: 'sam', to: 'ms', label: 'kubectl top', note: 'Sam asks for current figures. Top shows a snapshot, not a history.' },
+    { from: 'ms', to: 'sam', label: 'usage', kind: 'response', note: 'At a quiet hour and again at peak, the numbers differ a lot.' },
+    { at: 'sam', note: 'Set the request near typical peak use, and the memory limit well above the highest seen.', tag: { sam: '250m ok' } },
+    { at: ['sam', 'pods'], note: 'The new values go into the manifest, and a rollout replaces the Pods.', set: { pods: 'good' } },
+  ]}
+/>
+
+Where do the numbers come from? Measure. `kubectl top` needs **metrics-server**, which
+[Horizontal Pod Autoscaling](#/devops/k8s-autoscaling) installs.
+
+```bash
+kubectl top pods -n shop -l app=shop-api
+kubectl top nodes
+```
+
+```text
+NAME                        CPU(cores)   MEMORY(bytes)
+shop-api-7d9f8b6c5d-x2k4q   180m         205Mi
+shop-api-7d9f8b6c5d-m8vtn   164m         198Mi
+shop-api-7d9f8b6c5d-q7zd2   171m         210Mi
+NAME           CPU(cores)   CPU(%)   MEMORY(bytes)   MEMORY(%)
+node-1         620m         31%      2100Mi          54%
+node-2         540m         27%      1900Mi          49%
+node-3         700m         35%      2300Mi          59%
+```
+
+These are illustrative peak figures from the shop team. Memory sits near `210Mi`, so a `256Mi` request fits, and a
+`512Mi` limit is more than twice the peak. CPU peaks near `180m`, so `250m` leaves headroom. Check again after big
+releases. For a rough estimate before you have data, see [Napkin Math](#/system-design/napkin-math).
+
+## Recap
+<StepMeta short="Recap" kind="recap" />
+
+<Flow
+  label="Requests place the Pod, limits bound it, and the QoS class decides who is evicted first"
+  w={24}
+  h={10}
+  nodes={[
+    { id: 'req', label: 'requests', sub: '250m, 256Mi', x: 0.5, y: 3.8, w: 5, h: 2.4, kind: 'pattern' },
+    { id: 'sch', label: 'scheduler', sub: 'places', x: 9.5, y: 3.8, w: 5, h: 2.4, kind: 'worker' },
+    { id: 'lim', label: 'limit', sub: 'memory 512Mi', x: 18.5, y: 3.8, w: 5, h: 2.4, kind: 'pattern' },
+  ]}
+  hops={[
+    { from: 'req', to: 'sch', label: 'reserve', kind: 'data', note: 'The scheduler counts requests, not real use.', set: { sch: 'good' } },
+    { at: 'lim', note: 'Over a CPU limit: slowed. Over a memory limit: killed with exit 137.', tag: { lim: 'enforced' } },
+    { at: 'req', note: 'Requests without matching limits make the Pod Burstable.', tag: { req: 'Burstable' } },
+    { from: 'sch', to: 'lim', label: 'then run', note: 'Once placed, the kubelet enforces the limit while the Pod runs.', set: { lim: 'active' } },
+    { at: 'sch', note: 'Measure with kubectl top and adjust.' },
+  ]}
+/>
+
+- CPU is in cores (`250m` is a quarter). Memory is in bytes (`256Mi`).
+- **Requests** are reserved and decide placement. **Limits** are enforced at run time.
+- CPU over the limit is **throttled**. Memory over the limit is **OOM-killed**, exit 137.
+- **Guaranteed**, **Burstable**, **BestEffort**: eviction starts at the bottom of that list.
+- The shop sets no CPU limit, so idle CPU is usable. Size from `kubectl top`, not from guesses.
+
+Next, [Probes & Graceful Termination](#/devops/k8s-probes-lifecycle) tells Kubernetes whether the API is alive and ready.

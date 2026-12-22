@@ -1,0 +1,346 @@
+---
+title: "ConfigMaps"
+order: 13
+group: "Configuration & Storage"
+summary: "Configure the shop API without rebuilding it: ConfigMaps from literals and env files, envFrom and single keys, mounting config as files, why env vars never update in a running Pod, and rolling out a config change on purpose."
+minutes: 15
+level: intermediate
+status: ready
+learn:
+  - text: Why settings belong outside the image
+    step: 2
+  - text: How to build shop-api-config from literals or an env file
+    step: 3
+  - text: When to use envFrom and when to pick single keys with configMapKeyRef
+    step: 4
+  - text: Why mounted files update in a running Pod but environment variables never do
+    step: 6
+  - text: How to roll out a config change on purpose
+    step: 7
+---
+
+The shop API runs in the `shop` namespace from one image, `shop-api:dev` on kind and a digest in `shop-prod`. But kind
+and production need different settings: a log level, a port, a Node environment. This lesson moves those settings out of
+the image and into a **ConfigMap**, a Kubernetes object that holds non-secret key-value pairs.
+
+The idea behind it is in [Configuration Across Environments](#/devops/ops-config-environments) and
+[The Twelve-Factor App](#/devops/ops-twelve-factor). The app side, a typed config that fails fast, is
+[Configuration](#/frameworks/ex-configuration). Passwords do not belong here: they are the next lesson.
+
+## One image, many settings
+<StepMeta short="Baked settings" kind="problem" />
+
+<Flow
+  label="Settings written into the image force a separate build for every environment, so what was tested is not what runs"
+  w={24}
+  h={10.5}
+  nodes={[
+    { id: 'src', label: 'source', sub: 'LOG_LEVEL in code', x: 0.5, y: 4, w: 5, h: 2.2, kind: 'plain' },
+    { id: 'dev', label: 'dev image', sub: 'debug', x: 9.5, y: 0.8, w: 5, h: 2.2, kind: 'db' },
+    { id: 'prod', label: 'prod image', sub: 'info', x: 9.5, y: 7.4, w: 5, h: 2.2, kind: 'db' },
+    { id: 'kind', label: 'kind cluster', x: 18.8, y: 0.8, w: 4.7, h: 2.2, kind: 'server' },
+    { id: 'live', label: 'shop-prod', x: 18.8, y: 7.4, w: 4.7, h: 2.2, kind: 'server' },
+  ]}
+  hops={[
+    { from: 'src', to: 'dev', label: 'build', kind: 'data', note: 'Suppose the log level is written into the image. Development needs debug, so it gets its own build.' },
+    { from: 'src', to: 'prod', label: 'build again', kind: 'data', note: 'Production needs info, so a second image is built from the same code.' },
+    { from: 'dev', to: 'kind', label: 'tested', kind: 'request', note: 'You test the dev image on kind.', set: { kind: 'good' } },
+    { from: 'prod', to: 'live', label: 'never tested', kind: 'error', note: 'Production runs a different image. A build that differs can fail in ways your test never saw.', set: { live: 'hot' } },
+    { at: 'live', note: 'The fix is one image that reads its settings when it starts, so the tested build is the shipped build.' },
+  ]}
+/>
+
+A Pod that reads its settings from the image can only be changed by building a new image. That breaks **build once,
+deploy many**: the thing you tested should be the thing you ship.
+
+The fix is to build one image and hand it different values at run time. Node already reads them from `process.env`, so
+the question is only who fills `process.env` inside a Pod.
+
+## A new image for one log level?
+<StepMeta short="ConfigMap idea" kind="idea" />
+
+<Flow
+  label="The API server stores a ConfigMap, and the kubelet turns its keys into environment variables when it starts the Pod"
+  w={24}
+  h={10}
+  nodes={[
+    { id: 'sam', label: 'Sam', sub: 'LOG_LEVEL: debug', x: 0.3, y: 3.8, w: 4.2, h: 2.2, kind: 'client' },
+    { id: 'api', label: 'API server', x: 7, y: 3.8, w: 4.2, h: 2.2, kind: 'worker' },
+    { id: 'kubelet', label: 'kubelet', sub: 'on the node', x: 13.7, y: 3.8, w: 3.8, h: 2.2, kind: 'worker' },
+    { id: 'pod', label: 'shop-api Pod', sub: 'same image', x: 20.1, y: 3.8, w: 3.7, h: 2.2, kind: 'server' },
+  ]}
+  hops={[
+    { from: 'sam', to: 'api', label: 'apply ConfigMap', note: 'Sam changes a value in a small object, not in the image.', tag: { api: 'stored' } },
+    { from: 'kubelet', to: 'api', label: 'read ConfigMap', note: 'When a Pod starts on its node, the kubelet fetches the ConfigMap that the Pod refers to.' },
+    { from: 'api', to: 'kubelet', label: 'keys, values', kind: 'response', note: 'The values come back as plain strings.' },
+    { from: 'kubelet', to: 'pod', label: 'start with env', kind: 'data', note: 'The container starts with LOG_LEVEL set. The image never changed.', set: { pod: 'good' }, tag: { pod: 'debug' } },
+    { at: 'pod', note: 'To change a value you now edit the ConfigMap and start a new Pod. No build is needed.' },
+  ]}
+/>
+
+Do you need a new image to turn on debug logging? No. A **ConfigMap** is an object in the cluster that holds keys and
+values. The Pod names it, and the kubelet (the agent on each node) hands the values to the container when it starts.
+
+Three points to hold on to:
+
+- The image stays identical in kind and in `shop-prod`. Each cluster has its own ConfigMap with its own values.
+- The ConfigMap must be in the same namespace as the Pod.
+- The values are read when the container starts. Step 6 shows what that means for a change.
+
+## Creating shop-api-config
+<StepMeta short="Create it" kind="technique" />
+
+<Flow
+  label="kubectl turns an env file into a ConfigMap manifest, which you commit and apply to the cluster"
+  w={24}
+  h={10.5}
+  nodes={[
+    { id: 'env', label: 'config.env', sub: 'KEY=value lines', x: 0.5, y: 6.5, w: 5, h: 2.2, kind: 'plain' },
+    { id: 'cli', label: 'kubectl', sub: 'CLI', x: 9.5, y: 6.5, w: 4.5, h: 2.2, kind: 'client' },
+    { id: 'yaml', label: 'configmap.yaml', sub: 'in k8s/', x: 9.5, y: 0.8, w: 4.5, h: 2.2, kind: 'plain' },
+    { id: 'api', label: 'API server', x: 18.5, y: 6.5, w: 5, h: 2.2, kind: 'worker' },
+  ]}
+  hops={[
+    { from: 'env', to: 'cli', label: 'from-env-file', kind: 'data', note: 'Each line of the env file becomes one key. You do not have to quote or convert anything by hand.' },
+    { from: 'cli', to: 'yaml', label: 'dry run', kind: 'response', note: 'With a client-side dry run, kubectl prints the manifest and creates nothing. You save the output in the repository.', set: { yaml: 'good' } },
+    { at: 'yaml', note: 'Committing the manifest gives every change a diff and a reviewer.', tag: { yaml: 'committed' } },
+    { from: 'cli', to: 'api', label: 'apply -f', kind: 'request', note: 'kubectl reads the manifest and sends it to the cluster.', set: { api: 'good' } },
+    { from: 'api', to: 'cli', label: 'created', kind: 'response', note: 'The cluster confirms. The same file works again later, because apply only changes what differs.' },
+  ]}
+/>
+
+How do you write one without typing YAML by hand? Put the values in a file and let `kubectl` convert it. Here is
+`config.env` (no secrets in it):
+
+```bash
+printf 'NODE_ENV=production\nPORT=3000\nLOG_LEVEL=info\n' > config.env
+kubectl create configmap shop-api-config --namespace shop \
+  --from-env-file=config.env --dry-run=client -o yaml > k8s/configmap.yaml
+kubectl apply -f k8s/configmap.yaml
+```
+
+`--dry-run=client -o yaml` means "show me the object, do not create it". Use `--from-literal=LOG_LEVEL=info` instead for
+a single value on the command line. Trimmed to the parts that matter, the file holds:
+
+```yaml
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: shop-api-config
+  namespace: shop
+data:
+  LOG_LEVEL: info
+  NODE_ENV: production
+  PORT: "3000"
+```
+
+Everything under `data` is a string, so `PORT` is quoted. A bare `3000` would be a number, and the API server would
+reject it. The schema in the app converts the text back to a number.
+
+## envFrom or single keys
+<StepMeta short="Env wiring" kind="technique" />
+
+<Flow
+  label="envFrom copies every key into the container, while configMapKeyRef picks one key and may give it another name"
+  w={24}
+  h={10.5}
+  nodes={[
+    { id: 'cm', label: 'shop-api-config', sub: '3 keys', x: 0.5, y: 4, w: 5, h: 2.4, kind: 'pattern' },
+    { id: 'all', label: 'envFrom', sub: 'all keys', x: 9.5, y: 0.8, w: 5, h: 2.2, kind: 'plain' },
+    { id: 'one', label: 'valueFrom', sub: 'one key', x: 9.5, y: 7.4, w: 5, h: 2.2, kind: 'plain' },
+    { id: 'pod', label: 'api container', x: 18.8, y: 4, w: 4.7, h: 2.4, kind: 'server' },
+  ]}
+  hops={[
+    { from: 'cm', to: 'all', label: 'every key', kind: 'data', note: 'envFrom takes the whole ConfigMap. A new key shows up in the next Pod without editing the Deployment.' },
+    { from: 'all', to: 'pod', label: '3 variables', kind: 'data', note: 'NODE_ENV, PORT and LOG_LEVEL arrive under their own names.', tag: { pod: '3 vars' }, set: { pod: 'good' } },
+    { from: 'cm', to: 'one', label: 'LOG_LEVEL', kind: 'data', note: 'A single key reference names exactly what the container uses.' },
+    { from: 'one', to: 'pod', label: 'renamed', kind: 'data', note: 'It can also rename the value, which helps when two apps disagree about a variable name.', set: { pod: 'good' } },
+    { at: 'pod', note: 'If LOG_LEVEL appears in both places, the env entry wins over envFrom.' },
+  ]}
+/>
+
+Which form should you use? `envFrom` is short and fits a ConfigMap written for this one app, so the shop uses it. A
+single key fits a shared ConfigMap, or a variable that needs a different name. Both live in the container spec, at
+`spec.template.spec.containers[0]` of the Deployment:
+
+```yaml
+- name: api
+  image: shop-api:dev
+  envFrom:
+    - configMapRef:
+        name: shop-api-config
+  env:
+    - name: LOG_LEVEL
+      valueFrom:
+        configMapKeyRef:
+          name: shop-api-config
+          key: LOG_LEVEL
+```
+
+`envFrom` sets all three variables. The `env` entry sets `LOG_LEVEL` again from one key, only to show the second form:
+when a name appears in both, `env` wins. If the ConfigMap or the key is missing, the container does not start and the
+Pod shows `CreateContainerConfigError`.
+
+## Mounting config as files
+<StepMeta short="As files" kind="technique" />
+
+<Flow
+  label="A configMap volume turns each key into a file in a directory inside the container"
+  w={24}
+  h={10}
+  nodes={[
+    { id: 'cm', label: 'shop-api-config', sub: 'LOG_LEVEL, PORT', x: 0.5, y: 3.8, w: 5.5, h: 2.2, kind: 'pattern' },
+    { id: 'kubelet', label: 'kubelet', sub: 'writes files', x: 9.5, y: 3.8, w: 4.5, h: 2.2, kind: 'worker' },
+    { id: 'dir', label: '/etc/shop-config', sub: 'one file per key', x: 17.5, y: 3.8, w: 6, h: 2.2, kind: 'plain' },
+  ]}
+  hops={[
+    { from: 'cm', to: 'kubelet', label: 'keys, values', kind: 'data', note: 'The Pod declares a volume of type configMap and a mount path.' },
+    { from: 'kubelet', to: 'dir', label: 'LOG_LEVEL', kind: 'data', note: 'Each key becomes a file whose content is the value.', tag: { dir: 'info' } },
+    { from: 'kubelet', to: 'dir', label: 'PORT', kind: 'data', note: 'The second key becomes a second file, and so on for every key.' },
+    { at: 'dir', note: 'A program that reads a whole file, such as a proxy configuration, needs this form and not variables.', set: { dir: 'good' } },
+    { at: 'dir', note: 'The shop reads variables, so it skips this form until it has a whole file to read.' },
+  ]}
+/>
+
+What if a program wants a file and not a variable? Mount the ConfigMap as a **volume** (a directory the Pod adds to the
+container). Each key becomes a file name, and each value becomes that file's content. So
+`/etc/shop-config/LOG_LEVEL` contains the four characters `info`.
+
+The shop API reads `process.env`, so it has no use for this today. Reach for files when the value is a whole document: a
+proxy configuration, a JSON feature list, a certificate bundle. A key such as `nginx.conf` then appears as a file of the
+same name.
+
+Mounting a volume over a directory hides what the image had there, so mount into an empty or new path.
+
+## Edit it, and what changes?
+<StepMeta short="Updates" kind="idea" />
+
+<Flow
+  label="After a ConfigMap edit, a mounted file is updated a little later, but an environment variable in a running container stays the same"
+  w={24}
+  h={10.5}
+  nodes={[
+    { id: 'sam', label: 'Sam', sub: 'LOG_LEVEL=debug', x: 0.5, y: 4, w: 5, h: 2.4, kind: 'client' },
+    { id: 'cm', label: 'ConfigMap', x: 9.5, y: 4, w: 4.5, h: 2.4, kind: 'pattern' },
+    { id: 'file', label: 'mounted file', sub: 'info', x: 18.5, y: 0.8, w: 5, h: 2.2, kind: 'plain' },
+    { id: 'env', label: 'env var', sub: 'info', x: 18.5, y: 7.4, w: 5, h: 2.2, kind: 'server' },
+  ]}
+  hops={[
+    { from: 'sam', to: 'cm', label: 'apply new value', note: 'The stored object changes at once.', tag: { cm: 'debug' } },
+    { at: 'cm', note: 'Nothing in the running Pod changes yet. The kubelet checks on a period and keeps a cache.' },
+    { from: 'cm', to: 'file', label: 'sync, later', kind: 'data', note: 'After a delay, which can be a minute or more, the mounted file holds the new value.', tag: { file: 'debug' }, set: { file: 'good' } },
+    { from: 'cm', to: 'env', label: 'never', kind: 'error', note: 'Environment variables are copied in when the process starts. Nothing can rewrite them afterwards.', tag: { env: 'info' }, set: { env: 'hot' } },
+    { at: 'env', note: 'Only a new container copies the new value, so a change needs new Pods.' },
+  ]}
+/>
+
+Sam edits `LOG_LEVEL` to `debug` and the logs stay quiet. Why? The ConfigMap changed, but the running container still
+has the old variable.
+
+- **Mounted files** update after a delay (the kubelet's sync period plus its cache, up to about a minute or more). The
+  app must also re-read the file.
+- **Environment variables** never update in a running container. Only a new container reads the new value.
+- **`subPath` mounts** (mounting one file instead of the whole directory) never update either.
+
+In plain words: a variable is a photocopy taken at start, and a mounted file is a window that refreshes slowly.
+
+## Roll it out on purpose
+<StepMeta short="Roll out" kind="solution" />
+
+<Flow
+  label="A rollout restart replaces the Pods one by one, and each new Pod reads the new ConfigMap value"
+  w={24}
+  h={10.5}
+  nodes={[
+    { id: 'sam', label: 'Sam', x: 0.5, y: 4, w: 4.5, h: 2.4, kind: 'client' },
+    { id: 'dep', label: 'Deployment', sub: 'shop-api', x: 8.5, y: 4, w: 5, h: 2.4, kind: 'pattern' },
+    { id: 'old', label: 'old Pod', sub: 'info', x: 18.5, y: 0.8, w: 5, h: 2.2, kind: 'server' },
+    { id: 'new', label: 'new Pod', sub: 'debug', x: 18.5, y: 7.4, w: 5, h: 2.2, kind: 'server' },
+  ]}
+  hops={[
+    { from: 'sam', to: 'dep', label: 'rollout restart', note: 'The command changes the Pod template, so the Deployment starts a normal rolling update.' },
+    { from: 'dep', to: 'new', label: 'start', kind: 'event', note: 'A new Pod starts and reads the ConfigMap as it is now.', set: { new: 'active' }, tag: { new: 'debug' } },
+    { from: 'new', to: 'dep', label: 'Ready', kind: 'response', note: 'The update waits for the new Pod to be ready before it removes an old one.', set: { new: 'good' } },
+    { from: 'dep', to: 'old', label: 'stop', kind: 'event', note: 'The old Pod goes away, and requests keep being served throughout.', set: { old: 'down' } },
+    { at: 'dep', note: 'When every Pod is new, the whole Deployment runs with the same settings.', set: { dep: 'good' } },
+  ]}
+/>
+
+So how do you get the new value into the API? Ask for new Pods:
+
+```bash
+kubectl apply -f k8s/configmap.yaml
+kubectl rollout restart deployment/shop-api -n shop
+kubectl rollout status deployment/shop-api -n shop
+kubectl exec -n shop deploy/shop-api -- printenv LOG_LEVEL
+```
+
+The last command prints `debug`. The rolling update mechanics are those of
+[Rolling Updates & Rollbacks](#/devops/k8s-rolling-updates).
+
+A restart is easy to forget. A second approach is to put a hash of the content in the ConfigMap's name, such as
+`shop-api-config-` followed by the hash. A new value then means a new name, a new Pod template and an automatic
+rollout. Kustomize does this for you, as [Packaging: Kustomize & Helm](#/devops/k8s-helm-kustomize) shows.
+
+## Limits and boundaries
+<StepMeta short="Limits" kind="idea" />
+
+<Flow
+  label="An immutable ConfigMap rejects edits, so a change means creating a new one and pointing the Deployment at it"
+  w={24}
+  h={10.5}
+  nodes={[
+    { id: 'sam', label: 'Sam', x: 0.5, y: 4, w: 4.5, h: 2.4, kind: 'client' },
+    { id: 'api', label: 'API server', x: 8.5, y: 4, w: 4.5, h: 2.4, kind: 'worker' },
+    { id: 'v1', label: 'config-v1', sub: 'immutable: true', x: 17.5, y: 0.8, w: 6, h: 2.2, kind: 'pattern' },
+    { id: 'v2', label: 'config-v2', sub: 'new values', x: 17.5, y: 7.4, w: 6, h: 2.2, kind: 'pattern' },
+  ]}
+  hops={[
+    { from: 'sam', to: 'api', label: 'edit v1', note: 'Someone tries to change a value in an immutable ConfigMap.' },
+    { from: 'api', to: 'sam', label: 'rejected', kind: 'error', note: 'The API server refuses, so a running config cannot shift under the Pods.', set: { v1: 'good' } },
+    { from: 'sam', to: 'api', label: 'create v2', note: 'The change becomes a new object with a new name.' },
+    { from: 'api', to: 'v2', label: 'stored', kind: 'data', note: 'The Deployment then points at v2, which is a rollout you can also undo.', set: { v2: 'good' } },
+    { at: 'v1', note: 'v1 stays untouched, so you can point back at it if v2 is wrong.' },
+  ]}
+/>
+
+Two settings and two limits finish the picture.
+
+- **`immutable: true`** (a top-level field, beside `data`) blocks edits. It protects against a slip and saves the cluster
+  from watching the object for changes. To change the values, create a new ConfigMap.
+- **Size.** A ConfigMap holds up to 1 MiB. Large files belong in the image or in storage.
+- **No secrets.** ConfigMaps are readable by anyone who can read the namespace's config, and they show up in full in
+  `kubectl describe`. A password or `JWT_SECRET` goes in a [Secret](#/devops/k8s-secrets).
+- **No code.** If changing a value needs a code change to take effect, it is not really configuration.
+
+## Recap
+<StepMeta short="Recap" kind="recap" />
+
+<Flow
+  label="One image and one ConfigMap per cluster give the Pod its environment, and a restart picks up a change"
+  w={24}
+  h={10}
+  nodes={[
+    { id: 'img', label: 'shop-api', sub: 'one image', x: 0.5, y: 0.8, w: 5, h: 2.2, kind: 'db' },
+    { id: 'cm', label: 'shop-api-config', sub: 'per cluster', x: 0.5, y: 6.8, w: 5, h: 2.2, kind: 'pattern' },
+    { id: 'pod', label: 'shop-api Pod', x: 9.5, y: 3.8, w: 5, h: 2.4, kind: 'server' },
+    { id: 'logs', label: 'process.env', sub: 'read at start', x: 18.5, y: 3.8, w: 5, h: 2.4, kind: 'plain' },
+  ]}
+  hops={[
+    { from: 'img', to: 'pod', label: 'code', kind: 'data', note: 'The same image runs everywhere.' },
+    { from: 'cm', to: 'pod', label: 'envFrom', kind: 'data', note: 'The values differ per cluster and live in an object you can review.', set: { pod: 'good' } },
+    { from: 'pod', to: 'logs', label: 'LOG_LEVEL', kind: 'data', note: 'The app reads its environment once, as it starts.' },
+    { at: 'cm', note: 'A change needs a new Pod: restart the rollout or give the ConfigMap a new name.', tag: { cm: 'restart' } },
+    { at: 'logs', note: 'Nothing pushes a new value into a running process.' },
+  ]}
+/>
+
+What to remember:
+
+- A **ConfigMap** holds non-secret strings, up to 1 MiB, outside the image.
+- Create it from an env file with `--from-env-file`, and keep the manifest in git.
+- **`envFrom`** takes all keys; **`configMapKeyRef`** takes one. Mount a volume when a program wants files.
+- Mounted files update after a delay. Environment variables and `subPath` mounts never do.
+- Roll out changes with `kubectl rollout restart`, or with a hashed name.
+
+Next, [Secrets](#/devops/k8s-secrets) handles the values that must not appear in a ConfigMap.

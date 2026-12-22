@@ -1,0 +1,364 @@
+---
+title: "Init Containers, Sidecars & DaemonSets"
+order: 8
+group: "Workloads"
+summary: "Run helpers before, beside and under your app: init containers that wait for Postgres, native sidecars that start first and stop last, why migrations do not belong in init containers, and DaemonSets that put one log agent on every node."
+minutes: 16
+level: intermediate
+status: ready
+learn:
+  - text: How an init container delays the app until Postgres answers
+    step: 3
+  - text: Why init containers run in order and must not migrate
+    step: 4
+  - text: How a native sidecar starts first and stops last
+    step: 6
+  - text: How a DaemonSet puts one log agent on every node
+    step: 7
+  - text: Which workload object fits which job
+    step: 8
+---
+
+A Pod can hold more than your app. Some helpers must finish **before** it starts, some run **beside** it, and one kind
+belongs to the **node** rather than to any app. Each has its own tool.
+
+The examples use the shop API Deployment from [Deployments & ReplicaSets](#/devops/k8s-deployments). The in-cluster
+Postgres named `db` is built in [StatefulSets](#/devops/k8s-statefulsets); read it here as "the database the API
+needs". Compose solved the ordering problem with `depends_on`
+([Startup Order](#/devops/docker-compose-startup)).
+
+## One container, too many jobs
+<StepMeta short="Helpers" kind="problem" />
+
+<Flow
+  label="The app image also carries a wait script, a telemetry forwarder and a log shipper, so one failure affects all of them"
+  w={24}
+  h={10.5}
+  nodes={[
+    { id: 'img', label: 'api image', sub: 'app + helpers', x: 9, y: 4, w: 6, h: 2.4, kind: 'server' },
+    { id: 'wait', label: 'wait script', x: 0.5, y: 0.6, w: 5, h: 2.2, kind: 'plain' },
+    { id: 'tel', label: 'trace forwarder', x: 18.5, y: 0.6, w: 5, h: 2.2, kind: 'plain' },
+    { id: 'log', label: 'log shipper', x: 0.5, y: 7.6, w: 5, h: 2.2, kind: 'plain' },
+  ]}
+  hops={[
+    { from: 'wait', to: 'img', label: 'bundled', kind: 'data', note: 'A startup script grows inside the app image.' },
+    { from: 'tel', to: 'img', label: 'bundled', kind: 'data', note: 'So does a second process for traces.' },
+    { from: 'log', to: 'img', label: 'bundled', kind: 'data', note: 'And a log shipper, copied into every app that needs one.' },
+    { at: 'img', note: 'One image, several programs: a change to any of them rebuilds and redeploys the shop.', set: { img: 'hot' }, tag: { img: 'all in one' } },
+  ]}
+/>
+
+An app needs help: something must wait for the database, forward traces, and ship logs. Where does that code go? If it
+all goes into the API image, every helper update is an API release, and a crashed helper can take the app with it.
+
+Kubernetes lets each helper be its own container, with its own image and lifetime.
+
+## The API starts before Postgres
+<StepMeta short="Early start" kind="problem" />
+
+<Flow
+  label="In a fresh cluster the API Pod starts while Postgres is still initialising and its queries fail"
+  w={24}
+  h={10.5}
+  nodes={[
+    { id: 'k', label: 'kubectl', sub: 'apply -f k8s/', x: 0.5, y: 4, w: 4.5, h: 2.2, kind: 'client' },
+    { id: 'db', label: 'db-0', sub: 'initialising', x: 10, y: 0.6, w: 5, h: 2.2, kind: 'db' },
+    { id: 'api', label: 'shop-api Pod', x: 10, y: 7.4, w: 5, h: 2.2, kind: 'server' },
+    { id: 'ana', label: 'Ana', sub: 'customer', x: 19, y: 7.4, w: 4, h: 2.2, kind: 'client' },
+  ]}
+  hops={[
+    { from: 'k', to: ['db', 'api'], label: 'create', note: 'Everything is applied together. Nothing says the database must be ready first.', set: { db: 'hot' }, tag: { db: 'starting' } },
+    { from: 'api', to: 'db', label: 'query', kind: 'error', note: 'Postgres is not accepting connections yet.', set: { api: 'hot' } },
+    { from: 'ana', to: 'api', label: 'GET /products', note: 'The API is up, so a request can reach it and fail.' },
+    { from: 'api', to: 'ana', label: '500', kind: 'error', note: 'An app that checks the database at start would crash and loop instead.', set: { api: 'down' } },
+  ]}
+/>
+
+Kubernetes has no `depends_on`. Objects are applied and controllers act independently, so the API Pod may start long
+before Postgres answers. The result is errors for the first requests, or a `CrashLoopBackOff` for an app that checks at
+startup.
+
+The app should still retry, because a database can restart at any time. A small wait at the start makes the first minute
+quieter.
+
+## An init container that waits
+<StepMeta short="wait-for-db" kind="technique" />
+
+<Flow
+  label="The kubelet runs the wait-for-db init container until pg_isready succeeds, then starts the api container"
+  w={24}
+  h={10.5}
+  zones={[
+    { x: 7.5, y: 0.3, w: 9, h: 9.9, title: 'shop-api Pod' },
+  ]}
+  nodes={[
+    { id: 'kl', label: 'kubelet', x: 0.5, y: 4, w: 4, h: 2.2, kind: 'worker' },
+    { id: 'init', label: 'wait-for-db', sub: 'postgres:17', x: 9, y: 0.8, w: 5.5, h: 2.2, kind: 'pattern' },
+    { id: 'api', label: 'api', sub: 'shop-api:dev', x: 9, y: 7.4, w: 5.5, h: 2.2, kind: 'server' },
+    { id: 'db', label: 'db', sub: 'port 5432', x: 19, y: 0.8, w: 4.5, h: 2.2, kind: 'db' },
+  ]}
+  hops={[
+    { from: 'kl', to: 'init', label: 'start', kind: 'event', note: 'The init container runs first. The api container is not started yet.', set: { init: 'active' }, tag: { api: 'waiting' } },
+    { from: 'init', to: 'db', label: 'pg_isready', note: 'It asks Postgres every 2 seconds whether it accepts connections.' },
+    { from: 'db', to: 'init', label: 'accepting', kind: 'response', note: 'The loop ends and the container exits 0.', set: { init: 'good' }, tag: { init: 'done' } },
+    { from: 'kl', to: 'api', label: 'start', kind: 'event', note: 'Only now does the app start.', set: { api: 'good' }, tag: { api: 'running' } },
+  ]}
+/>
+
+An **init container** is a container that must finish before the app containers start. It uses its own image, so it can
+carry tools your app image lacks. Here `postgres:17` brings `pg_isready`. Add it to the Pod spec
+(`spec.template.spec`):
+
+```yaml
+      initContainers:
+        - name: wait-for-db
+          image: postgres:17
+          command:
+            - sh
+            - -c
+            - until pg_isready -h db -U shop -d shop; do sleep 2; done
+      containers:
+        - name: api
+          image: shop-api:dev
+```
+
+`until` repeats until `pg_isready` exits 0. While it loops, `kubectl get pods` shows `Init:0/1` in the `STATUS` column.
+The check does not log in or query. It only asks whether the server accepts connections. Read the loop with
+`kubectl logs <pod> -c wait-for-db`.
+
+## Init order, and no migrations
+<StepMeta short="Init rules" kind="idea" />
+
+<Flow
+  label="Two Pods run their init containers in order, and a migration placed there would run once per replica at the same time"
+  w={24}
+  h={10.5}
+  nodes={[
+    { id: 'i1', label: 'init 1', sub: 'finishes', x: 0.5, y: 4, w: 4, h: 2.2, kind: 'pattern' },
+    { id: 'i2', label: 'init 2', sub: 'then this', x: 7.5, y: 4, w: 4, h: 2.2, kind: 'pattern' },
+    { id: 'app', label: 'api', sub: 'last', x: 14.5, y: 4, w: 3.8, h: 2.2, kind: 'server' },
+    { id: 'db', label: 'Postgres', x: 14.5, y: 8.4, w: 3.8, h: 2, kind: 'db' },
+    { id: 'p2', label: 'other replica', sub: 'migrating too', x: 0.5, y: 8.4, w: 5, h: 2, kind: 'server' },
+  ]}
+  hops={[
+    { from: 'i1', to: 'i2', label: 'exit 0', kind: 'response', note: 'Init containers run one at a time. The next starts only after the one before succeeds.', set: { i1: 'good', i2: 'active' } },
+    { from: 'i2', to: 'app', label: 'exit 0', kind: 'response', note: 'The app starts after the last one.', set: { i2: 'good', app: 'good' } },
+    { from: 'p2', to: 'db', label: 'migrate', kind: 'error', note: 'A migration here runs in every replica, at the same time.', set: { db: 'hot' } },
+    { at: 'db', note: 'Put migrations in a Job, which runs once per release.', tag: { db: 'race' } },
+  ]}
+/>
+
+Init containers follow strict rules.
+
+- They run **one after another**, each to completion, in the order listed.
+- A failing one is retried according to the Pod's `restartPolicy`. With the default `Always` it is restarted until it
+  succeeds, and the app never starts. The status shows `Init:Error` or `Init:CrashLoopBackOff`.
+- They run again whenever the Pod is recreated.
+
+That last rule is why migrations do not belong here. A Deployment with 3 replicas runs the init container 3 times, at
+once, and again for every replacement Pod. Use the [migration Job](#/devops/k8s-jobs-cronjobs) instead. Waiting for a
+database is safe, because reading is harmless to repeat.
+
+## The old sidecar problem
+<StepMeta short="Old sidecars" kind="problem" />
+
+<Flow
+  label="With ordinary extra containers the app can send traces before the collector is ready and the collector can stop first"
+  w={24}
+  h={10.5}
+  zones={[
+    { x: 6, y: 0.3, w: 12, h: 9.9, title: 'one Pod' },
+  ]}
+  nodes={[
+    { id: 'kl', label: 'kubelet', x: 0.5, y: 4, w: 3.8, h: 2.2, kind: 'worker' },
+    { id: 'api', label: 'api', x: 8, y: 1, w: 4.5, h: 2.2, kind: 'server' },
+    { id: 'col', label: 'collector', sub: 'extra container', x: 8, y: 7.2, w: 4.5, h: 2.2, kind: 'server' },
+  ]}
+  hops={[
+    { from: 'kl', to: ['api', 'col'], label: 'start both', kind: 'event', note: 'Ordinary containers start together, in no guaranteed readiness order.' },
+    { from: 'api', to: 'col', label: 'send spans', kind: 'error', note: 'The first spans can be lost while the collector is still starting.', set: { col: 'hot' } },
+    { from: 'kl', to: 'col', label: 'SIGTERM', kind: 'event', note: 'On shutdown both are signalled at once, so the collector may exit first.', set: { col: 'down' } },
+    { from: 'api', to: 'col', label: 'last spans', kind: 'error', note: 'The final requests during the drain lose their traces.', set: { api: 'hot' } },
+  ]}
+/>
+
+A **sidecar** is a helper container that runs beside the app in the same Pod, and shares its network. The classic case
+is a collector that receives traces on `localhost` and forwards them
+([Distributed Tracing & OpenTelemetry](#/devops/ops-tracing)).
+
+Before native sidecars, you listed the helper as a second ordinary container. That gave no ordering at start or at stop.
+The app might send data before the helper listened, or the helper might die while the app was still draining. Jobs had a
+worse problem: a helper that never exits kept the Job from completing.
+
+## Native sidecar containers
+<StepMeta short="Native sidecar" kind="solution" />
+
+<Flow
+  label="A native sidecar starts before the api container, runs beside it and stops after it"
+  w={24}
+  h={10.5}
+  zones={[
+    { x: 6, y: 0.3, w: 12, h: 9.9, title: 'shop-api Pod' },
+  ]}
+  nodes={[
+    { id: 'kl', label: 'kubelet', x: 0.5, y: 4, w: 3.8, h: 2.2, kind: 'worker' },
+    { id: 'col', label: 'otel-collector', sub: 'restartPolicy Always', x: 8, y: 1, w: 5.5, h: 2.2, kind: 'pattern' },
+    { id: 'api', label: 'api', x: 8, y: 7.2, w: 5.5, h: 2.2, kind: 'server' },
+    { id: 'be', label: 'tracing backend', x: 19, y: 1, w: 4.8, h: 2.2, kind: 'external' },
+  ]}
+  hops={[
+    { from: 'kl', to: 'col', label: '1. start', kind: 'event', note: 'The sidecar starts in the init phase, in list order.', set: { col: 'good' } },
+    { from: 'kl', to: 'api', label: '2. start', kind: 'event', note: 'The app starts once the sidecar has started.', set: { api: 'good' } },
+    { from: 'api', to: 'col', label: 'spans :4318', kind: 'data', note: 'Both share one network, so localhost reaches the collector.' },
+    { from: 'col', to: 'be', label: 'export', kind: 'data', note: 'The collector sends the spans on.' },
+    { from: 'kl', to: 'api', label: 'stop first', kind: 'event', note: 'At shutdown the app stops first, so the sidecar can flush its last spans.', tag: { api: 'stopped', col: 'stops last' } },
+  ]}
+/>
+
+A **native sidecar** is an entry in `initContainers` with `restartPolicy: Always`. It is stable since Kubernetes 1.33
+(beta and on by default since 1.29). It starts before the app containers, keeps running, is restarted if it exits, and stops
+**after** them. In `spec.template.spec`:
+
+```yaml
+      initContainers:
+        - name: otel-collector
+          image: registry.example.com/shop/otel-collector:1.0
+          restartPolicy: Always
+          ports:
+            - containerPort: 4318
+        - name: wait-for-db
+          image: postgres:17
+          command:
+            - sh
+            - -c
+            - until pg_isready -h db -U shop -d shop; do sleep 2; done
+```
+
+The image name is illustrative (your own build or mirror), and its config is left out. The API sends OTLP over HTTP to
+`localhost:4318`. The kubelet moves on as soon as the sidecar has **started**, not when it is ready; give it a
+`startupProbe` if the next container needs it listening. Listed first, the collector also runs while `wait-for-db` does.
+
+## A DaemonSet on every node
+<StepMeta short="DaemonSet" kind="technique" />
+
+<Flow
+  label="The DaemonSet places one log agent on each of the three kind nodes, and each agent reads that node's log files"
+  w={24}
+  h={11}
+  nodes={[
+    { id: 'ds', label: 'DaemonSet', sub: 'log-agent', x: 0.5, y: 4.4, w: 4.5, h: 2.2, kind: 'pattern' },
+    { id: 'a', label: 'agent', sub: 'shop-control-plane', x: 9.5, y: 0.5, w: 5.5, h: 2.2, kind: 'server' },
+    { id: 'b', label: 'agent', sub: 'shop-worker', x: 9.5, y: 4.4, w: 5.5, h: 2.2, kind: 'server' },
+    { id: 'c', label: 'agent', sub: 'shop-worker2', x: 9.5, y: 8.3, w: 5.5, h: 2.2, kind: 'server' },
+    { id: 'store', label: 'log store', x: 19, y: 4.4, w: 4.5, h: 2.2, kind: 'db' },
+  ]}
+  hops={[
+    { from: 'ds', to: ['a', 'b', 'c'], label: 'one each', kind: 'event', note: 'One Pod per node. A new node gets one automatically.', set: { a: 'good', b: 'good', c: 'good' } },
+    { at: ['a', 'b', 'c'], note: 'Each agent reads the container log files on its own node.', tag: { a: '/var/log/pods' } },
+    { from: 'b', to: 'store', label: 'ship lines', kind: 'data', note: 'The agent sends the lines away, so they survive the Pods.', set: { store: 'active' } },
+    { at: 'ds', note: 'No replica count: the number of nodes decides.', tag: { ds: '3 of 3' } },
+  ]}
+/>
+
+The kubelet writes container logs on the node, and they disappear when the Pod is deleted. A **DaemonSet** runs one Pod
+on every matching node, which fits a log agent ([Logs in Production](#/devops/ops-logs)). Here it is Fluent Bit, in its
+own `logging` namespace.
+
+```yaml
+apiVersion: apps/v1
+kind: DaemonSet
+metadata:
+  name: log-agent
+  namespace: logging
+spec:
+  selector:
+    matchLabels: {app: log-agent}
+  template:
+    metadata:
+      labels: {app: log-agent}
+    spec:
+      tolerations:
+        - key: node-role.kubernetes.io/control-plane
+          effect: NoSchedule
+          operator: Exists
+      containers:
+        - name: agent
+          image: fluent/fluent-bit
+          volumeMounts:
+            - {name: pods, mountPath: /var/log/pods, readOnly: true}
+      volumes:
+        - name: pods
+          hostPath: {path: /var/log/pods}
+```
+
+The control-plane node carries a **taint** that repels ordinary Pods, and the `toleration` lets the agent run there.
+`hostPath` mounts a node folder, which the stricter Pod Security levels forbid. That is why the agent has its own
+namespace. The image has no tag here, so pin a version in real use, and add your agent's output config. Updates roll node
+by node, one unavailable at a time by default.
+
+## Which workload when
+<StepMeta short="Pick one" kind="case" />
+
+<Flow
+  label="Five workload types, each chosen by what the program needs to do"
+  w={24}
+  h={11}
+  nodes={[
+    { id: 'q', label: 'your program', x: 0.5, y: 4.4, w: 4.5, h: 2.2, kind: 'client' },
+    { id: 'dep', label: 'Deployment', sub: 'stateless server', x: 9.5, y: 0.4, w: 5.5, h: 2, kind: 'pattern' },
+    { id: 'sts', label: 'StatefulSet', sub: 'stable identity', x: 9.5, y: 3.1, w: 5.5, h: 2, kind: 'pattern' },
+    { id: 'job', label: 'Job, CronJob', sub: 'finishes', x: 9.5, y: 5.8, w: 5.5, h: 2, kind: 'pattern' },
+    { id: 'ds', label: 'DaemonSet', sub: 'one per node', x: 9.5, y: 8.5, w: 5.5, h: 2, kind: 'pattern' },
+  ]}
+  hops={[
+    { from: 'q', to: 'dep', label: 'serves?', note: 'Interchangeable copies behind one address: the shop API.', set: { dep: 'good' } },
+    { from: 'q', to: 'sts', label: 'keeps data?', note: 'A stable name and its own disk: the development Postgres.', set: { sts: 'good' } },
+    { from: 'q', to: 'job', label: 'finishes?', note: 'Run to completion: the migration and the nightly cleanup.', set: { job: 'good' } },
+    { from: 'q', to: 'ds', label: 'per node?', note: 'It serves the node, not the app: the log agent.', set: { ds: 'good' } },
+  ]}
+/>
+
+Ask what the program does, not what it is written in.
+
+```text
+Object       Runs                        Shop example
+Deployment   N interchangeable copies    shop-api
+StatefulSet  copies with names and disks db (kind, dev, CI)
+Job          once, until it succeeds     shop-migrate-3f9c2a1
+CronJob      a Job on a schedule         shop-cleanup
+DaemonSet    one Pod per node            log-agent
+```
+
+[StatefulSets](#/devops/k8s-statefulsets) covers the database in detail. Init and sidecar containers are not in this
+table, because they are parts of a Pod, not workloads of their own.
+
+## Recap
+<StepMeta short="Recap" kind="recap" />
+
+<Flow
+  label="Init containers run before the app, sidecars beside it, and a DaemonSet runs under all apps on each node"
+  w={24}
+  h={11}
+  zones={[
+    { x: 0.3, y: 0.3, w: 23.4, h: 7, title: 'shop-api Pod' },
+  ]}
+  nodes={[
+    { id: 'init', label: 'init', sub: 'before', x: 1, y: 3, w: 4.5, h: 2.2, kind: 'pattern' },
+    { id: 'app', label: 'api', sub: 'the app', x: 9.5, y: 3, w: 4.5, h: 2.2, kind: 'server' },
+    { id: 'side', label: 'sidecar', sub: 'beside', x: 18.5, y: 3, w: 4.5, h: 2.2, kind: 'pattern' },
+    { id: 'ds', label: 'log-agent', sub: 'under, per node', x: 9.5, y: 8.5, w: 4.5, h: 2.2, kind: 'server' },
+  ]}
+  hops={[
+    { from: 'init', to: 'app', label: 'then start', kind: 'event', note: 'Init containers finish first.', set: { init: 'good', app: 'good' } },
+    { from: 'app', to: 'side', label: 'localhost', kind: 'data', note: 'The sidecar helps while the app runs and stops after it.', set: { side: 'good' } },
+    { from: 'ds', to: 'app', label: 'reads logs', kind: 'data', note: 'The agent belongs to the node and serves every Pod on it.', set: { ds: 'good' } },
+  ]}
+/>
+
+- **Init containers** run in order, to completion, before the app. Use them to wait, not to migrate.
+- A **native sidecar** is an init container with `restartPolicy: Always`: starts first, stops last.
+- A **DaemonSet** runs one Pod per node; tolerate the control-plane taint to run there too.
+- Pick by need: serve, keep identity, finish, or run on every node.
+- The app should still retry: waiting at start does not cover a database that restarts later.
+
+Next, [Services & EndpointSlices](#/devops/k8s-services) gives all those replaceable Pods one stable address.
