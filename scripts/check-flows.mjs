@@ -1,12 +1,13 @@
 /**
  * Layout check for every <Flow> in lesson files: boxes inside the canvas and not overlapping,
- * labels that fit, known ids, arrows that do not pass through other boxes, room between boxes.
+ * labels that fit, known ids, arrows that do not pass through other boxes, room between boxes,
+ * zone titles that no box covers.
  *
  *   node scripts/check-flows.mjs                 # every .mdx under content/
  *   node scripts/check-flows.mjs a.mdx b.mdx     # only these files
  *
  * Exits 1 when a flow has a problem that shows on screen (overlap, outside the canvas, unknown id,
- * an arrow through a box, a label that cannot fit, a gap under 1.5 units). Gaps of 1.5-2.5 units and
+ * an arrow through a box, a covered zone title, a label that cannot fit, a gap under 1.5 units). Gaps of 1.5-2.5 units and
  * tags longer than three words are printed as warnings only.
  */
 import { readFileSync, readdirSync, statSync } from 'node:fs';
@@ -73,6 +74,13 @@ for (const file of files) {
       if (fs < 10) P.push(`label "${b.label}" too long (fs ${fs.toFixed(1)})`);
       if (b.sub && b.sub.length * 6.6 > b.w * 40 - 10) P.push(`sub "${b.sub}" too wide for ${b.id}`);
       for (const c of B.values()) if (c.id < b.id && b.x0 < c.x1 + 0.3 && c.x0 < b.x1 + 0.3 && b.y0 < c.y1 + 0.3 && c.y0 < b.y1 + 0.3) P.push(`overlap ${b.id} ${c.id}`);
+    }
+    const zones = grab(chunk, 'zones', 0) ? new Function('return ' + grab(chunk, 'zones', 0))() : [];
+    for (const z of zones) {
+      if (!z.title) continue;
+      // The title's box: 12px in from the zone's corner, 12px bold capitals on a baseline 20px down.
+      const t = { x0: z.x + 0.3, x1: z.x + 0.3 + z.title.length * 0.2, y0: z.y + 0.2, y1: z.y + 0.55 };
+      for (const c of B.values()) if (t.x0 < c.x1 && c.x0 < t.x1 && t.y0 < c.y1 && c.y0 < t.y1) P.push(`zone title "${z.title}" under ${c.id}`);
     }
     const pairs = new Set(edges.map((e) => e.from + '>' + e.to));
     hops.forEach((h, i) => {

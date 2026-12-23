@@ -148,4 +148,26 @@ export function Tiles({ id, values, keys, highlight, pointers, w }: TilesProps) 
     </motion.g>
   );
 }
-Tiles.iso = (p: TilesProps): Footprint => ({ x: p.x, y: p.y, z: 0, w: p.values.length * (p.w ?? 1), d: 1, h: THICK + RAISE });
+
+/**
+ * Extra pixels that keep a tag over the first tile clear of the pins near it. Slots run down and to
+ * the right, so only pins on the first few can be in the way.
+ */
+function clearPins(pointers: Record<string, number>, w: number): number {
+  let lift = 0;
+  for (const [, index, stack] of stackPins(pointers))
+    if (index * w <= 2.5) lift = Math.max(lift, 32 + stack * PIN_STACK - (index * w * C) / 2);
+  return r1(lift);
+}
+
+// The tag sits over the first tile, the topmost one: in the middle it would hide the tile before it.
+// It grows to the left, because a row behind this one starts up and to the right.
+Tiles.iso = (p: TilesProps): Footprint => ({
+  x: p.x,
+  y: p.y,
+  z: 0,
+  w: p.values.length * (p.w ?? 1),
+  d: 1,
+  h: THICK + RAISE,
+  tag: { dx: (p.w ?? 1) / 2, lift: clearPins(p.pointers ?? {}, p.w ?? 1), right: project(p.w ?? 1, 0).sx },
+});

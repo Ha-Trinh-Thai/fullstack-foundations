@@ -19,6 +19,12 @@ export interface Footprint {
   w: number
   d: number
   h: number
+  /**
+   * Where a Tag floats when the middle of the top face is taken: `dx` floor units along x from the
+   * corner, `lift` extra pixels up. The pill reaches at most `right` pixels to the right of that
+   * point; a longer one grows to the left.
+   */
+  tag?: { dx: number; lift: number; right: number }
 }
 
 /** Larger = drawn later (nearer the viewer, who looks down from +x +y). */
@@ -91,6 +97,9 @@ export function bounds(fs: Footprint[]): Bounds {
   return boundsOf(fs.flatMap(boxPoints))
 }
 
+/** Space kept between a label or tag and the edge of the frame. */
+const TEXT_MARGIN = 4
+
 export interface FrameOptions {
   /** Space around the footprints on every side. */
   pad?: number
@@ -98,6 +107,8 @@ export interface FrameOptions {
   top?: number
   /** The frame is widened around its centre to at least this width. */
   minWidth?: number
+  /** Screen boxes that must fit too, with a small margin (labels and tags wider than their piece). */
+  text?: Bounds[]
 }
 
 /**
@@ -105,11 +116,18 @@ export interface FrameOptions {
  */
 export function frame(
   fs: Footprint[],
-  { pad = 24, top = 0, minWidth = 0 }: FrameOptions = {},
+  { pad = 24, top = 0, minWidth = 0, text = [] }: FrameOptions = {},
 ): { x: number; y: number; width: number; height: number } {
   const pts = fs.flatMap(boxPoints)
   if (fs.length === 0) pts.push(project(0, 0), project(8, 0), project(8, 8), project(0, 8))
   const b = boundsOf(pts)
+  const slack = pad - TEXT_MARGIN
+  for (const t of text) {
+    b.minX = Math.min(b.minX, t.minX + slack)
+    b.maxX = Math.max(b.maxX, t.maxX - slack)
+    b.minY = Math.min(b.minY, t.minY + slack + top)
+    b.maxY = Math.max(b.maxY, t.maxY - slack)
+  }
   const width = b.maxX - b.minX + pad * 2
   const grow = Math.max(0, minWidth - width) / 2
   return {

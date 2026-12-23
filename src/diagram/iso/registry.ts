@@ -17,7 +17,7 @@ export type IsoPiece<P = never> = {
 };
 
 /** One live Motion value per footprint field; Scene springs them to each step's target. */
-export type SceneValues = { [K in keyof Footprint]: MotionValue<number> };
+export type SceneValues = { [K in Exclude<keyof Footprint, 'tag'>]: MotionValue<number> };
 
 export interface SceneState {
   /** Live values by id. Kept while a removed piece is still exiting. */

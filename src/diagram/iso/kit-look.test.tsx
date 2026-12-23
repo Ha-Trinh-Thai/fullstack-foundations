@@ -2,7 +2,7 @@ import { readFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { render } from '@testing-library/react';
 import { describe, expect, it } from 'vitest';
-import { Block, Scene, Tag } from '.';
+import { Block, Scene, Tag, Tiles } from '.';
 import { LABEL_FONT, labelAnchor, ROLE_FILL, type BlockVariant } from './Block';
 import { C } from './geometry';
 import { boxCorners, project, roundedTop, type Footprint } from './geometry';
@@ -295,5 +295,43 @@ describe('Tag icon and meter', () => {
     const t = tagIn({});
     expect(t.querySelector('svg')).toBeNull();
     expect(t.querySelectorAll('rect')).toHaveLength(1);
+  });
+});
+
+describe('text stays readable', () => {
+  const viewBox = (c: HTMLElement) => c.querySelector('[data-scene-stage] svg')!.getAttribute('viewBox')!.split(' ').map(Number);
+  const at = (el: Element) => {
+    const t = (el as SVGElement).style.transform;
+    const n = (axis: string) => Number(new RegExp(`translate${axis}\\((-?[\\d.]+)px\\)`).exec(t)?.[1] ?? 0);
+    return { x: n('X'), y: n('Y') };
+  };
+
+  it('the frame fits labels and tags that are wider than their block', () => {
+    const { container } = render(
+      <Scene label="s">
+        <Block id="a" x={0} y={0} w={1} d={1} label="a.very.long.host.name.example" />
+        <Block id="b" x={12} y={-12} w={1} d={1} />
+        <Tag for="b">encode everything on output</Tag>
+      </Scene>,
+    );
+    const [x, , w] = viewBox(container);
+    const plate = container.querySelector('[data-label-plate]')!;
+    expect(at(plate.parentElement!).x - Number(plate.getAttribute('width')) / 2).toBeGreaterThanOrEqual(x);
+    const pill = container.querySelector('[data-tag="b"] rect')!;
+    expect(at(container.querySelector('[data-tag="b"]')!).x + Number(pill.getAttribute('width')) / 2).toBeLessThanOrEqual(x + w);
+  });
+
+  it('a tag on a row of tiles floats over the first tile, clear of its pins and of the row behind', () => {
+    const { container } = render(
+      <Scene label="s">
+        <Tiles id="row" x={0} y={0} values={[1, 2, 3, 4]} pointers={{ front: 0, back: 1 }} />
+        <Tag for="row">a long name for it</Tag>
+      </Scene>,
+    );
+    const tag = container.querySelector('[data-tag="row"]')!;
+    const w = Number(tag.querySelector('rect')!.getAttribute('width'));
+    const slot = project(0.5, 0.5, 0);
+    expect(at(tag).x + w / 2).toBeLessThanOrEqual(slot.sx + project(1, 0).sx + 0.1);
+    expect(at(tag).y + 9).toBeLessThan(slot.sy - 52); // the top of the pin over slot 0
   });
 });

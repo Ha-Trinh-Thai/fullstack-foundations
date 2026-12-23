@@ -2,7 +2,7 @@ import { useEffect, useRef, useState, type CSSProperties } from 'react';
 import { motion, useMotionValueEvent, type MotionValue } from 'motion/react';
 import { Icon, type IconName } from '../../ui/Icon';
 import { DEVICE_VARIANTS, DRAWINGS, type DeviceVariant } from './drawings';
-import { C, project, roundedTop, softSides, type Footprint } from './geometry';
+import { C, project, roundedTop, softSides, type Bounds, type Footprint } from './geometry';
 import { ENTER, EXIT, useLive, useScene, usePieceValues, type SceneValues } from './registry';
 import s from './iso.module.css';
 
@@ -211,6 +211,8 @@ export function labelAnchor(f: Footprint, front: boolean, round: boolean) {
   return { sx: p.sx, sy: p.sy + Math.min(LABEL_GAP, (f.h * C) / 2) };
 }
 
+const plateWidth = (text: string) => text.length * LABEL_FONT * MONO_ADVANCE + PLATE_PAD_X * 2;
+
 function BlockLabel({
   v,
   text,
@@ -226,7 +228,7 @@ function BlockLabel({
 }) {
   const x = useLive(v, (f) => r1(labelAnchor(shape(f), front, round).sx));
   const y = useLive(v, (f) => r1(labelAnchor(shape(f), front, round).sy));
-  const width = text.length * LABEL_FONT * MONO_ADVANCE + PLATE_PAD_X * 2;
+  const width = plateWidth(text);
   const height = LABEL_FONT + PLATE_PAD_Y * 2;
   return (
     <motion.g style={{ x, y }} data-label-at={front ? 'front' : 'top'}>
@@ -247,6 +249,25 @@ function BlockLabel({
   );
 }
 
+/** The icon on the top face, if the block is big enough for one; the label is then on the front. */
+function topIcon({ variant = 'plain', w = 2, d = 2 }: Pick<BlockProps, 'variant' | 'w' | 'd'>): IconName | undefined {
+  return !isDevice(variant) && w >= ICON_MIN_SIDE && d >= ICON_MIN_SIDE ? ROLE_ICON[variant] : undefined;
+}
+
+/** Screen box of the block's label, so the Scene can frame it; it is often wider than the block. */
+export function labelBounds(p: BlockProps, f: Footprint): Bounds | null {
+  if (!p.label) return null;
+  const device = isDevice(p.variant ?? 'plain');
+  const { sx, sy } = labelAnchor(
+    device ? deviceSlab(f) : f,
+    device || !!topIcon(p) || p.labelAt === 'front',
+    p.variant === 'db',
+  );
+  const w = plateWidth(p.label);
+  const h = LABEL_FONT + PLATE_PAD_Y * 2;
+  return { minX: sx - w / 2, maxX: sx + w / 2, minY: sy - h / 2, maxY: sy + h / 2 };
+}
+
 /**
  * A soft cube (or a cylinder for `db`, a low slab for `platform`) standing on the floor grid,
  * filled by its role. Blocks at least ICON_MIN_SIDE units wide and deep carry a Lucide icon on
@@ -258,7 +279,7 @@ export function Block({ id, label, variant = 'plain', status = 'normal', w = 2, 
   const v = usePieceValues('Block', id);
   if (!v) return null;
   const device = isDevice(variant) ? variant : undefined;
-  const icon = !device && w >= ICON_MIN_SIDE && d >= ICON_MIN_SIDE ? ROLE_ICON[variant] : undefined;
+  const icon = topIcon({ variant, w, d });
   return (
     <g
       data-id={id}

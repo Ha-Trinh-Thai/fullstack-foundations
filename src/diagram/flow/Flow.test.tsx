@@ -47,6 +47,51 @@ describe('Flow', () => {
     expect(note(container)).toBe('The request arrives');
   });
 
+  it('keeps the message text clear of the boxes above and below a vertical arrow', () => {
+    const column: FlowNode[] = [
+      { id: 'top', label: 'Top', x: 2, y: 1 },
+      { id: 'low', label: 'Low', x: 2, y: 7 },
+    ];
+    // Top spans y 40-120, Low spans 280-360; the pill is 22px high.
+    const pillY = (c: HTMLElement) => {
+      const at = c.querySelector('[data-message]')!.getAttribute('transform')!;
+      const off = c.querySelector('[data-message] > g')!.getAttribute('transform')!;
+      const y = (t: string) => Number(/, (-?[\d.]+)\)/.exec(t)![1]);
+      return y(at) + y(off);
+    };
+    const { container, getByRole } = render(
+      <Flow
+        nodes={column}
+        hops={[
+          { from: 'low', to: 'top', label: 'up', note: 'Up' },
+          { from: 'top', to: 'low', label: 'down', note: 'Down' },
+        ]}
+      />,
+    );
+    expect(pillY(container)).toBeLessThanOrEqual(280 - 11); // leaving Low upwards
+    fireEvent.click(getByRole('button', { name: 'Hop 1: Up' }));
+    expect(pillY(container)).toBeGreaterThanOrEqual(120 + 11); // arrived under Top
+    fireEvent.click(getByRole('button', { name: 'Hop 2: Down' }));
+    expect(pillY(container)).toBeLessThanOrEqual(280 - 11); // arrived above Low
+  });
+
+  it('keeps a long message in the gap between boxes that stand side by side', () => {
+    const { container, getByRole } = render(
+      <Flow
+        nodes={[
+          { id: 'l', label: 'Left', x: 1, y: 4 },
+          { id: 'r', label: 'Right', x: 9, y: 4 },
+        ]}
+        hops={[{ from: 'l', to: 'r', label: 'POST /orders', note: 'Go' }]}
+      />,
+    );
+    fireEvent.click(getByRole('button', { name: 'Hop 1: Go' }));
+    const x = (sel: string) => Number(/\((-?[\d.]+)/.exec(container.querySelector(sel)!.getAttribute('transform')!)![1]);
+    const half = Number(container.querySelector('[data-message] rect')!.getAttribute('width')) / 2;
+    // Right starts at x = 360; its text is padded by at least 8px.
+    expect(x('[data-message]') + x('[data-message] > g') + half).toBeLessThanOrEqual(360 + 8);
+  });
+
   it('plays the hops in order and applies tags and tones once a message arrives', () => {
     vi.useFakeTimers();
     const { container } = render(<Flow nodes={nodes} hops={hops} />);

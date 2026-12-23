@@ -122,6 +122,35 @@ function segment(a: Box, b: Box) {
   return { x1: p.x, y1: p.y, x2: q.x, y2: q.y };
 }
 
+/** Distance between a message's dot and the middle of its text pill. */
+const PILL_GAP = 22;
+
+/**
+ * Where the pill sits relative to the dot, `t` of the way from a to b. It is above the dot, except
+ * next to a box that is above the dot itself: there it moves below, so it never covers that box.
+ */
+function pillOffset(a: Box, b: Box, sg: ReturnType<typeof segment>, t: number) {
+  const start = sg.y1 > a.cy + a.hh ? PILL_GAP : -PILL_GAP;
+  const end = sg.y2 > b.cy + b.hh ? PILL_GAP : -PILL_GAP;
+  return start + (end - start) * t;
+}
+
+/** How far (px) a pill may reach into a box beside it: less than the box's own text padding. */
+const PILL_REACH = 8;
+
+/**
+ * Centre x of a pill `width` px wide whose dot is at x. Between boxes that stand side by side it
+ * stays in the gap, so it does not slide over the text of either; if the gap is too narrow, it waits
+ * in the middle.
+ */
+function pillX(a: Box, b: Box, x: number, width: number) {
+  const [left, right] = a.cx < b.cx ? [a, b] : [b, a];
+  const lo = left.cx + left.hw - PILL_REACH + width / 2;
+  const hi = right.cx - right.hw + PILL_REACH - width / 2;
+  if (left.cx + left.hw >= right.cx - right.hw) return x;
+  return lo <= hi ? Math.min(hi, Math.max(lo, x)) : (lo + hi) / 2;
+}
+
 const NONE: never[] = [];
 
 const ease = (t: number) => (t < 0.5 ? 2 * t * t : 1 - (-2 * t + 2) ** 2 / 2);
@@ -524,7 +553,7 @@ export function Flow({
                 >
                   <circle r={7} className={s.dot} />
                   {text && (
-                    <g transform="translate(0, -22)">
+                    <g transform={`translate(${r1(pillX(a, b, x, tw + 16) - x)}, ${r1(pillOffset(a, b, sg, progress))})`}>
                       <rect
                         x={-tw / 2 - 8}
                         y={-11}

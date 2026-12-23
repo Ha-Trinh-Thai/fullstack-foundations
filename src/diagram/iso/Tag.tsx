@@ -1,8 +1,8 @@
 import { Children, useRef, type ReactNode } from 'react';
 import { motion, useIsPresent } from 'motion/react';
 import { warnOnce } from '../geometry';
-import { project, type Footprint } from './geometry';
-import { EXIT, TAG_ENTER, useLive, useSceneValues, type SceneValues } from './registry';
+import { project, type Bounds, type Footprint } from './geometry';
+import { EXIT, TAG_ENTER, useLive, useScene, useSceneValues, type SceneValues } from './registry';
 import { Icon, type IconName } from '../../ui/Icon';
 import s from './iso.module.css';
 
@@ -46,6 +46,20 @@ function layout(children: ReactNode, icon?: string, meter?: number) {
   return { w, iconX: left, textX: left + iconW, meterX: left + iconW + textW + (text ? GAP + 2 : 0), hasText: text !== '' };
 }
 
+/** Centre of the pill (`w` px wide) over a piece, which may ask for another place than its middle. */
+function pillAt(f: Footprint, w: number, place = f.tag) {
+  const p = project(f.x + (place?.dx ?? f.w / 2), f.y + f.d / 2, f.z + f.h);
+  const shift = place ? Math.max(0, w / 2 - place.right) : 0;
+  return { sx: p.sx - shift, sy: p.sy - LIFT - (place?.lift ?? 0) };
+}
+
+/** Screen box of the pill, so the Scene can frame it. */
+export function tagBounds({ children, icon, meter }: TagProps, f: Footprint): Bounds {
+  const { w } = layout(children, icon, meter);
+  const { sx, sy } = pillAt(f, w);
+  return { minX: sx - w / 2, maxX: sx + w / 2, minY: sy - PILL_H / 2, maxY: sy + PILL_H / 2 };
+}
+
 /** A small pill floating above a piece, e.g. a load figure; follows the piece as it moves. */
 export function Tag({ for: target, tone = 'plain', icon, meter, children }: TagProps) {
   const v = useSceneValues(target);
@@ -81,12 +95,17 @@ function Pill({
   meter?: number;
   children?: ReactNode;
 }) {
-  const at = (f: Footprint) => project(f.x + f.w / 2, f.y + f.d / 2, f.z + f.h);
-  const x = useLive(v, (f) => r1(at(f).sx));
-  const y = useLive(v, (f) => r1(at(f).sy - LIFT));
+  // A piece may ask for its tag elsewhere (a row of tiles: over its first tile, clear of the pins).
+  // Once the piece is gone, the leaving tag stays where it was.
+  const footprint = useScene()?.targets.get(target);
+  const lastPlace = useRef(footprint?.tag);
+  if (footprint) lastPlace.current = footprint.tag;
+  const place = lastPlace.current;
   const m = meter === undefined ? undefined : clamp01(meter);
   const L = layout(children, icon, m);
   const w = L.w;
+  const x = useLive(v, (f) => r1(pillAt(f, w, place).sx));
+  const y = useLive(v, (f) => r1(pillAt(f, w, place).sy));
   return (
     <motion.g data-tag={target} data-tone={tone} className={s.tag} style={{ x, y }}>
       <motion.g

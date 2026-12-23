@@ -11,12 +11,14 @@ import {
   useTransform,
 } from 'motion/react';
 import { keyById, warnOnce } from '../geometry';
-import { bounds, C, changedStats, frame, paintOrder, project, type Footprint } from './geometry';
+import { bounds, C, changedStats, frame, paintOrder, project, type Bounds, type Footprint } from './geometry';
 import { MOVE, SceneContext, type IsoLayer, type IsoPiece, type SceneState, type SceneValues } from './registry';
 import { Legend } from './Legend';
 import { Link, type LinkKind } from './Link';
 import { Icon } from '../../ui/Icon';
+import { Block, labelBounds, type BlockProps } from './Block';
 import { Stat } from './Stat';
+import { Tag, tagBounds, type TagProps } from './Tag';
 import { ReaderContext } from '../../lesson/StepContext';
 import s from './iso.module.css';
 
@@ -120,6 +122,23 @@ function targetsOf(entries: Entry[]): Map<string, Footprint> {
   return targets;
 }
 
+/** Screen boxes of the block labels and tags, which can be wider than the pieces they belong to. */
+function textBounds(entries: Entry[], targets: Map<string, Footprint>): Bounds[] {
+  const out: Bounds[] = [];
+  for (const { el, id } of entries) {
+    if (el.type === Tag) {
+      const props = el.props as TagProps;
+      const fp = targets.get(props.for);
+      if (fp) out.push(tagBounds(props, fp));
+    } else if (el.type === Block && id) {
+      const fp = targets.get(id);
+      const b = fp && labelBounds(el.props as BlockProps, fp);
+      if (b) out.push(b);
+    }
+  }
+  return out;
+}
+
 /** Lets each mounted piece tell the Scene when it is finally gone (after its exit). */
 const ReleaseCtx = createContext<(id: string) => void>(() => {});
 
@@ -158,7 +177,7 @@ export function Scene({ label, w, d, children }: SceneProps) {
     const stats = new Map<string, string>();
     for (const e of live)
       if (e.el.type === Stat && e.id) stats.set(e.id, String((e.el.props as { value: unknown }).value));
-    const box = frame([...targets.values()], FRAMING);
+    const box = frame([...targets.values()], { ...FRAMING, text: textBounds(live, targets) });
     const current: Snapshot = { sig, entries: live, targets, stats, box };
     histRef.current = { current, previous: hist?.current ?? null, step: hist ? hist.step + 1 : 0 };
   }
@@ -293,17 +312,6 @@ export function Scene({ label, w, d, children }: SceneProps) {
             </dl>
           )}
           <div ref={stageRef} data-scene-stage className={s.stage}>
-            {/* Before the svg: pinned over its corner on wide screens, above it on narrow ones. */}
-            <div className={s.controls}>
-              <button type="button" className={s.control} onClick={replay} disabled={reduced}>
-                <Icon name="rotate-ccw" size={13} />
-                Replay
-              </button>
-              <button type="button" className={s.control} onClick={togglePause} disabled={reduced}>
-                <Icon name={playing ? 'pause' : 'play'} size={13} />
-                {playing ? 'Pause' : 'Play'}
-              </button>
-            </div>
             <motion.svg
               className={s.svg}
               viewBox={viewBox}
@@ -345,13 +353,24 @@ export function Scene({ label, w, d, children }: SceneProps) {
               </ReleaseCtx.Provider>
             </motion.svg>
           </div>
-          {(kinds.size > 0 || notes.length > 0) && (
-            // Below the svg, never over the drawing: legend left, notes right (stacked on narrow screens).
-            <div data-footer className={s.footer}>
+          {/* Below the svg, never over the drawing: legend and controls left, notes right (stacked on
+              narrow screens). */}
+          <div data-footer className={s.footer}>
+            <div className={s.tools}>
               <Legend kinds={kinds} />
-              {notes.length > 0 && <div className={s.notes}>{notes.map((e) => e.el)}</div>}
+              <div className={s.controls}>
+                <button type="button" className={s.control} onClick={replay} disabled={reduced}>
+                  <Icon name="rotate-ccw" size={13} />
+                  Replay
+                </button>
+                <button type="button" className={s.control} onClick={togglePause} disabled={reduced}>
+                  <Icon name={playing ? 'pause' : 'play'} size={13} />
+                  {playing ? 'Pause' : 'Play'}
+                </button>
+              </div>
             </div>
-          )}
+            {notes.length > 0 && <div className={s.notes}>{notes.map((e) => e.el)}</div>}
+          </div>
         </div>
       </SceneContext.Provider>
     </MotionConfig>

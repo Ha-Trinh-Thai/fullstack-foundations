@@ -1,4 +1,4 @@
-import { useEffect, useMemo, useState } from 'react';
+import { useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react';
 import type { ReactNode } from 'react';
 import type { MDXContent } from 'mdx/types';
 import { Navigate, useNavigate, useParams } from 'react-router-dom';
@@ -127,6 +127,29 @@ function Reader({ lesson, current }: { lesson: LessonMeta; current: number }) {
     return () => window.removeEventListener('keydown', onKey);
   }, [current, total, base, navigate, sceneControls]);
 
+  // A new step is read from its start: the side column goes back to its top, and what scrolls the
+  // whole lesson (<main> on narrow screens, the article in short windows) moves up to the stage. It
+  // never scrolls down by itself.
+  const articleRef = useRef<HTMLElement>(null);
+  const shownStep = useRef(current);
+  useLayoutEffect(() => {
+    if (shownStep.current === current) return;
+    shownStep.current = current;
+    const article = articleRef.current;
+    const main = article?.closest('main');
+    const side = article?.querySelector('[data-side]');
+    if (side) side.scrollTop = 0;
+    if (!article || !main) return;
+    const stage = article.querySelector<HTMLElement>('[data-testid="stage"]');
+    for (const box of [main, article]) {
+      const top =
+        stage && !stage.hidden
+          ? stage.getBoundingClientRect().top - box.getBoundingClientRect().top + box.scrollTop - 12
+          : 0;
+      if (box.scrollTop > top) box.scrollTop = Math.max(0, top);
+    }
+  }, [current]);
+
   const info = current > 0 ? lesson.stepInfo[current - 1] : undefined;
   const nextLink =
     current < total
@@ -142,6 +165,7 @@ function Reader({ lesson, current }: { lesson: LessonMeta; current: number }) {
     <ReaderContext.Provider value={{ current, setDiagram, setSceneControls }}>
       <DiagramDefaultsContext.Provider value={diagramDefaults}>
         <article
+          ref={articleRef}
           className={s.lesson}
           style={{
             ...accent(track.color),

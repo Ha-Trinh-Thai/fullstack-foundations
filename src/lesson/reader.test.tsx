@@ -102,6 +102,38 @@ beforeEach(() => {
   controls.togglePause.mockClear();
 });
 
+describe('scrolling', () => {
+  test('a new step starts at the top of its text', async () => {
+    const router = renderAt('/system-design/meta/1');
+    await screen.findByText('Body of step one.');
+    const side = document.querySelector<HTMLElement>('[data-side]')!;
+    side.scrollTop = 300;
+    await act(() => router.navigate('/system-design/meta/2'));
+    expect(side.scrollTop).toBe(0);
+  });
+
+  test('where the whole lesson scrolls, a new step brings its stage back into view', async () => {
+    const router = renderAt('/system-design/meta/1');
+    await screen.findByText('Body of step one.');
+    const main = document.querySelector<HTMLElement>('main')!;
+    const article = document.querySelector<HTMLElement>('article')!;
+    main.scrollTop = 1500;
+    article.scrollTop = 400;
+    await act(() => router.navigate('/system-design/meta/2'));
+    expect(main.scrollTop).toBeLessThan(1500);
+    expect(article.scrollTop).toBeLessThan(400);
+  });
+
+  test('another lesson opens at the top', async () => {
+    const router = renderAt('/system-design/meta/3');
+    await screen.findByRole('heading', { level: 1, name: 'Meta' });
+    const main = document.querySelector<HTMLElement>('main')!;
+    main.scrollTop = 900;
+    await act(() => router.navigate('/system-design/plain'));
+    expect(main.scrollTop).toBe(0);
+  });
+});
+
 describe('header', () => {
   test('breadcrumb, chips and summary', async () => {
     renderAt('/system-design/meta/1');

@@ -1,4 +1,4 @@
-import { useEffect, useRef, useState } from 'react';
+import { useEffect, useLayoutEffect, useRef, useState } from 'react';
 import { Outlet, useLocation } from 'react-router-dom';
 import { Sidebar } from './Sidebar';
 import { Topbar } from './Topbar';
@@ -30,6 +30,13 @@ export function Layout() {
   const { pathname } = useLocation();
   const menuRef = useRef<HTMLButtonElement>(null);
   const asideRef = useRef<HTMLElement>(null);
+  const mainRef = useRef<HTMLElement>(null);
+  // <main> scrolls, not the window, and it outlives the page: a new page (track or lesson) opens at
+  // its top. Steps of one lesson share a page; the reader handles those.
+  const page = pathname.split('/').slice(1, 3).join('/');
+  useLayoutEffect(() => {
+    if (mainRef.current) mainRef.current.scrollTop = 0;
+  }, [page]);
   useEffect(() => setDrawer(false), [pathname]);
   useEffect(() => {
     if (!drawer) return;
@@ -60,7 +67,7 @@ export function Layout() {
         <Sidebar onNavigate={() => setDrawer(false)} />
       </aside>
       {drawer && <div className={s.scrim} onClick={() => setDrawer(false)} aria-hidden />}
-      <main className={s.main}>
+      <main ref={mainRef} className={s.main}>
         <Outlet />
       </main>
     </div>
