@@ -131,14 +131,14 @@ The timeouts are example values; the pattern is that the grade picks them. Optio
     { from: 'rec', to: 'api', label: 'timeout', kind: 'error', note: 'Fallback: hide the shelf. Reviews fall back to the last cached copy, a few minutes old. The shopper sees a slightly emptier page.', set: { rec: 'down' }, tag: { api: 'shelf hidden' } },
     { from: 'rate', to: 'api', label: '5xx', kind: 'error', note: 'Fallback: a flat shipping rate, stated in the cart, and corrected before dispatch if needed. A wrong estimate is better than a lost sale.', set: { rate: 'down' }, tag: { api: 'flat rate' } },
     { from: 'tax', to: 'api', label: 'timeout', kind: 'error', note: 'Fallback: the last known tax table from a cache, only where your finance team agrees it is safe to estimate.', set: { tax: 'down' } },
-    { from: 'pay', to: 'api', label: 'timeout', kind: 'error', note: 'No safe default exists for taking money. Tell the shopper to try again and keep their cart. Never report a payment that did not happen.', set: { pay: 'down' }, tag: { api: 'try again' } },
+    { from: 'pay', to: 'api', label: 'timeout', kind: 'error', note: 'No safe default exists for taking money. A timeout means unknown: keep the cart, look the payment up by its key, and let a retry reuse that key. Never report a payment that did not happen.', set: { pay: 'down' }, tag: { api: 'try again' } },
     { at: 'api', note: 'Optional extra for payments: a second provider for new payments, if the business accepts the cost. It is the one fallback that keeps the order.', set: { api: 'active' } },
   ]}
 />
 
 What does the shop do when a dependency is gone? Each one needs an answer decided in advance. A *fallback* is what the code does instead when the real call fails. Optional ones hide, important ones use a safe default, and a critical one gets an honest error.
 
-The stage goes through four failures. Recommendations times out: hide the shelf (reviews fall back to the last cached copy, a few minutes old). Shipping rates return 5xx: a flat shipping rate, stated in the cart and corrected before dispatch if needed, because a wrong estimate beats a lost sale. Tax times out: the last known tax table, only where your finance team agrees it is safe. Payments times out: there is no safe default for taking money, so tell the shopper to try again and keep the cart.
+The stage goes through four failures. Recommendations times out: hide the shelf (reviews fall back to the last cached copy, a few minutes old). Shipping rates return 5xx: a flat shipping rate, stated in the cart and corrected before dispatch if needed, because a wrong estimate beats a lost sale. Tax times out: the last known tax table, only where your finance team agrees it is safe. Payments times out: there is no safe default for taking money, so keep the cart and tell the shopper the payment is not confirmed. A timeout means unknown, not failed: look the payment up by its idempotency key first, and let a retry reuse the same key, so trying again cannot charge twice (see [Idempotency: No Double Charges](#/system-design/idempotency-end-to-end)).
 
 ```ts
 async function withFallback<T>(call: () => Promise<T>, fallback: T) {
@@ -154,15 +154,15 @@ const slowRecs = async (): Promise<string[]> => {
 withFallback(slowRecs, []).then((shelf) => console.log(shelf)); // []
 ```
 
-It prints `[]`: the page renders with an empty shelf instead of failing. Payments gets no `withFallback`. Its error reaches the shopper as "try again", with the cart kept.
+It prints `[]`: the page renders with an empty shelf instead of failing. Payments gets no `withFallback`. Its error reaches the shopper as "try again", with the cart and the payment key kept.
 
-The rule that matters most: **never a fake success**. If payments is down, the shopper must know the order is not placed. A fallback that talks to a second service is also a dependency, so give it its own timeout and breaker. A fallback that has never run is a guess, which is why step 9 runs them.
+The rule that matters most: **never a fake success**. If payments is down, the shopper must know the order is not confirmed. A fallback that talks to a second service is also a dependency, so give it its own timeout and breaker. A fallback that has never run is a guess, which is why step 9 runs them.
 
 ## Settings from traffic
 <StepMeta short="Settings" kind="technique" />
 
 <Flow
-  label="The shop API calls recommendations through a circuit breaker; slow calls pass the threshold, the breaker opens and returns the fallback, then after 30 seconds three trial calls close it again"
+  label="The shop API calls recommendations through a circuit breaker; timeouts pass the threshold, the breaker opens and returns the fallback, then after 30 seconds three trial calls close it again"
   w={24}
   h={10}
   nodes={[
@@ -173,7 +173,7 @@ The rule that matters most: **never a fake success**. If payments is down, the s
   hops={[
     { from: 'api', to: 'br', label: 'recommend', note: 'About 125 calls a second per instance, so a 10 second window sees about 1,250 calls, far above the minimum of 20.' },
     { from: 'br', to: 'rec', label: 'call', note: 'Closed: calls pass through.' },
-    { from: 'rec', to: 'br', label: 'slow, 2 s', kind: 'error', note: 'Calls over 1 second count as failures. When half of the last 10 seconds of calls are bad, the breaker opens.', set: { rec: 'down', br: 'hot' }, tag: { br: 'OPEN' } },
+    { from: 'rec', to: 'br', label: 'timeout', kind: 'error', note: 'Calls now hit the 100 ms timeout, and answers slower than 80 ms count as bad too. When half of the last 10 seconds of calls are bad, the breaker opens.', set: { rec: 'down', br: 'hot' }, tag: { br: 'OPEN' } },
     { from: 'br', to: 'api', label: 'fallback', kind: 'response', note: 'Open: calls fail at once, with no wait. Threads come back, and the page shows no shelf.' },
     { at: 'br', note: 'After 30 seconds the breaker lets 3 trial calls through. If they succeed it closes. If not, it waits another 30 seconds.', tag: { br: 'HALF-OPEN' } },
     { from: 'br', to: 'rec', label: '3 trial calls', note: 'Few trial calls, so a recovering service is not flattened by the full load.', set: { rec: 'good', br: 'good' }, tag: { br: 'CLOSED' } },
@@ -192,25 +192,25 @@ console.log(inWindow(125, 10));                           // 1250
 console.log(inWindow(callsPerSecond(10, 40), 10));        // 2.5
 ```
 
-Recommendations gets 125 calls a second per instance, so a 10 second window holds about 1,250 calls, far above a minimum of 20. "Open at 50% failures or slow calls over 1 second" is quick and stable. Shipping rates is the opposite. Checkout runs about 10 orders a second in the busy hour across 40 instances: 0.25 calls a second per instance. A 10 second window holds 2 or 3 calls and never reaches 20, so the breaker would never open. Use a **count-based window** (the last 20 calls) for low-traffic dependencies.
+Recommendations gets 125 calls a second per instance, so a 10 second window holds about 1,250 calls, far above a minimum of 20. "Open at 50% failures or calls slower than 80 ms" is quick and stable. Shipping rates is the opposite. Checkout runs about 10 orders a second in the busy hour across 40 instances: 0.25 calls a second per instance. A 10 second window holds 2 or 3 calls and never reaches 20, so the breaker would never open. Use a **count-based window** (the last 20 calls) for low-traffic dependencies.
 
 ```yaml
 recommendations:
   window: 10 s
   minCalls: 20
   openAt: 50% failed or slow
-  slowCall: 1 s
+  slowCall: 80 ms
   openFor: 30 s
   trialCalls: 3
 shippingRates:
   window: last 20 calls
   openAt: 50% failed or slow
-  slowCall: 1 s
+  slowCall: 500 ms   # over both attempts
   openFor: 30 s
   trialCalls: 3
 ```
 
-The stage plays the first block: slow calls cross the threshold, the breaker opens, 30 seconds later 3 trial calls close it. Few trial calls, so a recovering service is not flattened by the full load.
+The stage plays the first block: bad calls cross the threshold, the breaker opens, 30 seconds later 3 trial calls close it. Few trial calls, so a recovering service is not flattened by the full load.
 
 ## Wrapper order
 <StepMeta short="Wrapper order" kind="technique" />
@@ -263,7 +263,7 @@ Cap the retries with a budget, say 10% of calls. Without one, a slightly sick de
 <StepMeta short="Per instance" kind="idea" />
 
 <Flow
-  label="Two shop API instances each keep their own breaker for recommendations and both open within a second; separately, one bad recommendations host is ejected so the healthy host keeps serving"
+  label="Two shop API instances each keep their own breaker for recommendations and both open after about ten seconds; separately, one bad recommendations host is ejected so the healthy host keeps serving"
   w={24}
   h={10}
   nodes={[
@@ -273,15 +273,15 @@ Cap the retries with a budget, say 10% of calls. Without one, a slightly sick de
     { id: 'hb', label: 'recs host B', x: 18.5, y: 7.5, w: 5, h: 2, kind: 'server' },
   ]}
   hops={[
-    { from: 'a1', to: 'ha', label: 'slow, 2 s', kind: 'error', note: 'Host A is sick. Instance 1 sees it on its own.', set: { ha: 'down' } },
-    { from: 'a2', to: 'ha', label: 'slow, 2 s', kind: 'error', note: 'So does instance 2. Each instance only trusts its own calls, so no shared state is needed.' },
-    { at: 'a1', note: 'At 125 calls a second, 20 calls take about 0.2 s. All 40 instances open within about a second without talking to each other.', set: { a1: 'hot', a2: 'hot' }, tag: { a1: 'OPEN', a2: 'OPEN' } },
+    { from: 'a1', to: 'ha', label: 'timeout', kind: 'error', note: 'Host A is sick. Instance 1 sees it on its own.', set: { ha: 'down' } },
+    { from: 'a2', to: 'ha', label: 'timeout', kind: 'error', note: 'So does instance 2. Each instance only trusts its own calls, so no shared state is needed.' },
+    { at: 'a1', note: 'At 125 calls a second, 20 calls take about 0.2 s, so the minimum is met at once. Half of the calls go to host A, so half of the 10 second window is bad after about 10 s, and all 40 instances open without talking to each other.', set: { a1: 'hot', a2: 'hot' }, tag: { a1: 'OPEN', a2: 'OPEN' } },
     { at: 'hb', note: 'But a breaker for recommendations as a whole now hides the healthy host B too. One bad host should not remove the whole service.', set: { hb: 'good' } },
     { from: 'a1', to: 'hb', label: 'only host B', note: 'Track outcomes per host, or let a mesh or load balancer eject the host that fails (outlier detection). Host A is out, host B takes the traffic.', set: { ha: 'down' }, tag: { ha: 'ejected' } },
   ]}
 />
 
-Should the 40 instances share one breaker? Usually not. Each instance can count its own calls: at 125 calls a second, 20 calls take 20 ÷ 125 = 0.16 seconds, so every instance notices a real outage on its own.
+Should the 40 instances share one breaker? Usually not. Each instance can count its own calls: at 125 calls a second, 20 calls take 20 ÷ 125 = 0.16 seconds, so every instance has enough data to notice a real outage on its own.
 
 ```ts
 const callsPerSecond = 125;
@@ -290,7 +290,9 @@ const secondsToJudge = minCalls / callsPerSecond;
 console.log(secondsToJudge.toFixed(2)); // 0.16
 ```
 
-All 40 instances open within about a second without talking to each other. A shared state in Redis would add a dependency to the thing that exists to remove dependencies.
+The minimum is met almost at once. The 50% threshold over a 10 second window takes about 5 seconds
+if every call fails. In the stage only host A fails, about half of the calls, so it takes about 10
+seconds. All 40 instances open without talking to each other. A shared state in Redis would add a dependency to the thing that exists to remove dependencies.
 
 There are two exceptions. A low-traffic dependency such as shipping rates (0.25 calls a second per instance) gives each instance too little data. And a service with several hosts needs **per-host** tracking. In the stage, host A is sick and host B is fine. A breaker for "recommendations" as a whole opens on host A's failures and hides host B too, although one bad host should not remove the whole service. So track outcomes per host, or let a service mesh or load balancer eject the failing host (*outlier detection*). Host A is out, and host B takes the traffic.
 
@@ -381,7 +383,7 @@ This is a sketch, not a specific tool's syntax. The first rule pages, the second
 <StepMeta short="Game day" kind="case" />
 
 <Flow
-  label="In a game day the team makes recommendations fail and adds two seconds of latency to payments; product pages still load, checkout shows a clear error, and the breakers close after recovery"
+  label="In a game day the team makes recommendations fail and adds five seconds of latency to payments; product pages still load, checkout shows a clear error, and the breakers close after recovery"
   w={24}
   h={10}
   nodes={[
@@ -393,9 +395,9 @@ This is a sketch, not a specific tool's syntax. The first rule pages, the second
   hops={[
     { at: 'rec', note: 'Staging, with test traffic at sale-day rates. Step one: make every recommendations call fail.', set: { rec: 'down' }, tag: { rec: 'killed' } },
     { from: 'sh', to: 'api', label: 'GET /products/42', note: 'The page loads in about the usual time, with no shelf. Pass: product page p99 stays under 300 ms and no thread pool fills.', tag: { api: 'breaker open' } },
-    { at: 'pay', note: 'Step two: add 2 seconds of latency to payments, the dependency that must not fail silently.', set: { pay: 'hot' }, tag: { pay: '+2 s' } },
-    { from: 'sh', to: 'api', label: 'POST /checkout', note: 'Checkout waits for the payments timeout, not for 2 seconds.' },
-    { from: 'api', to: 'sh', label: 'try again', kind: 'error', note: 'Pass: a clear message, the cart kept, no order created and no fake success. The on-call page fires within a minute.', tag: { sh: 'clear error' } },
+    { at: 'pay', note: 'Step two: add 5 seconds of latency to payments, the dependency that must not fail silently.', set: { pay: 'hot' }, tag: { pay: '+5 s' } },
+    { from: 'sh', to: 'api', label: 'POST /checkout', note: 'Checkout waits for the 3 second payments timeout, not for 5 seconds.' },
+    { from: 'api', to: 'sh', label: 'try again', kind: 'error', note: 'Pass: a clear message, the cart kept, no order confirmed and no fake success. The on-call page fires within a minute.', tag: { sh: 'clear error' } },
     { at: 'api', note: 'Remove the faults. Pass: both breakers go half-open after 30 s, then closed, with no manual step, and the fallback rate goes back to zero.', set: { rec: 'good', pay: 'good', api: 'good' }, tag: { api: 'closed', rec: '', pay: '' } },
   ]}
 />
@@ -403,18 +405,20 @@ This is a sketch, not a specific tool's syntax. The first rule pages, the second
 How do you prove the fallbacks work? A fallback that has never run is a hope. Once a quarter, break the dependencies on purpose in staging under realistic load. This is a *game day*. Write down what you expect before you start, so a pass is a fact, not an impression.
 
 ```yaml
-experiment: kill recommendations
-expect:
-  - product page p99 under 300 ms
-  - no thread pool fills
-experiment: add 2 s latency to payments
-expect:
-  - checkout fails clearly, cart kept, no order created
-  - on-call page fires within 1 minute
-afterwards: remove faults
-expect:
-  - breakers half-open after 30 s, then closed, no manual step
-  - fallback rate back to zero
+game_day:
+  - experiment: kill recommendations
+    expect:
+      - product page p99 under 300 ms
+      - no thread pool fills
+  - experiment: add 5 s latency to payments
+    expect:
+      - checkout fails clearly, cart kept, no order confirmed
+      - on-call page fires within 1 minute
+afterwards:
+  action: remove faults
+  expect:
+    - breakers half-open after 30 s, then closed, no manual step
+    - fallback rate back to zero
 ```
 
 The two experiments cover most of the risk. **Kill the optional one**: pages must still load, with no thread pool filling. **Slow the critical one**: checkout must fail clearly and quickly, and the page must fire. Then remove the fault: the breakers must close without anyone touching them. In the stage, each step has its pass condition on the matching hop.

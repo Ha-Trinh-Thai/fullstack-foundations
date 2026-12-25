@@ -279,7 +279,7 @@ If events can arrive late or twice, how does the order not move backwards? Treat
 UPDATE orders
 SET state = 'PAID'
 WHERE id = 1042 AND state = 'RESERVED';
--- 1 row: moved. 0 rows: ignored.
+-- 1 row: moved. 0 rows: late or repeated (ignore), or early (retry).
 ```
 
 Run the stage's events against that rule:
@@ -299,13 +299,13 @@ console.log([
 console.log(order.state); // SHIPPED
 ```
 
-Four events move the order forward. The fifth is the old "authorized" event redelivered. It asks for state `RESERVED`, finds `SHIPPED`, and changes 0 rows. Queues and webhooks deliver late, twice and out of order, and with this rule none of it matters. The database is the referee, not the order messages arrive in.
+Four events move the order forward. The fifth is the old "authorized" event redelivered. It asks for state `RESERVED`, finds `SHIPPED`, and changes 0 rows. Queues and webhooks deliver late and twice, and with this rule neither can move an order backwards. An event that arrives too *early* also changes 0 rows, so on 0 rows read the state: if the order is already past it, ignore the event; if it is not there yet, retry the event later. The database is the referee, not the order messages arrive in.
 
 ## Stock without overselling
 <StepMeta short="Stock" kind="solution" />
 
 <Flow
-  label="The inventory service reserves a Mug with one conditional update; the second shopper updates zero rows and gets sold out; a sweeper releases an expired reservation after 15 minutes"
+  label="The inventory service reserves a Mug with one conditional update; the second shopper updates zero rows and gets sold out; a sweeper releases an expired, unpaid reservation after 15 minutes"
   w={24}
   h={9}
   nodes={[
@@ -319,7 +319,7 @@ Four events move the order forward. The fifth is the old "authorized" event rede
     { from: 'api', to: 'inv', label: 'reserve B', note: 'Shopper B asks a moment later, or at the same instant. The row lock makes the two updates run one after the other.' },
     { from: 'inv', to: 'api', label: 'sold out (0 rows)', kind: 'error', note: 'The condition fails and zero rows change. B gets a clear sold out, not an oversold order.', set: { inv: 'hot' } },
     { at: 'inv', note: 'A is slow to pay. The reservation row has a 15-minute expires_at, so stock is not held forever by an abandoned cart.', tag: { inv: 'reserved 1' } },
-    { from: 'sw', to: 'inv', label: 'release expired', kind: 'data', note: 'The sweeper returns expired reservations to available. The Mug is for sale again.', set: { inv: 'good' }, tag: { inv: 'available 1' } },
+    { from: 'sw', to: 'inv', label: 'release expired', kind: 'data', note: 'The sweeper cancels expired, unpaid orders, then returns their stock to available. The Mug is for sale again.', set: { inv: 'good' }, tag: { inv: 'available 1' } },
   ]}
 />
 
@@ -336,12 +336,20 @@ WHERE sku = 'MUG-1'
 
 The row lock makes concurrent updates run one after the other, and the `WHERE` makes the check part of the write. Shopper A's update finds `available = 1` and changes one row. Shopper B's update then finds `available = 0`, the condition fails, and zero rows change. B gets a clear "sold out", not an oversold order.
 
-A reservation holds stock for a shopper who has not paid yet. If A abandons the cart, the Mug must not be held forever. So each reservation row has an `expires_at` 15 minutes ahead, and a **sweeper** (a job that runs every minute) returns expired ones to `available`.
+A reservation holds stock for a shopper who has not paid yet. If A abandons the cart, the Mug must not be held forever. So each reservation row has an `expires_at` 15 minutes ahead, and a **sweeper** (a job that runs every minute) returns expired, unpaid ones to `available`.
+
+Only unpaid orders expire, and the order row decides who wins. The sweeper first cancels the order, with
+`SET state = 'CANCELLED'` where the state is `PENDING` or `RESERVED`. Only a cancelled order gets its
+stock back, and the hold is deleted in the same inventory transaction: stock goes
+back only if that delete removed a row. A paid order keeps its unit: its hold just loses `expires_at`.
+If the sweeper crashes halfway, the next run finds the cancelled order and finishes the job. If the
+authorization arrives after the cancel, its update changes 0 rows and payments voids it.
 
 ```ts
 let available = 1;
 let reserved = 0;
 const holds: { orderId: number; expiresAt: number }[] = [];
+const paid = new Set<number>(); // a paid order's unit stays taken
 function reserve(orderId: number, nowSec: number) {
   if (available < 1) return 0;
   available--; reserved++;
@@ -350,7 +358,7 @@ function reserve(orderId: number, nowSec: number) {
 }
 function sweep(nowSec: number) {
   for (const h of [...holds]) {
-    if (h.expiresAt > nowSec) continue;
+    if (h.expiresAt > nowSec || paid.has(h.orderId)) continue;
     holds.splice(holds.indexOf(h), 1);
     available++; reserved--;
   }
@@ -360,7 +368,7 @@ sweep(16 * 60);
 console.log(available, reserved); // 1 0
 ```
 
-A holds the Mug (1) and B gets sold out (0). After 16 minutes the sweeper finds A's hold expired, and the Mug is for sale again. On sale day one SKU can become a **hot row**, with every order queueing on it. Splitting it and setting timeouts is in [Transactions & Isolation at Checkout](#/system-design/db-transactions-in-practice).
+A holds the Mug (1) and B gets sold out (0). After 16 minutes the sweeper finds A's unpaid hold expired, and the Mug is for sale again. On sale day one SKU can become a **hot row**, with every order queueing on it. Splitting it and setting timeouts is in [Transactions & Isolation at Checkout](#/system-design/db-transactions-in-practice).
 
 ## Payment
 <StepMeta short="Payment" kind="solution" />
@@ -375,7 +383,7 @@ A holds the Mug (1) and B gets sold out (0). After 16 minutes the sweeper finds 
     { id: 'pp', label: 'payment provider', x: 19, y: 3.5, w: 4.5, h: 2, kind: 'external' },
   ]}
   hops={[
-    { from: 'api', to: 'pay', label: 'authorize', note: 'After stock is reserved, payments authorizes the card. Capture happens at shipping, so a cancelled order costs nothing to undo.' },
+    { from: 'api', to: 'pay', label: 'authorize', note: 'After stock is reserved, payments authorizes the card. Capture happens at shipping, so undoing a cancelled order is a void, not a refund.' },
     { from: 'pay', to: 'pp', label: 'auth key ord-1042', kind: 'data', note: 'The idempotency key goes to the provider too, so a repeat of this call cannot create a second charge.' },
     { from: 'pp', to: 'pay', label: 'timeout', kind: 'error', note: 'Nothing came back. The charge may or may not have happened.', set: { pay: 'hot' }, tag: { pay: 'unknown' } },
     { from: 'pay', to: 'pp', label: 'lookup ord-1042', note: 'A timeout is not a failure. Ask the provider what it has under that key before doing anything else.' },
@@ -384,7 +392,7 @@ A holds the Mug (1) and B gets sold out (0). After 16 minutes the sweeper finds 
   ]}
 />
 
-Payment is where a retry hurts most, and a timeout is its trickiest case. Two rules. **Authorize at checkout and capture at shipping**: *authorize* reserves the money on the card, *capture* takes it, so cancelling before shipment just lets the authorization expire. And **pass your own key to the provider**, so it can recognise a repeat.
+Payment is where a retry hurts most, and a timeout is its trickiest case. Two rules. **Authorize at checkout and capture at shipping**: *authorize* reserves the money on the card, *capture* takes it, so cancelling before shipment means *voiding* the authorization: no money moved, and the hold is released. And **pass your own key to the provider**, so it can recognise a repeat.
 
 A **timeout** is neither success nor failure. It is **unknown**: the charge may or may not have happened. Follow the stage with a provider that remembers keys:
 

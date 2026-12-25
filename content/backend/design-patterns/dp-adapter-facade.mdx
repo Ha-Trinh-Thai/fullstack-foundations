@@ -151,8 +151,8 @@ export class StripeGateway implements PaymentGateway {
       },
       { idempotencyKey: `order-${c.orderId}` },
     );
-    const ok = intent.status === 'succeeded';
-    return { status: ok ? 'paid' : 'declined', ref: intent.id };
+    if (intent.status !== 'succeeded') throw new Error(intent.status);
+    return { status: 'paid', ref: intent.id };
   }
 }
 ```
@@ -167,6 +167,10 @@ checkout need to say, and what does it need to hear back? Two outcomes and a ref
 else Stripe returns stays inside the adapter. An **idempotency key** is a label that lets the vendor
 spot a repeated request, so a retried charge does not charge twice; the Caching & Background Jobs
 module explains it.
+
+This version only handles success; declines come in the errors step. Any other status, such as
+`requires_action` (the bank wants the customer to confirm), is not a decline, so the adapter throws
+instead of reporting one.
 
 ## A second adapter
 <StepMeta short="Second adapter" kind="technique" />
@@ -212,14 +216,15 @@ export class PaypalGateway implements PaymentGateway {
     const res = await this.paypal.capture(c.method, {
       value: toDecimalString(c.cents),
       currency_code: c.currency.toUpperCase(),
-    });
+    }, { requestId: `order-${c.orderId}` }); // the idempotency key
+    if (res.status !== 'COMPLETED') throw new Error(res.status);
     return { status: 'paid', ref: res.id };
   }
 }
 ```
 
 The call from the stage, 1000 cents in `usd`, becomes `value: '10.00'` and `currency_code: 'USD'`.
-PayPal answers `COMPLETED`, and the adapter returns the same `paid` that `StripeGateway` returns.
+`requestId` goes out as PayPal's `PayPal-Request-Id` header, its idempotency key. PayPal answers `COMPLETED`, and the adapter returns the same `paid` that `StripeGateway` returns.
 Declined payments arrive in the next step; this version only handles success.
 
 Which adapter runs is chosen where the objects are built: add a case for PayPal to the payments
@@ -264,7 +269,7 @@ errors.
     { from: 'ad', to: 'co', label: "status: 'declined'", kind: 'response', note: 'A decline is a normal business answer, not a failure. The adapter returns it as a result; checkout replies 402.', tag: { co: '402' } },
     { from: 'ad', to: 'sdk', label: 'capture', kind: 'data', note: 'A later order. This time PayPal is having a bad minute.', tag: { co: '' } },
     { from: 'sdk', to: 'ad', label: 'ETIMEDOUT', kind: 'error', note: 'The request times out. The raw error is a socket error that says nothing about payments.', set: { sdk: 'down' } },
-    { from: 'ad', to: 'co', label: 'ProviderUnavailable', kind: 'error', note: 'The adapter wraps it in your own error type marked retryable. Checkout answers 503, and Retry & Circuit Breaker later in this module builds on that flag.', tag: { co: '503, retry' }, set: { co: 'hot' } },
+    { from: 'ad', to: 'co', label: 'ProviderUnavailable', kind: 'error', note: 'The adapter wraps it in your own error type marked retryable. Checkout answers 503, and Retry & Circuit Breaker later in this module builds on that flag.', tag: { co: '503' }, set: { co: 'hot' } },
   ]}
 />
 
@@ -305,7 +310,12 @@ returns `{ status: 'declined' }`, a normal answer, and checkout replies 402. The
 `ETIMEDOUT`, which is not a PayPal error at all, so it falls through to the last line and becomes a
 `ProviderUnavailable`. Checkout replies 503, and the retryable flag is what the Retry & Circuit
 Breaker lesson, later in this module, reads. A 400 from PayPal would stop at the middle line and
-surface as a bug in your request.
+surface as a bug in your request. A status other than `COMPLETED`, such as `PENDING`, also ends in the
+last line: the result is not known yet.
+
+`StripeGateway` needs the same `catch`, with Stripe's card error (`StripeCardError`, for example the
+code `card_declined`) as the expected outcome. A status such as `requires_action` or `processing` is
+never a decline.
 
 Keep the original error as `cause`, so the logs still show what PayPal really said.
 
@@ -440,6 +450,11 @@ items in stock first, so nobody buys the last Cap while the card is charged. It 
 `new` order, because the charge needs the order id for its idempotency key. It charges 2000
 cents. On `paid` it records the reference and sends the receipt, and a failed receipt is logged, not
 thrown, because the customer has already paid. On `declined` it releases the hold and throws.
+
+If `charge` throws `ProviderUnavailable`, the result is unknown: the card may have been charged. The
+order stays `new` and the stock stays held, and a background job retries the charge for the **same**
+order id, so the idempotency key still protects the customer. Do not ask the customer to order again:
+a new order would get a new key.
 
 The route shrinks to parsing the request, calling the facade and mapping errors:
 

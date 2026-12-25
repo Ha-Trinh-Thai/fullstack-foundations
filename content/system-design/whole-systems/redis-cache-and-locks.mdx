@@ -114,6 +114,7 @@ async function getProduct(id: number) {
     'SELECT * FROM products WHERE id = $1',
     [id],
   );
+  if (!rows[0]) return null; // unknown product: nothing to cache
   const ttl = 300 + Math.floor(Math.random() * 60);
   await redis.set(key, JSON.stringify(rows[0]), { EX: ttl });
   return rows[0];
@@ -149,7 +150,7 @@ console.log(missRate(0.95), missRate(0.9)); // 250 500
     { from: 'api', to: 'q', label: 'price.changed', kind: 'event', note: 'Only after COMMIT is the event published. Deleting the key before the commit lets a reader refill the old price in the gap.' },
     { from: 'q', to: 'w', label: 'price.changed', kind: 'event', note: 'A worker handles it, so the seller\'s request does not wait for Redis.' },
     { from: 'w', to: 'r', label: 'DEL product:v3:42', note: 'The key is deleted, not updated. The next reader loads fresh data, and two racing writers cannot leave an old value behind.', tag: { r: 'key gone' } },
-    { at: 'api', note: 'If the process dies between COMMIT and publish, the key stays stale. The 5-minute TTL is the safety net, and an outbox closes the gap fully.', tag: { api: 'TTL net' }, set: { r: 'good' } },
+    { at: 'api', note: 'If the process dies between COMMIT and publish, the key stays stale. The 5-minute TTL is the safety net, and an outbox makes sure the event is sent.', tag: { api: 'TTL net' }, set: { r: 'good' } },
   ]}
 />
 
@@ -162,7 +163,9 @@ If you delete the key first, this can happen:
 3. The seller's update commits: the row says 900.
 4. The reader writes 800 into Redis, and the stale price stays for up to 5 minutes.
 
-Commit first, delete second, and step 2 cannot return the old row. Delete the key rather than
+Commit first, delete second, and any reader that misses after the delete gets the new row. A small race
+remains: a reader that read 800 just before the commit can still store it just after the delete. It is
+rare, and the TTL bounds it. Delete the key rather than
 overwriting it: a delete is *idempotent* (doing it twice has the same effect as once) and cannot lose a race
 between two writers.
 
@@ -183,7 +186,7 @@ reader misses and loads 900.
 
 Publishing the event is a second write that can fail: if the process dies between `COMMIT` and publish,
 the key stays stale. Treat the TTL as part of the design. It bounds staleness at the hard TTL (10 minutes
-with serve-stale, step 4), whatever goes wrong, and an outbox closes the gap fully. A price you cannot
+with serve-stale, step 4), whatever goes wrong, and an outbox makes sure the delete is not lost. A price you cannot
 afford to show stale is read from Postgres.
 
 ## Stampede on one key
@@ -316,11 +319,11 @@ library, or sampling the keys of the reads.
 <StepMeta short="Redis down" kind="case" />
 
 <Flow
-  label="Redis stops answering; the shop API gives up after 50 milliseconds, a breaker opens after repeated failures, and the fallback reads the orders db under a cap of 20 concurrent reads so the database is not overwhelmed"
+  label="Redis stops answering; the shop API gives up after 50 milliseconds, a breaker opens after repeated failures, and the fallback reads the orders db under a cap of 40 concurrent reads across the 40 instances so the database is not overwhelmed"
   w={24}
   h={11}
   nodes={[
-    { id: 'api', label: 'shop API', sub: 'cap 20', x: 0.5, y: 4.5, w: 4.5, h: 2, kind: 'server' },
+    { id: 'api', label: 'shop API', sub: 'cap 1 each', x: 0.5, y: 4.5, w: 4.5, h: 2, kind: 'server' },
     { id: 'br', label: 'breaker', x: 9, y: 1, w: 4, h: 2, kind: 'pattern' },
     { id: 'r', label: 'Redis', x: 18, y: 1, w: 4.5, h: 2, kind: 'cache' },
     { id: 'db', label: 'orders db', x: 9, y: 8, w: 4.5, h: 2, kind: 'db' },
@@ -330,7 +333,7 @@ library, or sampling the keys of the reads.
     { from: 'br', to: 'r', label: 'GET', note: 'Redis has stopped answering. Without a timeout each request would wait 30 s, and 5,000 a second would exhaust every thread.', set: { r: 'down' } },
     { from: 'r', to: 'br', label: 'timeout 50 ms', kind: 'error', note: 'The timeout is 50 ms, generous against a normal 1 ms reply.', tag: { br: 'OPEN' }, set: { br: 'down' } },
     { from: 'api', to: 'db', label: 'fallback SELECT', kind: 'data', note: 'With the breaker open, reads go straight to Postgres, skipping the 50 ms wait.' },
-    { at: 'api', note: 'Cap the fallback: budget 2,000 reads a second at 10 ms each is 20 concurrent. Over the cap, serve the 1-second local copy or a short 503, never an unbounded queue.', tag: { api: '20 at once' }, set: { db: 'good' } },
+    { at: 'api', note: 'Cap the fallback: budget 4,000 reads a second at 10 ms each is 40 concurrent, 1 per instance. Over the cap, serve the 1-second local copy or a short 503, never an unbounded queue.', tag: { api: '1 each' }, set: { db: 'good' } },
     { at: 'br', note: 'After 30 s the breaker lets a few trial calls through. When Redis answers again, the cache refills gradually (jittered TTLs).', tag: { br: 'half-open' }, set: { r: 'active' } },
   ]}
 />
@@ -344,8 +347,8 @@ Make Redis optional with three things:
   every request. [The pattern](#/backend/dp-retry-circuit-breaker) is in Backend. After 30 s it lets a few
   trial calls through, and when Redis answers, the cache refills gradually thanks to the jittered TTLs.
 - A **concurrency cap on the fallback**: 5,000 reads a second cannot all hit Postgres. The budget is
-  2,000 reads a second at 10 ms each, which is 2,000 x 0.010 = 20 in flight. Over the cap, serve the
-  1-second local copy or a short 503, never an unbounded queue.
+  4,000 reads a second at 10 ms each, which is 4,000 x 0.010 = 40 in flight across the fleet, so 1 per
+  instance. Over the cap, serve the 1-second local copy or a short 503, never an unbounded queue.
 
 ```ts
 function withTimeout<T>(p: Promise<T>, ms: number): Promise<T> {
@@ -353,17 +356,17 @@ function withTimeout<T>(p: Promise<T>, ms: number): Promise<T> {
     setTimeout(() => reject(new Error('timeout')), ms));
   return Promise.race([p, limit]);
 }
-console.log(2000 * 10 / 1000); // 20
+console.log(4000 * 10 / 1000, 4000 * 10 / 1000 / 40); // 40 1
 withTimeout(new Promise(() => {}), 50).catch((e) => console.log(e.message));
 // timeout (printed 50 ms later)
 ```
 
 The promise that never settles stands for a dead Redis. After 50 ms the race rejects, and the caller
-can fall back. The first printed line is the cap: 20 reads in flight.
+can fall back. The first printed line is the cap: 40 reads in flight in all, 1 per instance.
 
 ```ts
 let inFlight = 0;
-const CAP = 20;
+const CAP = 1; // per instance: 40 in flight / 40 instances
 async function fallbackRead(id: number) {
   if (inFlight >= CAP) throw new Error('503: busy');
   inFlight++;
@@ -391,7 +394,7 @@ Test it by killing Redis in staging during a load test and watching Postgres, no
     { id: 'db', label: 'orders db', x: 19, y: 1, w: 4.5, h: 2, kind: 'db' },
   ]}
   hops={[
-    { from: 'a1', to: 'r', label: 'SET NX PX 30000', note: 'Every minute each of the 40 instances wants to run the sweeper that releases expired stock reservations. The job must run once. The lock key is set only if absent (NX), expires after 30 s (PX), and holds a random token.' },
+    { from: 'a1', to: 'r', label: 'SET NX PX 30000', note: 'Every minute each of the 40 instances wants to run the sweeper that releases expired stock reservations. Two runs must not overlap. The lock key is set only if absent (NX), expires after 30 s (PX), and holds a random token.' },
     { from: 'r', to: 'a1', label: 'OK', kind: 'response', note: 'API 1 got the lock.', tag: { a1: 'holder' }, set: { a1: 'good' } },
     { from: 'a2', to: 'r', label: 'SET NX PX 30000', note: 'API 2 asks a moment later.' },
     { from: 'r', to: 'a2', label: 'nil', kind: 'response', note: 'The key exists, so API 2 skips this run. The 30 s expiry means a crashed holder cannot block the job forever.', tag: { a2: 'skipped' } },
@@ -424,7 +427,10 @@ try {
 ```
 
 On the stage, API 1 asks first and gets `OK`. API 2 asks a moment later, gets `nil`, and skips this run.
-Of 40 instances, one sweeps and 39 skip. The `finally` block releases the lock only if the key still
+Every instance that asks while the sweep runs
+skips it. An instance whose timer fires after the release sweeps again: the lock prevents two sweeps at
+the same time, not two in one minute. That is harmless here, since the second finds little or nothing to
+release. The `finally` block releases the lock only if the key still
 holds your token. A plain `DEL` could remove a lock that another instance took after yours expired.
 The token is what makes the release safe, and the expiry is what makes the lock survive a crash.
 
@@ -463,7 +469,7 @@ database rejects a token lower than one it has seen**.
 ```sql
 UPDATE sweeper_state
    SET fence = $1, last_run = now()
- WHERE fence < $1;   -- 0 rows updated means: you lost the lock
+ WHERE fence <= $1;  -- 0 rows updated means: you lost the lock
 ```
 
 ```ts
@@ -550,7 +556,7 @@ maxmemory-policy noeviction
   hops={[
     { from: 'u', to: 'api', label: '5,000 reads/s', note: 'Only the hot catalogue is cached: 400 MB, TTL 5 min plus jitter.' },
     { from: 'api', to: 'r', label: 'GET product:v3', note: 'A 95% hit rate leaves 250 reads a second for Postgres.', tag: { r: '95% hits' }, set: { r: 'good' } },
-    { from: 'api', to: 'db', label: 'miss or fallback', kind: 'data', note: 'Invalidate after the commit. Single-flight and stale copies stop stampedes. A 50 ms timeout, a breaker and a cap of 20 keep Redis optional.' },
+    { from: 'api', to: 'db', label: 'miss or fallback', kind: 'data', note: 'Invalidate after the commit. Single-flight and stale copies stop stampedes. A 50 ms timeout, a breaker and a cap on fallback reads keep Redis optional.' },
     { from: 'api', to: 'rl', label: 'NX PX 30000', note: 'Locks for efficiency, with a token and a lease longer than the job.', tag: { rl: 'lease 30 s' } },
     { at: 'db', note: 'Money and stock are protected by constraints and fencing tokens, not by a Redis lock.', tag: { db: 'decides' }, set: { db: 'good' } },
   ]}

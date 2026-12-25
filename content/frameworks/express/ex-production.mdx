@@ -51,7 +51,7 @@ requests and signals. **Pause**, **Step** and **Replay** sit next to the note.
   hops={[
     { from: 'c', to: 'api', label: 'POST /orders', note: 'Ana is in the middle of an order when the deploy starts.' },
     { from: 'api', to: 'pg', label: 'BEGIN, INSERT', kind: 'data', note: 'The API opened a transaction and has not committed it yet.' },
-    { from: 'orch', to: 'api', label: 'SIGTERM', kind: 'event', note: 'The orchestrator asks the old process to stop. With no handler, Node exits at once.', set: { api: 'down' } },
+    { from: 'orch', to: 'api', label: 'SIGTERM', kind: 'event', note: 'The orchestrator asks the old process to stop. With no handler, nothing finishes the order: the process dies at once or is killed later.', set: { api: 'down' } },
     { from: 'api', to: 'c', label: 'connection reset', kind: 'error', note: 'Ana sees an error, and the transaction rolls back when the connection dies. The order may or may not exist.', set: { c: 'hot' } },
     { from: 'lb', to: 'api', label: 'next request', note: 'Nothing told the balancer the process is gone, so it keeps routing traffic there for seconds.', tag: { lb: '502s' }, set: { lb: 'hot' } },
   ]}
@@ -61,7 +61,9 @@ What does a deploy break that `npm run dev` never does? Say v2 ships at 14:00 wh
 (order 42, 2,800 cents). The orchestrator, the program that runs your containers, starts the new version and
 sends `SIGTERM` to the old one. **`SIGTERM`** is the signal that means "please stop". Node's default is to exit on
 the spot, so the order in flight dies and the balancer, which does not know the process is gone, sends it more
-requests for a few seconds. Those answers are 502s.
+requests for a few seconds. Those answers are 502s. (In a container, where Node is process 1, an unhandled `SIGTERM`
+is ignored instead, and the process is killed about 30 seconds later. The order in flight at that moment dies the
+same way.)
 
 Five pieces fix this, and each has a step below:
 
@@ -143,7 +145,10 @@ const state = { shuttingDown: false };
 app.get('/healthz', (req, res) => res.sendStatus(200));
 
 app.get('/readyz', async (req, res) => {
-  if (state.shuttingDown) return res.sendStatus(503);
+  if (state.shuttingDown) {
+    res.sendStatus(503);
+    return;
+  }
   try {
     await pool.query('SELECT 1');
     res.sendStatus(200);
@@ -233,7 +238,7 @@ Nest](#/frameworks/nest-production-ready).
     { from: 'lb', to: 'api', label: 'GET /products', note: 'The API answers over that connection, which stays open and idle.' },
     { at: 'api', note: 'Node\'s default keepAliveTimeout is 5 s. After 5 s of silence the API closes its end.', tag: { api: 'closed 5 s' }, set: { api: 'down' } },
     { from: 'c', to: 'lb', label: 'GET /orders', note: 'At 5.0 s the next request arrives. The balancer has not noticed the close: for it, the connection is still good for 55 s.', set: { api: 'normal' } },
-    { from: 'lb', to: 'api', label: 'reused socket', kind: 'error', note: 'It writes to the closed socket and gets a reset. The race happens only when the two timers are close.', set: { lb: 'hot' } },
+    { from: 'lb', to: 'api', label: 'reused socket', kind: 'error', note: 'It writes to the closed socket and gets a reset. The race happens only when a request arrives just as the API closes the connection.', set: { lb: 'hot' } },
     { from: 'lb', to: 'c', label: '502 bad gateway', kind: 'error', note: 'The client sees a 502 that appears at random and never in logs. The cure: the API must outlast the balancer.' },
   ]}
 />
@@ -248,12 +253,13 @@ The rule is that the one who is **behind** must wait **longer** than the one in 
 
 ```ts
 server.keepAliveTimeout = 65_000; // 5 s longer than the balancer's 60 s
-server.headersTimeout = 66_000;   // must stay above keepAliveTimeout
+server.headersTimeout = 66_000;   // only old Node versions need this
 ```
 
 Now the balancer is always the first to close an idle connection, so it never writes to a dead socket.
-`headersTimeout` is how long Node waits for the request headers, and Node expects it to be larger than
-`keepAliveTimeout`. Check your balancer's real idle timeout in its docs; 60 s is a common value, not a law.
+`headersTimeout` is how long Node waits for a request's headers. Some old Node versions also counted idle time, so
+many guides set it above `keepAliveTimeout`; it does no harm. Check your balancer's real idle timeout in its docs; 60 s
+is a common value, not a law.
 
 ## Many processes
 <StepMeta short="Replicas" kind="idea" />
@@ -302,7 +308,7 @@ what the shop does. Compare strategies in [Load Balancing](#/system-design/load-
 <StepMeta short="Docker" kind="technique" />
 
 <Flow
-  label="A build stage compiles TypeScript, and a slim runtime stage copies only dist and production dependencies"
+  label="A build stage compiles TypeScript, and a slim runtime stage takes dist, the files the app reads and production dependencies"
   w={24}
   h={10}
   nodes={[
@@ -314,7 +320,7 @@ what the shop does. Compare strategies in [Load Balancing](#/system-design/load-
   hops={[
     { from: 'src', to: 'b', label: 'COPY src', kind: 'data', note: 'The first stage has everything: dev dependencies, the compiler and the sources.' },
     { at: 'b', note: 'npm ci installs the exact versions from the lock file, and tsc writes the JavaScript into dist/.', tag: { b: 'dist/' }, set: { b: 'good' } },
-    { from: 'b', to: 'rt', label: 'COPY dist', kind: 'data', note: 'Only dist/ crosses to the second stage. The compiler and the sources stay behind.' },
+    { from: 'b', to: 'rt', label: 'COPY dist', kind: 'data', note: 'Only dist/ crosses from the build stage. The compiler and the sources stay behind.' },
     { at: 'rt', note: 'This stage installs production dependencies only and runs as the node user, not root.', tag: { rt: 'prod deps' } },
     { from: 'rt', to: 'img', label: 'CMD node', kind: 'response', note: 'The container starts node directly, so SIGTERM reaches your handler.', set: { img: 'good' } },
   ]}
@@ -338,6 +344,9 @@ WORKDIR /app
 COPY package*.json ./
 RUN npm ci --omit=dev
 COPY --from=build /app/dist ./dist
+COPY openapi.yaml ./
+COPY public ./public
+COPY views ./views
 USER node
 EXPOSE 3000
 CMD ["node", "dist/server.js"]
@@ -345,11 +354,13 @@ CMD ["node", "dist/server.js"]
 
 `npm ci` installs exactly what the lock file says, which makes two builds the same. `COPY package*.json` comes
 before the sources, so Docker reuses the install layer until the dependencies change. The last stage sets
-`NODE_ENV=production`, installs without dev packages and copies `dist` from the build stage. `USER node` runs the
-server without root rights.
+`NODE_ENV=production`, installs without dev packages, and copies `dist` from the build stage. It also copies the
+files the app reads while it runs: `openapi.yaml`, the built web shop in `public` and the templates in `views` (from
+[Static Files & Views](#/frameworks/ex-static-views)). Leave out what your app does not use. `USER node` runs the server without root rights.
 
-The last line uses the **exec form**, a JSON array. `CMD ["npm", "start"]` would make npm the main process, and
-npm does not forward `SIGTERM`, so step 4's handler would never run. Config comes in at run time, not in the image.
+The last line uses the **exec form**, a JSON array. `CMD ["npm", "start"]` would put npm and a shell in front of
+your server: two extra processes, and the signal then depends on both passing it on. Starting `node` directly removes
+that doubt. Config comes in at run time, not in the image.
 Pass `DATABASE_URL` and `JWT_SECRET` with `docker run --env-file .env`, and keep `.env` in `.dockerignore`.
 
 ## One request, every piece
@@ -422,7 +433,7 @@ The shop API is ready to run.
 - `NODE_ENV=production` hides stacks from the default error page and, with `npm ci --omit=dev`, keeps dev tools out.
 - `/healthz` says the process is alive, and `/readyz` runs `SELECT 1` and says 503 while the app shuts down.
 - On `SIGTERM`: set the flag, start a 10 s timer, wait 5 s for the balancer, `server.close()`, `closeIdleConnections()`, `pool.end()`, exit.
-- `keepAliveTimeout = 65_000` and `headersTimeout = 66_000` beat a 60 s balancer and end the random 502s.
+- `keepAliveTimeout = 65_000` beats a 60 s balancer and ends the random 502s.
 - JWTs need no shared session store, so replicas only share `JWT_SECRET` and Postgres. Run one process per
   container and scale by replicas.
 - A multi-stage Dockerfile compiles in one stage and runs `node dist/server.js` in another, in exec form so

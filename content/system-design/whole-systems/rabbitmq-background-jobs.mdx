@@ -222,12 +222,12 @@ await ch.consume('email', async (msg) => {
     { from: 'wk', to: 'ep', label: 'send', note: 'The worker calls the email provider.' },
     { from: 'ep', to: 'wk', label: '503', kind: 'error', note: 'The provider is down for a moment. Requeueing at once would hammer it with the same job in a loop.' },
     { from: 'wk', to: 'rt', label: 'publish, attempt 2', kind: 'event', note: 'The worker publishes the job to a retry queue with a TTL of 5 s and nobody consuming it. The attempt counter in a header goes up by one.', tag: { rt: 'waits 5 s' } },
-    { from: 'rt', to: 'q', label: 'expired', kind: 'event', note: 'When the TTL runs out, the message is dead-lettered back to the email queue. RabbitMQ has no per-message delay, so the queue timer does it.', tag: { rt: '60 s next' }, set: { rt: 'active' } },
-    { from: 'q', to: 'wk', label: 'attempt 2', kind: 'event', note: 'Attempt 2 happens 5 s later. If it fails, the next retry queue waits 60 s, then 10 minutes.' },
+    { from: 'rt', to: 'q', label: 'expired', kind: 'event', note: 'When the TTL runs out, the message is dead-lettered back to the email queue. The queue timer supplies the delay, with no need for RabbitMQ 4.3.', tag: { rt: '60 s next' }, set: { rt: 'active' } },
+    { from: 'q', to: 'wk', label: 'attempt 2', kind: 'event', note: 'Attempt 2 happens 5 s later. If it fails, the next retry queue waits 60 s, then 10 minutes. After that it is parked.' },
   ]}
 />
 
-When a job fails because a service is down, when should it run again? Not at once. If the email provider returns `503` and you requeue the job immediately, the same job loops and hammers a provider that is trying to recover. You want a delay, and RabbitMQ has no per-message delay.
+When a job fails because a service is down, when should it run again? Not at once. If the email provider returns `503` and you requeue the job immediately, the same job loops and hammers a provider that is trying to recover. You want a delay. Since RabbitMQ 4.3 a quorum queue can delay returned messages by itself (`x-delayed-retry-type`), with a linear back-off. The way that works on older versions too is below.
 
 The trick uses a queue timer. A **retry queue** has a message **TTL** (time to live, here 5 s), **no consumers**, and a dead-letter exchange that points back at the work queue. A message waits in it until the TTL ends, then RabbitMQ *dead-letters* it, meaning it moves it back to the email queue. Make one retry queue per delay: 5 s, 60 s and 10 min.
 
@@ -235,6 +235,9 @@ The trick uses a queue timer. A **retry queue** has a message **TTL** (time to l
 await ch.assertQueue('retry.5s', {
   durable: true,
   arguments: {
+    'x-queue-type': 'quorum',
+    'x-dead-letter-strategy': 'at-least-once',
+    'x-overflow': 'reject-publish',        // needed for at-least-once
     'x-message-ttl': 5000,
     'x-dead-letter-exchange': '',          // default exchange
     'x-dead-letter-routing-key': 'email',  // back to the work queue
@@ -242,27 +245,37 @@ await ch.assertQueue('retry.5s', {
 });
 ```
 
+By default, dead-lettering can lose a message if a node fails at that moment. The `at-least-once`
+strategy closes that gap for the trip back. Set the same two arguments on the `email` queue too, for
+the trip to the parking lot.
+
 When the worker gets the `503`, it picks the next queue from a counter in a header:
 
 ```ts
 const delays = ['retry.5s', 'retry.60s', 'retry.10m'];
 function retryLater(ch: any, msg: any, attempt: number) {
-  const queue = delays[Math.min(attempt, delays.length) - 1];
-  ch.sendToQueue(queue, msg.content, {
+  // out of retries: dead-letter it to the parking lot
+  if (attempt > delays.length) return ch.nack(msg, false, false);
+  ch.sendToQueue(delays[attempt - 1], msg.content, {
     persistent: true,
     headers: { attempt: attempt + 1 },
+  }, (err: unknown) => {        // ack only after the confirm
+    if (err) ch.reject(msg, true);
+    else ch.ack(msg);
   });
-  ch.ack(msg);
 }
 ```
 
-Attempt 1 failed, so the job goes to `retry.5s` with `attempt: 2` and returns 5 s later. If attempt 2 fails, it waits 60 s, then 10 minutes. The growing delays give the provider time to recover.
+Attempt 1 failed, so the job goes to `retry.5s` with `attempt: 2` and returns 5 s later. If attempt 2 fails, it waits 60 s, then 10 minutes. The growing delays give the provider time to recover. If the fourth attempt fails too, the job is
+dead-lettered to the parking lot (next step). The worker must count here itself: each retry is a new
+message, so RabbitMQ's own delivery count starts again at 0. `ch` is the confirm channel of step 3: a
+crash before the confirm redelivers the original, which at worst gives a duplicate.
 
 ## Poison messages
 <StepMeta short="Poison messages" kind="solution" />
 
 <Flow
-  label="A message that keeps failing is returned to the queue five times; the delivery limit then dead-letters it through the dead-letter exchange to a parking-lot queue where an alarm fires and a replay tool can send it back after a fix"
+  label="A message that keeps failing keeps returning to the queue; past the delivery limit of five it is dead-lettered through the dead-letter exchange to a parking-lot queue where an alarm fires and a replay tool can send it back after a fix"
   w={24}
   h={11}
   nodes={[
@@ -273,8 +286,8 @@ Attempt 1 failed, so the job goes to `retry.5s` with `attempt: 2` and returns 5 
   ]}
   hops={[
     { from: 'q', to: 'wk', label: 'bad job', kind: 'event', note: 'A job with a broken address will never succeed, however long it waits.' },
-    { from: 'wk', to: 'q', label: 'nack, requeue', kind: 'error', note: 'Each failure returns it to the queue. RabbitMQ counts the deliveries.', tag: { q: 'delivery 5' } },
-    { from: 'q', to: 'dlx', label: 'limit reached', kind: 'event', note: 'Once the message has been returned 5 times, the quorum queue dead-letters it instead of delivering again. It would otherwise loop forever.' },
+    { from: 'wk', to: 'q', label: 'reject, requeue', kind: 'error', note: 'Each failure returns it to the queue. RabbitMQ counts the returns.', tag: { q: 'returned 5x' } },
+    { from: 'q', to: 'dlx', label: 'limit reached', kind: 'event', note: 'Once the message has been returned more than 5 times, the quorum queue dead-letters it instead of delivering again. It would otherwise loop forever.' },
     { from: 'dlx', to: 'pl', label: 'route', kind: 'event', note: 'The dead-letter exchange routes it to a parking-lot queue that has no consumers.', tag: { pl: '1 parked' }, set: { pl: 'hot' } },
     { at: 'pl', note: 'Alarm: the parking lot is not empty. A human looks at it, since a poison message is a bug or bad data, not a transient fault.' },
     { from: 'pl', to: 'q', label: 'replay', kind: 'event', note: 'After the fix, a small replay tool moves the messages back to the work queue. Idempotent workers make that safe.', set: { pl: 'good' } },
@@ -283,18 +296,18 @@ Attempt 1 failed, so the job goes to `retry.5s` with `attempt: 2` and returns 5 
 
 A **poison message** is one that can never succeed, such as an email job with a broken address. Waiting does not help. Without a limit, it returns to the queue and fails for ever, using a worker each time.
 
-Put a **delivery limit** on the queue. RabbitMQ counts how often a message is returned. The `x-delivery-limit` of 5 from step 3 says: after 5 returns, stop delivering it and dead-letter it to the `jobs.dlx` exchange, which routes it to a **parking-lot queue**.
+Put a **delivery limit** on the queue. RabbitMQ counts how often a message is returned. The `x-delivery-limit` of 5 from step 3 says: a message may be returned 5 times; on the next return, stop delivering it and dead-letter it to the `jobs.dlx` exchange, which routes it to a **parking-lot queue**.
 
 ```ts
 try {
   await sendEmail(job);
   ch.ack(msg);
 } catch {
-  ch.nack(msg, false, true); // back to the queue; RabbitMQ counts it
+  ch.reject(msg, true); // back to the queue; RabbitMQ counts it
 }
 ```
 
-The `nack` with `requeue` true is the return that RabbitMQ counts. The stage shows the count reaching 5 and the message moving to the parking lot.
+The `reject` with `requeue` true is the return that RabbitMQ counts. (Since RabbitMQ 4.3 a `nack` no longer counts towards the limit, so a `nack` here would loop for ever.) The stage shows the count passing 5 and the message moving to the parking lot.
 
 The parking lot has no consumers. It has an **alarm** on "not empty", because a poison message is a bug or bad data, not a transient fault, and a person must look. It also has a **replay tool**: a small script that moves messages back to the work queue after the cause is fixed. Idempotent workers make that safe. The retry queues of step 5 handle temporary failures, and the parking lot handles the ones that need a person.
 
@@ -410,8 +423,8 @@ What it does not do is remember. Once a message is acked, the broker deletes it.
     { from: 'api', to: 'ex', label: 'email.*', kind: 'event', note: 'Publish with a key and a confirm. Quorum queue, persistent messages.' },
     { from: 'ex', to: 'q', label: 'route', kind: 'event', note: 'Bindings route each job type to its own queue.' },
     { from: 'q', to: 'wk', label: 'job', kind: 'event', note: 'Prefetch 20 for 50 ms jobs, 1 for 5 s jobs. Ack after the work.' },
-    { from: 'wk', to: 'rt', label: 'failed', kind: 'error', note: 'Retry queues with TTLs of 5 s, 60 s and 10 min dead-letter back to the work queue.' },
-    { from: 'q', to: 'pl', label: 'limit 5', kind: 'error', note: 'After 5 deliveries the message is parked and an alarm fires. Replay after a fix.', tag: { pl: 'alarm' }, set: { pl: 'hot' } },
+    { from: 'wk', to: 'rt', label: 'failed', kind: 'error', note: 'Retry queues with TTLs of 5 s, 60 s and 10 min dead-letter back to the work queue. Then the job is parked.' },
+    { from: 'q', to: 'pl', label: 'limit 5', kind: 'error', note: 'Past 5 returns the message is parked and an alarm fires. Replay after a fix.', tag: { pl: 'alarm' }, set: { pl: 'hot' } },
     { at: 'q', note: 'A node loss redelivers unacked jobs, so jobs must be idempotent. Limit low-value queues so one cannot block publishers.', set: { q: 'good' } },
   ]}
 />

@@ -163,7 +163,7 @@ That gives the first design rule. Sending at the plan's full 1,000 a second, the
   ]}
   hops={[
     { from: 'api', to: 'ns', label: 'POST /notifications', note: 'The body names the user, a template, its data and a dedupe key such as order-1042-shipped.' },
-    { from: 'ns', to: 'db', label: 'INSERT', kind: 'data', note: 'The notification table has a unique dedupe key and a status. The row is the record that the request was accepted.', tag: { db: 'queued' } },
+    { from: 'ns', to: 'db', label: 'INSERT', kind: 'data', note: 'The notification table has a unique dedupe key and a status. The row is the record that the request was accepted.', tag: { db: 'accepted' } },
     { from: 'ns', to: 'api', label: '202 Accepted', kind: 'response', note: 'The caller is free in a few milliseconds. 202 means accepted, not delivered.' },
     { from: 'api', to: 'ns', label: 'same dedupe key', note: 'The API retries after a timeout and sends the same request again.', set: { api: 'hot' } },
     { from: 'ns', to: 'db', label: 'INSERT (conflict)', kind: 'data', note: 'The unique key rejects the second row. The service reads the first one instead of creating a second notification.', tag: { db: '1 row' } },
@@ -190,7 +190,7 @@ CREATE TABLE notification (
   id         bigserial PRIMARY KEY,
   user_id    text NOT NULL,
   template   text NOT NULL,
-  status     text NOT NULL DEFAULT 'queued',
+  status     text NOT NULL DEFAULT 'accepted',
   dedupe_key text NOT NULL UNIQUE
 );
 
@@ -199,15 +199,15 @@ VALUES ('u_8841', 'order_shipped', 'order-1042-shipped')
 ON CONFLICT (dedupe_key) DO NOTHING;
 ```
 
-The first insert creates the row with status `queued`. The retry hits the `UNIQUE` key, inserts nothing, and the service reads the first row's id and answers `202` with it again. The key, not application code, is what stops the second row. Callers can retry freely, which is the first half of one visible send.
+The first insert creates the row with status `accepted`. The retry hits the `UNIQUE` key, inserts nothing, and the service reads the first row's id and answers `202` with it again. The key, not application code, is what stops the second row. Callers can retry freely, which is the first half of one visible send.
 
-Two more tables hold the rest: `preferences` (channels, opt-outs and quiet hours per user) and `templates` (the text per channel and language).
+Three more tables hold the rest: `delivery` (one row per notification and channel, with its own status), `preferences` (channels, opt-outs and quiet hours per user) and `templates` (the text per channel and language). The status that workers check and callbacks update is the one in `delivery`, so an email that is sent does not stop the push.
 
 ## High-level design
 <StepMeta short="Design" kind="solution" />
 
 <Flow
-  label="The shop API calls the notification service, which writes the row and puts the message on a queue for each channel; channel workers pick them up and call the providers"
+  label="The shop API calls the notification service, which saves the rows and outbox entries in one transaction; a relay puts a message on a queue for each channel and channel workers pick them up and call the providers"
   w={24}
   h={12}
   nodes={[
@@ -219,16 +219,18 @@ Two more tables hold the rest: `preferences` (channels, opt-outs and quiet hours
     { id: 'wk', label: 'channel workers', x: 19.7, y: 4.5, w: 4, h: 2, kind: 'worker' },
   ]}
   hops={[
-    { from: 'api', to: 'ns', label: 'POST /notifications', note: 'One call from any service. It returns as soon as the row is saved.' },
+    { from: 'api', to: 'ns', label: 'POST /notifications', note: 'One call from any service. It returns as soon as the row and its outbox entries are saved.' },
     { at: 'ns', note: 'The service loads preferences, drops channels the user opted out of, and renders the template for each remaining channel.', tag: { ns: 'prefs + render' } },
-    { from: 'ns', to: ['qe', 'qp'], label: 'message', kind: 'event', note: 'This shopper wants email and push, so one message goes to each queue. SMS is skipped.', tag: { qe: 'order-1042', qp: 'order-1042' } },
+    { from: 'ns', to: ['qe', 'qp'], label: 'message', kind: 'event', note: 'This shopper wants email and push, so a relay sends one outbox entry to each queue. SMS is skipped.', tag: { qe: 'order-1042', qp: 'order-1042' } },
     { from: 'qe', to: 'wk', label: 'email job', note: 'A queue per channel means each one scales on its own and a slow SMS vendor cannot hold up push.' },
     { from: 'qp', to: 'wk', label: 'push job', note: 'Workers are the only code that knows a provider API, so changing vendor touches one place.' },
-    { at: 'wk', note: 'The worker calls the provider and marks the row sent. Slow vendors only slow their own workers, never checkout.', set: { wk: 'good' } },
+    { at: 'wk', note: 'The worker calls the provider and marks that channel\'s delivery row sent. Slow vendors only slow their own workers, never checkout.', set: { wk: 'good' } },
   ]}
 />
 
-How does one accepted request become an email and a push without blocking anyone? The flow has five parts. The **service** checks preferences, renders the template (fills in the data) and writes the row. It then puts one message per allowed channel on that channel's **queue**, as in [Message Queues](#/system-design/queues). **Channel workers** read their queue and call the provider. The caller got its 202 long before any of this.
+How does one accepted request become an email and a push without blocking anyone? The flow has five parts. The **service** checks preferences, renders the template (fills in the data) and writes the rows. Then one message per allowed channel goes on that channel's **queue**, as in [Message Queues](#/system-design/queues). **Channel workers** read their queue and call the provider. The caller got its 202 long before any of this.
+
+The database and the queue are two systems, so a crash between the two writes would lose the message. So the service saves the notification row, its delivery rows and one outbox entry per channel in the same transaction, and a relay sends the entries to the queues, transactional ones first (see [Outbox: DB and Events in Step](#/system-design/outbox-in-practice)).
 
 Take the stage's shopper, who wants email and push but not SMS:
 
@@ -263,7 +265,7 @@ The loop skips SMS, so order 1042 lands on two queues, and one worker per queue 
     { from: 'pv', to: 'wk', label: '429', kind: 'error', note: 'Too many requests. This is temporary: retry, but not at once, or every worker retries together.', set: { wk: 'hot' }, tag: { wk: 'attempt 2' } },
     { at: 'wk', note: 'Backoff doubles the wait (1 s, 2 s, 4 s, capped at 1 hour) and jitter adds a random share, so retries spread out. Doubling reaches the cap after about 1 hour and 12 tries; then one try an hour fills 24 hours, about 35 tries in all.' },
     { from: 'pv', to: 'wk', label: '410 bad token', kind: 'error', note: 'A different kind of error: this device token is dead. Retrying cannot help.', tag: { wk: 'permanent' } },
-    { at: 'wk', note: 'A 4xx like this stops at once: delete the token and mark the row failed. A retry would waste a slot of the 1,000 a second.', set: { wk: 'normal' } },
+    { at: 'wk', note: 'A 4xx like this stops at once: delete the token and mark that delivery row failed. A retry would waste a slot of the 1,000 a second.', set: { wk: 'normal' } },
     { from: 'wk', to: 'dl', label: 'after ~35 tries', kind: 'error', note: 'A transient error that never clears ends here, so a person can look. An alert fires when this queue is not empty.', set: { dl: 'hot' }, tag: { dl: 'alert' } },
   ]}
 />
@@ -279,7 +281,7 @@ function decide(status: number) {
 console.log(decide(429), decide(410), decide(200)); // retry stop done
 ```
 
-On the stage, the 429 means retry and the 410 means stop at once: delete the token, add bad addresses to a suppression list, mark the row `failed`. A retry would waste a slot of your 1,000 a second.
+On the stage, the 429 means retry and the 410 means stop at once: delete the token, add bad addresses to a suppression list, mark that delivery row `failed`. A retry would waste a slot of your 1,000 a second.
 
 For a retry, wait before trying again. *Exponential backoff* doubles the wait each time, and *jitter* adds a random share so workers do not all retry together (see [Timeouts & Retries](#/system-design/timeouts-retries)). How many tries does a 24-hour budget buy, with waits of 1 s, 2 s, 4 s, up to a 1 hour cap?
 
@@ -310,23 +312,23 @@ The waits double to the cap after 12 tries (about 1 hour in total), then one try
   ]}
   hops={[
     { from: 'q', to: 'wk', label: 'order-1042', note: 'The queue delivers at least once: it keeps the message until the worker acknowledges it.' },
-    { from: 'wk', to: 'em', label: 'send, ref 1042', note: 'The worker passes the notification id as an idempotency key or reference, where the provider supports one.' },
+    { from: 'wk', to: 'em', label: 'send, ref 1042', note: 'The worker passes the notification id and channel as an idempotency key or reference, where the provider supports one.' },
     { from: 'em', to: 'wk', label: 'accepted', kind: 'response', note: 'The provider took it. Now the worker only has to record that.' },
-    { at: 'wk', note: 'The worker crashes here, before it updates the row and before it acknowledges the queue. This is the gap.', set: { wk: 'down' }, tag: { wk: 'crash' } },
+    { at: 'wk', note: 'The worker crashes here, before it updates the delivery row and before it acknowledges the queue. This is the gap.', set: { wk: 'down' }, tag: { wk: 'crash' } },
     { from: 'q', to: 'wk', label: 'order-1042 again', kind: 'event', note: 'The visibility timeout ends and the queue redelivers to a healthy worker.', set: { wk: 'normal' }, tag: { wk: '' } },
     { from: 'wk', to: 'em', label: 'send, ref 1042', note: 'Same key as before. A provider with idempotency support drops the duplicate and still answers accepted; one without it sends again.' },
-    { from: 'wk', to: 'db', label: 'UPDATE sent', kind: 'data', note: 'Now the row says sent. A worker that sees sent before sending acknowledges and stops.', set: { db: 'good' }, tag: { db: 'sent' } },
+    { from: 'wk', to: 'db', label: 'UPDATE sent', kind: 'data', note: 'Now the email delivery row says sent. A worker that sees sent before sending acknowledges and stops.', set: { db: 'good' }, tag: { db: 'sent' } },
   ]}
 />
 
-The queue promises **at least once**: it keeps a message until a worker acknowledges it, so a message can arrive twice. How do you keep one shopper from getting two emails? Two checks. The **status row** stops a second send when the first is already recorded. The **provider idempotency key** (your notification id, sent as a reference) stops a second send when the crash came before the row was updated, where the provider supports one. Many email and SMS providers do not.
+The queue promises **at least once**: it keeps a message until a worker acknowledges it, so a message can arrive twice. How do you keep one shopper from getting two emails? Two checks. The **status row** (one per channel) stops a second send when the first is already recorded. The **provider idempotency key** (your notification id plus channel, sent as a reference) stops a second send when the crash came before the row was updated, where the provider supports one. Many email and SMS providers do not.
 
 The stage's crash, in code. The provider here drops a repeated reference, as one with idempotency support does:
 
 ```ts
-const status = new Map([[1042, "queued"]]);
-const accepted = new Set<number>(); // the provider's memory
-function work(id: number, crash = false) {
+const status = new Map([["1042:email", "queued"]]);
+const accepted = new Set<string>(); // the provider's memory
+function work(id: string, crash = false) {
   if (status.get(id) === "sent") return "skip";
   const reply = accepted.has(id) ? "duplicate dropped" : "sent";
   accepted.add(id);
@@ -334,9 +336,9 @@ function work(id: number, crash = false) {
   status.set(id, "sent");
   return reply;
 }
-console.log(work(1042, true)); // crashed before UPDATE
-console.log(work(1042)); // duplicate dropped
-console.log(work(1042)); // skip
+console.log(work("1042:email", true)); // crashed before UPDATE
+console.log(work("1042:email")); // duplicate dropped
+console.log(work("1042:email")); // skip
 ```
 
 First run: the provider accepts, then the worker dies before `status.set`. The queue redelivers. The second run passes the same id, so the provider drops the duplicate, and the row finally says `sent`. A third delivery sees `sent` and stops. Without the provider's help, the second run would have sent again.
@@ -407,18 +409,18 @@ Urgent mail takes its 300 first, so marketing gets the 700 left over. At 700 a s
     { from: 'br', to: 'pa', label: 'send', note: 'Provider A is the cheaper default.' },
     { from: 'pa', to: 'br', label: 'timeout x10', kind: 'error', note: 'Provider A has an outage. Ten calls in a row time out.', set: { pa: 'down', br: 'hot' }, tag: { br: 'OPEN' } },
     { from: 'br', to: 'pb', label: 'send via B', note: 'With the breaker open, calls stop going to A and go to provider B at once. A reset still reaches the phone.', set: { pb: 'good' } },
-    { from: 'pb', to: 'db', label: 'callback: delivered', kind: 'event', note: 'Providers report back by webhook. A delivered callback moves the row from sent to delivered.', set: { db: 'good' }, tag: { db: 'delivered' } },
-    { from: 'pb', to: 'db', label: 'callback: bounced', kind: 'event', note: 'A bounce means the address or number is bad. The row is failed and the address goes on a bounce list, so sending to it stops.', set: { db: 'hot' }, tag: { db: 'bounce list' } },
+    { from: 'pb', to: 'db', label: 'callback: delivered', kind: 'event', note: 'Providers report back by webhook. A delivered callback moves the delivery row from sent to delivered.', set: { db: 'good' }, tag: { db: 'delivered' } },
+    { from: 'pb', to: 'db', label: 'callback: bounced', kind: 'event', note: 'A bounce means the address or number is bad. The delivery row is failed and the address goes on a bounce list, so sending to it stops.', set: { db: 'hot' }, tag: { db: 'bounce list' } },
   ]}
 />
 
-When does "accepted by the provider" become "the shopper has it"? Only when the provider says so. Providers send **callbacks** (also called webhooks): HTTP calls back to you with results such as delivered, bounced and complained. A small endpoint receives them and updates the status row, so support can answer "did my reset go out?".
+When does "accepted by the provider" become "the shopper has it"? Only when the provider says so. Providers send **callbacks** (also called webhooks): HTTP calls back to you with results such as delivered, bounced and complained. A small endpoint receives them and updates that channel's delivery row, so support can answer "did my reset go out?".
 
 ```json
 { "ref": "1042", "event": "bounced", "channel": "sms" }
 ```
 
-A bounce means the address or number is bad. The row becomes `failed` and the address goes on a **bounce list**, so you stop sending to it. That protects the sender's reputation with mail providers.
+A bounce means the address or number is bad. The delivery row becomes `failed` and the address goes on a **bounce list**, so you stop sending to it. That protects the sender's reputation with mail providers.
 
 The other failure is a provider outage. A **circuit breaker** (see [Circuit Breaker: Surviving a Dead Provider](#/system-design/circuit-breaker-in-practice)) counts failures and, past a threshold, *opens*: it stops calling the sick provider. Follow the stage with 12 SMS sends while provider A is down:
 
@@ -451,14 +453,14 @@ The first 10 calls time out on A, and the tenth opens the breaker. Calls 11 and 
   ]}
   hops={[
     { from: 'api', to: 'ns', label: 'dedupe key', note: 'Accept in milliseconds, with a dedupe key so a retry makes no second row.' },
-    { at: 'ns', note: 'Check preferences, render, write the row.', tag: { ns: 'row saved' } },
+    { at: 'ns', note: 'Check preferences, render, write the rows and outbox entries.', tag: { ns: 'rows saved' } },
     { from: 'ns', to: 'q', label: 'by priority', kind: 'event', note: 'Separate queues per channel and priority, so urgent mail never waits behind a campaign.' },
     { from: 'q', to: 'wk', label: 'job', note: 'Workers take tokens from a bucket sized to the provider plan.' },
     { at: 'wk', note: 'Retry temporary errors with backoff, stop on permanent ones, dead-letter the rest. A status row and a provider id make a repeat nearly invisible.', set: { wk: 'good' }, tag: { wk: 'at-least-once' } },
   ]}
 />
 
-Follow one notification through the stage. The shop API sends order 1042's request with a dedupe key. The service accepts it in milliseconds, checks preferences, renders the template and writes the row. It queues the message by channel and priority. A worker takes a token, calls the provider, and the callback later marks the row `delivered`.
+Follow one notification through the stage. The shop API sends order 1042's request with a dedupe key. The service accepts it in milliseconds, checks preferences, renders the template and writes the rows and outbox entries. A relay queues each message by channel and priority. A worker takes a token, calls the provider, and the callback later marks the row `delivered`.
 
 Accept fast with a **dedupe key**. **Queue** per channel and priority. **Throttle** to the provider plan, so a 10M campaign takes hours and resets still take seconds. **Retry** temporary errors, **stop** on permanent ones. Use a **status row and a provider id** so at-least-once looks like once. **Fail over** to a second provider.
 

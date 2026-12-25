@@ -78,10 +78,10 @@ In plain words: tell Ana her order is placed, and send the email some other way.
     { id: 'm', label: 'email server', x: 18.5, y: 6.8, w: 5, h: 2, kind: 'external' },
   ]}
   hops={[
-    { from: 'svc', to: 'bus', label: 'order.created', kind: 'event', note: 'After saving, the service emits an event and does not wait for anyone. The call returns at once.' },
-    { at: 'svc', note: 'The handler goes on and answers 201. The service has no idea who listens.', tag: { svc: 'done' } },
+    { from: 'svc', to: 'bus', label: 'order.created', kind: 'event', note: 'After saving, the service emits an event. emit starts the listeners and does not wait for their promises.' },
     { from: 'bus', to: 'l', label: 'OrderCreatedEvent', kind: 'event', note: 'The emitter calls every listener registered for the name order.created.' },
     { from: 'l', to: 'm', label: 'send email', kind: 'data', note: 'The listener does the slow work on its own.' },
+    { at: 'svc', note: 'The email is still being sent when the handler answers 201. The service has no idea who listens.', tag: { svc: 'done' } },
   ]}
 />
 
@@ -120,6 +120,9 @@ service no longer imports the mailer, and a second listener (analytics, say) joi
 `OrdersService`. This is the observer pattern from
 [Observer & Events](#/backend/dp-observer-events), with Nest doing the wiring.
 
+`emit` calls listeners synchronously, so only what comes after an `await` runs outside the request's
+way.
+
 ## What events don't promise
 <StepMeta short="No promises" kind="idea" />
 
@@ -135,8 +138,8 @@ service no longer imports the mailer, and a second listener (analytics, say) joi
   ]}
   hops={[
     { from: 'svc', to: 'pg', label: 'INSERT order 42', kind: 'data', note: 'The order is committed.', tag: { pg: 'saved' } },
-    { from: 'svc', to: 'bus', label: 'order.created', kind: 'event', note: 'The event sits in the memory of this one process.' },
-    { at: 'bus', note: 'The server is killed by a deploy before the listener runs. Everything in memory disappears.', tag: { bus: 'lost' }, set: { bus: 'down', l: 'down' } },
+    { from: 'svc', to: 'bus', label: 'order.created', kind: 'event', note: 'The listener starts, and its unfinished work lives only in the memory of this one process.' },
+    { at: 'bus', note: 'The server is killed by a deploy before the listener finishes. Everything in memory disappears.', tag: { bus: 'lost' }, set: { bus: 'down', l: 'down' } },
     { at: 'pg', note: 'After the restart, order 42 exists, and no email was ever sent. Nothing records that one is missing.', tag: { pg: 'no email' } },
   ]}
 />
@@ -145,8 +148,8 @@ What does `emit` guarantee? Very little. The events of `@nestjs/event-emitter` a
 function call dressed up as a message. That has consequences:
 
 - **Same process only.** A listener in another instance, or another service, never hears it.
-- **Lost on a crash.** The event lives in memory. If the process dies between the commit and the
-  listener, the work is never done and never retried.
+- **Lost on a crash.** The work lives in memory. If the process dies before the listener finishes,
+  the work is never done and never retried.
 - **No retry.** If `sendConfirmation` throws, nobody calls it again. Errors in a listener also need
   handling in the listener, or they can be lost silently.
 - **No order guarantee** across different events, and no limit on how many pile up.
@@ -157,7 +160,7 @@ expects. For that you need the event to live somewhere that survives a restart. 
 consistency is the outbox of [Outbox & Reliable Events](#/backend/dp-outbox), and the practical
 tool is a queue, in step 5.
 
-<Callout kind="remember">An in-process event is a function call that the caller does not wait for. It does not survive a crash.</Callout>
+<Callout kind="remember">An in-process event is a function call whose async work the caller does not wait for. It does not survive a crash.</Callout>
 
 ## Scheduled jobs
 <StepMeta short="Cron" kind="technique" />
@@ -216,7 +219,7 @@ cron method only **enqueue** one job, and let a queue deliver it to a single wor
   nodes={[
     { id: 'svc', label: 'OrdersService', sub: '@InjectQueue', x: 0.5, y: 3.8, w: 5.5, h: 2, kind: 'server' },
     { id: 'q', label: 'email queue', sub: 'BullMQ', x: 9.5, y: 3.8, w: 5, h: 2, kind: 'queue' },
-    { id: 'redis', label: 'Redis', sub: 'stores jobs on disk', x: 18.5, y: 0.8, w: 5, h: 2, kind: 'cache' },
+    { id: 'redis', label: 'Redis', sub: 'outside the app process', x: 18.5, y: 0.8, w: 5, h: 2, kind: 'cache' },
     { id: 'c', label: 'Ana', x: 0.5, y: 8.4, w: 4, h: 1.8, kind: 'client' },
   ]}
   hops={[
@@ -256,6 +259,8 @@ await this.emailQueue.add(
 `add(name, data, options)` stores one job. Keep `data` small and plain: an id, not the whole order,
 because it is serialised to JSON. The options are step 7. The call returns once Redis has the job.
 That is why it is fast, and why the job survives: it is no longer in this process.
+Redis itself lives in memory, so turn on its append-only file (AOF) if a Redis crash must not lose
+jobs.
 
 ## A processor
 <StepMeta short="Processor" kind="technique" />
@@ -321,7 +326,7 @@ property the cron of step 4 lacked, and why a cron method often does nothing exc
     { from: 'q', to: 'p', label: 'attempt 1', kind: 'event', note: 'The worker runs process() for the first time.' },
     { from: 'p', to: 'm', label: 'send', kind: 'data', note: 'The mail server is down.' },
     { from: 'm', to: 'p', label: 'timeout', kind: 'error', note: 'process() throws. The job is not lost: it is marked failed for this attempt.', tag: { q: 'failed 1' } },
-    { at: 'q', note: 'With an exponential backoff of 1000 ms the retry waits 1 s, then 2 s, then 4 s. The server gets time to recover instead of being hit again at once.', tag: { q: 'wait 1 s' } },
+    { at: 'q', note: 'With an exponential backoff of 1000 ms the first retry waits 1 s and the second 2 s. The server gets time to recover instead of being hit again at once.', tag: { q: 'wait 1 s' } },
     { from: 'q', to: 'p', label: 'attempt 3', kind: 'event', note: 'After two failures the third attempt runs.' },
     { from: 'p', to: 'm', label: 'send', kind: 'data', note: 'This time the server answers.', set: { m: 'good' } },
     { from: 'p', to: 'f', label: 'only if all fail', kind: 'error', note: 'If the third attempt also failed, the job would move to the failed set. It stays there to be looked at, not retried forever.', set: { f: 'normal' } },

@@ -124,7 +124,7 @@ If `SendMessage` itself fails, the handler answers 500. That is the one case whe
   hops={[
     { from: 'api', to: 'std', label: 'send email', kind: 'event', note: 'An email job is independent of every other one. Standard queues give very high throughput, and best-effort order is fine.', tag: { std: 'any order' } },
     { from: 'api', to: 'fifo', label: 'paid, order 1042', kind: 'event', note: 'Fulfilment events for an order must keep their order: paid, then packed, then shipped. The message group id is the order id.', tag: { fifo: 'group = order' } },
-    { at: 'fifo', note: 'FIFO delivers one order\'s messages in order and keeps one in flight per group. Across 300 orders/s there are thousands of groups, so work still runs in parallel.', set: { fifo: 'active' } },
+    { at: 'fifo', note: 'FIFO delivers one order\'s messages in order, and holds back the rest of a group while some are in flight. Across 300 orders/s there are thousands of groups, so work still runs in parallel.', set: { fifo: 'active' } },
     { from: 'std', to: 'wk', label: 'email job', kind: 'event', note: 'Standard is at-least-once, so the odd duplicate is possible. The consumer must cope.' },
     { from: 'fifo', to: 'wk', label: 'order 1042', kind: 'event', note: 'FIFO dedupes within a 5-minute window using a deduplication id. That window covers publisher retries, not a replay an hour later.', tag: { fifo: '5 min dedupe' } },
     { at: 'wk', note: 'FIFO has lower throughput limits than Standard, so use it for the streams where order matters, not for everything.', set: { wk: 'good' } },
@@ -144,7 +144,8 @@ await sqs.send(new SendMessageCommand({
 }));
 ```
 
-Messages with group `1042` are delivered in order, and only one is in flight per group. But 300 orders/s means thousands of groups, so different orders still run in parallel. The deduplication id makes a publisher retry within 5 minutes a no-op, but it does not cover a replay an hour later. One group id for everything would turn the queue into a single lane, so use FIFO only for streams where order matters.
+Messages with group `1042` are delivered in order. One receive can return several of them, and SQS then
+holds back the rest of the group until those are deleted or reappear. But 300 orders/s means thousands of groups, so different orders still run in parallel. The deduplication id makes a publisher retry within 5 minutes a no-op, but it does not cover a replay an hour later. One group id for everything would turn the queue into a single lane, so use FIFO only for streams where order matters.
 
 ## Visibility timeout and long polling
 <StepMeta short="Visibility" kind="technique" />
@@ -159,7 +160,7 @@ Messages with group `1042` are delivered in order, and only one is in flight per
   ]}
   hops={[
     { from: 'wk', to: 'q', label: 'Receive, wait 20 s', note: 'Long polling: the call waits up to 20 s for a message. 20 workers on short polling make about 200 empty calls a second when idle; with long polling it is about 1.', tag: { wk: 'long poll' } },
-    { from: 'q', to: 'wk', label: 'message', kind: 'event', note: 'It arrives and becomes invisible for 30 s. The default is 30 s; p99 work here is 6 s, so that has room.', tag: { q: 'hidden 30 s' } },
+    { from: 'q', to: 'wk', label: 'message', kind: 'event', note: 'It arrives and becomes invisible for 30 s. The default is 30 s; p99 work here is 6 s, so that has room for one message.', tag: { q: 'hidden 30 s' } },
     { at: 'wk', note: 'This order is big and needs 45 s. It would reappear at 30 s and a second worker would start it too.', tag: { wk: '45 s job' }, set: { wk: 'hot' } },
     { from: 'wk', to: 'q', label: 'ChangeVisibility', note: 'At 20 s the worker asks for 30 more seconds with ChangeMessageVisibility. It can ask again while it works.', tag: { q: 'hidden +30 s' } },
     { from: 'wk', to: 'q', label: 'DeleteMessage', note: 'Done at 45 s: only now does the worker delete the message. A crashed worker never deletes, so the message returns.', set: { wk: 'good' } },
@@ -168,7 +169,10 @@ Messages with group `1042` are delivered in order, and only one is in flight per
 
 How does SQS stop two workers from taking the same message? When a worker receives a message, SQS hides it from every other worker for the **visibility timeout**, 30 s by default. If the worker deletes the message in that time, it is gone. If not, the message reappears. A crashed worker never deletes, so its message comes back.
 
-Size the timeout from the p99 work time (99 of 100 jobs are faster). Here p99 is 6 s, so 30 s has room. With Lambda as the consumer, AWS advises at least **6 × the function timeout**: a 30 s function means 180 s.
+Size the timeout from the p99 work time (99 of 100 jobs are faster). Here p99 is 6 s, so 30 s has room.
+That holds for one message. A batch shares one clock: it starts for all ten at the receive, so ten 2 s
+jobs handled one by one already use 20 s. Handle a batch in parallel (step 5), or size the timeout for
+the whole batch. With Lambda as the consumer, AWS advises at least **6 × the function timeout**: a 30 s function means 180 s.
 
 ```ts
 const { Messages = [] } = await sqs.send(new ReceiveMessageCommand({
@@ -221,7 +225,7 @@ Delete **only the successes**.
 
 ```ts
 const done: { Id: string; ReceiptHandle: string }[] = [];
-for (const msg of Messages) {
+await Promise.all(Messages.map(async (msg) => {
   try {
     await handle(msg);
     done.push({
@@ -231,7 +235,7 @@ for (const msg of Messages) {
   } catch (err) {
     console.error('failed', msg.MessageId); // left to return
   }
-}
+}));
 if (done.length > 0) {
   await sqs.send(new DeleteMessageBatchCommand({
     QueueUrl: WEBHOOKS_URL, Entries: done,
@@ -239,7 +243,10 @@ if (done.length > 0) {
 }
 ```
 
-`Messages` comes from the receive in step 4. Nine messages land in `done` and are deleted in one call. Message 7 stays. It returns after the visibility timeout, and that receive counts toward the redrive limit in step 6.
+`Messages` comes from the receive in step 4. Nine messages land in `done` and are deleted in one call. Message 7 stays. It returns after the visibility timeout, and that receive counts toward the redrive limit in step 6. The ten run in parallel, so the batch takes
+about as long as its slowest job. On a FIFO queue, handle each group in order and stop at its first
+failure, leaving the later messages of that group undeleted, or `shipped` can be processed before
+`packed`.
 
 With Lambda you do not call delete yourself. Enable `ReportBatchItemFailures` and return the failed ids, and Lambda retries only those:
 
@@ -302,7 +309,7 @@ The command takes the DLQ as its source, and the messages return to the queue th
   h={12}
   nodes={[
     { id: 'api', label: 'shop API', x: 0, y: 4.5, w: 4, h: 2, kind: 'server' },
-    { id: 'sns', label: 'order-paid topic', sub: 'SNS', x: 7.5, y: 4.5, w: 5, h: 2, kind: 'pattern' },
+    { id: 'sns', label: 'order-paid topic', sub: 'SNS FIFO', x: 7.5, y: 4.5, w: 5, h: 2, kind: 'pattern' },
     { id: 'f', label: 'fulfilment queue', x: 18, y: 0.5, w: 5.5, h: 2, kind: 'queue' },
     { id: 'm', label: 'email queue', x: 18, y: 4.5, w: 5.5, h: 2, kind: 'queue' },
     { id: 'a', label: 'analytics queue', x: 18, y: 8.5, w: 5.5, h: 2, kind: 'queue' },
@@ -324,7 +331,9 @@ The stage shows `order.paid` published once and copied to the fulfilment, email 
 - **Email** has a looser alarm and its own retry settings. A slow email provider fills the email queue only.
 - **Analytics** can fall behind an hour without harm.
 
-The API does not know who listens. Adding a fourth consumer is a new subscription, not a deploy of the publisher. The order-paid events here also feed the pipeline of [Order Processing with a Queue](#/system-design/queue-order-processing).
+The API does not know who listens. Adding a fourth consumer is a new subscription, not a deploy of the publisher. Because the fulfilment queue is FIFO (step 3), the topic must be a FIFO
+topic too, published with the order id as `MessageGroupId` and a deduplication id; a FIFO topic can feed Standard queues as
+well. The order-paid events here also feed the pipeline of [Order Processing with a Queue](#/system-design/queue-order-processing).
 
 ## Scale and alarm on age
 <StepMeta short="Scale on age" kind="technique" />
@@ -350,7 +359,8 @@ The API does not know who listens. Adding a fourth consumer is a new subscriptio
 
 When should the worker pool grow? The signal is **`ApproximateAgeOfOldestMessage`**, the CloudWatch metric for how long the oldest message has waited. It is the delay a customer would feel. A 60 s alarm says the workers are behind.
 
-To decide how many workers, scale on **backlog per worker**. With a 30 s age target and 2 s of work per message, one worker should hold at most 30 ÷ 2 = 15 messages. Then add a **cap**. Scaling on backlog alone would grow the pool until it knocked over the orders database, which takes 400 concurrent handlers through its pooler.
+To decide how many workers, scale on **backlog per worker**. With a 30 s age target and 2 s of work per message, one worker should hold at most 30 ÷ 2 = 15 messages. Then add a **cap**. Here a worker means one handler slot: a process
+that handles a batch of 10 in parallel counts as 10. Scaling on backlog alone would grow the pool until it knocked over the orders database, which takes 400 concurrent handlers through its pooler.
 
 ```ts
 const perWorker = (targetAgeSec: number, jobSec: number) =>
@@ -428,7 +438,7 @@ If the shop is on AWS and wants no servers, SQS is the default. If many services
   hops={[
     { from: 'pp', to: 'api', label: 'webhook', note: 'Answer fast: verify the signature, enqueue, 200 in about 10 ms.' },
     { from: 'api', to: 'q', label: 'SendMessage', kind: 'event', note: 'Standard for independent jobs. FIFO with the order id as group when order matters.' },
-    { from: 'q', to: 'wk', label: 'batch of 10', kind: 'event', note: 'Long polling, a visibility timeout from the p99 work time, extended for long jobs.' },
+    { from: 'q', to: 'wk', label: 'batch of 10', kind: 'event', note: 'Long polling, a visibility timeout from the p99 work time of a batch, extended for long jobs.' },
     { from: 'wk', to: 'db', label: 'writes', kind: 'data', note: 'Delete only the successes. Cap the workers at what the database takes: 400.', set: { wk: 'good' } },
     { from: 'q', to: 'dlq', label: 'after 5 receives', kind: 'error', note: 'maxReceiveCount 5, a DLQ with longer retention, an alarm, and redrive after the fix.', tag: { dlq: 'alarm' }, set: { dlq: 'hot' } },
     { at: 'q', note: 'Alarm on the age of the oldest message. SQS has no replay, so history needs another tool.', tag: { q: 'under 60 s' } },
@@ -437,6 +447,6 @@ If the shop is on AWS and wants no servers, SQS is the default. If many services
 
 - The webhook handler **verifies, enqueues, answers**: 10 ms instead of 2 s, so 3 requests open instead of 600.
 - **Standard** for independent jobs; **FIFO** with the order id as the message group when order matters.
-- Visibility timeout from the p99 work time (6 × the function timeout with Lambda), extended for long jobs; **long polling** at 20 s.
+- Visibility timeout from the p99 work time of a batch (6 × the function timeout with Lambda), extended for long jobs; **long polling** at 20 s.
 - Delete only **successes** in a batch; **maxReceiveCount** 5, a DLQ with longer retention, redrive after the fix.
 - Alarm and scale on the **age** of the oldest message, with a cap that protects the database. No replay: see Kafka.

@@ -44,7 +44,7 @@ timeout, how many connections.
     { from: 'u', to: 'api', label: '300 orders/s', note: 'Sale day: 300 orders a second for the first 10 minutes, and the hero mug is in most of them.', tag: { u: '300/s' } },
     { from: 'api', to: 'db', label: 'UPDATE stock', kind: 'data', note: 'Every order updates the same row. Postgres lets one transaction hold a row at a time, so the others wait for the lock.' },
     { at: 'db', note: 'Each transaction holds the lock for about 5 ms. 1 s / 5 ms = 200 updates a second, the most this row can ever take.', tag: { db: '200/s max' }, set: { db: 'hot' } },
-    { at: 'db', note: '300 arrive, 200 leave: 100 a second join the line. After 10 s, 1,000 transactions wait, each holding a connection.', tag: { db: '1,000 waiting' } },
+    { at: 'db', note: '300 arrive, 200 leave: 100 a second join the line. After 10 s, 1,000 orders wait: the first hold every pooled connection, the rest queue for one.', tag: { db: '1,000 waiting' } },
     { from: 'db', to: 'api', label: 'slow, then 504', kind: 'error', note: 'Waiters hold pooled connections, so even requests that touch other rows queue up. One row has slowed the whole API.', tag: { api: 'pool full' }, set: { api: 'down' } },
   ]}
 />
@@ -56,8 +56,8 @@ so every update to the hero mug's stock row runs strictly one after another, and
 
 That gives a ceiling you can compute: **throughput = 1 / lock time**. The stage uses 5 ms of lock time.
 One second holds 1000 ms, and each update takes 5 of them, so the row can do 200 updates a second.
-Orders arrive at 300 a second, so 100 a second join the line. After 10 seconds, 1,000 transactions are
-waiting, and each one holds a pooled connection.
+Orders arrive at 300 a second, so 100 a second join the line. After 10 seconds, 1,000 orders are
+waiting. The first of them hold every pooled connection, and the rest queue for one.
 
 ```ts
 const ceiling = (lockMs: number) => 1000 / lockMs; // updates per second
@@ -314,7 +314,7 @@ function.
 <StepMeta short="Retry and order" kind="case" />
 
 <Flow
-  label="Two checkouts lock two SKUs in opposite order and deadlock; Postgres aborts one with code 40P01 and the aborted checkout retries after a short random delay"
+  label="Two checkouts lock two SKUs in opposite order and deadlock; with no lock timeout set, Postgres aborts one with code 40P01 and the aborted checkout retries after a short random delay"
   w={24}
   h={11}
   nodes={[
@@ -327,8 +327,8 @@ function.
     { from: 'b', to: 'db', label: 'lock SKU 9', kind: 'data', note: 'Checkout B has the same two items but its cart lists them the other way round.', tag: { b: 'holds 9' } },
     { from: 'a', to: 'db', label: 'wants SKU 9', kind: 'data', note: 'A waits for B, and...' },
     { from: 'b', to: 'db', label: 'wants SKU 7', kind: 'data', note: '...B waits for A. Neither can move.', set: { db: 'hot' } },
-    { from: 'db', to: 'b', label: '40P01 deadlock', kind: 'error', note: 'After deadlock_timeout (1 s by default) Postgres picks a victim and aborts it. A continues.', set: { b: 'down' }, tag: { b: '' } },
-    { at: 'b', note: 'The app retries 40P01 and 40001 up to 3 times, waiting 20-40 ms, then 40-80 ms, with random jitter. Sorting SKUs before locking (7, then 9) stops the deadlock from forming at all.', tag: { b: 'retry x3' }, set: { b: 'good', db: 'normal' } },
+    { from: 'db', to: 'b', label: '40P01 deadlock', kind: 'error', note: 'Without a lock_timeout, after deadlock_timeout (1 s by default) Postgres picks a victim and aborts it. With the 200 ms limit of step 5, the waiter fails first, with 55P03.', set: { b: 'down' }, tag: { b: '' } },
+    { at: 'b', note: 'The app tries 40P01 and 40001 up to 3 times in all, waiting 20-40 ms, then 40-80 ms, with random jitter. Sorting SKUs before locking (7, then 9) stops the deadlock from forming at all.', tag: { b: '3 tries' }, set: { b: 'good', db: 'normal' } },
   ]}
 />
 
@@ -338,23 +338,26 @@ mug. Each waits for the other, so neither can move. After `deadlock_timeout` (1 
 picks a victim, aborts it with code **`40P01`**, and lets the other continue. The second retryable error
 is **`40001`**, a serialization failure from step 2.
 
-Retry only those two. Retry the **whole transaction**, up to 3 times, with exponential delay and
+With step 5's `lock_timeout` of 200 ms, checkout gives up with `55P03` before the 1 s deadlock check
+runs, so the cycle is broken by the timeout. You see `40P01` in transactions with no `lock_timeout`, or
+one longer than `deadlock_timeout`.
+
+Retry only those two. Try the **whole transaction** up to 3 times, with exponential delay and
 *jitter* (a random amount added to each wait), so two victims do not collide again at the same instant.
 After 3 tries, return an error.
 
 ```ts
-const attempts = [1, 2, 3];
-for (const n of attempts) {
+const waits = [1, 2];
+for (const n of waits) {
   const base = 20 * 2 ** (n - 1);
   console.log(n, `${base}-${base * 2} ms`);
 }
 // 1 20-40 ms
 // 2 40-80 ms
-// 3 80-160 ms
 console.log([9, 7].sort((a, b) => a - b)); // [ 7, 9 ]
 ```
 
-The loop prints the window each retry waits in; the real delay is a random value inside it. The last
+The loop prints the window before each of the 2 retries; the real delay is a random value inside it. The last
 line is the real cure: sort the SKUs before you lock them.
 
 Retrying fixes the symptom. The cure is **a fixed lock order**. If A and B both lock 7, then 9, one of
@@ -552,7 +555,7 @@ The `idle_in_transaction_session_timeout` from step 5 covers the sessions that w
   hops={[
     { from: 'u', to: 'api', label: '300 orders/s', note: 'Throughput on one row is 1 / lock time, so measure the lock, not the average.' },
     { from: 'api', to: 'pool', label: '800 conns', note: 'Pool math: 40 x 20 = 800 against max_connections 200, so a pooler lends about 40.' },
-    { from: 'pool', to: 'db', label: 'UPDATE RETURNING', kind: 'data', note: 'Short conditional transactions with lock_timeout 200 ms; retry 40001 and 40P01 up to 3 times; sort locks.', tag: { db: '1 ms lock' }, set: { db: 'good' } },
+    { from: 'pool', to: 'db', label: 'UPDATE RETURNING', kind: 'data', note: 'Short conditional transactions with lock_timeout 200 ms; try 40001 and 40P01 up to 3 times; sort locks.', tag: { db: '1 ms lock' }, set: { db: 'good' } },
     { at: 'db', note: 'Still too hot? Split the SKU into 10 bucket rows.', tag: { db: '10 buckets' } },
     { from: 'api', to: 'rep', label: 'reports, history', note: 'Replicas for reads that can be stale; the primary for read-your-writes. Alert on the oldest transaction.', set: { rep: 'good' } },
   ]}
@@ -567,6 +570,6 @@ is a limit you can compute or set.
   constraint for coupons, Repeatable Read on a replica for reports, Serializable plus retries for multi-row rules.
 - **Timeouts are guardrails**: `lock_timeout`, `statement_timeout` and `idle_in_transaction_session_timeout` turn a
   queue into a fast, visible failure.
-- **Retry 40001 and 40P01 up to 3 times** with jitter, and lock rows in a fixed order.
+- **Try 40001 and 40P01 up to 3 times** with jitter, and lock rows in a fixed order.
 - **Count connections**: 40 x 20 = 800 against 200 means a transaction-mode pooler sized to the cores.
 - **Replicas are behind**: read your own writes from the primary, and keep long transactions off it.

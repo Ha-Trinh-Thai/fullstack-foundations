@@ -187,7 +187,7 @@ Where do these settings go? In `/etc/docker/daemon.json`, the daemon's configura
   ]}
   hops={[
     { from: 'sam', to: 'lb', label: 'drain api-1', kind: 'event', note: 'First the host leaves rotation. New requests go to api-2, and requests in flight on api-1 finish.', tag: { a1: 'drained' } },
-    { from: 'sam', to: 'a1', label: 'pull, up -d', kind: 'event', note: 'Pull the new digest and recreate the container. Compose replaces only a service whose definition changed.', set: { a1: 'active' } },
+    { from: 'sam', to: 'a1', label: 'pull, up -d', kind: 'event', note: 'Pull the new digest, keep a name on the running release, then recreate the container. Compose replaces only a service whose definition changed.', set: { a1: 'active' } },
     { at: 'a1', note: 'Wait until docker ps says healthy and /readyz answers. Starting is not the same as ready: the app has to connect to db-1.', tag: { a1: 'healthy' }, set: { a1: 'good' } },
     { from: 'lb', to: 'a1', label: 'GET /readyz', kind: 'data', note: 'The balancer checks it too, then sends traffic again. api-2 served alone the whole time.', tag: { a1: 'in rotation' } },
     { from: 'sam', to: 'a2', label: 'repeat on api-2', kind: 'event', note: 'Only after api-1 proves healthy does api-2 get the same steps. A bad image then takes down one host, not both.', set: { a2: 'active' } },
@@ -200,11 +200,21 @@ How do you replace the container without dropping requests? One host at a time, 
 cd /srv/shop-api
 git pull --ff-only
 docker compose pull api
+
+# Name the healthy release before replacing it, so prune keeps it
+live=$(docker compose ps -q api)
+state=$(docker inspect -f '{{.State.Health.Status}}' "$live")
+old=$(docker inspect -f '{{.Config.Image}}' "$live")
+new=$(docker compose config --images)
+if [ "$state" = healthy ] && [ "$old" != "$new" ]; then
+  docker tag "$old" shop-api:previous
+fi
+
 docker compose up -d --wait api
 curl -fsS http://10.0.1.11:3000/readyz
 ```
 
-`git pull` fetches the release commit, which holds the new digest. `docker compose pull api` downloads the image first, so the swap takes seconds. `up -d` recreates the container only if its definition changed, and `--wait` blocks until the service is healthy (or fails), so a script stops when the new version does not come up. The `curl` checks readiness from outside the container; `-f` turns an HTTP error into a failing exit code. Then the balancer adds the host back, and you repeat on `api-2` ([Rolling & Blue-Green Deploys](#/devops/ops-rolling-blue-green) covers the balancer side and how the 30-second grace period lets the old container finish its drain).
+`git pull` fetches the release commit, which holds the new digest. `docker compose pull api` downloads the image first, so the swap takes seconds. The lines after it give the running release a second name, `shop-api:previous`, which step 7 relies on. They skip an unhealthy container and a rerun of the same release, so neither replaces the good name. On a host's first deploy there is no container yet, so leave them out. `up -d` recreates the container only if its definition changed, and `--wait` blocks until the service is healthy (or fails), so a script stops when the new version does not come up. The `curl` checks readiness from outside the container; `-f` turns an HTTP error into a failing exit code. Then the balancer adds the host back, and you repeat on `api-2` ([Rolling & Blue-Green Deploys](#/devops/ops-rolling-blue-green) covers the balancer side and how the 30-second grace period lets the old container finish its drain).
 
 ## Rollback is the previous digest
 <StepMeta short="Rollback" kind="solution" />
@@ -223,7 +233,7 @@ curl -fsS http://10.0.1.11:3000/readyz
     { at: 'a1', note: 'up -d --wait reports unhealthy. api-2 is untouched and still serves everything, so there is no outage.', tag: { a1: 'unhealthy' }, set: { a1: 'down' } },
     { from: 'sam', to: 'git', label: 'git revert', kind: 'event', note: 'The previous digest is one commit back. Reverting the release commit puts that exact line back.' },
     { from: 'git', to: 'sam', label: 'old digest', kind: 'response', note: 'The file names the image that ran yesterday, byte for byte. No rebuild, no guess about what the tag meant.', set: { sam: 'good' } },
-    { from: 'sam', to: 'a1', label: 'pull, up -d --wait', kind: 'event', note: 'The same two commands. The old image is probably still on the host, so the swap takes seconds.', tag: { a1: 'old digest' }, set: { a1: 'good' } },
+    { from: 'sam', to: 'a1', label: 'pull, up -d --wait', kind: 'event', note: 'The same two commands. The deploy tagged the old image shop-api:previous, so it is still on the host and the swap takes seconds.', tag: { a1: 'old digest' }, set: { a1: 'good' } },
   ]}
 />
 
@@ -246,20 +256,20 @@ Two conditions make this safe. The registry must still hold the old digest (rete
   ]}
   hops={[
     { from: 'sam', to: 'dd', label: 'docker system df', kind: 'request', note: 'Measure before you delete. It shows images, containers, volumes and build cache, with how much of each is reclaimable.' },
-    { from: 'dd', to: 'img', label: 'image prune', kind: 'event', note: 'Each deploy leaves the previous image on disk. docker image prune removes dangling ones, and -a removes every image no container uses.', set: { img: 'good' } },
+    { from: 'dd', to: 'img', label: 'image prune', kind: 'event', note: 'Old releases pile up. With the classic image store, plain image prune removes unused images with no tag. The previous release has one, shop-api:previous, so it stays.', set: { img: 'good' } },
     { from: 'dd', to: 'cache', label: 'builder prune', kind: 'event', note: 'docker builder prune clears build cache. A production host that only pulls images has little, a build host a lot.', set: { cache: 'good' } },
-    { at: 'dd', note: 'Keep the last release or two, so a rollback pulls nothing. Never prune volumes on a host that holds data.', set: { dd: 'active' } },
+    { at: 'dd', note: 'The running release and shop-api:previous stay, so a rollback finds its image here. Never prune volumes on a host that holds data.', set: { dd: 'active' } },
   ]}
 />
 
 How do you keep the disk from filling again? Look at what Docker holds, then remove what nothing uses:
 
 - `docker system df` shows the space used by images, containers, volumes and build cache.
-- `docker image prune` deletes dangling images; `docker image prune -a` deletes every image no container uses, including the one you would roll back to. Run it only after a release you trust, or keep a filter such as `--filter until=720h`.
+- `docker image prune` deletes dangling images, the ones with no tag, that no container uses. Images pulled by digest have no tag, so with the classic image store that is every old release except the one the deploy tagged `shop-api:previous`. With the containerd store (new installs of Engine 29 and later) it leaves digest-pulled images alone: find old ones with `docker image ls --digests` and remove each with `docker image rm <name>@<digest>`. Never add `-a` here: it deletes tagged images too, including that one.
 - `docker builder prune` clears the build cache.
-- `docker volume prune` deletes volumes no container uses: **data loss** for a database that is stopped for a moment. The shop's production data is on `db-1`, but do not run it casually on any host.
+- `docker volume prune` deletes **anonymous** volumes no container refers to, and with `--all` named ones too: **data loss** for a database whose container was removed (a stopped container still holds its volume). The shop's production data is on `db-1`, but do not run it casually on any host.
 
-Put the first three in a monthly job, and alert on disk usage before 80%. Updates work the same way. The Docker engine updates through the OS package manager like any package, on a host drained from the balancer (with `live-restore` the containers survive it, but test that once). Patch the host's OS on a schedule too; a hardened container still shares the host's kernel.
+Put the first three in a monthly job (the two prunes with `-f`, which skips the question), and alert on disk usage before 80%. Updates work the same way. The Docker engine updates through the OS package manager like any package, on a host drained from the balancer (with `live-restore` the containers survive it, but test that once). Patch the host's OS on a schedule too; a hardened container still shares the host's kernel.
 
 ## When one host is not enough
 <StepMeta short="Beyond one host" kind="idea" />
@@ -303,7 +313,7 @@ The module in one map: you ran containers with the CLI ([Docker Engine & Your Fi
   hops={[
     { from: 'l', to: 'f', label: 'then describe', note: 'A host that cannot fill its disk can now be described in one file.' },
     { from: 'f', to: 'd', label: 'then deploy', note: 'The digest in that file is what moves between hosts, one at a time.' },
-    { from: 'd', to: 'c', label: 'then tidy', note: 'Each release leaves an image behind. Keep one or two, remove the rest.' },
+    { from: 'd', to: 'c', label: 'then tidy', note: 'Each release leaves an image behind. Keep the running one and the previous one, remove the rest.' },
     { at: 'c', note: 'Rollback is the same path run with the previous digest.', set: { c: 'good' } },
   ]}
 />
@@ -313,9 +323,9 @@ What to remember:
 - **`json-file` does not rotate by default.** Set `max-size` and `max-file` in `/etc/docker/daemon.json`, or use the `local` driver; new containers only.
 - **`live-restore: true`** keeps containers running while `dockerd` restarts.
 - **The production Compose file** has an `image` by digest, no `build`, `restart: unless-stopped`, limits and the hardening keys.
-- **Deploy one host at a time**: drain, `docker compose pull`, `docker compose up -d --wait`, check `/readyz`, put back.
+- **Deploy one host at a time**: drain, `docker compose pull`, tag the live release `shop-api:previous`, `docker compose up -d --wait`, check `/readyz`, put back.
 - **Rollback is the previous digest**, one commit back; the registry must keep it.
-- **`docker system df`, `image prune`, `builder prune`** keep the disk healthy; `volume prune` can delete data.
+- **`docker system df`, `image prune` (never `-a`), `builder prune`** keep the disk healthy; `volume prune` can delete data.
 - **When you need scheduling and self-healing across hosts**, look at an orchestrator.
 
 That is the Docker module. Start again from [Docker Engine & Your First Container](#/devops/docker-engine-first-run) whenever you need the map. The [Kubernetes](#/devops/k8s-cluster-architecture) module runs the same image on a cluster.

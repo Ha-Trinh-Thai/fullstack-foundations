@@ -80,9 +80,9 @@ In plain words: the shopper needs the receipt now and the email later, so answer
   hops={[
     { from: 'web', to: 'h', label: 'POST /orders', note: 'The order is saved, as before.' },
     { from: 'h', to: 'bus', label: 'emit order.paid', kind: 'event', note: 'The handler announces what happened. It does not say who should care.', tag: { bus: 'order 42' } },
-    { from: 'h', to: 'web', label: '201 order 42', kind: 'response', note: 'The handler goes on right away and replies.', set: { h: 'good' } },
-    { from: 'bus', to: 'ls', label: 'order.paid', kind: 'event', note: 'Every listener on this name is called, in the same Node process.' },
-    { at: 'ls', note: 'The listener sends the email. If it fails, Ana already has her 201.', tag: { ls: 'sending' } },
+    { from: 'bus', to: 'ls', label: 'order.paid', kind: 'event', note: 'emit calls every listener on this name right away, in the same Node process.' },
+    { at: 'ls', note: 'The listener starts the email and hits its first await, so emit returns.', tag: { ls: 'sending' } },
+    { from: 'h', to: 'web', label: '201 order 42', kind: 'response', note: 'The handler goes on and replies while the email is still being sent. If the send fails, Ana already has her 201.', set: { h: 'good' } },
   ]}
 />
 
@@ -127,8 +127,8 @@ such as a stock alert, you write one more `events.on` and touch no route.
   ]}
   hops={[
     { from: 'a1', to: 'bus', label: 'emit order.paid', kind: 'event', note: 'The event exists only in this process\'s memory. Nothing is written down.' },
-    { at: 'bus', note: 'The process crashes or is redeployed before the listener runs. The event is gone, and Ana never gets her email.', tag: { bus: 'lost' }, set: { bus: 'down' } },
-    { from: 'bus', to: 'ls', label: 'order.paid', kind: 'event', note: 'Suppose it did run, and the mail server times out.', set: { bus: 'normal' } },
+    { at: 'bus', note: 'The process crashes or is redeployed before the listener finishes. The work is gone, and Ana never gets her email.', tag: { bus: 'lost' }, set: { bus: 'down' } },
+    { from: 'bus', to: 'ls', label: 'order.paid', kind: 'event', note: 'Suppose the process stays up, and the mail server times out.', set: { bus: 'normal' } },
     { at: 'ls', note: 'Nobody retries. The emitter does not know the listener failed, and the order is already sold.', tag: { ls: 'failed' }, set: { ls: 'down' } },
     { at: 'a2', note: 'An event emitted on instance 2 never reaches a listener on instance 1. Each process has its own bus.', tag: { a2: 'other bus' } },
   ]}
@@ -138,7 +138,7 @@ Is an event enough for the email? It is enough when losing it is harmless. An `E
 things and withholds four. It gives you decoupling, speed (a function call) and no extra servers. It does not give
 you:
 
-- **Durability.** The event lives in memory. If the process stops between the commit and the listener, it is lost.
+- **Durability.** The work lives in memory. If the process stops before the listener finishes, it is lost.
 - **Retries.** If the listener throws, nothing calls it again.
 - **Delivery across processes.** Each instance has its own emitter, so a listener on another instance never hears
   it.
@@ -180,14 +180,19 @@ export const emailQueue = new Queue('email', { connection });
 await emailQueue.add(
   'order-confirmed',
   { orderId: 42 },
-  { attempts: 3, backoff: { type: 'exponential', delay: 1000 } },
+  {
+    attempts: 3,
+    backoff: { type: 'exponential', delay: 1000 },
+    removeOnComplete: 1000,
+  },
 );
 ```
 
 `new Queue('email', { connection })` opens a queue named `email` in Redis. `add` takes the job name, the **data**
 (only the id, `{ orderId: 42 }`; the worker loads the fresh order itself, so the job never holds stale copies of
 prices), and options. `attempts: 3` allows three tries in total, with a `backoff`: wait about 1 second after the
-first failure, 2 after the second. Step 6 shows them in action. Put the `add` after the order commits, as with
+first failure, 2 after the second. Step 6 shows them in action. `removeOnComplete: 1000` keeps only the last 1,000
+finished jobs; by default BullMQ keeps them all. Put the `add` after the order commits, as with
 the event. In production, put `connection` in `config` (`REDIS_URL`), not in code.
 
 The handler awaits `add`, which takes a few milliseconds, and then replies. What the queue does not do is send
@@ -215,7 +220,7 @@ the email. Something has to read the queue.
     { from: 'rd', to: 'w', label: 'order-confirmed', kind: 'event', note: 'The worker, a different process, takes the next waiting job. A crash in either process does not stop the other.', set: { w: 'active' } },
     { from: 'w', to: 'db', label: 'load order 42', kind: 'data', note: 'It loads the order by id, so the email shows the current data.' },
     { at: 'w', note: 'It sends the email, taking its 800 ms. Nobody is waiting for it.', tag: { w: 'sending' } },
-    { from: 'w', to: 'rd', label: 'completed', kind: 'response', note: 'Redis marks the job done and removes it after a while.', set: { w: 'good' }, tag: { rd: 'done' } },
+    { from: 'w', to: 'rd', label: 'completed', kind: 'response', note: 'BullMQ marks the job completed. It keeps finished jobs unless you set removeOnComplete.', set: { w: 'good' }, tag: { rd: 'done' } },
   ]}
 />
 
@@ -280,7 +285,13 @@ The event fires on every failed attempt, so log the attempt number and alert onl
 Retries bring a rule: **the job must be safe to run twice**. The mail server may accept the email and then lose
 the connection before it replies. BullMQ sees a failure and tries again, and Ana gets two emails. This is
 [Idempotency](#/backend/idempotency) again. The simplest guard is a `sent_emails` table with a unique key on
-`(order_id, kind)`: the job inserts a row first, and a `'23505'` unique violation means "already sent, stop". For
+`(order_id, kind)`. In one transaction the job inserts the row, sends the email and commits. If the send throws, the
+row rolls back, so nothing is recorded as sent and the retry sends again. A `'23505'` unique violation means
+"already sent, stop".
+
+This guard cannot make it exactly once. If the worker crashes between sending and committing, or the provider
+accepted the email but its reply was lost, the retry sends a second copy. Only an idempotency key that the mail
+provider accepts closes that gap, so pass one if it does. For
 the producer side of the same problem, the [Transactional Outbox](#/backend/dp-outbox) makes the `add` itself
 safe.
 
@@ -316,14 +327,17 @@ const reports = new Queue('reports', { connection });
 await reports.upsertJobScheduler(
   'nightly-report',
   { pattern: '0 3 * * *' },
-  { name: 'report' },
+  {
+    name: 'report',
+    opts: { attempts: 3, backoff: { type: 'exponential', delay: 1000 } },
+  },
 );
 ```
 
 `upsertJobScheduler` takes a scheduler id, the repeat rule and a job template. Because the id is
 `nightly-report`, every instance that calls it refers to the same scheduler, so calling it at every start-up is
-safe and keeps the rule in code. A `Worker` on `reports` runs each job, with the same retry options and the same
-`failed` handler as before.
+safe and keeps the rule in code. A `Worker` on `reports` runs each job. Retry options go
+in the template's `opts`, and the new `Worker` needs its own `failed` handler.
 
 ## Choosing
 <StepMeta short="Choosing" kind="case" />
@@ -378,7 +392,7 @@ NestJS wraps the same tools: `@nestjs/event-emitter` for events and `@nestjs/bul
   hops={[
     { from: 'h', to: 'q', label: 'add job', kind: 'event', note: 'Write the intent after the commit, and reply.' },
     { from: 'q', to: 'w', label: 'order-confirmed', kind: 'event', note: 'A separate process does the slow part, with retries and backoff.', tag: { w: 'attempts: 3' } },
-    { at: 'w', note: 'The job is safe to run twice, so a retry never sends two emails.', set: { w: 'good' }, tag: { w: 'idempotent' } },
+    { at: 'w', note: 'The job is safe to run twice, so a retry after a sent email normally stops at the guard.', set: { w: 'good' }, tag: { w: 'idempotent' } },
   ]}
 />
 
