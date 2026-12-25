@@ -26,6 +26,6 @@ describe('brand icons', () => {
     expect(TRACK_ICONS.go).toBe('go');
   });
   it('framework modules use their logo', () => {
-    expect(MODULE_ICONS).toEqual({ react: 'react', vue: 'vue', angular: 'angular', express: 'express', nestjs: 'nestjs', docker: 'docker', kubernetes: 'kubernetes' });
+    expect(MODULE_ICONS).toEqual({ react: 'react', nextjs: 'nextjs', vue: 'vue', angular: 'angular', express: 'express', nestjs: 'nestjs', docker: 'docker', kubernetes: 'kubernetes' });
   });
 });

@@ -183,11 +183,11 @@ describe('track title colours', () => {
 });
 
 describe('brand logo colours', () => {
-  const brands = ['rust', 'go', 'python', 'react', 'vue', 'angular', 'express', 'nestjs', 'docker', 'kubernetes'];
+  const brands = ['rust', 'go', 'python', 'react', 'nextjs', 'vue', 'angular', 'express', 'nestjs', 'docker', 'kubernetes'];
   /** Official colours that stay as published, below 3:1 on the light paper. */
   const officialLowContrast = new Set(['go light']);
   /** Black marks that sit on a light tile in dark mode instead of on the paper. */
-  const tiled = new Set(['rust', 'express']);
+  const tiled = new Set(['rust', 'express', 'nextjs']);
   it('reach 3:1 on the paper, sheet, card and card-2 (or on their tile) in both themes', () => {
     for (const b of brands) {
       for (const [theme, vars] of [['light', light], ['dark', dark]] as const) {
@@ -221,8 +221,8 @@ describe('brand logo colours', () => {
     expect(light['--brand-docker']).toBe('#1d63ed');
     expect(dark['--brand-docker']).toBe('#2496ed');
   });
-  it('Rust and Express are official black in both themes, on a light tile in dark', () => {
-    for (const b of ['rust', 'express']) {
+  it('Rust, Express and Next.js are official black in both themes, on a light tile in dark', () => {
+    for (const b of ['rust', 'express', 'nextjs']) {
       expect(light[`--brand-${b}`], b).toBe('#000000');
       expect(dark[`--brand-${b}`], b).toBe('#000000');
       expect(light[`--brand-tile-${b}`], `${b} has no tile in light`).toBeUndefined();
