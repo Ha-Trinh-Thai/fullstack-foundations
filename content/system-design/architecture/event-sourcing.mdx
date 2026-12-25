@@ -1,0 +1,495 @@
+---
+title: "Event Sourcing"
+order: 5
+summary: "Store what happened instead of the current value, then run it for real: safe appends, projections, replays and erasure."
+minutes: 16
+level: advanced
+status: ready
+learn:
+  - text: Why events, not a stored balance, are the source of truth
+    step: 2
+  - text: How a version check stops two writers from both appending
+    step: 4
+  - text: How projections with a saved position build read tables
+    step: 5
+  - text: How to rebuild a view by replaying, without repeating side effects
+    step: 7
+  - text: What it costs, and when a simpler design is better
+    step: 9
+---
+
+A prepaid transit card is opened, topped up with 2000 cents, and used for two rides of 280. The
+balance is 1440. A normal table stores that number. **Event sourcing** stores the four things that
+happened, and works the number out from them.
+
+[CQRS](#/backend/dp-cqrs) introduces the idea on one service. This lesson is about running it across
+machines: two writers at once, read tables that lag, rebuilds and data you must erase.
+
+## Why is the balance 1440?
+<StepMeta short="One number" kind="problem" />
+
+<Flow
+  label="A card table holds one number, 1440. A rider asks why, and the table has no history to answer with."
+  w={24}
+  h={8}
+  nodes={[
+    { id: 'r', label: 'rider', x: 1, y: 3, w: 4.5, h: 2, kind: 'client' },
+    { id: 's', label: 'card service', x: 9, y: 3, w: 5, h: 2, kind: 'server' },
+    { id: 'db', label: 'cards table', x: 18, y: 3, w: 5, h: 2, kind: 'db' },
+  ]}
+  hops={[
+    { from: 'r', to: 's', label: 'why 1440?', note: 'The rider expected more money on the card and disputes it.' },
+    { from: 's', to: 'db', label: 'SELECT balance', kind: 'data', note: 'The service can only read what was stored.', tag: { db: '1440' } },
+    { from: 'db', to: 's', label: '1440', kind: 'response', note: 'Every UPDATE overwrote the number before it, so the reasons are gone.', set: { db: 'hot' } },
+    { from: 's', to: 'r', label: 'it says 1440', kind: 'response', note: 'Was a ride charged twice? Did a top-up fail? A number cannot explain itself.' },
+  ]}
+/>
+
+What happens when a rider says the balance is wrong? With one row per card, you run
+`UPDATE cards SET balance = balance - 280` on each ride. Each update destroys the value before it.
+
+You could add a log table beside the row. Then you have two records of the same money, and nothing
+forces them to agree. Event sourcing keeps one record, the history, and derives the rest.
+
+## The events are the data
+<StepMeta short="Events" kind="idea" />
+
+<Flow
+  label="Four stored events are applied in order to an empty balance: 0, then 2000, 1720 and 1440."
+  w={24}
+  h={10}
+  nodes={[
+    { id: 'e1', label: 'CardOpened', sub: 'v1', x: 0.5, y: 0.5, w: 6, h: 2, kind: 'queue' },
+    { id: 'e2', label: 'ToppedUp', sub: 'v2: 2000', x: 0.5, y: 3, w: 6, h: 2, kind: 'queue' },
+    { id: 'e3', label: 'RideTaken', sub: 'v3: 280', x: 0.5, y: 5.5, w: 6, h: 2, kind: 'queue' },
+    { id: 'e4', label: 'RideTaken', sub: 'v4: 280', x: 0.5, y: 8, w: 6, h: 2, kind: 'queue' },
+    { id: 'st', label: 'balance', sub: 'computed', x: 17, y: 4, w: 5, h: 2, kind: 'pattern' },
+  ]}
+  hops={[
+    { from: 'e1', to: 'st', label: 'apply', kind: 'event', note: 'Start from nothing. Opening the card gives a balance of 0.', tag: { st: '0' } },
+    { from: 'e2', to: 'st', label: 'apply', kind: 'event', note: 'A top-up adds 2000.', tag: { st: '2000' } },
+    { from: 'e3', to: 'st', label: 'apply', kind: 'event', note: 'A ride takes 280.', tag: { st: '1720' } },
+    { from: 'e4', to: 'st', label: 'apply', kind: 'event', note: 'The second ride takes 280. Every number on the way can be explained.', set: { st: 'good' }, tag: { st: '1440' } },
+  ]}
+/>
+
+An **event** is a fact about the past, named in the past tense: `ToppedUp`, `RideTaken`. It is never
+edited or deleted. A wrong charge is corrected by a new event, such as `RideRefunded`. The current
+state is a **fold** over the events (apply each one in turn to a running value):
+0 + 2000 − 280 − 280 = 1440.
+
+```ts
+type CardEvent =
+  | { type: 'CardOpened' }
+  | { type: 'ToppedUp'; cents: number }
+  | { type: 'RideTaken'; cents: number };
+
+const card7: CardEvent[] = [
+  { type: 'CardOpened' },
+  { type: 'ToppedUp', cents: 2000 },
+  { type: 'RideTaken', cents: 280 },
+  { type: 'RideTaken', cents: 280 },
+];
+
+function apply(balance: number, e: CardEvent): number {
+  if (e.type === 'ToppedUp') return balance + e.cents;
+  if (e.type === 'RideTaken') return balance - e.cents;
+  return balance;
+}
+
+console.log(card7.reduce(apply, 0)); // 1440
+```
+
+It prints `1440`. [CQRS](#/backend/dp-cqrs) covers the fold in more depth, along with **snapshots**:
+saved results of the fold that shorten long replays.
+
+## One stream per card
+<StepMeta short="Streams" kind="technique" />
+
+<Flow
+  label="The store keeps a separate numbered stream for each card. Loading card 7 reads only its four events."
+  w={24}
+  h={10}
+  nodes={[
+    { id: 's', label: 'card service', x: 1, y: 4, w: 5, h: 2, kind: 'server' },
+    { id: 'c7', label: 'stream card-7', sub: 'versions 1-4', x: 16, y: 1, w: 7, h: 2, kind: 'db' },
+    { id: 'c8', label: 'stream card-8', sub: 'its own versions', x: 16, y: 7, w: 7, h: 2, kind: 'db' },
+  ]}
+  hops={[
+    { from: 's', to: 'c7', label: 'read card-7', kind: 'data', note: 'To decide anything about one card, you need only that card\'s events.' },
+    { from: 'c7', to: 's', label: 'v1, v2, v3, v4', kind: 'response', note: 'They come back in version order, so the fold gives one answer.', tag: { s: '1440' } },
+    { at: 'c8', note: 'Another card has its own versions. Writers of different cards never conflict with each other.', set: { c8: 'active' } },
+  ]}
+/>
+
+Which events belong together? A **stream** is the ordered list of events for one thing, here
+`card-7`. Each event in it has a **version**: 1, 2, 3, 4. The stream is the unit of two guarantees:
+its events have one order, and a rule such as "no ride without 280 cents" is checked against it.
+
+The store can be one Postgres table with `stream_id`, `version`, `type` and `data`. The primary key
+is `(stream_id, version)`, so two events can never hold the same version of a card. A `position`
+column numbers events across all streams, which you need in step 5.
+
+```sql
+CREATE TABLE events (
+  position  bigint GENERATED ALWAYS AS IDENTITY UNIQUE,
+  stream_id text  NOT NULL,
+  version   int   NOT NULL,
+  type      text  NOT NULL,
+  data      jsonb NOT NULL,
+  PRIMARY KEY (stream_id, version) -- one event per version of a card
+);
+
+SELECT version, type, data FROM events
+WHERE stream_id = 'card-7'
+ORDER BY version;
+```
+
+The query returns the four rows of `card-7`, versions 1 to 4. The order holds within a stream.
+No rule of the business orders card 7's ride against card 8's.
+
+## Two gates at once
+<StepMeta short="Safe append" kind="solution" />
+
+<Flow
+  label="Two gates both read card 7 at version 4. Gate A appends version 5. Gate B tries version 5 too, is rejected, rereads and appends version 6."
+  w={24}
+  h={10}
+  nodes={[
+    { id: 'a', label: 'gate A', x: 1, y: 1, w: 4.5, h: 2, kind: 'client' },
+    { id: 'b', label: 'gate B', x: 1, y: 7, w: 4.5, h: 2, kind: 'client' },
+    { id: 'es', label: 'event store', sub: 'card-7', x: 16, y: 4, w: 6, h: 2, kind: 'db' },
+  ]}
+  hops={[
+    { from: 'es', to: ['a', 'b'], label: 'version 4, 1440', kind: 'response', note: 'The card and its copy on a phone are tapped together. Both gates read the same state.', tag: { a: 'saw v4', b: 'saw v4' } },
+    { from: 'a', to: 'es', label: 'append v5', kind: 'data', note: 'Gate A expects version 4, so it writes 5. It wins.', set: { es: 'good' }, tag: { es: 'v5, 1160' } },
+    { from: 'b', to: 'es', label: 'append v5', kind: 'data', note: 'Gate B also writes 5. Version 5 is taken, and the unique key refuses it.' },
+    { from: 'es', to: 'b', label: 'duplicate key', kind: 'error', note: 'Gate B learns its information was old. Nothing was written.', set: { b: 'hot' } },
+    { from: 'es', to: 'b', label: 'reread: v5, 1160', kind: 'response', note: 'It reloads the stream and checks again that 280 is still affordable.', tag: { b: 'saw v5' } },
+    { from: 'b', to: 'es', label: 'append v6', kind: 'data', note: 'Both rides are charged once: 1440 - 280 - 280 = 880.', set: { b: 'good' }, tag: { es: 'v6, 880' } },
+  ]}
+/>
+
+What if two writers act on the same card at once? Each reads version 4 and decides the ride is
+allowed. If the card held only 280, both would allow it, and the balance would end at -280.
+
+The fix is **optimistic concurrency**: take no lock while deciding, then append only if the version
+is still what you read. "Check, then insert" in your code is not enough, because another writer can
+slip between the two. The store must do the check atomically, which the unique key does.
+
+```sql
+BEGIN;
+SELECT pg_advisory_xact_lock(1); -- one append at a time, store-wide
+INSERT INTO events (stream_id, version, type, data)
+VALUES ('card-7', 4 + 1, 'RideTaken', '{"cents": 280}'); -- expected: 4
+COMMIT;
+```
+
+Run by both gates together, the first commits. The second ends with:
+
+```text
+ERROR:  duplicate key value violates unique constraint "events_pkey"
+DETAIL:  Key (stream_id, version)=(card-7, 5) already exists.
+```
+
+Its transaction rolls back. Catch that error (SQLSTATE `23505`), reread, decide again and append 6.
+Never just add 1 and resend. If a reply can get lost, store a tap id in the event and look for it
+when you reread, so one tap is not charged twice.
+
+The advisory lock is not the version check. It makes appends commit one at a time, in `position`
+order, and the next step depends on that. The price is that all appends to the store queue up.
+
+## Projections
+<StepMeta short="Projections" kind="technique" />
+
+<Flow
+  label="Two separate consumers read the event store from their own saved positions: one updates the balance table, another sends receipts."
+  w={24}
+  h={10}
+  nodes={[
+    { id: 'es', label: 'event store', x: 1, y: 4, w: 5, h: 2, kind: 'db' },
+    { id: 'p', label: 'balance projector', x: 9.5, y: 1, w: 6, h: 2, kind: 'worker' },
+    { id: 'rc', label: 'receipt sender', x: 9.5, y: 7, w: 6, h: 2, kind: 'worker' },
+    { id: 't', label: 'card_balance', x: 18.5, y: 1, w: 5, h: 2, kind: 'db' },
+    { id: 'm', label: 'mail', x: 18.5, y: 7, w: 5, h: 2, kind: 'external' },
+  ]}
+  hops={[
+    { at: 'p', note: 'The balance projector remembers how far it got: position 5.', tag: { p: 'at 5' } },
+    { from: 'es', to: 'p', label: 'position 7', kind: 'event', note: 'It asks for events after 5. The next is position 7, gate B\'s ride.' },
+    { from: 'p', to: 't', label: '880, at 7', kind: 'data', note: 'It updates the read table and its saved position together.', set: { t: 'good' }, tag: { p: 'at 7' } },
+    { from: 'es', to: 'rc', label: 'position 7', kind: 'event', note: 'The receipt sender is a separate consumer with its own position. A slow mail server cannot delay balances.' },
+    { from: 'rc', to: 'm', label: 'receipt', note: 'It sends one receipt for the new ride.' },
+  ]}
+/>
+
+Folding a stream suits one card. How do you list every card with a low balance? You build a
+**read table**, and a **projection** is the code that keeps it up to date from the events. Each
+projector saves the last `position` it handled, in a table called
+`projector_position`. The balance table is `card_balance(card_id, balance_cents, last_version)`.
+
+```sql
+SELECT position, version, type FROM events
+WHERE position > (SELECT position FROM projector_position
+                  WHERE name = 'balance')
+ORDER BY position
+LIMIT 100;
+```
+
+With a saved position of 5, this returns one row: position 7, version 6. Position 6 was used up by
+gate B's failed insert. Gaps are normal, so ask for "greater than", not "plus one".
+
+Why did step 4 take a lock? Postgres hands out identity numbers before commit. Without the lock,
+position 8 could commit while 7 is still open. A projector would read 8, save it, and never see 7.
+With two sessions and no lock, the later number does become visible first.
+
+Reading from the store itself avoids writing to two places. To send events to other services, a
+relay reads the same table and publishes, as in [the outbox](#/system-design/outbox-in-practice).
+
+## Late and repeated events
+<StepMeta short="Idempotent" kind="solution" />
+
+<Flow
+  label="The read table still shows 1160 while the truth is 880. The projector applies version 6, then receives it again, and the version guard changes nothing."
+  w={24}
+  h={8}
+  nodes={[
+    { id: 'es', label: 'event store', sub: 'truth: 880', x: 1, y: 3, w: 5, h: 2, kind: 'db' },
+    { id: 'p', label: 'projector', x: 9.5, y: 3, w: 5, h: 2, kind: 'worker' },
+    { id: 't', label: 'card_balance', sub: 'read table', x: 18.5, y: 3, w: 5, h: 2, kind: 'db' },
+  ]}
+  hops={[
+    { at: 't', note: 'Before the projector catches up, a reader sees 1160 although the card really holds 880. That delay is lag.', set: { t: 'hot' }, tag: { t: '1160' } },
+    { from: 'es', to: 'p', label: 'v6: ride 280', kind: 'event', note: 'The ride arrives.' },
+    { from: 'p', to: 't', label: 'UPDATE 1', kind: 'data', note: 'The row is at version 5, so version 6 applies.', set: { t: 'good' }, tag: { t: '880' } },
+    { from: 'es', to: 'p', label: 'v6 again', kind: 'event', note: 'A crash or a redelivery hands the projector the same event twice.' },
+    { from: 'p', to: 't', label: 'UPDATE 0', kind: 'data', note: 'No row is at version 5 any more. Without the guard the balance would drop to 600.', tag: { t: '880' } },
+  ]}
+/>
+
+What can go wrong between the append and the read table? Rewind to just before the projector
+handles gate B's ride. First, **lag**: the table is behind for a
+moment. A gate must therefore decide from the stream, never from the read table.
+
+Second, repeats. "Subtract 280" applied twice charges twice. The projector needs to be
+**idempotent**: running it twice has the same effect as once.
+
+```sql
+BEGIN;
+SELECT position FROM projector_position
+WHERE name = 'balance' FOR UPDATE; -- one copy of this projector at a time
+
+UPDATE card_balance
+SET balance_cents = balance_cents - 280, last_version = 6
+WHERE card_id = 'card-7' AND last_version = 5; -- only the next version
+
+UPDATE projector_position SET position = 7 WHERE name = 'balance';
+COMMIT;
+```
+
+The first run prints `UPDATE 1` for the balance, and the row reads 880. Run it again and it prints
+`UPDATE 0`: the row is at version 6, so the guard `last_version = 5` matches nothing.
+
+The balance and the position change in **one transaction**. If the process dies, both roll back.
+`FOR UPDATE` makes a second copy of the projector wait. Real code reads the values from the event
+instead of writing them as constants. For effects outside the database, such as mail, no shared
+transaction exists, so pass an event id the other side can deduplicate.
+
+## Rebuilding a view
+<StepMeta short="Rebuild" kind="case" />
+
+<Flow
+  label="A new table is filled from the full history next to the old one, then the view that readers use is switched over."
+  w={24}
+  h={10}
+  nodes={[
+    { id: 'es', label: 'event store', x: 0.5, y: 4, w: 5, h: 2, kind: 'db' },
+    { id: 'v1', label: 'card_balance', sub: 'old, still live', x: 9.5, y: 1, w: 5.5, h: 2, kind: 'db' },
+    { id: 'v2', label: 'card_balance_v2', sub: 'new', x: 9.5, y: 7, w: 5.5, h: 2, kind: 'db' },
+    { id: 'vw', label: 'current_balance', sub: 'view', x: 18, y: 4, w: 5.5, h: 2, kind: 'interface' },
+  ]}
+  hops={[
+    { from: 'vw', to: 'v1', label: 'reads', note: 'Readers query a view, which points at the old table.' },
+    { from: 'es', to: 'v2', label: 'replay all', kind: 'event', note: 'A new column, money spent, needs history. Replay every event into a second table.', tag: { v2: 'building' } },
+    { from: 'es', to: 'v2', label: 'catch up', kind: 'event', note: 'The new projector keeps applying events that arrived during the replay.', set: { v2: 'good' }, tag: { v2: 'caught up' } },
+    { from: 'vw', to: 'v2', label: 'switch', kind: 'data', note: 'One statement repoints the view. Readers never see a half-built table.', tag: { v1: 'retire later' } },
+  ]}
+/>
+
+You want a `spent_cents` column, or you found a bug in the projector. Because the events are all
+still there, you throw nothing away: build a second table, then switch.
+
+```sql
+CREATE TABLE card_balance_v2 (
+  card_id text PRIMARY KEY, balance_cents int NOT NULL,
+  last_version int NOT NULL, spent_cents int NOT NULL
+);
+BEGIN ISOLATION LEVEL REPEATABLE READ; -- both inserts see one snapshot
+INSERT INTO card_balance_v2
+SELECT stream_id,
+  sum(CASE type WHEN 'ToppedUp' THEN (data->>'cents')::int
+                WHEN 'RideTaken' THEN -(data->>'cents')::int ELSE 0 END),
+  max(version),
+  sum(CASE type WHEN 'RideTaken' THEN (data->>'cents')::int ELSE 0 END)
+FROM events GROUP BY stream_id;
+INSERT INTO projector_position
+SELECT 'balance_v2', max(position) FROM events;
+COMMIT;
+
+-- once the v2 projector has caught up, readers switch in one statement
+CREATE OR REPLACE VIEW current_balance AS SELECT * FROM card_balance_v2;
+```
+
+The new row shows balance 880 and `spent_cents` 1120, which is four rides of 280. The switch works
+here because the new table keeps the old columns and adds one at the end.
+
+A replay must **not repeat side effects**. Rebuilding balances must not send a receipt, or charge a
+bank card, for every old ride. So mail lives in its own consumer, whose position you never reset.
+
+## Old events, new code, erased people
+<StepMeta short="Old data" kind="problem" />
+
+<Flow
+  label="Old version 1 events pass through an upcaster before new code sees them, and a deleted key makes a holder's encrypted name unreadable."
+  w={24}
+  h={10}
+  nodes={[
+    { id: 'es', label: 'event store', x: 0.5, y: 4, w: 5, h: 2, kind: 'db' },
+    { id: 'u', label: 'upcaster', x: 9, y: 1, w: 5, h: 2, kind: 'pattern' },
+    { id: 'app', label: 'new code', x: 18, y: 1, w: 5, h: 2, kind: 'server' },
+    { id: 'k', label: 'key store', x: 9, y: 7, w: 5, h: 2, kind: 'cache' },
+  ]}
+  hops={[
+    { from: 'es', to: 'u', label: 'ride, schema 1', kind: 'data', note: 'Old rows are never rewritten, so old shapes arrive forever.' },
+    { from: 'u', to: 'app', label: 'ride, schema 2', kind: 'data', note: 'The upcaster translates on read, so the rest of the code knows one shape.', set: { app: 'good' } },
+    { from: 'app', to: 'k', label: 'key for card-7?', note: 'The holder\'s name is stored encrypted. Reading it needs that person\'s key.' },
+    { at: 'k', note: 'An erasure request arrives. Delete the key, not the events.', set: { k: 'down' }, tag: { k: 'key deleted' } },
+    { from: 'k', to: 'app', label: 'no key', kind: 'error', note: 'The ciphertext stays in the log, but nothing can turn it back into a name.', tag: { app: '[erased]' } },
+  ]}
+/>
+
+Events live for years. What if `RideTaken` later needs the metro line? Each event carries a
+**schema version**. An **upcaster** is a function that turns an old shape into the current one as it
+is read.
+
+```ts
+type RideV1 = { schema: 1; cents: number };
+type RideV2 = { schema: 2; cents: number; line: string };
+
+// old rows stay as they are; this runs each time one is read
+function upcast(ride: RideV1 | RideV2): RideV2 {
+  if (ride.schema === 2) return ride;
+  return { schema: 2, cents: ride.cents, line: 'unknown' };
+}
+
+console.log(upcast({ schema: 1, cents: 280 }));
+// { schema: 2, cents: 280, line: 'unknown' }
+```
+
+It prints a schema 2 ride with `line: 'unknown'`. Do not invent facts the old event never had.
+
+Now a holder asks to be erased, and you must not edit events. **Crypto-shredding** encrypts personal
+fields with a key per person, kept outside the log. Deleting the key makes them unreadable.
+
+```ts
+import { createCipheriv, createDecipheriv, randomBytes } from 'node:crypto';
+
+const keys = new Map([['card-7', randomBytes(32)]]); // kept outside events
+
+function seal(card: string, text: string) {
+  const iv = randomBytes(12);
+  const c = createCipheriv('aes-256-gcm', keys.get(card)!, iv);
+  const body = Buffer.concat([c.update(text, 'utf8'), c.final()]);
+  return { iv, body, tag: c.getAuthTag() };
+}
+
+function open(card: string, box: ReturnType<typeof seal>) {
+  const key = keys.get(card);
+  if (!key) return '[erased]';
+  const d = createDecipheriv('aes-256-gcm', key, box.iv);
+  d.setAuthTag(box.tag);
+  return d.update(box.body, undefined, 'utf8') + d.final('utf8');
+}
+
+const holder = seal('card-7', 'Ana Silva'); // stored in CardOpened
+console.log(open('card-7', holder)); // Ana Silva
+keys.delete('card-7'); // the erasure request
+console.log(open('card-7', holder)); // [erased]
+```
+
+It prints `Ana Silva`, then `[erased]`. Also delete plain copies in read tables, snapshots and logs,
+and make sure key backups expire. Whether this satisfies a law such as GDPR is a question for
+whoever owns privacy, so ask before you rely on it.
+
+## Is it the right tool?
+<StepMeta short="Alternatives" kind="idea" />
+
+<Flow
+  label="Four designs differ in what is the truth: events in event sourcing, rows in audit tables, change capture and pub/sub."
+  w={24}
+  h={10}
+  nodes={[
+    { id: 'es', label: 'event sourcing', sub: 'events are truth', x: 1, y: 1, w: 6, h: 2, kind: 'pattern' },
+    { id: 'au', label: 'audit table', sub: 'row is truth', x: 1, y: 7, w: 6, h: 2, kind: 'db' },
+    { id: 'cdc', label: 'change capture', sub: 'row is truth', x: 16, y: 1, w: 6, h: 2, kind: 'worker' },
+    { id: 'ps', label: 'pub/sub', sub: 'row is truth', x: 16, y: 7, w: 6, h: 2, kind: 'queue' },
+  ]}
+  hops={[
+    { at: 'es', note: 'Events are the record. The balance is derived, so it cannot disagree with the history for long.', set: { es: 'good' } },
+    { at: 'au', note: 'You keep the row and write a history line beside it, in one transaction. Much less to learn.' },
+    { at: 'cdc', note: 'It reads the database log and reports that a row changed. It does not know why.' },
+    { at: 'ps', note: 'Services announce changes to others, while their own rows stay the truth.' },
+  ]}
+/>
+
+Publishing events is **not** event sourcing. In [pub/sub](#/system-design/pubsub) you tell others
+that something happened. In event sourcing you rebuild your own state from those facts. CQRS does
+not require it either.
+
+| Need | Start with |
+|---|---|
+| "Who changed this, and when?" | Row plus an audit table |
+| Copy changes to search or analytics | Change data capture |
+| Tell other services | Pub/sub with an outbox |
+| History **is** the business: money, bookings | Event sourcing |
+
+Can [Kafka](#/system-design/kafka-event-streaming) be the event store? It is a good event
+**transport**. As the store, it lacks two things: a cheap read of just `card-7`, since a partition
+mixes many keys, and a "append only if card-7 is at version 4" check.
+
+A process across services, with undo steps, is a [saga](#/system-design/sagas), not this. And events
+from several machines are ordered by the store's versions, not by their
+[clocks](#/system-design/clocks-ordering).
+
+The bill: permanent event formats, lag, rebuilds, erasure work and a team that must learn it. Use it
+for the parts that need history, not for the whole system.
+
+## Recap
+<StepMeta short="Recap" kind="recap" />
+
+<Flow
+  label="A gate appends an event under a version check, projectors build read tables from it, and a rider reads them."
+  w={24}
+  h={10}
+  nodes={[
+    { id: 'g', label: 'gate', x: 0.5, y: 3, w: 4, h: 2, kind: 'client' },
+    { id: 'es', label: 'event store', x: 8, y: 3, w: 5, h: 2, kind: 'db' },
+    { id: 'p', label: 'projector', x: 16, y: 0.5, w: 5, h: 2, kind: 'worker' },
+    { id: 'r', label: 'rider', x: 0.5, y: 7, w: 4, h: 2, kind: 'client' },
+    { id: 't', label: 'read table', x: 16, y: 7, w: 5, h: 2, kind: 'db' },
+  ]}
+  hops={[
+    { from: 'g', to: 'es', label: 'append if v4', kind: 'data', note: 'The store accepts a ride only if nobody else got there first.', set: { es: 'good' } },
+    { from: 'es', to: 'p', label: 'events', kind: 'event', note: 'Projectors follow the log at their own pace.' },
+    { from: 'p', to: 't', label: 'update', kind: 'data', note: 'The row and the saved position commit together, and repeats change nothing.' },
+    { from: 't', to: 'r', label: 'balance', kind: 'response', note: 'Readers get a slightly late, always rebuildable view.' },
+  ]}
+/>
+
+- Events are past facts, never edited. State is a fold over them, and a snapshot is only a cache.
+- Each thing has its own stream. A unique key on (stream, version) makes appends safe.
+- Projections save their position with their writes and ignore repeats.
+- Rebuild into a new table and switch. Replays send no mail and charge nothing.
+- Upcasters read old shapes, and crypto-shredding handles erasure.
+- Choose it where history is the business. Otherwise a row and an audit table are enough.
+
+Next: [Authentication at Scale](#/system-design/authentication), proving who is tapping in.

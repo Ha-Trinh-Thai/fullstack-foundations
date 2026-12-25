@@ -1,0 +1,440 @@
+---
+title: "Authorization in an App"
+order: 4
+summary: "Where the permission rule lives in your code and your SQL: roles, ownership in the query, lists, one policy and row-level security."
+minutes: 15
+level: intermediate
+status: ready
+learn:
+  - text: How a role rule refuses anything that is not listed
+    step: 3
+  - text: How to put ownership inside the query, for reads and writes
+    step: 4
+  - text: Why lists, counts and exports need the same filter
+    step: 6
+  - text: How one policy function keeps every route in agreement
+    step: 7
+  - text: How to turn the rules table into a test plan
+    step: 10
+---
+
+import { Block, Link, Note, Tag, Tiles, Scene, screen } from '/src/diagram/iso';
+
+The shop API knows who is calling: a session or a token told it
+([Sessions vs Tokens](#/backend/sessions-tokens)). This lesson decides what that caller may touch. Ana
+is user 1, Ben is user 2 and an admin is user 3. The lesson uses its own three orders, with an
+`orders.total_cents` column: 101 (Ana, new, 2800), 102 (Ben, 2000) and 103 (Ana, shipped, 800).
+
+[Authorization: Roles & Ownership](#/frameworks/ex-authorization) builds the Express middleware and a
+first ownership check. Here the question is **where** the rule lives, in your code and in your SQL.
+
+export const blk = (id, label, col, row, variant, status) => {
+  const p = screen(col, row);
+  return <Block id={id} x={p.x + 6} y={p.y + 6} w={2} d={2} label={label} variant={variant} status={status} />;
+};
+
+## Change 102 to 101
+<StepMeta short="One digit" kind="problem" />
+
+<Scene label="Ben's browser sends a request for order 101 to the shop API, which reads the orders database. Order 101 belongs to Ana.">
+  {blk('ben', 'Ben', -5, 0, 'browser')}
+  {blk('api', 'shop API', 5, 0, 'server', 'hot')}
+  {blk('db', 'orders', 5, 5, 'db')}
+  <Link from="ben" to="api" label="GET 101" packets />
+  <Link from="api" to="db" label="by id" kind="data" packets />
+  <Tag for="db" tone="hot">Ana owns 101</Tag>
+  <Note title="Signed in, still wrong">Ben has a valid session. The query never asks whose order it is.</Note>
+</Scene>
+
+What can a signed-in customer do by editing a URL? Ben opens his order at `/orders/102`. He changes
+the address to `/orders/101` and presses enter. This handler answers him:
+
+```js
+// VULNERABLE: any signed-in user can read any order
+router.get('/:id', requireAuth, async (req, res) => {
+  const { rows } = await pool.query(
+    'SELECT * FROM orders WHERE id = $1', [req.params.id]);
+  res.json(rows[0]);
+});
+
+// FIXED: the owner is part of the question
+router.get('/:id', requireAuth, async (req, res) => {
+  const { rows } = await pool.query(
+    'SELECT * FROM orders WHERE id = $1 AND user_id = $2',
+    [req.params.id, req.user.id]);
+  if (!rows[0]) throw new HttpError(404, 'not-found', 'No such order');
+  res.json(rows[0]);
+});
+```
+
+`requireAuth` sets `req.user`, and `HttpError` becomes the error response, as in the Express lessons.
+The first query returns Ana's row to Ben: id 101, user 1, 2800 cents. The second returns no row, so
+he gets `404`.
+
+This bug is an **insecure direct object reference** (IDOR), also called broken object-level
+authorization. The server checks who you are, but not whether the object is yours.
+
+A random id such as a UUID is harder to guess, but it does not replace the check. Ids leak through
+links, logs and screenshots.
+
+## Who, then what
+<StepMeta short="Who, what" kind="idea" />
+
+<Scene label="A request passes an authentication gate, answered with 401 on failure, and then an authorization gate, answered with 403 on failure.">
+  {blk('ben', 'Ben', -6, 0, 'browser')}
+  {blk('authn', 'who?', 0, 0, 'gateway')}
+  {blk('authz', 'may you?', 8, 0, 'lock', 'active')}
+  <Link from="ben" to="authn" packets />
+  <Link from="authn" to="authz" label="user 2" kind="data" packets />
+  <Tag for="authn">401</Tag>
+  <Tag for="authz">403</Tag>
+  <Note title="Two questions">First find out who. Then decide what that person may do.</Note>
+</Scene>
+
+Why is a login not enough? Because there are two questions, and login answers only the first.
+
+- **Authentication** asks who you are. When it fails, the answer is `401 Unauthorized`: sign in and
+  try again.
+- **Authorization** asks whether you may do this. When it fails, the answer is `403 Forbidden`:
+  signing in again changes nothing.
+
+Ben passes the first gate as user 2. The bug in step 1 is a missing second gate.
+
+Both gates need a trustworthy user. Take the id from the session or the verified token. Never take
+it from the body, the query string or a header the client sets:
+
+```js
+// VULNERABLE: the caller names the user
+const userId = req.query.userId; // ?userId=1 reads Ana's orders
+
+// FIXED: the server says who this is
+const ownerId = req.user.id; // set by requireAuth from the session or token
+```
+
+Hiding a button is not authorization either. Ben does not need your page: he can send any request
+with `curl`.
+
+## Roles, denied by default
+<StepMeta short="Roles" kind="technique" />
+
+<Scene label="Two role blocks, customer and admin. Both link to order:read. Only admin links to order:setStatus and product:write.">
+  {blk('cust', 'customer', -5, 0, 'person')}
+  {blk('adm', 'admin', 5, 0, 'person')}
+  {blk('read', 'read', -5, 6)}
+  {blk('status', 'setStatus', 0, 6)}
+  {blk('write', 'products', 5, 6)}
+  <Link from="cust" to="read" />
+  <Link from="adm" to="read" />
+  <Link from="adm" to="status" />
+  <Link from="adm" to="write" />
+  <Note title="Listed or refused">No line means no. A new action starts with no lines at all.</Note>
+</Scene>
+
+Who may change an order's status? A **role** is a named group of users, here `customer` and `admin`.
+A role rule is coarse: it looks at the kind of user, never at a particular row.
+
+```js
+const PERMISSIONS = {
+  'order:read': ['customer', 'admin'],
+  'order:setStatus': ['admin'],
+  'product:write': ['admin'],
+};
+
+const roleAllows = (role, action) =>
+  Object.hasOwn(PERMISSIONS, action) && PERMISSIONS[action].includes(role);
+
+console.log(roleAllows('customer', 'order:read'));      // true
+console.log(roleAllows('customer', 'order:setStatus')); // false
+console.log(roleAllows('admin', 'order:refund'));       // false: not listed
+```
+
+The last line is the point. Nobody wrote a rule for refunds, so even the admin is refused. This is
+**deny by default**: forgetting a rule breaks a feature, which you notice, and does not open a hole.
+
+A `customer` may read orders, but not every order. The role says yes, and ownership (step 4) says
+which ones.
+
+A role stored in a token stays valid until the token expires. Demote an admin and their old token
+still says `admin`. For dangerous actions, read the role from the database again.
+[NestJS guards](#/frameworks/nest-authorization-roles) express the same rules as decorators.
+
+## Ownership in the query
+<StepMeta short="Ownership" kind="solution" />
+
+<Scene label="The shop API queries orders with both the order id and the user id. Order 101 has user 1, so user 2 gets no row.">
+  {blk('api', 'shop API', -5, 0, 'server', 'active')}
+  {blk('db', 'orders', 5, 0, 'db')}
+  <Tiles id="row" x={12} y={9} values={['101', 'user 1']} highlight={[1]} />
+  <Link from="api" to="db" label="id + user" kind="data" packets />
+  <Tag for="row" tone="hot">user 2 misses</Tag>
+  <Note title="One statement">The database filters by owner. A wrong owner looks like no order.</Note>
+</Scene>
+
+Where should the ownership check go? In the `WHERE` clause. A row the caller does not own never
+reaches your code, so no later line can leak it.
+
+```js
+export async function findOrder(id, user) {
+  const { rows } = await pool.query(
+    `SELECT id, user_id, status, total_cents FROM orders
+      WHERE id = $1 AND (user_id = $2 OR $3)`,
+    [id, user.id, user.role === 'admin'],
+  );
+  return rows[0] ?? null;
+}
+```
+
+`$3` is `true` for an admin, which lets the whole bracket pass. For order 101:
+
+| Caller | `$2` | `$3` | Result |
+|---|---|---|---|
+| Ana | 1 | false | the row, 2800 cents |
+| Ben | 2 | false | `null` |
+| admin | 3 | true | the row |
+
+The brackets matter: `AND` binds tighter than `OR`, so without them `$3` would match every order.
+Check that `id` is a number before the query ([Validation](#/backend/validation-errors)), or Postgres
+raises an error for `/orders/abc`.
+
+## Writes need it too
+<StepMeta short="Writes" kind="technique" />
+
+<Scene label="Ben's update of order 101 reaches the orders table with his user id and changes zero rows.">
+  {blk('ben', 'Ben', -5, 0, 'browser')}
+  {blk('api', 'shop API', 5, 0, 'server')}
+  {blk('db', 'orders', 5, 5, 'db', 'done')}
+  <Link from="ben" to="api" label="PATCH 101" packets />
+  <Link from="api" to="db" label="UPDATE" kind="data" packets />
+  <Tag for="db" tone="good">0 rows</Tag>
+  <Note title="No gap">The check and the change happen in one statement.</Note>
+</Scene>
+
+Is it enough to check first and then write? Customers may add a gift note to their own order while it
+is `new`. This lesson adds that column: `ALTER TABLE orders ADD COLUMN gift_note text`.
+
+```js
+// VULNERABLE: the order can ship between the check and the update
+const order = await findOrder(id, user);
+if (order?.status === 'new') {
+  await pool.query('UPDATE orders SET gift_note = $1 WHERE id = $2',
+    [note, id]);
+}
+
+// FIXED: one statement checks and changes
+const { rows } = await pool.query(
+  `UPDATE orders SET gift_note = $1
+    WHERE id = $2 AND user_id = $3 AND status = 'new'
+    RETURNING id, gift_note`,
+  [note, id, user.id],
+);
+if (rows.length === 0) refuse();
+```
+
+The first version also lets an admin through `findOrder`, though only the owner may write a note.
+In the second, no row updated means refuse. Ben on order 101 gets 0 rows. Ana gets
+`{ id: 101, gift_note: 'Happy day' }`. Ana on order 103, which has shipped, gets 0 rows.
+
+`refuse` stands for your error path. To tell Ana "too late" (`409`) rather than `404`, call
+`findOrder` **after** the failed update. It only picks the message, and the write stays safe.
+
+## Lists, counts and exports
+<StepMeta short="Lists" kind="case" />
+
+<Scene label="Three routes, list, count and export, all pass through one owner filter before the orders table.">
+  {blk('list', 'list', -6, 0, 'server')}
+  {blk('count', 'count', 0, 0, 'server')}
+  {blk('csv', 'export', 6, 0, 'server')}
+  {blk('scope', 'filter', 0, 5, 'gateway', 'active')}
+  {blk('db', 'orders', 0, 10, 'db')}
+  <Link from="list" to="scope" />
+  <Link from="count" to="scope" />
+  <Link from="csv" to="scope" />
+  <Link from="scope" to="db" kind="data" packets />
+  <Note title="One filter">Every query that returns many rows takes the same condition.</Note>
+</Scene>
+
+Which routes forget the filter? The ones without an id in the URL: the list, the dashboard total and
+the CSV export. Ben does not need to guess an id if `GET /orders` hands him everything.
+
+```js
+const scope = (user) =>
+  user.role === 'admin'
+    ? { where: 'TRUE', args: [] }
+    : { where: 'user_id = $1', args: [user.id] };
+
+export async function orderTotals(user) {
+  const { where, args } = scope(user);
+  const { rows } = await pool.query(
+    `SELECT count(*), sum(total_cents) FROM orders WHERE ${where}`,
+    args,
+  );
+  return rows[0];
+}
+```
+
+The `where` text comes from your code, never from the request, and the values travel as parameters.
+With three orders (101 and 103 for Ana, 102 for Ben):
+
+| Caller | `count` | `sum` |
+|---|---|---|
+| Ben | `'1'` | `'2000'` |
+| Ana | `'2'` | `'3600'` |
+| admin | `'3'` | `'5600'` |
+
+`pg` returns both as strings. A total leaks too: an unfiltered sum tells Ben the shop's revenue. Child
+rows need the filter as well, so join `order_items` to `orders` and filter on `orders.user_id`.
+
+## One policy function
+<StepMeta short="One policy" kind="technique" />
+
+<Scene label="The read, note and status routes all ask one policy function, which answers yes or no.">
+  {blk('r1', 'read', -6, 0, 'server')}
+  {blk('r2', 'note', 0, 0, 'server')}
+  {blk('r3', 'status', 6, 0, 'server')}
+  {blk('can', 'can()', 0, 6, 'lock', 'active')}
+  <Link from="r1" to="can" />
+  <Link from="r2" to="can" />
+  <Link from="r3" to="can" />
+  <Tag for="can">yes or no</Tag>
+  <Note title="One place to read">A rule changes once, and every route follows.</Note>
+</Scene>
+
+What happens when the same rule is written in nine routes? One copy gets updated and eight do not.
+Put the decision in one **policy function**: it takes the user, the action and the order, and
+returns a boolean.
+
+```js
+export function can(user, action, order) {
+  const admin = user.role === 'admin';
+  const owner = order.user_id === user.id;
+  if (action === 'read') return admin || owner;
+  if (action === 'editNote') return owner && order.status === 'new';
+  if (action === 'setStatus') return admin;
+  return false; // anything not listed is refused
+}
+```
+
+Ana (id 1) asking to `editNote` on order 101 gets `true`. On order 103 she gets `false`, because it
+shipped. Every route calls `can` with the row it loaded.
+
+```js
+const order = await findOrder(req.params.id, req.user);
+if (!order || !can(req.user, 'read', order)) {
+  throw new HttpError(404, 'not-found', 'No such order');
+}
+```
+
+The SQL filter and `can` must agree. Keep `can` and `scope` in the same file, so a change to one is
+next to the other. Writes still put the condition in the `UPDATE`, as in step 5.
+
+## 403 or 404
+<StepMeta short="403 or 404" kind="idea" />
+
+<Scene label="A missing order and another customer's order both produce the same 404 answer.">
+  {blk('none', 'order 999', -6, 0)}
+  {blk('other', 'order 101', 0, 0, undefined, 'hot')}
+  {blk('api', 'shop API', -3, 6, 'server')}
+  <Link from="none" to="api" />
+  <Link from="other" to="api" />
+  <Tag for="api">same 404</Tag>
+  <Note title="Say nothing extra">Ben cannot tell a missing order from someone else's.</Note>
+</Scene>
+
+Should Ben learn that order 101 exists? If you answer `403` for it and `404` for order 999, he can
+walk the numbers and map which orders are real, and roughly how many you sell.
+
+| Request by Ben | Honest answer | Shop's answer |
+|---|---|---|
+| `GET /orders/999` | no such order | 404 |
+| `GET /orders/101` | exists, not yours | 404 |
+| `PATCH /orders/102/status` | his order, admin only | 403 |
+
+The rule of thumb: answer `404` when the caller may not know the object exists. Answer `403` when
+they already can see it and only the action is refused. Ben sees his own order 102, so hiding it
+would only confuse him.
+
+Make the two `404` bodies identical. A message such as "not your order" gives the secret away. Log
+the real reason on the server, where Ben cannot read it.
+
+## A net in the database
+<StepMeta short="Row security" kind="technique" />
+
+<Scene label="The shop API sets the user for the transaction. A row-level security policy in the database filters the orders rows.">
+  {blk('api', 'shop API', -8, 0, 'server')}
+  {blk('rls', 'policy', 0, 0, 'gateway', 'active')}
+  {blk('db', 'orders', 8, 0, 'db')}
+  <Link from="api" to="rls" label="user 2" kind="data" packets />
+  <Link from="rls" to="db" label="filtered" kind="data" packets />
+  <Tag for="rls" tone="good">second layer</Tag>
+  <Note title="If a WHERE is forgotten">The database still returns only that user's rows.</Note>
+</Scene>
+
+What if one query still forgets the filter? Postgres **row-level security** (RLS) adds the condition
+itself. A **policy** says which rows are visible. Several policies are combined with `OR`.
+
+```sql
+CREATE ROLE shop_app LOGIN PASSWORD 'change-me';
+GRANT SELECT, UPDATE ON orders TO shop_app;
+
+ALTER TABLE orders ENABLE ROW LEVEL SECURITY;
+ALTER TABLE orders FORCE ROW LEVEL SECURITY;
+
+CREATE POLICY orders_owner ON orders USING (
+  user_id = NULLIF(current_setting('app.user_id', true), '')::int
+);
+CREATE POLICY orders_admin ON orders USING (
+  current_setting('app.role', true) = 'admin'
+);
+```
+
+A pool shares connections, so set the user **for one transaction only**. The third argument `true`
+of `set_config` does that:
+
+```js
+await client.query('BEGIN');
+await client.query(
+  `SELECT set_config('app.user_id', $1, true),
+          set_config('app.role', $2, true)`,
+  [String(user.id), user.role]);
+const { rows } = await client.query('SELECT id FROM orders ORDER BY id');
+await client.query('COMMIT'); // on error: ROLLBACK, then release
+```
+
+Run as `shop_app`, this returns 102 for Ben, then 101 and 103 for Ana, and all three for the admin.
+With nothing set it returns no rows. After a transaction the setting reads as `''`, hence `NULLIF`.
+
+Superusers and roles with `BYPASSRLS` skip every policy. The table's owner skips them too unless you
+`FORCE` them. So the app must not connect as a superuser.
+[System Design: Authorization](#/system-design/authorization) covers tenants and relationships.
+
+## Rules as a test plan
+<StepMeta short="Recap" kind="recap" />
+
+<Scene label="Five layers in a row: identity, role, ownership, one policy and row security.">
+  <Tiles id="layers" x={0} y={2} w={2} values={['identity', 'role', 'owner', 'policy', 'RLS']} highlight={[2]} />
+  <Note title="Layers">Ownership in the query is the one you cannot skip.</Note>
+</Scene>
+
+How do you know the rules hold next month? Write them as a table. Each row is one test: sign in as
+the caller, send the request, and check the status.
+
+| Caller | Request | Expect |
+|---|---|---|
+| nobody | `GET /orders/101` | 401 |
+| Ana | `GET /orders/101` | 200 |
+| Ben | `GET /orders/101` | 404 |
+| Ben | `PATCH /orders/101` with a gift note | 404, note unchanged |
+| Ben | `GET /orders` | only 102 |
+| Ana | `PATCH /orders/101/status` | 403, status unchanged |
+| admin | `PATCH /orders/101/status` | 200 |
+
+For every refused write, read the row again and check that nothing changed.
+[Security Testing](#/testing/security-testing) turns a table like this into code.
+
+- Authentication says who. Authorization says what, and it runs on the server.
+- Deny anything no rule lists.
+- Put the owner in the query, for reads, writes, lists and totals.
+- Keep the decision in one policy, and add row-level security as a second layer.
+
+Next, [Common Web Vulnerabilities](#/backend/web-vulnerabilities) looks at input that turns into an
+instruction.

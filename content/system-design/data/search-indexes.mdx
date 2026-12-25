@@ -1,0 +1,530 @@
+---
+title: "Search Indexes"
+order: 2.5
+summary: "How a search engine finds recipes by word: the inverted index, text analysis, ranking, segments, and keeping it all in step with the database."
+minutes: 17
+level: intermediate
+status: ready
+learn:
+  - text: How an inverted index maps each word to the documents that hold it
+    step: 2
+  - text: Why analysis must turn documents and queries into the same terms
+    step: 3
+  - text: How ranking puts rare words and short texts first
+    step: 5
+  - text: Why a new document shows up a moment late, and how segments work
+    step: 7
+  - text: How to feed an index from the database without drifting
+    step: 8
+  - text: How a search is split across shards and merged again
+    step: 9
+---
+
+Your recipe site has a search box. Someone types "tomato soup" and expects the right recipes, best one
+first, in a few milliseconds. The database you already have can find a recipe by its id instantly. Why is
+finding it by a word inside its text so much harder?
+
+This lesson builds the answer one piece at a time, with four recipes you will see all the way through:
+
+| id | title |
+|---|---|
+| 1 | tomato soup |
+| 2 | roast tomato pasta |
+| 3 | soup with pasta |
+| 4 | chicken soup |
+
+## LIKE reads every recipe
+<StepMeta short="LIKE" kind="problem" />
+
+<Flow
+  label="The app asks the database for titles containing soup, and the database reads all one million recipes to find them"
+  w={24}
+  h={8}
+  nodes={[
+    { id: 'app', label: 'app', x: 0.5, y: 3, w: 4, h: 2, kind: 'server' },
+    { id: 'db', label: 'recipes', sub: '1,000,000 rows', x: 15, y: 3, w: 6, h: 2, kind: 'db' },
+  ]}
+  hops={[
+    { from: 'app', to: 'db', label: "LIKE '%soup%'", note: 'The word may be anywhere in the title, so there is no starting point to jump to.' },
+    { at: 'db', note: 'A B-tree is sorted by the first letters. A word in the middle is scattered all over that order.', tag: { db: 'no help' } },
+    { at: 'db', note: 'So the database tests every row. The work grows with the number of recipes, not with the number of matches.', tag: { db: 'scan all' }, set: { db: 'hot' } },
+    { from: 'db', to: 'app', label: '3 rows', kind: 'response', note: 'Three recipes match. A million rows were read to find them.' },
+    { at: 'app', note: 'At 200 searches a second this repeats 200 times a second. Search needs its own structure.' },
+  ]}
+/>
+
+Why can't a normal [index](#/system-design/indexes) help? A **B-tree** keeps values sorted, like a phone
+book. That works when you know how the value **starts**. It does not work for a word in the middle, because
+titles containing "soup" are spread from "chicken soup" to "soup with pasta".
+
+Here is what PostgreSQL 17 did on a table of 1,000,000 titles with a B-tree on `title` (built with
+`text_pattern_ops`, which lets `LIKE` use it):
+
+```text
+title LIKE 'tom%'    Index Scan using recipes_title   0.028 ms
+title LIKE '%soup%'  Parallel Seq Scan on recipes    20.429 ms
+                     Rows Removed by Filter: 333332  (per process, 3)
+```
+
+The first query knows the start, so it jumps straight there. The second reads all 1,000,000 rows, shared
+between three processes. A short title is cheap to test. A full recipe of about 2 KB is not: a million of
+them is 2 GB, which takes 2 s to read at 1 GB/s. At 200 searches a second, that is 400 scans running at
+the same moment.
+
+<Callout kind="insight">
+  A PostgreSQL **trigram index** (`pg_trgm`) can serve `LIKE '%soup%'`, as step 6 shows. It finds
+  letters, though. It does not know that "soups" and "soup" are the same word, or which result is best.
+</Callout>
+
+## Turn it inside out
+<StepMeta short="Inverted index" kind="idea" />
+
+<Flow
+  label="Recipes are read once to build a list per word: tomato holds 1 and 2, soup holds 1, 3 and 4, pasta holds 2 and 3"
+  w={24}
+  h={11}
+  nodes={[
+    { id: 'rec', label: 'recipes', sub: '4 titles', x: 0.5, y: 4.5, w: 4, h: 2, kind: 'db' },
+    { id: 'to', label: 'tomato', sub: '1, 2', x: 14, y: 0.5, w: 5, h: 2, kind: 'pattern' },
+    { id: 'so', label: 'soup', sub: '1, 3, 4', x: 14, y: 4.5, w: 5, h: 2, kind: 'pattern' },
+    { id: 'pa', label: 'pasta', sub: '2, 3', x: 14, y: 8.5, w: 5, h: 2, kind: 'pattern' },
+  ]}
+  hops={[
+    { from: 'rec', to: ['to', 'so'], label: 'recipe 1', kind: 'data', note: 'Recipe 1 says tomato soup, so its id goes into both lists.' },
+    { from: 'rec', to: ['to', 'pa'], label: 'recipe 2', kind: 'data', note: 'Recipe 2 adds its id under tomato and pasta.' },
+    { from: 'rec', to: ['so', 'pa'], label: 'recipe 3', kind: 'data', note: 'Recipe 3 adds itself under soup and pasta.' },
+    { from: 'rec', to: 'so', label: 'recipe 4', kind: 'data', note: 'Ids are added in increasing order, so every list stays sorted.' },
+    { at: 'so', note: 'A search for soup now reads one short list: 1, 3, 4. No recipe text is touched.', set: { so: 'good' } },
+  ]}
+/>
+
+What if you did the reading **once**, in advance? A normal table answers "which words does recipe 1
+have?". Turn it around to answer "which recipes have this word?". That structure is an **inverted index**:
+a dictionary of words, each with a sorted list of document ids. A **document** is one thing you search, here
+one recipe. The list for one word is its **postings list**.
+
+```ts
+const recipes: [number, string][] = [
+  [1, 'tomato soup'],
+  [2, 'roast tomato pasta'],
+  [3, 'soup with pasta'],
+  [4, 'chicken soup'],
+];
+
+const index = new Map<string, number[]>();
+for (const [id, title] of recipes) {
+  for (const word of title.split(' ')) {
+    index.set(word, [...(index.get(word) ?? []), id]);
+  }
+}
+
+console.log(index.get('tomato'), index.get('soup'), index.get('pasta'));
+// [ 1, 2 ] [ 1, 3, 4 ] [ 2, 3 ]
+```
+
+The loop reads each title once and appends the recipe id to each word's list. A search is now one lookup in
+the dictionary, then a walk down one list. The other words (`roast`, `with`, `chicken`) get lists too.
+
+The price is that the index is a second copy of your text. It takes disk space, and every new or changed
+recipe must be added to it.
+
+## Text into terms
+<StepMeta short="Analysis" kind="technique" />
+
+<Flow
+  label="A recipe title and a query both pass through the same analyzer, which lower-cases, splits and stems them into the same terms"
+  w={24}
+  h={11}
+  nodes={[
+    { id: 'doc', label: 'new title', sub: 'Tomatoes SOUPS', x: 0.5, y: 0.5, w: 5, h: 2, kind: 'client' },
+    { id: 'q', label: 'query', sub: 'Tomato Soup', x: 0.5, y: 8.5, w: 5, h: 2, kind: 'client' },
+    { id: 'an', label: 'analyzer', sub: 'same rules', x: 9.5, y: 4.5, w: 5, h: 2, kind: 'pattern' },
+    { id: 'ix', label: 'index', x: 18.5, y: 4.5, w: 4.5, h: 2, kind: 'db' },
+  ]}
+  hops={[
+    { from: 'doc', to: 'an', label: 'title', note: 'Raw text has capitals, punctuation and plurals. Matching it letter by letter would miss.' },
+    { from: 'an', to: 'ix', label: 'tomato, soup', kind: 'data', note: 'The analyzer lower-cases, splits and stems. Only these terms are stored.' },
+    { from: 'q', to: 'an', label: 'query', note: 'The query goes through the very same steps.' },
+    { from: 'an', to: 'ix', label: 'tomato, soup', kind: 'data', note: 'Both sides now speak in the same terms, so the lookup matches.', set: { ix: 'good' } },
+    { at: 'an', note: 'If the two sides used different rules, the query term would not exist in the index. You would get no results and no error.', tag: { an: 'keep equal' } },
+  ]}
+/>
+
+Is "Tomatoes" the same word as "tomato"? To a computer, no. So before a word enters the index, an
+**analyzer** turns text into **terms**, the exact strings the index stores. It does three things:
+
+1. **Lower-case**: `SOUPS` becomes `soups`.
+2. **Split** into words at spaces and punctuation.
+3. **Stem**: cut a word down to a root, so `soups` becomes `soup`.
+
+```ts
+function analyze(text: string): string[] {
+  return text
+    .toLowerCase()
+    .split(/[^a-z]+/)
+    .filter((w) => w !== '')
+    .map((w) => w.replace(/(?<=o)es$|s$|ed$/, ''));
+}
+
+console.log(analyze('Roasted Tomatoes & SOUPS!'));
+// [ 'roast', 'tomato', 'soup' ]
+console.log(analyze('tomato soup')); // [ 'tomato', 'soup' ]
+```
+
+This stemmer is a toy: it would turn "bus" into "bu". Real ones have rules per language. The point is the
+last two lines: a messy title and a clean query end up as the same terms.
+
+In PostgreSQL, the `english` analyzer finds recipe 1 for `Tomatoes SOUP`. Ask the `simple` analyzer, which
+does not stem, for `tomatoes` against that English index and you get **zero rows**.
+
+<Callout kind="watch-out">
+  Index-time and query-time analysis must agree. When they differ, nothing fails loudly: the search just
+  finds nothing. Changing the analyzer means rebuilding the index.
+</Callout>
+
+## Two words
+<StepMeta short="Intersect" kind="technique" />
+
+<Flow
+  label="The query tomato soup reads two sorted lists and walks them together; only recipe 1 is in both"
+  w={24}
+  h={10}
+  nodes={[
+    { id: 'app', label: 'query', sub: 'tomato soup', x: 0.5, y: 4, w: 4.5, h: 2, kind: 'client' },
+    { id: 'to', label: 'tomato', sub: '1, 2', x: 9.5, y: 0.5, w: 5, h: 2, kind: 'db' },
+    { id: 'so', label: 'soup', sub: '1, 3, 4', x: 9.5, y: 7.5, w: 5, h: 2, kind: 'db' },
+    { id: 'm', label: 'merge', x: 18.5, y: 4, w: 4.5, h: 2, kind: 'pattern' },
+  ]}
+  hops={[
+    { from: 'app', to: ['to', 'so'], label: 'fetch list', note: 'Each query term has its own list. Fetch both.' },
+    { from: 'to', to: 'm', label: '1, 2', kind: 'data', note: 'One cursor starts at the front of each list.' },
+    { from: 'so', to: 'm', label: '1, 3, 4', kind: 'data', note: 'Because both lists are sorted, one pass is enough.' },
+    { at: 'm', note: '1 and 1 match: keep recipe 1. Then 2 and 3: move the smaller. Then the tomato list ends.', tag: { m: 'keep 1' }, set: { m: 'good' } },
+    { from: 'm', to: 'app', label: 'recipe 1', kind: 'response', note: 'Recipe 1 is the only title with both words.' },
+  ]}
+/>
+
+The query "tomato soup" has two terms. If a recipe must contain **both**, you need the ids that appear in
+both lists, which is their **intersection**. Checking every id of one list against every id of the other is
+wasteful. Sorted lists let you walk them together, always advancing the smaller id.
+
+```ts
+function intersect(a: number[], b: number[]): number[] {
+  const both: number[] = [];
+  let i = 0;
+  let j = 0;
+  while (i < a.length && j < b.length) {
+    if (a[i] === b[j]) {
+      both.push(a[i]);
+      i++;
+      j++;
+    } else if (a[i] < b[j]) i++;
+    else j++;
+  }
+  return both;
+}
+
+console.log(intersect([1, 2], [1, 3, 4])); // [ 1 ]
+```
+
+Step by step: `1 = 1`, so keep it and move both. Then `2 < 3`, so move the tomato cursor, which ends the
+list. The work is at most the two lengths added together. Real engines also store skip points, so a long
+list can jump ahead.
+
+If **either** word is enough, you take the union instead: 1, 2, 3 and 4. That matches too much to show in
+any order. The next step puts it in order.
+
+## Best first
+<StepMeta short="Ranking" kind="technique" />
+
+<Flow
+  label="For tomato or soup the four matching recipes get BM25 scores, and recipe 1 comes first with 1.143"
+  w={24}
+  h={10}
+  nodes={[
+    { id: 'm', label: 'matches', sub: '1, 2, 3, 4', x: 0.5, y: 4, w: 4.5, h: 2, kind: 'db' },
+    { id: 'sc', label: 'BM25 scorer', x: 9.5, y: 4, w: 5, h: 2, kind: 'pattern' },
+    { id: 'top', label: 'results', x: 18.5, y: 4, w: 4.5, h: 2, kind: 'client' },
+  ]}
+  hops={[
+    { from: 'm', to: 'sc', label: 'tomato OR soup', kind: 'data', note: 'All four recipes match at least one word. A list in id order would be useless.' },
+    { at: 'sc', note: 'tomato is in 2 recipes and soup in 3. The rarer word says more about what you want, so it weighs more.', tag: { sc: 'rarity' } },
+    { at: 'sc', note: 'A match in a 2-word title counts more than one in a 3-word title.', tag: { sc: 'length' } },
+    { from: 'sc', to: 'top', label: '1, 2, 4, 3', kind: 'response', note: 'Scores are 1.143, 0.641, 0.388 and 0.330. Recipe 1 has both words.', set: { top: 'good' } },
+  ]}
+/>
+
+Which of four matches goes first? Give each one a **score**. The usual formula is **BM25**. It uses three
+ideas:
+
+- **Rarity**: a word found in few documents is a stronger clue than a common one.
+- **Term frequency**, with diminishing returns: a word that appears twice counts more than once, but not
+  twice as much.
+- **Length**: one match in a short text means more than one match in a long text.
+
+```ts
+const titles = [[1, 2], [2, 3], [3, 3], [4, 2]]; // [id, word count]
+const postings = { tomato: [1, 2], soup: [1, 3, 4] };
+const avgLength = 2.5;
+
+const scores = titles.map(([id, length]) => {
+  let score = 0;
+  for (const ids of Object.values(postings)) {
+    if (!ids.includes(id)) continue;
+    const rarity = Math.log(1 + (4 - ids.length + 0.5) / (ids.length + 0.5));
+    score += (rarity * 2.2) / (1 + 1.2 * (0.25 + (0.75 * length) / avgLength));
+  }
+  return [id, score.toFixed(3)] as const;
+});
+
+console.log(scores.sort((a, b) => Number(b[1]) - Number(a[1])).join(' | '));
+// 1,1.143 | 2,0.641 | 4,0.388 | 3,0.330
+```
+
+`4` is the number of recipes. `1.2` and `0.75` are BM25's usual settings, called k1 and b. Each word
+appears once per title here, which is why the top of the fraction is just 2.2.
+
+Recipes 4 and 3 both contain only "soup". Recipe 4 wins because its title is shorter. For a word in an
+average-length text, appearing 1, 2, 3 and 10 times multiplies the rarity by 1.00, 1.38, 1.57 and 1.96.
+Repeating "soup soup soup" stops paying off quickly.
+
+## Typos and prefixes
+<StepMeta short="Typos" kind="case" />
+
+<Flow
+  label="A typo tomatto matches no term directly, so the engine finds close terms; a prefix tom is served by stored edge n-grams"
+  w={24}
+  h={11}
+  nodes={[
+    { id: 'u', label: 'user', x: 0.5, y: 4.5, w: 4, h: 2, kind: 'client' },
+    { id: 'dic', label: 'word list', sub: '6 terms', x: 9.5, y: 0.5, w: 5, h: 2, kind: 'db' },
+    { id: 'ng', label: 'edge n-grams', sub: '25 entries', x: 9.5, y: 8.5, w: 5, h: 2, kind: 'pattern' },
+  ]}
+  hops={[
+    { from: 'u', to: 'dic', label: 'tomatto', note: 'The exact term is not in the list, so a plain lookup returns nothing.', set: { dic: 'hot' }, tag: { dic: 'no term' } },
+    { from: 'dic', to: 'u', label: 'tomato?', kind: 'response', note: 'One letter removed gives tomato: edit distance 1. The engine searches that term instead.', set: { dic: 'good' }, tag: { dic: '1 edit' } },
+    { from: 'u', to: 'dic', label: 'tom', note: 'Now the user is still typing. They want words that start with tom.' },
+    { from: 'dic', to: 'ng', label: 'cut into pieces', kind: 'data', note: 'At index time each word was also stored as to, tom, toma and so on.' },
+    { from: 'ng', to: 'u', label: 'tomato', kind: 'response', note: 'tom is now an ordinary term lookup. You paid for it with extra entries.', set: { ng: 'good' } },
+  ]}
+/>
+
+People misspell words and expect results while typing. An exact-term index handles neither.
+
+For **typos**, engines allow a small [edit distance](#/generic-cs/edit-distance): the number of letters you
+must insert, delete or replace. "tomatto" is 1 edit from "tomato". Allowing more edits finds more typos and
+more wrong words, so short words usually get 0 or 1.
+
+For **prefixes**, a [trie](#/generic-cs/tries) is one answer. Another is to store **n-grams**, small pieces
+of each word. **Edge n-grams** are the pieces from the start:
+
+```ts
+const words = ['tomato', 'soup', 'roast', 'pasta', 'with', 'chicken'];
+const edge = (w: string) =>
+  Array.from({ length: w.length - 1 }, (_, i) => w.slice(0, i + 2));
+
+console.log(edge('tomato')); // [ 'to', 'tom', 'toma', 'tomat', 'tomato' ]
+console.log(words.flatMap(edge).length); // 25
+```
+
+Six words became 25 entries, so the index grows and writes cost more. **Trigrams** (every run of 3 letters:
+`tom`, `oma`, `mat`, `ato`) also match the middle of a word and survive typos.
+
+PostgreSQL's `pg_trgm` scores `tomato` against `tomatto` at 0.667, and its trigram index answered
+`LIKE '%soup%'` on the million titles in 0.022 ms.
+
+## Segments
+<StepMeta short="Segments" kind="technique" />
+
+<Flow
+  label="A new recipe goes into a new small segment, searchable after a refresh; a delete only marks; a merge writes a clean segment"
+  w={24}
+  h={11}
+  nodes={[
+    { id: 'w', label: 'writes', x: 0.5, y: 4.5, w: 4, h: 2, kind: 'server' },
+    { id: 'a', label: 'segment A', sub: 'recipes 1-4', x: 9.5, y: 0.5, w: 5, h: 2, kind: 'db' },
+    { id: 'b', label: 'segment B', sub: 'not yet', x: 9.5, y: 8.5, w: 5, h: 2, kind: 'db' },
+    { id: 'c', label: 'segment C', sub: 'after merge', x: 18.5, y: 4.5, w: 5, h: 2, kind: 'db' },
+  ]}
+  hops={[
+    { from: 'w', to: 'b', label: 'add recipe 5', kind: 'data', note: 'Old files are never edited. The new recipe goes into a new small segment.', tag: { b: 'buffered' } },
+    { at: 'b', note: 'A refresh makes the segment searchable. Until then a search cannot see recipe 5.', tag: { b: '5 visible' }, set: { b: 'good' } },
+    { from: 'w', to: 'a', label: 'delete 3', kind: 'data', note: 'Segment A cannot change, so the delete is only a mark. Searches skip recipe 3.', tag: { a: '3 marked' } },
+    { from: 'a', to: 'c', label: 'merge', kind: 'data', note: 'Many small segments slow searches down, so they are merged in the background.' },
+    { from: 'b', to: 'c', label: 'merge', kind: 'data', note: 'The merge writes C with 1, 2, 4 and 5. Recipe 3 is finally gone, and A and B are removed.', set: { c: 'good' }, tag: { c: '4 recipes' } },
+  ]}
+/>
+
+Why is a recipe you just saved missing from search for a moment? Rewriting sorted lists in place on every
+save would be slow. So a search engine writes a **segment**, a small complete inverted index, and never
+changes it. This is the same trick as the [LSM-tree](#/system-design/storage-engines).
+
+A search asks every segment and combines the answers:
+
+```ts
+const segmentA = new Map([['tomato', [1, 2]], ['soup', [1, 3, 4]]]);
+const segmentB = new Map([['tomato', [5]], ['salad', [5]]]); // "tomato salad"
+const deleted = new Set([3]);
+
+const search = (term: string) =>
+  [segmentA, segmentB]
+    .flatMap((segment) => segment.get(term) ?? [])
+    .filter((id) => !deleted.has(id));
+
+console.log(search('tomato'), search('soup')); // [ 1, 2, 5 ] [ 1, 4 ]
+```
+
+Recipe 3 is still inside segment A, only filtered out. A **merge** writes one new segment without it, then
+drops the old ones.
+
+The delay is why search engines are called **near real time**. Elasticsearch, by default, refreshes about
+once a second for indexes that are being searched. A recipe saved now may appear about a second later.
+
+## Keeping it in step
+<StepMeta short="Sync" kind="solution" />
+
+<Flow
+  label="The app saves a recipe and an outbox row in one transaction, and a relay sends the change to the search index, retrying until it works"
+  w={24}
+  h={8}
+  zones={[{ x: 6, y: 1.5, w: 6, h: 5, title: 'one transaction' }]}
+  nodes={[
+    { id: 'app', label: 'app', x: 0.5, y: 3.5, w: 3, h: 2, kind: 'server' },
+    { id: 'db', label: 'database', sub: 'recipes + outbox', x: 6.5, y: 3.5, w: 5, h: 2, kind: 'db' },
+    { id: 'rel', label: 'relay', x: 14.5, y: 3.5, w: 3, h: 2, kind: 'worker' },
+    { id: 'se', label: 'search', x: 20, y: 3.5, w: 3.5, h: 2, kind: 'external' },
+  ]}
+  hops={[
+    { from: 'app', to: 'db', label: 'save + event', kind: 'data', note: 'The recipe and a note that it changed are committed together, or not at all.', set: { db: 'good' } },
+    { from: 'rel', to: 'db', label: 'read outbox', note: 'A separate worker picks up unsent notes. Change data capture reads the database log instead.' },
+    { from: 'rel', to: 'se', label: 'index v2', kind: 'error', note: 'Search is down. Nothing is lost: the note is still in the outbox.', set: { se: 'down' } },
+    { from: 'rel', to: 'se', label: 'index v2', kind: 'data', note: 'It retries until it works. The version stops an older copy overwriting a newer one.', set: { se: 'good' } },
+    { at: 'se', note: 'The index lags the database a little but catches up. You can always rebuild it from the database.', tag: { se: 'derived' } },
+  ]}
+/>
+
+Should the app just write to the database and then to the search engine? That is a **dual write**, and it
+drifts: if the second write fails, or two saves arrive in different orders, the two disagree for good.
+
+Decide which side is the truth. It is the database. A search index is **not a system of record**, the one
+place you trust. It is a copy you can rebuild. Feed it from the database, with an
+[outbox](#/system-design/outbox-in-practice) or with **change data capture**, which follows the database's
+change log.
+
+```sql
+BEGIN;
+UPDATE recipes SET title = 'chicken noodle soup', version = version + 1
+WHERE id = 4;
+INSERT INTO outbox (recipe_id, event) VALUES (4, 'recipe.changed');
+COMMIT;
+```
+
+The relay reads that row, loads recipe 4 and sends it to the index. In Elasticsearch, you can pass your own
+version number, so a late, older message is rejected:
+
+```http
+PUT /recipes/_doc/4?version=2&version_type=external
+Content-Type: application/json
+
+{ "title": "chicken noodle soup" }
+```
+
+Sending the same change twice is harmless, because the second copy carries a version that is not newer.
+
+## Across shards
+<StepMeta short="Shards" kind="case" />
+
+<Flow
+  label="A coordinator sends the query to three shards, each returns its best two, and the coordinator merges them"
+  w={24}
+  h={11}
+  nodes={[
+    { id: 'app', label: 'app', x: 0.5, y: 4.5, w: 3, h: 2, kind: 'client' },
+    { id: 'co', label: 'coordinator', x: 8, y: 4.5, w: 5, h: 2, kind: 'pattern' },
+    { id: 's1', label: 'shard 1', sub: 'recipe 1', x: 18, y: 0.5, w: 5, h: 2, kind: 'db' },
+    { id: 's2', label: 'shard 2', sub: 'recipes 2, 3', x: 18, y: 4.5, w: 5, h: 2, kind: 'db' },
+    { id: 's3', label: 'shard 3', sub: 'recipe 4', x: 18, y: 8.5, w: 5, h: 2, kind: 'db' },
+  ]}
+  hops={[
+    { from: 'app', to: 'co', label: 'top 2', note: 'The app wants the two best recipes for tomato or soup.' },
+    { from: 'co', to: ['s1', 's2', 's3'], label: 'your top 2?', note: 'Any shard may hold a winner, so every shard is asked.' },
+    { from: 's1', to: 'co', label: '1: 1.143', kind: 'response', note: 'Each shard searches only its own documents and ranks them.' },
+    { from: 's2', to: 'co', label: '2: .641 3: .330', kind: 'response', note: 'It sends ids and scores, not whole recipes.' },
+    { from: 's3', to: 'co', label: '4: 0.388', kind: 'response', note: 'The reply is only as fast as the slowest shard.' },
+    { from: 'co', to: 'app', label: '1, 2', kind: 'response', note: 'The coordinator sorts the candidates and keeps the best two.', set: { co: 'good' } },
+  ]}
+/>
+
+What if the index no longer fits on one machine? Split the documents into [shards](#/system-design/sharding).
+A word can be in any of them, so a query goes to all of them. This is **scatter-gather**.
+
+Each shard must send its own best K, because the overall best K could all sit on one shard:
+
+```ts
+type Hit = { id: number; score: number };
+
+function mergeTop(shards: Hit[][], k: number): number[] {
+  const all = shards.flatMap((hits) => hits.slice(0, k));
+  return all.sort((a, b) => b.score - a.score).slice(0, k).map((h) => h.id);
+}
+
+console.log(mergeTop([
+  [{ id: 1, score: 1.143 }],
+  [{ id: 2, score: 0.641 }, { id: 3, score: 0.33 }],
+  [{ id: 4, score: 0.388 }],
+], 2)); // [ 1, 2 ]
+```
+
+Deep pages get expensive. Page 1,000 with 10 results per page is results 9,991 to 10,000, so each of 3
+shards returns 10,000 candidates and the coordinator sorts 30,000 to keep 10.
+
+<Callout kind="watch-out">
+  Rarity is counted from documents, and by default Elasticsearch counts it **per shard**. The same recipe
+  can score a little differently on different shards. With many documents spread evenly, the gap is small.
+</Callout>
+
+## Recap: when is Postgres enough?
+<StepMeta short="Recap" kind="recap" />
+
+<Flow
+  label="Small and simple search stays inside PostgreSQL; heavier search needs a separate engine fed from the database"
+  w={24}
+  h={10}
+  nodes={[
+    { id: 'app', label: 'app', x: 0.5, y: 4, w: 4, h: 2, kind: 'server' },
+    { id: 'pg', label: 'PostgreSQL', sub: 'full-text search', x: 10, y: 0.5, w: 5.5, h: 2, kind: 'db' },
+    { id: 'se', label: 'search engine', sub: 'a derived copy', x: 10, y: 7.5, w: 5.5, h: 2, kind: 'external' },
+  ]}
+  hops={[
+    { from: 'app', to: 'pg', label: 'start here', note: 'Your data is already there. No second system, no syncing, no delay.', set: { pg: 'good' } },
+    { at: 'pg', note: 'It has analyzers and an inverted index (GIN). Its ranking is simpler than BM25.' },
+    { from: 'app', to: 'se', label: 'outgrown it', note: 'Move when you need better ranking, typo tolerance, facets or many shards.' },
+    { from: 'pg', to: 'se', label: 'changes', kind: 'event', note: 'The database stays the truth and feeds the engine.' },
+  ]}
+/>
+
+Do you need a separate search engine at all? Often not yet. PostgreSQL has **full-text search**: a
+`tsvector` holds a document's terms, and a **GIN** index is an inverted index over them.
+
+```sql
+ALTER TABLE recipes ADD terms tsvector
+  GENERATED ALWAYS AS (to_tsvector('english', title)) STORED;
+CREATE INDEX recipes_terms ON recipes USING gin (terms);
+
+SELECT id, title, ts_rank(terms, q) AS rank
+FROM recipes, websearch_to_tsquery('english', 'tomato or soups') q
+WHERE terms @@ q
+ORDER BY rank DESC, id;
+```
+
+On the four recipes it returns 1, 2, 3, 4. Recipe 1 ranks highest (about 0.061), and the other three tie
+(about 0.030). `ts_rank` does not use rarity across the collection, so it is weaker than BM25.
+
+- An **inverted index** maps each term to a sorted list of documents.
+- **Analysis** must be the same for documents and queries.
+- **BM25** ranks by rarity, term frequency and length.
+- **Segments** are never edited, so new documents appear after a refresh.
+- The **database is the truth**; feed the index through an outbox or change capture.
+- **Shards** each return their top K, and a coordinator merges them.
+
+Next, [Geo Search: Geohash & Quadtrees](#/system-design/geo-proximity) searches by place instead of by word.

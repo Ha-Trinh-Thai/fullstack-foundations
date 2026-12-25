@@ -1,0 +1,458 @@
+---
+title: "Files, CLI Arguments & serde"
+order: 8.5
+group: "Testing, Tooling & Performance"
+summary: "Build a small command line tool: read arguments, read and write files with buffering, turn structs into JSON with serde, report errors through exit codes, and save safely."
+minutes: 12
+level: intermediate
+status: ready
+learn:
+  - text: How to read command line arguments and turn them into an enum
+    step: 3
+  - text: How to read a file whole or line by line
+    step: 4
+  - text: Why a BufWriter needs flush, and how append differs from create
+    step: 5
+  - text: How serde derives turn a struct into JSON and back
+    step: 6
+  - text: How to report errors on stderr with an exit code
+    step: 8
+---
+
+`runlog` is a tiny tool for a runner. `runlog add 5.2 1710` records 5.2 km in 1710 seconds. `runlog summary` prints the totals. The runs live in `runs.json`, next to where you run it.
+
+The tool touches what most command line programs touch: arguments, files, JSON and exit codes. It builds on [The ? Operator](#/rust/rs-question-mark) and [Designing Error Types](#/rust/rs-error-design). Press **Replay**, **Pause** or **Step** under each Flow to follow it hop by hop.
+
+## Values that outlive you
+<StepMeta short="Keep data" kind="problem" />
+
+<Flow
+  label='A run is stored in memory and lost when the process ends, but a file on disk keeps it for the next process'
+  w={24}
+  h={11}
+  nodes={[
+    { id: 'one', label: 'process 1', sub: 'add', x: 0.5, y: 4.4, w: 5, h: 2, kind: 'client' },
+    { id: 'mem', label: 'Vec of runs', sub: 'in memory', x: 9.5, y: 0.6, w: 5, h: 2, kind: 'plain' },
+    { id: 'disk', label: 'runs.json', sub: 'on disk', x: 9.5, y: 8.2, w: 5, h: 2, kind: 'db' },
+    { id: 'two', label: 'process 2', sub: 'summary', x: 18.5, y: 4.4, w: 5, h: 2, kind: 'client' },
+  ]}
+  hops={[
+    { from: 'one', to: 'mem', label: 'push', kind: 'data', note: 'The run is in a Vec, owned by this process.' },
+    { at: 'one', note: 'The program ends. Its memory, the Vec included, is gone.', set: { mem: 'down', one: 'down' } },
+    { from: 'two', to: 'mem', label: 'read?', kind: 'error', note: 'The next run of the tool starts with an empty memory.' },
+    { from: 'one', to: 'disk', label: 'save', kind: 'data', note: 'The fix: before ending, the first process writes the runs to a file.', set: { disk: 'good' } },
+    { from: 'disk', to: 'two', label: 'load', kind: 'data', note: 'The next process reads them back, however much later it starts.', set: { two: 'good' } },
+  ]}
+/>
+
+Where does your data go when a program ends? Everything a process owns in memory is freed. This program looks like it keeps a log, but it forgets:
+
+```rust
+fn main() {
+    let mut runs = Vec::new();
+    runs.push((5.2, 1710));
+    println!("{}", runs.len()); // 1, every single time
+}
+```
+
+Run it ten times and it prints `1` ten times. `runlog` needs four things: read what you typed, read the old file, change the list, and write it back. The next steps build them one by one.
+
+## Reading arguments
+<StepMeta short="Arguments" kind="technique" />
+
+<Flow
+  label='The shell splits the command line into words, the first word is the program name, and skip removes it'
+  w={24}
+  h={10}
+  nodes={[
+    { id: 'sh', label: 'shell', sub: 'splits words', x: 0.5, y: 3.8, w: 5, h: 2, kind: 'client' },
+    { id: 'args', label: 'env::args()', sub: 'an iterator', x: 9.5, y: 3.8, w: 5, h: 2, kind: 'worker' },
+    { id: 'vec', label: 'Vec of String', x: 18.5, y: 3.8, w: 5, h: 2, kind: 'plain' },
+  ]}
+  hops={[
+    { from: 'sh', to: 'args', label: '4 words', kind: 'data', note: 'The shell cuts the line into words and hands them to the new process.' },
+    { at: 'args', note: 'The first word is the program name itself, not something you typed for the program.', tag: { args: 'runlog' } },
+    { from: 'args', to: 'vec', label: 'skip(1)', note: 'skip drops that first word, so only your arguments remain.' },
+    { at: 'vec', note: 'Each argument is text, even the numbers.', tag: { vec: '3 Strings' }, set: { vec: 'good' } },
+  ]}
+/>
+
+What does your program receive? `std::env::args` yields the words of the command line, starting with the program's own name (often a path such as `target/debug/runlog`).
+
+```rust
+fn main() {
+    let args: Vec<String> = std::env::args().skip(1).collect();
+    println!("{args:?}");
+}
+```
+
+`cargo run -- add 5.2 1710` prints `["add", "5.2", "1710"]`. The `--` tells cargo that the rest is for your program, as [Toolchain & Cargo](#/rust/rs-toolchain-cargo) showed.
+
+<Callout kind="watch-out">`env::args` panics when an argument is not valid Unicode. `env::args_os` yields `OsString` instead and does not panic. Use it when arguments are file names you did not choose.</Callout>
+
+## From strings to a command
+<StepMeta short="Parse command" kind="technique" />
+
+<Flow
+  label='A slice of words is matched into an Add command holding a Run, a Summary command, or a usage error'
+  w={24}
+  h={11}
+  nodes={[
+    { id: 'w', label: 'words', sub: 'add 5.2 1710', x: 0.5, y: 4.4, w: 5, h: 2, kind: 'plain' },
+    { id: 'm', label: 'match', sub: 'slice patterns', x: 9.5, y: 4.4, w: 5, h: 2, kind: 'pattern' },
+    { id: 'cmd', label: 'Command', sub: 'Add or Summary', x: 18.5, y: 0.6, w: 5, h: 2, kind: 'interface' },
+    { id: 'err', label: 'Err', sub: 'a message', x: 18.5, y: 8.2, w: 5, h: 2, kind: 'plain' },
+  ]}
+  hops={[
+    { from: 'w', to: 'm', label: '3 words', kind: 'data', note: 'The match looks at how many words there are and what the first one is.' },
+    { at: 'm', note: 'The add arm parses the two numbers. Each parse can fail.', tag: { m: 'parse' } },
+    { from: 'm', to: 'cmd', label: 'Add(Run)', kind: 'response', note: 'Both parsed, so the rest of the program gets typed values, never raw text.', set: { cmd: 'good' } },
+    { from: 'w', to: 'm', label: 'add five 1710', kind: 'data', note: 'Now one word is not a number.' },
+    { from: 'm', to: 'err', label: 'bad distance', kind: 'error', note: 'parse fails, ? returns early, and no command is built.', set: { err: 'hot' } },
+  ]}
+/>
+
+How do you turn words into something safe to act on? Parse once, at the edge, into an **enum**, as in [Enums & match](#/rust/rs-enums-match). `Run` is a struct with `km: f64` and `seconds: u32`.
+
+```rust
+enum Command { Add(Run), Summary }
+
+fn parse_command(args: &[String]) -> Result<Command, String> {
+    let words: Vec<&str> = args.iter().map(String::as_str).collect();
+    match words.as_slice() {
+        ["add", km, secs] => {
+            let km = km.parse::<f64>()
+                .map_err(|_| format!("bad distance: {km}"))?;
+            let seconds = secs.parse::<u32>()
+                .map_err(|_| format!("bad seconds: {secs}"))?;
+            if !km.is_finite() || km <= 0.0 {
+                return Err("distance must be above 0".to_string());
+            }
+            Ok(Command::Add(Run { km, seconds }))
+        }
+        ["summary"] => Ok(Command::Summary),
+        _ => Err("usage: add <km> <seconds> | summary".to_string()),
+    }
+}
+```
+
+The patterns match the whole slice, so `add 5.2` alone falls to the last arm. `map_err` replaces the parser's error with a message that names the word. The finite check matters: `"inf"` and `"NaN"` parse as `f64`, and JSON has no way to write them.
+
+## Reading a file
+<StepMeta short="Read files" kind="technique" />
+
+<Flow
+  label='A small file is read in one call into a String, while a large one is read line by line through a buffer'
+  w={24}
+  h={11}
+  nodes={[
+    { id: 'f', label: 'file', sub: 'on disk', x: 0.5, y: 4.4, w: 4.5, h: 2, kind: 'db' },
+    { id: 'whole', label: 'read_to_string', sub: 'all at once', x: 9.5, y: 0.6, w: 5.5, h: 2, kind: 'worker' },
+    { id: 'buf', label: 'BufReader', sub: 'holds a chunk', x: 9.5, y: 8.2, w: 5.5, h: 2, kind: 'worker' },
+    { id: 'app', label: 'your code', x: 19, y: 4.4, w: 4.5, h: 2, kind: 'client' },
+  ]}
+  hops={[
+    { from: 'f', to: 'whole', label: 'all bytes', kind: 'data', note: 'One call loads the whole file. It is the right choice for a small file like runs.json.' },
+    { from: 'whole', to: 'app', label: 'String', kind: 'response', note: 'You get the text, or an error, such as file not found.', set: { app: 'good' } },
+    { from: 'f', to: 'buf', label: 'a chunk', kind: 'data', note: 'For a big file, the buffer reads a block at a time and saves system calls.' },
+    { from: 'buf', to: 'app', label: 'one line', kind: 'data', note: 'lines hands over one line, and memory holds only a little of the file.' },
+    { from: 'buf', to: 'app', label: 'next line', kind: 'data', note: 'Each item is a Result, because any read can fail halfway.' },
+  ]}
+/>
+
+How much of a file should you load? For `runs.json`, all of it:
+
+```rust
+let text = std::fs::read_to_string("runs.json")?;
+```
+
+It returns an `io::Result<String>`, so `?` passes a missing file or bad UTF-8 to the caller. For a large log, read line by line:
+
+```rust
+use std::fs::File;
+use std::io::{self, BufRead, BufReader};
+
+fn print_lines(path: &str) -> io::Result<()> {
+    let reader = BufReader::new(File::open(path)?);
+    for line in reader.lines() {
+        let line = line?;
+        println!("{line}");
+    }
+    Ok(())
+}
+```
+
+`File::open` opens for reading only. `BufReader` keeps a block of the file in memory, so most lines need no system call. `lines` comes from the `BufRead` trait, so the `use` is needed. Each `line` arrives as a `Result` without its newline.
+
+## Writing a file
+<StepMeta short="Write files" kind="technique" />
+
+<Flow
+  label='Writes collect in a BufWriter and reach the file when flush is called, while File create empties an existing file first'
+  w={24}
+  h={11}
+  nodes={[
+    { id: 'app', label: 'your code', x: 0.5, y: 4.4, w: 4.5, h: 2, kind: 'client' },
+    { id: 'buf', label: 'BufWriter', sub: 'in memory', x: 9.5, y: 4.4, w: 5, h: 2, kind: 'queue' },
+    { id: 'f', label: 'history.log', x: 19, y: 4.4, w: 4.5, h: 2, kind: 'db' },
+  ]}
+  hops={[
+    { from: 'app', to: 'buf', label: 'writeln!', kind: 'data', note: 'The line goes into the buffer, not yet to disk.' },
+    { at: 'buf', note: 'Small writes pile up here, so the program makes fewer system calls.', tag: { buf: '1 line' } },
+    { from: 'buf', to: 'f', label: 'flush', kind: 'data', note: 'flush sends the buffer out and returns any error.', set: { f: 'good' }, tag: { buf: 'empty' } },
+    { from: 'buf', to: 'app', label: 'Ok or Err', kind: 'response', note: 'A full disk shows up here. Dropping the writer would have hidden it.' },
+  ]}
+/>
+
+What happens to old content when you write? It depends on how you open. `File::create` makes the file, or **empties** an existing one. To add at the end, ask `OpenOptions` for append mode.
+
+```rust
+use std::fs::OpenOptions;
+use std::io::{self, BufWriter, Write};
+
+fn log_run(km: f64, seconds: u32) -> io::Result<()> {
+    let file = OpenOptions::new()
+        .create(true)
+        .append(true)
+        .open("history.log")?;
+    let mut out = BufWriter::new(file);
+    writeln!(out, "{km} {seconds}")?;
+    out.flush()
+}
+```
+
+Call `log_run(5.2, 1710)` twice and the file holds two lines, `5.2 1710` each. With `File::create` it would hold one.
+
+<Callout kind="watch-out">A `BufWriter` flushes when it is dropped, but it ignores any error. Call `flush()` yourself and return its result.</Callout>
+
+## serde derives
+<StepMeta short="serde" kind="idea" />
+
+<Flow
+  label='serde derives describe the Run struct, and serde_json uses that description to write JSON text and to read it back'
+  w={24}
+  h={11}
+  nodes={[
+    { id: 'run', label: 'Vec of Run', sub: 'Rust values', x: 0.5, y: 4.4, w: 5, h: 2, kind: 'plain' },
+    { id: 'serde', label: 'serde', sub: 'the framework', x: 9.5, y: 0.6, w: 5, h: 2, kind: 'interface' },
+    { id: 'sj', label: 'serde_json', sub: 'the format', x: 9.5, y: 8.2, w: 5, h: 2, kind: 'pattern' },
+    { id: 'json', label: 'JSON text', x: 19, y: 4.4, w: 4.5, h: 2, kind: 'plain' },
+  ]}
+  hops={[
+    { from: 'run', to: 'serde', label: 'derive', note: 'The derive writes code that describes the fields, with no format in mind.' },
+    { from: 'serde', to: 'sj', label: 'Serialize', kind: 'data', note: 'serde_json walks that description and writes JSON.' },
+    { from: 'sj', to: 'json', label: 'to_string', kind: 'response', note: 'The struct is now text you can save.', set: { json: 'good' } },
+    { from: 'json', to: 'sj', label: 'from_str', note: 'Reading goes the other way, and you name the type you expect.' },
+    { from: 'sj', to: 'run', label: 'Ok(runs)', kind: 'response', note: 'Text that does not match the type becomes an error, not a half-filled value.', set: { run: 'good' } },
+  ]}
+/>
+
+How do you turn a struct into JSON without writing it by hand? **serde** is a framework for serialising, which means turning values into bytes or text and back. It knows no format. **serde_json** supplies JSON. Add both, with the `derive` feature, since the macros are behind it:
+
+```toml
+[dependencies]
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+```
+
+```rust
+use serde::{Deserialize, Serialize};
+
+#[derive(Debug, Serialize, Deserialize)]
+struct Run { km: f64, seconds: u32 }
+
+fn main() -> Result<(), serde_json::Error> {
+    let runs = vec![Run { km: 5.2, seconds: 1710 }];
+    let json = serde_json::to_string(&runs)?;
+    println!("{json}"); // [{"km":5.2,"seconds":1710}]
+    let back: Vec<Run> = serde_json::from_str(&json)?;
+    println!("{back:?}"); // [Run { km: 5.2, seconds: 1710 }]
+    Ok(())
+}
+```
+
+A **derive** is a macro that writes a trait impl for you, as [Macros](#/rust/rs-macros) showed. The annotation `Vec<Run>` on `back` tells `from_str` what to build.
+
+## JSON that does not fit
+<StepMeta short="Bad JSON" kind="technique" />
+
+<Flow
+  label='Unknown fields are ignored, missing optional or defaulted fields are filled in, and a missing required field is an error'
+  w={24}
+  h={11}
+  nodes={[
+    { id: 'in', label: 'JSON object', x: 0.5, y: 4.4, w: 4.5, h: 2, kind: 'plain' },
+    { id: 'de', label: 'Deserialize', sub: 'for Run', x: 9.5, y: 4.4, w: 5, h: 2, kind: 'pattern' },
+    { id: 'ok', label: 'Ok(Run)', x: 18.5, y: 0.6, w: 5, h: 2, kind: 'plain' },
+    { id: 'no', label: 'Err', sub: 'names the field', x: 18.5, y: 8.2, w: 5, h: 2, kind: 'plain' },
+  ]}
+  hops={[
+    { from: 'in', to: 'de', label: 'extra: shoes', kind: 'data', note: 'The object has a field the struct does not know.' },
+    { at: 'de', note: 'By default the unknown field is skipped. No note and no treadmill flag were sent.', tag: { de: 'skip shoes' } },
+    { from: 'de', to: 'ok', label: 'None, false', kind: 'response', note: 'An Option becomes None, and a defaulted bool becomes false.', set: { ok: 'good' } },
+    { from: 'in', to: 'de', label: 'only km', kind: 'data', note: 'This time seconds is missing.', tag: { de: '' } },
+    { from: 'de', to: 'no', label: 'missing field', kind: 'error', note: 'seconds has no fallback, so there is no sensible value to invent.', set: { no: 'hot' } },
+  ]}
+/>
+
+What if the file is older or newer than your code? You decide field by field. The last five lines sit inside a function that returns `Result<(), serde_json::Error>`.
+
+```rust
+#[derive(Debug, Deserialize)]
+struct Run {
+    km: f64,
+    seconds: u32,
+    note: Option<String>,
+    #[serde(default)]
+    treadmill: bool,
+}
+let text = r#"{"km":5.2,"seconds":1710,"shoes":"old"}"#;
+let run: Run = serde_json::from_str(text)?;
+println!("{run:?}");
+let bad: Result<Run, _> = serde_json::from_str(r#"{"km":5.2}"#);
+println!("{}", bad.is_err()); // true
+```
+
+The first `println!` prints `Run { km: 5.2, seconds: 1710, note: None, treadmill: false }`. `shoes` is ignored. The error for the second text says ``missing field `seconds` `` and where. A missing `Option` field or a `default` field is fine. To reject unknown fields, so a typo such as `treadmil` is caught, add `#[serde(deny_unknown_fields)]` to the struct.
+
+## Errors and exit codes
+<StepMeta short="Exit codes" kind="technique" />
+
+<Flow
+  label='main runs the tool, prints any error to stderr and returns a failing exit code that the shell can test'
+  w={24}
+  h={11}
+  nodes={[
+    { id: 'sh', label: 'shell', x: 0.5, y: 4.4, w: 4.5, h: 2, kind: 'client' },
+    { id: 'main', label: 'main', sub: 'ExitCode', x: 9.5, y: 4.4, w: 4.5, h: 2, kind: 'pattern' },
+    { id: 'run', label: 'run', sub: 'Result', x: 18.5, y: 4.4, w: 4.5, h: 2, kind: 'worker' },
+  ]}
+  hops={[
+    { from: 'sh', to: 'main', label: 'add five 1710', note: 'The shell starts the tool and will ask for its exit code.' },
+    { from: 'main', to: 'run', label: 'args', note: 'All the work happens in run, which can use ? freely.' },
+    { from: 'run', to: 'main', label: 'Err(..)', kind: 'error', note: 'The parse failed and the error travelled up.', set: { run: 'hot' } },
+    { at: 'main', note: 'The message goes to stderr, so it never mixes into piped output.', tag: { main: 'eprintln!' } },
+    { from: 'main', to: 'sh', label: 'exit 1', kind: 'response', note: 'A nonzero code tells scripts that the command failed.', set: { sh: 'hot' } },
+  ]}
+/>
+
+How does a script know that your tool failed? By the **exit code**: a number the process leaves behind, `0` for success. `eprintln!` writes to **stderr**, the separate stream for messages.
+
+```rust
+use std::process::ExitCode;
+
+fn main() -> ExitCode {
+    let args: Vec<String> = std::env::args().skip(1).collect();
+    match run(&args) {
+        Ok(()) => ExitCode::SUCCESS,
+        Err(e) => {
+            eprintln!("runlog: {e}");
+            ExitCode::FAILURE
+        }
+    }
+}
+```
+
+`run` returns `Result<(), Box<dyn Error>>`. `parse_command` fails with a `String`, and `?` converts it, because std has `From<String>` for `Box<dyn Error>`. So `add five 1710` prints `runlog: bad distance: five` and exits with code 1.
+
+Why not return a `Result` from `main`? You can, and an `Err` also exits with code 1. But Rust prints the `Debug` form, `Error: "bad distance: five"`, quotes included. That is fine for a script of your own, not for users.
+
+## The whole tool
+<StepMeta short="Whole tool" kind="solution" />
+
+<Flow
+  label='An add loads the old runs, pushes the new one, writes a temporary file and renames it over runs.json'
+  w={24}
+  h={11}
+  nodes={[
+    { id: 'run', label: 'run', x: 0.5, y: 4.4, w: 4.5, h: 2, kind: 'client' },
+    { id: 'file', label: 'runs.json', x: 10, y: 0.6, w: 5, h: 2, kind: 'db' },
+    { id: 'tmp', label: 'runs.json.tmp', x: 10, y: 8.2, w: 5, h: 2, kind: 'plain' },
+    { id: 'out', label: 'stdout', x: 19, y: 4.4, w: 4.5, h: 2, kind: 'plain' },
+  ]}
+  hops={[
+    { from: 'file', to: 'run', label: 'load', kind: 'data', note: 'No file yet means an empty list, not an error.' },
+    { at: 'run', note: 'The new run is pushed onto the list in memory.', tag: { run: '2 runs' } },
+    { from: 'run', to: 'tmp', label: 'write all', kind: 'data', note: 'The full list goes into a second file. The real one is untouched.', set: { tmp: 'active' } },
+    { from: 'tmp', to: 'file', label: 'rename', kind: 'data', note: 'The rename swaps in the finished file, so a crash does not leave half a log.', set: { file: 'good' } },
+    { from: 'run', to: 'out', label: 'saved', kind: 'response', note: 'Only after the rename does the tool report success.' },
+  ]}
+/>
+
+How do the parts fit? Loading treats a missing file as the first run. Saving writes a temporary file and then renames it over the old one.
+
+```rust
+fn load() -> Result<Vec<Run>, Box<dyn Error>> {
+    match fs::read_to_string("runs.json") {
+        Ok(text) => Ok(serde_json::from_str(&text)?),
+        Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(Vec::new()),
+        Err(e) => Err(e.into()),
+    }
+}
+
+fn save(runs: &[Run]) -> Result<(), Box<dyn Error>> {
+    let text = serde_json::to_string_pretty(runs)?;
+    fs::write("runs.json.tmp", text)?;
+    fs::rename("runs.json.tmp", "runs.json")?;
+    Ok(())
+}
+```
+
+```rust
+fn run(args: &[String]) -> Result<(), Box<dyn Error>> {
+    let command = parse_command(args)?;
+    let mut runs = load()?;
+    match command {
+        Command::Add(new) => {
+            runs.push(new);
+            save(&runs)?;
+            println!("saved, {} in total", runs.len());
+        }
+        Command::Summary => {
+            let km = runs.iter().fold(0.0, |total, r| total + r.km);
+            let secs: u32 = runs.iter().map(|r| r.seconds).sum();
+            let pace = if km > 0.0 { (f64::from(secs) / km) as u32 } else { 0 };
+            let (min, sec) = (pace / 60, pace % 60);
+            println!("runs: {}, {km:.1} km, {min}:{sec:02} per km", runs.len());
+        }
+    }
+    Ok(())
+}
+```
+
+These use `std::error::Error` and `std::{fs, io}`, with `Run`, `Command`, `parse_command` and `main` from earlier steps. Starting with no file, `add 5.2 1710` prints `saved, 1 in total`, and `add 10 3300` prints `saved, 2 in total`. Then `summary` prints `runs: 2, 15.2 km, 5:29 per km`: 5010 seconds over 15.2 km is 329 whole seconds per km.
+
+The rename replaces the old file in one step on Linux and macOS. It does not protect against a power cut, or against two copies of `runlog` running at once.
+
+## Recap
+<StepMeta short="Recap" kind="recap" />
+
+<Flow
+  label='Arguments become a command, the file becomes typed values, and the result goes back to the file and the exit code'
+  w={24}
+  h={10}
+  nodes={[
+    { id: 'args', label: 'arguments', x: 0.5, y: 3.8, w: 5, h: 2, kind: 'plain' },
+    { id: 'tool', label: 'runlog', sub: 'typed values', x: 9.5, y: 3.8, w: 5, h: 2, kind: 'pattern' },
+    { id: 'disk', label: 'runs.json', x: 18.5, y: 3.8, w: 5, h: 2, kind: 'db' },
+  ]}
+  hops={[
+    { from: 'args', to: 'tool', label: 'parse', note: 'Turn text into types at the edge.' },
+    { from: 'disk', to: 'tool', label: 'from_str', kind: 'data', note: 'Let serde check the shape of what you read.' },
+    { from: 'tool', to: 'disk', label: 'write, rename', kind: 'data', note: 'Replace the file only when the new one is complete.' },
+    { at: 'tool', note: 'Failures go to stderr with a nonzero exit code.', tag: { tool: 'exit code' } },
+  ]}
+/>
+
+What to remember:
+
+- **`env::args`** starts with the program name. Skip it.
+- **`read_to_string`** for small files, **`BufReader`** for line by line.
+- `File::create` empties a file. **`OpenOptions`** appends. **`flush`** a `BufWriter`.
+- **serde** plus **serde_json** turn structs into JSON and back.
+- Unknown fields are ignored by default. Missing ones need `Option` or `default`.
+- **`ExitCode`** and `eprintln!` keep a tool honest with scripts.
+
+For tools with many flags, subcommands and help text, the **clap** crate builds the parser from your types.
+
+Next, [Performance & Zero-Cost Abstractions](#/rust/rs-performance) asks how fast your code is and how to find out.

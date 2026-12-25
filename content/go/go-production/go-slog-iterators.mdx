@@ -1,0 +1,482 @@
+---
+title: "Structured Logs & Iterators: slog and range-over-func"
+order: 5.6
+group: "Data & Logging"
+summary: "Write logs that a program can query with log/slog, then read them back lazily with your own iter.Seq2 iterator and range-over-func."
+minutes: 16
+level: intermediate
+status: ready
+learn:
+  - text: What a structured log record is and how slog writes one
+    step: 2
+  - text: How handlers choose text or JSON, and how a level can change while running
+    step: 3
+  - text: How to write an iterator with iter.Seq2 and yield
+    step: 7
+  - text: How break stops an iterator, and how it still closes its file
+    step: 8
+  - text: How to filter one iterator with another while passing errors along
+    step: 9
+---
+
+A log is only useful if you can ask it questions. This lesson writes logs as data with `log/slog`, then reads them back one line at a time with an **iterator**, a function that hands out values as you ask for them.
+
+The example is a bike counter. Sensors at a bridge and a park report how many bikes passed, and a report adds them up. Press **Replay**, **Pause** or **Step** under each Flow to follow it hop by hop.
+
+## A log you cannot query
+<StepMeta short="Text logs" kind="problem" />
+
+<Flow
+  label='A sentence written by log.Printf has to be taken apart with pattern matching before a report can add up the bikes'
+  w={24}
+  h={11}
+  nodes={[
+    { id: 's', label: 'sensor', sub: 'bridge', x: 0.5, y: 4.4, w: 4.5, h: 2, kind: 'client' },
+    { id: 'log', label: 'log.Printf', sub: 'writes sentences', x: 10, y: 4.4, w: 5, h: 2, kind: 'worker' },
+    { id: 'f', label: 'bikes.log', sub: 'plain text', x: 19.2, y: 0.6, w: 4.3, h: 2, kind: 'db' },
+    { id: 'rep', label: 'report', sub: 'totals', x: 19.2, y: 8.2, w: 4.3, h: 2, kind: 'server' },
+  ]}
+  hops={[
+    { from: 's', to: 'log', label: '42 bikes', note: 'The program knows the station and the number as separate values.' },
+    { from: 'log', to: 'f', label: 'a sentence', kind: 'data', note: 'Printf melts them into one string, and the structure is gone.', set: { f: 'active' } },
+    { from: 'f', to: 'rep', label: 'parse the words', kind: 'data', note: 'The report has to guess which words are the number and which are the station.' },
+    { at: 'rep', note: 'Someone rewords the message and the pattern no longer matches. Nothing fails loudly.', set: { rep: 'down' }, tag: { rep: 'broken' } },
+    { from: 'log', to: 'f', label: 'fields, not prose', kind: 'event', note: 'The fix is to keep each value under its own name.', set: { log: 'good', f: 'good' } },
+  ]}
+/>
+
+How many bikes crossed the bridge today? The counter wrote this:
+
+```go
+log.Printf("%d bikes passed %s", 42, "bridge")
+// 2026/12/23 08:00:00 42 bikes passed bridge
+```
+
+To answer, a program has to cut each line apart with text matching. A station called `north bridge` adds a space and breaks a split on words. A reworded message breaks everything.
+
+A **structured log** writes each fact as a named field, so a program reads `bikes` without guessing:
+
+```text
+{"msg":"count","station":"bridge","bikes":42}
+```
+
+## slog records
+<StepMeta short="Records" kind="idea" />
+
+<Flow
+  label='A call to slog.Info builds a record holding the time, level, message and key value pairs, and a handler turns it into a line'
+  w={24}
+  h={11}
+  nodes={[
+    { id: 'call', label: 'slog.Info', sub: 'your call', x: 0.5, y: 4.4, w: 4.5, h: 2, kind: 'worker' },
+    { id: 'rec', label: 'Record', sub: 'time, level, msg', x: 10, y: 4.4, w: 5, h: 2, kind: 'pattern' },
+    { id: 'h', label: 'Handler', sub: 'formats it', x: 19.2, y: 4.4, w: 4.3, h: 2, kind: 'server' },
+  ]}
+  hops={[
+    { from: 'call', to: 'rec', label: 'message', note: 'The message says what happened. Keep it fixed, so you can search for it.' },
+    { from: 'call', to: 'rec', label: 'station, bikes', kind: 'data', note: 'The values that change travel as keys and values, not inside the sentence.', tag: { rec: '2 attrs' } },
+    { at: 'rec', note: 'slog adds the time and the level by itself.', set: { rec: 'active' } },
+    { from: 'rec', to: 'h', label: 'Handle', kind: 'request', note: 'Writing is a separate job, so you can change the format without touching the calls.', set: { h: 'active' } },
+    { at: 'h', note: 'The handler writes one line per record.', set: { h: 'good' } },
+  ]}
+/>
+
+Since Go 1.21, `log/slog` does this in the standard library. A **record** is one log event: time, level, message, and **attributes**, which are key and value pairs.
+
+```go
+slog.Info("count", "station", "bridge", "bikes", 42)
+```
+
+The message comes first. After it the arguments alternate: key, value, key, value. With no setup, the line goes through the old `log` package and looks like this:
+
+```text
+2026/12/23 08:00:00 INFO count station=bridge bikes=42
+```
+
+The message stays `count` for every station. That is the point: you search for `count`, then filter on `station`. `Debug`, `Warn` and `Error` work the same way, at other **levels** of importance.
+
+## Handlers and levels
+<StepMeta short="Handlers" kind="technique" />
+
+<Flow
+  label='The same record can go to a text handler for people or a JSON handler for programs, and a LevelVar decides which levels pass'
+  w={24}
+  h={11}
+  nodes={[
+    { id: 'l', label: 'Logger', sub: 'your calls', x: 0.5, y: 4.4, w: 4.5, h: 2, kind: 'worker' },
+    { id: 'lv', label: 'LevelVar', sub: 'Info', x: 10, y: 4.4, w: 5, h: 2, kind: 'pattern' },
+    { id: 'txt', label: 'TextHandler', sub: 'key=value', x: 19.2, y: 0.6, w: 4.3, h: 2, kind: 'server' },
+    { id: 'js', label: 'JSONHandler', sub: 'one object a line', x: 19.2, y: 8.2, w: 4.3, h: 2, kind: 'server' },
+  ]}
+  hops={[
+    { from: 'l', to: 'lv', label: 'Debug', note: 'Every call has a level, and the handler has a minimum.' },
+    { at: 'lv', note: 'The minimum is Info, so the debug record is dropped.', tag: { lv: 'dropped' } },
+    { from: 'l', to: 'lv', label: 'Info', note: 'This one is at the minimum, so it passes.', tag: { lv: 'passes' } },
+    { from: 'lv', to: 'txt', label: 'for people', kind: 'data', note: 'Text is easy to read in a terminal.', set: { txt: 'good' } },
+    { from: 'lv', to: 'js', label: 'for programs', kind: 'data', note: 'JSON is what log tools and your own report can parse.', set: { js: 'good' } },
+  ]}
+/>
+
+Who reads the log? A **handler** decides the format. `slog.New` wraps one in a `*slog.Logger`:
+
+```go
+txt := slog.New(slog.NewTextHandler(os.Stdout, nil))
+txt.Info("count", "station", "bridge", "bikes", 42)
+
+js := slog.New(slog.NewJSONHandler(os.Stdout, nil))
+js.Info("count", "station", "bridge", "bikes", 42)
+
+var level slog.LevelVar // starts at Info
+logger := slog.New(slog.NewJSONHandler(os.Stdout,
+	&slog.HandlerOptions{Level: &level}))
+
+logger.Debug("tick") // dropped
+level.Set(slog.LevelDebug)
+logger.Debug("tick") // written
+```
+
+On a machine set to UTC, the first two calls print these lines, with your own times:
+
+```text
+time=2026-12-23T08:00:00.214Z level=INFO msg=count station=bridge bikes=42
+{"time":"2026-12-23T08:00:00.214519Z","level":"INFO","msg":"count","station":"bridge","bikes":42}
+```
+
+The handler options set the minimum level. A `*slog.LevelVar` lets you change it while the program runs, and its zero value is Info. So the first `Debug` call writes nothing, and the second writes a line.
+
+`slog.SetDefault(logger)` makes `slog.Info` and friends use yours. In production you usually write JSON to standard output and let the platform collect it, as [Logs in Production](#/devops/ops-logs) shows.
+
+## With and groups
+<StepMeta short="With, groups" kind="technique" />
+
+<Flow
+  label='With adds the station to every later line of a new logger, and WithGroup nests the following fields under the sensor key'
+  w={24}
+  h={11}
+  nodes={[
+    { id: 'base', label: 'logger', sub: 'JSON', x: 0.5, y: 4.4, w: 4.5, h: 2, kind: 'worker' },
+    { id: 'st', label: 'station', sub: 'With station', x: 10, y: 4.4, w: 5, h: 2, kind: 'pattern' },
+    { id: 'c', label: 'count line', sub: 'bikes', x: 19.2, y: 0.6, w: 4.3, h: 2, kind: 'db' },
+    { id: 'g', label: 'sensor line', sub: 'sensor.id', x: 19.2, y: 8.2, w: 4.3, h: 2, kind: 'db' },
+  ]}
+  hops={[
+    { from: 'base', to: 'st', label: 'With', note: 'With returns a new logger that remembers attributes. The original is unchanged.', set: { st: 'active' } },
+    { from: 'st', to: 'c', label: 'Info count', kind: 'data', note: 'The station appears without being repeated at the call.', set: { c: 'good' } },
+    { from: 'st', to: 'g', label: 'WithGroup sensor', kind: 'request', note: 'A group puts the next fields inside one object, so their names cannot clash.' },
+    { at: 'g', note: 'The station was added before the group, so it stays at the top level.', set: { g: 'good' } },
+  ]}
+/>
+
+Must you repeat `"station", "bridge"` on every call? No. **`With`** returns a child logger that adds those attributes to each of its lines.
+
+```go
+station := logger.With("station", "bridge")
+station.Info("count", "bikes", 42)
+
+sensor := station.WithGroup("sensor")
+sensor.Warn("low battery", "id", 7, "volts", 3.1)
+```
+
+With the time shortened to `…`, the output is:
+
+```text
+{"time":"…","level":"INFO","msg":"count","station":"bridge","bikes":42}
+{"time":"…","level":"WARN","msg":"low battery","station":"bridge","sensor":{"id":7,"volts":3.1}}
+```
+
+**`WithGroup`** nests everything added after it under one key. A text handler writes the same fields as `sensor.id=7 sensor.volts=3.1`. For a group in a single call, pass `slog.Group("sensor", "id", 7)` as one argument.
+
+## Costs and mistakes
+<StepMeta short="Pitfalls" kind="technique" />
+
+<Flow
+  label='A missing value shows up as BADKEY, arguments are computed even for a dropped record, and a LogValuer hides a secret'
+  w={24}
+  h={11}
+  nodes={[
+    { id: 'call', label: 'your call', sub: 'the arguments', x: 0.5, y: 4.4, w: 4.5, h: 2, kind: 'worker' },
+    { id: 'h', label: 'Handler', sub: 'level Info', x: 10, y: 4.4, w: 5, h: 2, kind: 'server' },
+    { id: 'bad', label: '!BADKEY', sub: 'odd arguments', x: 19.2, y: 0.6, w: 4.3, h: 2, kind: 'plain' },
+    { id: 'sec', label: 'LogValuer', sub: 'token type', x: 19.2, y: 8.2, w: 4.3, h: 2, kind: 'pattern' },
+  ]}
+  hops={[
+    { from: 'call', to: 'h', label: 'key, no value', kind: 'error', note: 'slog cannot fail your program over a log call, so it records the problem.' },
+    { from: 'h', to: 'bad', label: 'logged anyway', kind: 'data', note: 'The stray argument appears under a key you can search for.', set: { bad: 'down' } },
+    { at: 'call', note: 'Go evaluates arguments before the call, so a costly summary runs even when Debug is off.', tag: { call: 'costs' } },
+    { from: 'call', to: 'sec', label: 'token', kind: 'data', note: 'slog asks the type how it wants to be logged.' },
+    { from: 'sec', to: 'h', label: 'REDACTED', kind: 'response', note: 'The secret never reaches the log.', set: { sec: 'good' } },
+  ]}
+/>
+
+What goes wrong with alternating arguments? Drop a value, and the leftover is logged under `!BADKEY`. `go vet` reports this, so run it.
+
+```go
+logger.Info("count", "station", "bridge", "bikes") // error: bikes has no value
+// ..."station":"bridge","!BADKEY":"bikes"}
+
+logger.LogAttrs(ctx, slog.LevelInfo, "count",
+	slog.String("station", "bridge"), slog.Int("bikes", 42))
+```
+
+**`LogAttrs`** takes typed attributes, so a key cannot lose its value. It also allocates less, which matters on a busy path.
+
+A record below the level is dropped, but Go has already evaluated its arguments. Guard expensive ones with `if logger.Enabled(ctx, slog.LevelDebug)`. A **`LogValuer`** is a type with a `LogValue` method, which slog calls only when it writes the record.
+
+```go
+type token string
+
+func (token) LogValue() slog.Value {
+	return slog.StringValue("REDACTED")
+}
+
+// logger.Info("upload", "token", token("k-93af"))
+// ..."msg":"upload","token":"REDACTED"}
+```
+
+<Callout kind="watch-out">`LogValue` applies when you pass the value itself. A token inside a struct that you log is encoded with the struct, unredacted.</Callout>
+
+## All at once
+<StepMeta short="Whole file" kind="problem" />
+
+<Flow
+  label='Reading the whole log builds a slice of every entry in memory before the report can look at the first one'
+  w={24}
+  h={11}
+  nodes={[
+    { id: 'f', label: 'bikes.log', sub: '86,400 lines', x: 0.5, y: 4.4, w: 4.5, h: 2, kind: 'db' },
+    { id: 'all', label: 'readAll', sub: 'loads everything', x: 10, y: 4.4, w: 5, h: 2, kind: 'worker' },
+    { id: 'mem', label: 'memory', sub: 'file and slice', x: 19.2, y: 0.6, w: 4.3, h: 2, kind: 'plain' },
+    { id: 'rep', label: 'report', sub: 'wants one', x: 19.2, y: 8.2, w: 4.3, h: 2, kind: 'client' },
+  ]}
+  hops={[
+    { from: 'f', to: 'all', label: 'every byte', kind: 'data', note: 'ReadFile pulls the whole day into memory.' },
+    { from: 'all', to: 'mem', label: 'append, append', kind: 'data', note: 'Each line becomes an Entry, and the slice grows with the file.', set: { mem: 'hot' } },
+    { at: 'rep', note: 'The report waits, even if the first line already answers its question.', tag: { rep: 'waiting' } },
+    { from: 'all', to: 'rep', label: 'the slice', kind: 'response', note: 'Only now does the first entry reach the report.', set: { rep: 'good' } },
+  ]}
+/>
+
+Now read the lines back. Each one becomes an `Entry`; keys the struct lacks, such as `time`, are ignored, as [encoding/json](#/go/go-json) explains.
+
+```go
+type Entry struct {
+	Msg     string `json:"msg"`
+	Station string `json:"station"`
+	Bikes   int    `json:"bikes"`
+}
+
+func readAll(path string) ([]Entry, error) {
+	data, err := os.ReadFile(path)
+	if err != nil {
+		return nil, err
+	}
+	var out []Entry
+	for _, line := range bytes.Split(bytes.TrimSpace(data), []byte("\n")) {
+		if len(line) == 0 {
+			continue // an empty file
+		}
+		var e Entry
+		if err := json.Unmarshal(line, &e); err != nil {
+			return nil, err
+		}
+		out = append(out, e)
+	}
+	return out, nil
+}
+```
+
+A sensor that reports each second writes 86,400 lines a day. At about 100 bytes a line, that is 8.6 MB of file, plus the slice. A year is over 3 GB. You want one entry at a time.
+
+Decoding into a struct also keeps `bikes` an `int`. Into `any`, it would be a `float64`.
+
+## An iterator of entries
+<StepMeta short="Iterator" kind="technique" />
+
+<Flow
+  label='Range calls the iterator with a yield function, and for every line the iterator decodes an entry and yields it to the loop body'
+  w={24}
+  h={11}
+  nodes={[
+    { id: 'body', label: 'loop body', sub: 'your report', x: 0.5, y: 4.4, w: 4.5, h: 2, kind: 'client' },
+    { id: 'it', label: 'Entries', sub: 'iterator function', x: 10, y: 4.4, w: 5, h: 2, kind: 'pattern' },
+    { id: 'r', label: 'io.Reader', sub: 'the log', x: 19.2, y: 4.4, w: 4.3, h: 2, kind: 'db' },
+  ]}
+  hops={[
+    { from: 'body', to: 'it', label: 'range: yield', note: 'range turns your loop body into a function, yield, and passes it in.' },
+    { from: 'it', to: 'r', label: 'Scan', note: 'The scanner reads a chunk and takes the next line from it.' },
+    { from: 'it', to: 'body', label: 'bridge 42', kind: 'data', note: 'Calling yield runs your loop body once with these two values.', set: { body: 'active' } },
+    { from: 'body', to: 'it', label: 'true', kind: 'response', note: 'yield returns true when the body finishes the round, so the iterator continues.' },
+    { from: 'it', to: 'body', label: 'park 17', kind: 'data', note: 'One line is decoded at a time, so memory stays flat as the file grows.', set: { it: 'good', body: 'good' } },
+  ]}
+/>
+
+How can a function give you values one by one? Since Go 1.23, `range` accepts a function. You met this in [if, for & switch](#/go/go-control-flow); now you write one.
+
+The type `iter.Seq2[K, V]` means `func(yield func(K, V) bool)`. **`yield`** is the callback that receives one pair. Here the pair is an entry and an error.
+
+```go
+func Entries(r io.Reader) iter.Seq2[Entry, error] {
+	return func(yield func(Entry, error) bool) {
+		sc := bufio.NewScanner(r)
+		for sc.Scan() {
+			var e Entry
+			err := json.Unmarshal(sc.Bytes(), &e)
+			if !yield(e, err) {
+				return
+			}
+		}
+		if err := sc.Err(); err != nil {
+			yield(Entry{}, err)
+		}
+	}
+}
+```
+
+`Entries` reads nothing when called. It returns a function, and the work happens when you range over it. A bad line arrives as an `err` for the loop to handle. A read failure arrives last. It takes an [`io.Reader`](#/go/go-io-interfaces), so a test can pass `strings.NewReader`.
+
+There is no extra goroutine: these are ordinary function calls. An iterator over a reader works **once**, because the reader has moved to the end.
+
+## break must work
+<StepMeta short="Stop early" kind="technique" />
+
+<Flow
+  label='A break in the loop makes yield return false, so the iterator returns and its deferred Close releases the file'
+  w={24}
+  h={11}
+  nodes={[
+    { id: 'body', label: 'loop body', sub: 'over 40?', x: 0.5, y: 4.4, w: 4.5, h: 2, kind: 'client' },
+    { id: 'it', label: 'FileEntries', sub: 'iterator', x: 10, y: 4.4, w: 5, h: 2, kind: 'pattern' },
+    { id: 'f', label: 'bikes.log', sub: 'open file', x: 19.2, y: 4.4, w: 4.3, h: 2, kind: 'db' },
+  ]}
+  hops={[
+    { from: 'it', to: 'f', label: 'os.Open', note: 'The file is opened when the loop starts, not when you call FileEntries.', set: { f: 'active' } },
+    { from: 'it', to: 'body', label: 'bridge 42', kind: 'data', note: 'The first entry already matches.' },
+    { from: 'body', to: 'it', label: 'false (break)', kind: 'response', note: 'break does not jump out by itself: it makes yield return false.', set: { body: 'good' } },
+    { at: 'it', note: 'The iterator must return now. Calling yield again would panic.', tag: { it: 'return' } },
+    { from: 'it', to: 'f', label: 'Close', kind: 'event', note: 'Returning runs the deferred Close, on an early exit as well as at the end.', set: { f: 'good', it: 'good' } },
+  ]}
+/>
+
+What happens to the file if the report stops early? The iterator owns it, so it opens and closes it:
+
+```go
+func FileEntries(path string) iter.Seq2[Entry, error] {
+	return func(yield func(Entry, error) bool) {
+		f, err := os.Open(path)
+		if err != nil {
+			yield(Entry{}, err)
+			return
+		}
+		defer f.Close()
+
+		for e, err := range Entries(f) {
+			if !yield(e, err) {
+				return
+			}
+		}
+	}
+}
+```
+
+Say `bikes.log` holds bridge 42, park 17, a sensor warning and bridge 8, in that order. This prints `bridge 42` and reads no further entries:
+
+```go
+for e, err := range FileEntries("bikes.log") {
+	if err != nil {
+		log.Fatal(err)
+	}
+	if e.Bikes > 40 {
+		fmt.Println(e.Station, e.Bikes)
+		break
+	}
+}
+```
+
+The rule: **when `yield` returns false, return**. If you keep looping and call it again, the program panics. A `return` inside your loop body reaches the iterator the same way, as `false`.
+
+## Combining iterators
+<StepMeta short="Combine" kind="technique" />
+
+<Flow
+  label='A filter iterator passes only count entries and errors onward, and the report adds the bikes per station'
+  w={24}
+  h={11}
+  nodes={[
+    { id: 'src', label: 'FileEntries', sub: 'every line', x: 0.5, y: 4.4, w: 4.5, h: 2, kind: 'db' },
+    { id: 'flt', label: 'Counts', sub: 'filter', x: 10, y: 4.4, w: 5, h: 2, kind: 'pattern' },
+    { id: 'sum', label: 'totals', sub: 'map by station', x: 19.2, y: 4.4, w: 4.3, h: 2, kind: 'plain' },
+  ]}
+  hops={[
+    { from: 'src', to: 'flt', label: 'count bridge 42', kind: 'data', note: 'The filter ranges over the source, and is itself an iterator.' },
+    { from: 'flt', to: 'sum', label: 'bridge +42', kind: 'data', note: 'It passes a count through.', tag: { sum: 'bridge 42' } },
+    { from: 'src', to: 'flt', label: 'low battery', kind: 'data', note: 'A warning is not a count, so the filter skips it.', set: { flt: 'active' } },
+    { from: 'src', to: 'flt', label: 'count bridge 8', kind: 'data', note: 'Each entry flows through the whole chain before the next line is read.' },
+    { from: 'flt', to: 'sum', label: 'bridge +8', kind: 'data', note: 'The map holds one number per station, not one per line.', set: { sum: 'good' }, tag: { sum: 'bridge 50' } },
+  ]}
+/>
+
+The log also holds warnings. A filter takes an iterator and returns another. It drops other messages but lets every error through:
+
+```go
+func Counts(seq iter.Seq2[Entry, error]) iter.Seq2[Entry, error] {
+	return func(yield func(Entry, error) bool) {
+		for e, err := range seq {
+			if err == nil && e.Msg != "count" {
+				continue
+			}
+			if !yield(e, err) {
+				return
+			}
+		}
+	}
+}
+```
+
+```go
+totals := map[string]int{}
+for e, err := range Counts(FileEntries("bikes.log")) {
+	if err != nil {
+		log.Fatal(err)
+	}
+	totals[e.Station] += e.Bikes
+}
+names := slices.Collect(maps.Keys(totals))
+slices.Sort(names)
+for _, name := range names {
+	fmt.Println(name, totals[name])
+}
+```
+
+It prints `bridge 50`, then `park 17`. `maps.Keys` returns a one-value iterator, `iter.Seq`, in random order. **`slices.Collect`** gathers it into a slice, which you sort. Each piece is a plain function that takes or returns [another function](#/go/go-functions), so they compose.
+
+Sometimes you want to ask for the next value yourself. `iter.Pull2(seq)` returns `next` and `stop` functions. Write `defer stop()`, or an unfinished iterator never runs its cleanup.
+
+## Logs and iterators in short
+<StepMeta short="Recap" kind="recap" />
+
+<Flow
+  label='The counter writes structured records with slog, and the report reads them lazily through a filtering iterator'
+  w={24}
+  h={10}
+  nodes={[
+    { id: 's', label: 'slog', sub: 'JSON handler', x: 0.5, y: 3.8, w: 4.5, h: 2, kind: 'server' },
+    { id: 'f', label: 'bikes.log', sub: 'one record a line', x: 10, y: 0.6, w: 5, h: 2, kind: 'db' },
+    { id: 'it', label: 'iterators', sub: 'read and filter', x: 10, y: 7, w: 5, h: 2, kind: 'pattern' },
+    { id: 'r', label: 'report', sub: 'totals', x: 19.2, y: 3.8, w: 4.3, h: 2, kind: 'client' },
+  ]}
+  hops={[
+    { from: 's', to: 'f', label: 'records', kind: 'data', note: 'Write fields, not sentences.', set: { f: 'good' } },
+    { from: 'f', to: 'it', label: 'line by line', kind: 'data', note: 'Read only what is asked for.', set: { it: 'good' } },
+    { from: 'it', to: 'r', label: 'count entries', kind: 'data', note: 'Each step is a small iterator that feeds the next.' },
+    { from: 'r', to: 'it', label: 'break', kind: 'response', note: 'And the reader can stop at any moment.', set: { r: 'good' } },
+  ]}
+/>
+
+- `slog` records are a level, a fixed message and key and value pairs.
+- A text handler suits people, a JSON handler suits programs, and a `LevelVar` changes the level live.
+- `With` adds fields to every line, and `WithGroup` nests them.
+- Watch for `!BADKEY`, costly arguments and secrets.
+- An `iter.Seq2` is a function that calls `yield` once per pair.
+- Return when `yield` says false, and close what you opened with `defer`.
+
+For what to log in a web service, see [Logging](#/backend/logging). Next, [Profiling with pprof](#/go/go-profiling) finds where a Go program spends its time.

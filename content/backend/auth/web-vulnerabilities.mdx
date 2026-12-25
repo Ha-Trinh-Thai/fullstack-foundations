@@ -1,0 +1,441 @@
+---
+title: "Common Web Vulnerabilities"
+order: 5
+summary: "SQL injection, mass assignment, CSRF and SSRF on the shop API: one shared cause, and the fix for each."
+minutes: 16
+level: intermediate
+status: ready
+learn:
+  - text: Why the four attacks share one cause
+    step: 1
+  - text: How SQL injection works and what parameters cannot protect
+    step: 3
+  - text: How an allow-list of fields stops mass assignment
+    step: 5
+  - text: How another site rides on a shopper's cookie, and what stops it
+    step: 7
+  - text: What a host check misses when your server fetches a URL
+    step: 9
+---
+
+import { Block, Link, Note, Tag, Tiles, Scene, screen } from '/src/diagram/iso';
+
+This lesson follows four attacks on the shop API. Each step that shows a weak snippet also fixes it.
+Script injected into a page (XSS) is a fifth, covered in
+[Browser Security](#/frontend/browser-security).
+
+Try these only on your own copy of the shop, with made-up data.
+
+export const blk = (id, label, col, row, variant, status) => {
+  const p = screen(col, row);
+  return <Block id={id} x={p.x + 6} y={p.y + 6} w={2} d={2} label={label} variant={variant} status={status} />;
+};
+
+## Input that becomes an instruction
+<StepMeta short="One cause" kind="problem" />
+
+<Scene label="Input from a client reaches four places: a SQL query, a database update, a cookie request and an outgoing fetch.">
+  {blk('in', 'input', 0, 0, 'person', 'hot')}
+  {blk('sql', 'SQL', -9, 6, 'db')}
+  {blk('fields', 'columns', -3, 6, 'db')}
+  {blk('cookie', 'cookie', 3, 6, 'lock')}
+  {blk('fetch', 'fetch', 9, 6, 'server')}
+  <Link from="in" to="sql" packets />
+  <Link from="in" to="fields" packets />
+  <Link from="in" to="cookie" packets />
+  <Link from="in" to="fetch" packets />
+  <Note title="Same mistake">Something the caller sent decides what the system does.</Note>
+</Scene>
+
+Why do very different attacks feel alike? In each one, something a stranger controls is trusted to
+**decide what happens**, when it should only be data.
+
+| Attack | The caller's input decides |
+|---|---|
+| SQL injection | what the query means |
+| Mass assignment | which columns are written |
+| CSRF | that Ana wanted this request |
+| SSRF | where your server connects |
+
+**Untrusted input** is anything a client can change: the body, the query string, headers, cookies,
+file names, even text read back from your own database that a user once wrote.
+
+The fixes share a shape too. Keep the instruction fixed in your code, pass input as a value, and
+accept only choices from a list you wrote.
+
+## SQL injection
+<StepMeta short="Injection" kind="problem" />
+
+<Scene label="The text of Ben's status filter is pasted into the SQL, and the database returns orders that belong to other people.">
+  {blk('ben', 'Ben', -5, 0, 'browser')}
+  {blk('api', 'shop API', 5, 0, 'server', 'hot')}
+  {blk('db', 'orders', 5, 5, 'db', 'hot')}
+  <Link from="ben" to="api" label="status=x'..." packets />
+  <Link from="api" to="db" label="glued SQL" kind="data" packets />
+  <Tag for="db" tone="hot">all 3 rows</Tag>
+  <Note title="The quote">It ends the string early. The rest of the input is read as SQL.</Note>
+</Scene>
+
+How can a filter value return other people's orders? `GET /orders?status=new` lists your own orders
+with that status. The weak version pastes the value into the SQL text:
+
+```js
+// VULNERABLE: req.query.status becomes part of the SQL
+const sql = `SELECT id, user_id FROM orders
+  WHERE user_id = ${req.user.id} AND status = '${req.query.status}'`;
+
+// FIXED: the SQL is constant, the values travel separately
+await pool.query(
+  'SELECT id, user_id FROM orders WHERE user_id = $1 AND status = $2',
+  [req.user.id, req.query.status],
+);
+```
+
+Ben (user 2) sends the status `x' OR '1'='1`. The weak version builds this:
+
+```sql
+SELECT id, user_id FROM orders
+  WHERE user_id = 2 AND status = 'x' OR '1'='1'
+```
+
+His quote closes the string. `AND` binds tighter than `OR`, so the query means "Ben's orders with
+status `x`, **or** everything". It returns 101, 102 and 103: the owner check is gone.
+
+The fixed version returns no rows, because no status equals that whole text. Even an honest `o'clock`
+breaks the glued version with a syntax error.
+
+## What parameters cannot do
+<StepMeta short="Parameters" kind="technique" />
+
+<Scene label="Values travel to the database apart from the SQL text. A column name is chosen from a fixed map in the code.">
+  {blk('val', 'values', -6, 0)}
+  {blk('map', 'sort map', 0, 0, 'lock', 'active')}
+  {blk('db', 'database', 6, 3, 'db')}
+  <Link from="val" to="db" label="$1, $2" kind="data" packets />
+  <Link from="map" to="db" label="SQL text" packets />
+  <Note title="Two channels">Parameters carry values only. Names come from your code.</Note>
+</Scene>
+
+Why are parameters safe? The SQL text and the values travel to Postgres **separately**, so a value
+is never parsed as SQL. That is also their limit: a placeholder stands for a value only. It cannot
+name a table or a column, and it cannot be `ASC` or `DESC`.
+
+```js
+// NO EFFECT: sorts by the constant text 'total_cents', not by the column
+await pool.query('SELECT id FROM orders ORDER BY $1', ['total_cents']);
+
+// ERROR: syntax error at or near "$1"
+await pool.query('SELECT id FROM orders ORDER BY total_cents $1', ['DESC']);
+```
+
+The tempting next move is `ORDER BY ${req.query.sort}`, which is injection again. Use an
+**allow-list**: a fixed map from the words you accept to the SQL you wrote.
+
+```js
+const SORTS = {
+  newest: 'created_at DESC',
+  total: 'total_cents DESC',
+};
+const orderBy = Object.hasOwn(SORTS, req.query.sort)
+  ? SORTS[req.query.sort]
+  : SORTS.newest;
+const sql = `SELECT id, total_cents FROM orders
+  WHERE user_id = $1 ORDER BY ${orderBy}`;
+```
+
+`sort=total` picks the second entry. `sort=toString` or any hostile text falls back to `newest`.
+`Object.hasOwn` stops inherited names such as `toString` from matching.
+
+An ORM builds parameters for you, but its raw-query escape hatch does not protect a string you glued.
+
+## Mass assignment
+<StepMeta short="Extra field" kind="problem" />
+
+<Scene label="A profile update body carries a display name and a role. Both are written to the users table, so Ben becomes admin.">
+  {blk('ben', 'Ben', -5, 0, 'browser')}
+  {blk('api', 'shop API', 5, 0, 'server', 'hot')}
+  {blk('db', 'users', 5, 5, 'db')}
+  <Tiles id="body" x={8} y={14} w={2} values={['name', 'role']} highlight={[1]} />
+  <Link from="ben" to="api" label="PATCH /me" packets />
+  <Link from="api" to="db" label="all keys" kind="data" packets />
+  <Tag for="body" tone="hot">admin</Tag>
+  <Note title="The extra key">The form has no role field. The request can still carry one.</Note>
+</Scene>
+
+Can a profile form make you an admin? Ben's form sends a display name (this lesson adds the column:
+`ALTER TABLE users ADD COLUMN display_name text`). He adds a key with `curl`:
+
+```json
+{ "display_name": "Ben", "role": "admin" }
+```
+
+The weak handler turns every key into a column. This is **mass assignment**: the client chooses which
+fields are written.
+
+```js
+// VULNERABLE: the body's keys become column names
+const sets = Object.keys(req.body).map((key, i) => `${key} = $${i + 2}`);
+await pool.query(`UPDATE users SET ${sets.join(', ')} WHERE id = $1`,
+  [req.user.id, ...Object.values(req.body)]);
+
+// FIXED: the code names the column
+await pool.query('UPDATE users SET display_name = $2 WHERE id = $1',
+  [req.user.id, req.body.display_name]);
+```
+
+With Ben's body, the weak version runs `SET display_name = $2, role = $3`. His role is now `admin`.
+The keys are also glued into the SQL, so it is open to injection too. The fix writes only
+`display_name`, and Ben stays a customer.
+
+## Allow-listed fields
+<StepMeta short="Schema" kind="solution" />
+
+<Scene label="The request body passes a schema gate. Only the display name is allowed, and a body with a role is refused.">
+  {blk('body', 'body', -7, 0)}
+  {blk('schema', 'schema', 0, 0, 'gateway', 'active')}
+  {blk('db', 'users', 8, 0, 'db', 'done')}
+  <Link from="body" to="schema" packets />
+  <Link from="schema" to="db" label="name only" kind="data" packets />
+  <Tag for="schema" tone="good">422 on role</Tag>
+  <Note title="You choose">The list says what may be written. Everything else is refused.</Note>
+</Scene>
+
+How do you keep this safe when a profile has ten fields? Declare the allowed ones once, as a
+**schema**: a description of the shape a body must have. Here it is written with Zod, as in
+[Validation](#/backend/validation-errors).
+
+```js
+const Profile = z.object({
+  display_name: z.string().min(1).max(50),
+}).strict();
+
+router.patch('/me', requireAuth, async (req, res) => {
+  const body = Profile.safeParse(req.body);
+  if (!body.success) {
+    throw new HttpError(422, 'validation', 'Invalid profile');
+  }
+  await pool.query('UPDATE users SET display_name = $2 WHERE id = $1',
+    [req.user.id, body.data.display_name]);
+  res.sendStatus(204);
+});
+```
+
+`.strict()` makes an unknown key an error. For Ben's body, `safeParse` fails with
+`Unrecognized key: "role"`, and the route answers `422`. `{ "display_name": "Ben" }` passes.
+
+A list of **blocked** fields is weaker: the day you add `is_staff`, it is writable until someone
+remembers to block it. Changing a role belongs in a separate admin route with its own check.
+
+## CSRF
+<StepMeta short="CSRF" kind="problem" />
+
+<Scene label="A page on another site submits a form to the shop. Ana's browser attaches her shop cookie to it.">
+  {blk('evil', 'evil site', -5, 0, 'server', 'hot')}
+  {blk('ana', 'Ana', 5, 0, 'browser')}
+  {blk('shop', 'shop', 5, 6, 'server')}
+  <Link from="evil" to="ana" label="hidden form" kind="response" packets />
+  <Link from="ana" to="shop" label="POST + cookie" packets />
+  <Tag for="shop" tone="hot">email changed</Tag>
+  <Note title="Borrowed identity">The attacker never sees the cookie. The browser sends it.</Note>
+</Scene>
+
+Can a site you merely visit act as you on the shop? Browsers attach cookies to requests by
+themselves, whoever started them. This page on `evil.example.com` posts a form as soon as Ana opens it:
+
+```html
+<!-- ATTACK PAGE, on another site -->
+<form method="post" action="https://shop.example/me/email">
+  <input type="hidden" name="email" value="evil@example.com">
+</form>
+<script>document.forms[0].submit();</script>
+```
+
+This is **cross-site request forgery** (CSRF). The shop sees Ana's session cookie and changes her
+email. It works if the route accepts a form body and the cookie travels cross-site:
+
+```js
+// VULNERABLE: sent with requests from any site
+res.cookie('sid', sid, { httpOnly: true, secure: true, sameSite: 'none' });
+
+// FIXED: left off a POST that another site starts
+res.cookie('sid', sid, { httpOnly: true, secure: true, sameSite: 'lax' });
+```
+
+[CORS](#/frontend/fetch-cors) does not stop this. A plain form POST is sent without asking; CORS only
+decides whether the other page may read the reply. A token that your own script puts in a header is
+not exposed, because the browser never adds it for another site. There the worry is XSS.
+
+## Stopping CSRF
+<StepMeta short="Stop CSRF" kind="solution" />
+
+<Scene label="The shop checks the Origin header of each state-changing request. Its own origin passes and the evil site is refused.">
+  {blk('shoporigin', 'shop page', -6, 0, 'browser')}
+  {blk('evil', 'evil site', -6, 6, 'browser', 'hot')}
+  {blk('check', 'Origin', 0, 3, 'gateway', 'active')}
+  {blk('api', 'shop API', 6, 3, 'server', 'done')}
+  <Link from="shoporigin" to="check" packets />
+  <Link from="evil" to="check" packets status="failed" />
+  <Link from="check" to="api" packets />
+  <Tag for="check" tone="good">403</Tag>
+  <Note title="Who started it">The browser writes Origin. A page cannot fake it.</Note>
+</Scene>
+
+What should the server check? `SameSite` is the first layer, and it has limits:
+
+- `Lax` still sends the cookie on a top-level `GET`, such as following a link.
+- It works per **site** (roughly, the registered domain), not per origin. A hostile page on another
+  subdomain of yours counts as same-site.
+
+So add a second check. The **`Origin`** header names the scheme, host and port of the page that sent
+the request.
+
+```js
+const SAFE = new Set(['GET', 'HEAD', 'OPTIONS']);
+
+// mount on the routes that sign in with a cookie
+function sameOrigin(req, res, next) {
+  if (!SAFE.has(req.method) &&
+      req.get('origin') !== 'https://shop.example') {
+    return res.status(403).json({ error: 'bad origin' });
+  }
+  next();
+}
+```
+
+The shop's own page passes. `https://evil.example.com`, `null` and a missing header get `403`.
+
+The other common defence is a **CSRF token**: a secret value tied to the session that your page sends
+back and another site cannot read. Use your framework's version of it.
+
+Never change data on `GET`. A `GET /orders/101/cancel` link works from any email, even with `Lax`.
+Make it a `POST`.
+
+## SSRF
+<StepMeta short="SSRF" kind="problem" />
+
+<Scene label="Ben asks the shop to import an image from a URL. The URL points at an internal metadata address, which the server can reach.">
+  {blk('ben', 'Ben', -8, 0, 'browser')}
+  {blk('api', 'shop API', 0, 0, 'server', 'hot')}
+  {blk('meta', 'metadata', 6, 3, 'db', 'hot')}
+  <Link from="ben" to="api" label="image URL" packets />
+  <Link from="api" to="meta" label="fetch" packets />
+  <Tag for="meta" tone="hot">internal</Tag>
+  <Note title="Your network position">The server can reach places that Ben cannot.</Note>
+</Scene>
+
+What if your server fetches a URL that a user typed? The shop lets a seller "import image from URL".
+The server sits inside your network, next to databases, admin panels and the **cloud metadata
+service** at `169.254.169.254`, which can hand out credentials. Tricking it into calling them is
+**server-side request forgery** (SSRF).
+
+```js
+// VULNERABLE: the caller chooses where the server connects
+const reply = await fetch(req.body.url);
+```
+
+The best fix is to need less freedom. If images only come from known hosts, allow exactly those:
+
+```js
+const IMAGE_HOSTS = new Set(['images.example.com', 'cdn.example.com']);
+const url = new URL(req.body.url);
+if (url.protocol !== 'https:' || url.port !== '' ||
+    !IMAGE_HOSTS.has(url.hostname)) {
+  throw new HttpError(422, 'validation', 'Image host not allowed');
+}
+const reply = await fetch(url, { redirect: 'error' });
+```
+
+Compare the whole hostname. `url.includes('images.example.com')` also accepts
+`https://images.example.com.evil.test/`. `redirect: 'error'` makes a `3xx` reply fail.
+
+## Stopping SSRF
+<StepMeta short="Stop SSRF" kind="solution" />
+
+<Scene label="The fetcher resolves the name, checks every address against blocked ranges, and connects only to a public one.">
+  {blk('api', 'fetcher', -6, 0, 'server')}
+  {blk('check', 'IP check', 0, 0, 'gateway', 'active')}
+  {blk('web', 'public', 6, 0, 'cdn', 'done')}
+  {blk('inner', 'private', 0, 6, 'db', 'down')}
+  <Link from="api" to="check" packets />
+  <Link from="check" to="web" packets />
+  <Link from="check" to="inner" packets status="failed" />
+  <Note title="Check what you connect to">The name is only a hint. The address is the fact.</Note>
+</Scene>
+
+What does a host check miss when users may give **any** public URL? A public name can point at a
+private address. It can answer differently a second time (**DNS rebinding**). A redirect can jump to
+an internal host. So check the address you connect to, inside the connection's own DNS lookup:
+
+```js
+const blocked = new BlockList(); // BlockList, isIP from node:net
+for (const [net, bits] of [['0.0.0.0', 8], ['10.0.0.0', 8],
+  ['100.64.0.0', 10], ['127.0.0.0', 8], ['169.254.0.0', 16],
+  ['172.16.0.0', 12], ['192.0.0.0', 24], ['192.168.0.0', 16],
+  ['198.18.0.0', 15], ['224.0.0.0', 3]]) blocked.addSubnet(net, bits);
+blocked.addSubnet('2002::', 16, 'ipv6'); // wraps an IPv4 address
+const global6 = new BlockList();
+global6.addSubnet('2000::', 3, 'ipv6'); // public IPv6 only
+
+const isPublic = (ip) => isIP(ip) === 4 ? !blocked.check(ip)
+  : global6.check(ip, 'ipv6') && !blocked.check(ip, 'ipv6');
+
+function safeLookup(host, options, done) { // lookup from node:dns
+  lookup(host, { ...options, all: true }, (err, found) => {
+    if (err) return done(err);
+    if (!found.every((a) => isPublic(a.address)))
+      return done(new Error('blocked address'));
+    if (options.all) return done(null, found);
+    done(null, found[0].address, found[0].family);
+  });
+}
+```
+
+Node connects to exactly what `safeLookup` returns, so there is no second lookup to change. An IP
+written directly in the URL skips the lookup, so check it first:
+
+```js
+function fetchImage(input) {
+  const url = new URL(input);
+  const host = url.hostname.replace(/^\[|\]$/g, '');
+  if (url.protocol !== 'https:' || (isIP(host) && !isPublic(host)))
+    return Promise.reject(new Error('blocked address'));
+  return new Promise((resolve, reject) => {
+    https.get(url, { lookup: safeLookup, agent: false,
+      signal: AbortSignal.timeout(5000) }, (res) => {
+      if (res.statusCode === 200) return resolve(res);
+      res.resume(); // a redirect ends here: it is never followed
+      reject(new Error(`refused status ${res.statusCode}`));
+    }).on('error', reject);
+  });
+}
+```
+
+`new URL` rewrites `http://2130706433/` to `127.0.0.1`, so the check sees it. Also cap the size you
+read. In the network, block the fetcher's access to internal ranges, so one code bug is not enough.
+
+## Four attacks, four fixes
+<StepMeta short="Recap" kind="recap" />
+
+<Scene label="Four tiles for the four attacks: injection, mass assignment, CSRF and SSRF.">
+  <Tiles id="attacks" x={0} y={2} w={2} values={['SQLi', 'fields', 'CSRF', 'SSRF']} highlight={[0]} />
+  <Note title="One habit">Your code decides. Input only fills in values.</Note>
+</Scene>
+
+Which fix goes with which attack?
+
+| Attack | Cause | Fix |
+|---|---|---|
+| SQL injection | input glued into SQL | parameters; allow-list for names |
+| Mass assignment | body keys become columns | strict schema, named columns |
+| CSRF | cookie sent for another site | `SameSite`, `Origin` or token, no writes on `GET` |
+| SSRF | user picks the destination | host allow-list, check addresses, no redirects |
+
+- Treat everything a client can change as data.
+- Choose from lists you wrote. Do not try to list every bad value.
+- Layer the defences, and test that each attack is refused.
+
+These fixes do not replace permission checks: see
+[Authorization in an App](#/backend/app-authorization). For headers, rate limits and error messages,
+see [Security Hardening](#/frameworks/ex-security).
+
+Next, [Processes & Threads](#/backend/processes-threads) looks at what runs your code on the server.

@@ -626,7 +626,8 @@ After:
   values (`let splits = [312, 298, 305];`) and `snake_case` names from the domain; never `foo` or `bar`.
 - Stable Rust 1.85+ with `edition = "2024"` in every `Cargo.toml` shown. Label newer features in the prose ("from
   Rust 1.88").
-- Standard library only. Exceptions: tokio in the async lesson, thiserror and anyhow in the error-design lesson, and
+- Standard library only. Exceptions: tokio in the async lesson, thiserror and anyhow in the error-design lesson,
+  serde and serde_json in the files and CLI lesson, and
   a `cargo add` line in the toolchain and modules lessons. Name other crates in one clause, with no code.
 - Compile every snippet (`cargo run`, `cargo test`) and copy compiler errors from a real build into `text` blocks,
   trimmed to the error code, the `-->` location and the labels.
@@ -640,7 +641,8 @@ After:
   names, `err`, `ctx`); never `foo` or `bar`.
 - Go 1.25 is the baseline: `go 1.25` in every `go.mod` shown. Label features from 1.18 onwards with their version the
   first time a lesson uses them ("since Go 1.22").
-- Standard library only. The one exception is `golang.org/x/sync/errgroup` in its own lesson. Name other tools in one
+- Standard library only. Exceptions: `golang.org/x/sync/errgroup` in its own lesson, and the
+  `modernc.org/sqlite` driver in the database/sql lesson. Name other tools in one
   clause, with no code.
 - Show exactly what `gofmt` prints (tab indentation). Run `go vet` and `go run` or `go test` on every snippet and copy
   real output into `text` blocks. Show `go.mod` and `go.sum` in `text` fences.

@@ -1,0 +1,360 @@
+---
+title: "Connection Pooling"
+order: 4.5
+summary: "Keeping a few Postgres connections open and sharing them safely."
+minutes: 14
+level: intermediate
+status: ready
+learn:
+  - text: What a new connection costs, and why a pool exists
+    step: 1
+  - text: When to use pool.query and when to check out a client
+    step: 3
+  - text: How to size a pool from request rate and time held, and across many processes
+    step: 5
+  - text: How leaks and borrowing twice stall every request
+    step: 7
+  - text: What a pooler in transaction mode takes away
+    step: 8
+---
+
+The shop API talks to one Postgres through `pg`, the Node driver. Earlier lessons wrote
+`new Pool()` and moved on. This lesson opens that box: what a pool holds, how big it should be, and
+how it fails.
+
+The running question is Ana's `GET /products/1`. The query takes about 2 ms. What does everything
+around it cost?
+
+import { screen } from '/src/diagram/iso';
+
+export const node = (id, label, col, row, status) => {
+  const p = screen(col, row);
+  return <Block id={id} x={p.x + 6} y={p.y + 6} w={1} d={1} label={label} status={status} />;
+};
+
+export const api = (extra) => (
+  <Block id="api" x={0} y={0} w={2} d={2} variant="server" label="shop API" status={extra} />
+);
+export const db = (status) => (
+  <Block id="db" x={12} y={0} w={2} d={2} variant="db" label="Postgres" status={status} />
+);
+
+## A connection per request
+<StepMeta short="Connect cost" kind="problem" />
+
+<Scene label="The shop API and Postgres joined by a line with dots. Cards show connect 8 to 16 ms and query 2 ms.">
+  <Stat id="stat-connect" label="connect" value="8-16 ms" />
+  <Stat id="stat-query" label="query" value="2 ms" />
+  {api()}
+  {db()}
+  <Link from="api" to="db" packets kind="handshake" label="connect" />
+  <Note title="Setup dwarfs the work">Connect, log in, start a process, then ask one small question.</Note>
+</Scene>
+
+Why not open a connection, run the query and close it? Because opening is the expensive part. A new
+connection needs a TCP handshake, a TLS handshake if you encrypt, a password login, and a new
+**server process**: Postgres starts one backend process per connection, with its own memory.
+
+On a laptop with Postgres 17 in Docker and no TLS, connecting took 8 to 16 ms and a one-row query
+about 2 ms. Your numbers will differ, and TLS plus a real network add more. At 200 requests a
+second, you would also start and stop 200 processes every second. You pay the setup once if you
+keep the connection open and use it again.
+
+## Borrow and return
+<StepMeta short="Borrow, return" kind="idea" />
+
+<Scene label="The shop API, a pool of three connection tiles, and Postgres. One tile is raised because it is busy.">
+  {api()}
+  <Tiles id="conns" x={4.5} y={0.5} w={2} values={['c1', 'c2', 'c3']} highlight={[0]} />
+  {db()}
+  <Link from="api" to="conns" packets />
+  <Link from="conns" to="db" packets kind="data" />
+  <Tag for="conns">pool</Tag>
+  <Note title="Lend, do not rebuild">c1 is borrowed. It returns to the pool after the query.</Note>
+</Scene>
+
+A **pool** is a set of open connections that code borrows and gives back. The first query opens a
+connection. When the query ends, the connection stays open and **idle** (waiting for work), and the
+next request reuses it. The stage shows three to keep it small; `pg` opens up to `max`, 10 by
+default, and closes one that sits idle for 10 seconds (`idleTimeoutMillis`).
+
+```ts
+import { Pool } from 'pg';
+
+export const pool = new Pool({
+  connectionString: process.env.DATABASE_URL,
+  max: 10,                        // the default
+  idleTimeoutMillis: 10_000,      // the default
+  connectionTimeoutMillis: 2_000, // default is 0: wait for ever
+});
+```
+
+Create **one** pool per process and import it everywhere, as in
+[Singleton & Factory](#/backend/dp-singleton-factory). The
+[Express and Postgres](#/frameworks/ex-postgres) lesson passes it into the app instead.
+
+## pool.query or pool.connect
+<StepMeta short="query or connect" kind="technique" />
+
+<Scene label="Two rows of tiles. The first shows pool.query using c2 for one statement. The second shows a client holding c1 for BEGIN, INSERT and COMMIT.">
+  <Tiles id="one" x={0} y={0} w={2} values={['c2', 'SELECT']} highlight={[0]} />
+  <Tiles id="txn" x={0} y={2} w={2} values={['c1', 'BEGIN', 'INSERT', 'COMMIT']} highlight={[0]} />
+  <Note title="Who holds the connection">Top: one statement. Bottom: the same connection all the way through.</Note>
+</Scene>
+
+Should every query go through `pool.query`? Yes for a single statement: it borrows a connection,
+runs the statement and gives it back. If the query fails, the pool closes that connection and opens
+a new one when needed, so nothing leaks. No for a
+[transaction](#/backend/transactions). A transaction belongs to one connection, and three
+`pool.query` calls may use three different ones. Check out a **client**, a borrowed connection that
+stays yours until you release it.
+
+```ts
+const client = await pool.connect();
+try {
+  await client.query('BEGIN');
+  await client.query(
+    'UPDATE products SET stock = stock - 1 WHERE id = $1', [1]);
+  await client.query('INSERT INTO orders (user_id) VALUES ($1)', [1]);
+  await client.query('COMMIT');
+} catch (err) {
+  await client.query('ROLLBACK');
+  throw err;
+} finally {
+  client.release();
+}
+```
+
+`finally` returns the client on success and on failure. Keep the time between `connect` and
+`release` short: no HTTP calls to a payment provider inside it.
+
+## When all are busy
+<StepMeta short="Queue + timeout" kind="problem" />
+
+<Scene label="A pool of two busy connections and a queue of three waiting requests. The third is tagged timeout.">
+  <Tiles id="conns" x={0} y={0} w={2} values={['r1', 'r2']} highlight={[0, 1]} />
+  <Tiles id="queue" x={0} y={2.4} w={2} values={['r3', 'r4', 'r5']} />
+  <Tag for="conns" tone="hot">max 2</Tag>
+  <Tag for="queue" tone="down">waiting</Tag>
+  <Note title="Two connections, five requests">Each query takes 200 ms. The timeout is 300 ms.</Note>
+</Scene>
+
+What happens to request number 11 when `max` is 10? It waits in a queue inside the pool. Take a
+small case to watch it: `max: 2`, a 300 ms `connectionTimeoutMillis`, and five requests that each
+run a 200 ms query.
+
+```ts
+const pool = new Pool({ max: 2, connectionTimeoutMillis: 300 });
+await Promise.all([1, 2, 3, 4, 5].map(async (n) => {
+  try {
+    await pool.query('SELECT pg_sleep(0.2)');
+    console.log(n, 'ok');
+  } catch (err) {
+    console.log(n, (err as Error).message);
+  }
+}));
+// 1 ok
+// 2 ok
+// 5 timeout exceeded when trying to connect
+// 4 ok
+// 3 ok
+```
+
+Requests 1 and 2 finish at about 200 ms, then 3 and 4 take the freed connections and finish at about
+400 ms. Request 5 would start at 400 ms, past its 300 ms limit, so it fails first. The order of
+lines that finish together can differ.
+
+The default timeout is 0, which means **wait without limit**. Under overload the queue then grows,
+and users see spinners instead of errors. Set a timeout and answer 503.
+
+## How many are needed
+<StepMeta short="Sizing" kind="technique" />
+
+<Scene label="Cards show 200 requests per second, 20 ms held, and 4 connections busy. Four tiles are raised out of ten.">
+  <Stat id="stat-rate" label="requests/s" value="200" />
+  <Stat id="stat-held" label="time held" value="20 ms" />
+  <Stat id="stat-busy" label="busy on average" value="4" />
+  <Tiles id="conns" x={0} y={0} values={['1', '2', '3', '4', '5', '6', '7', '8', '9', '10']} highlight={[0, 1, 2, 3]} />
+  <Note title="rate × time held">200 × 0.02 s = 4</Note>
+</Scene>
+
+Is 10 the right number? Multiply the request rate by how long each request holds a connection. At
+200 requests a second holding for 20 ms (0.02 s), 200 × 0.02 = **4** connections are busy on
+average. A pool of 10 leaves room for bursts.
+
+Time held is what you control. If the handler holds a client while it waits 500 ms for a payment
+provider, the same traffic needs 200 × 0.5 = 100 connections. Shorten the hold before you raise
+`max`.
+
+Is a bigger pool safer? Not past a point. The database has a fixed number of CPU cores and disks.
+Once active queries exceed a small multiple of the cores, they take turns and fight over locks, and
+total throughput falls. A short queue in your app is cheaper than a crowd inside Postgres. Start
+small, measure, and raise only when requests wait while Postgres still has spare capacity.
+
+## Counting the whole fleet
+<StepMeta short="Fleet total" kind="problem" />
+
+<Scene label="Four API processes, each with a pool of ten, all linked to one Postgres that allows 100 connections.">
+  <Block id="p1" x={0} y={0} w={2} d={2} variant="server" label="pool 10" />
+  <Block id="p2" x={0} y={3} w={2} d={2} variant="server" label="pool 10" />
+  <Block id="p3" x={0} y={6} w={2} d={2} variant="server" label="pool 10" />
+  <Block id="p4" x={0} y={9} w={2} d={2} variant="server" label="pool 10" />
+  <Block id="db" x={8} y={4.5} w={2} d={2} variant="db" label="Postgres" />
+  <Link from="p1" to="db" />
+  <Link from="p2" to="db" />
+  <Link from="p3" to="db" />
+  <Link from="p4" to="db" />
+  <Tag for="db">40 of 100</Tag>
+  <Note title="Multiply">pool size × processes must fit max_connections.</Note>
+</Scene>
+
+`max: 10` is per process. What does Postgres see? Every process, worker and container has its own
+pool, so the total is **pool size × processes**. Four API processes give 40.
+
+Postgres allows `max_connections` of 100 by default, and keeps 3 of them for superusers, so an
+ordinary role gets about 97. Ten processes of 10 would ask for 100 and the last connections would be
+refused with an error. Count everything that connects: job workers, migration scripts, your
+terminal. A rolling deploy also runs old and new processes side by side for a while.
+
+So work backwards. With 97 usable slots, 8 spare for tools, and up to 8 processes during a deploy,
+each gets at most 11. [Transactions in Practice](#/system-design/db-transactions-in-practice) does
+this for a larger fleet.
+
+## Leaks and self-deadlock
+<StepMeta short="Leaks" kind="problem" />
+
+<Scene label="A pool of two tiles, both raised and tagged leaked, with a queue of requests waiting behind.">
+  <Tiles id="conns" x={0} y={0} w={2} values={['c1', 'c2']} highlight={[0, 1]} />
+  <Tiles id="queue" x={0} y={2.4} w={2} values={['r3', 'r4', 'r5']} />
+  <Tag for="conns" tone="down">never returned</Tag>
+  <Tag for="queue" tone="hot">stuck</Tag>
+  <Note title="Lost for good">The pool cannot take a client back by itself.</Note>
+</Scene>
+
+Why would a quiet API suddenly stop answering? A **leak**: code calls `pool.connect()` and some path
+never calls `release()`, often an early `return` or a thrown error. Each leak removes one connection
+from the pool. After 10, every request waits. A restart hides the bug until it happens again. Always
+release in `finally`.
+
+The second trap needs no bug in `release`. A request holds one client and asks for another:
+
+```ts
+const client = await pool.connect();   // takes the last free one
+try {
+  await client.query('BEGIN');
+  await pool.query('SELECT 1');        // wants a second one: waits
+  await client.query('COMMIT');
+} catch (err) {
+  await client.query('ROLLBACK');      // never release an open transaction
+  throw err;
+} finally {
+  client.release();
+}
+```
+
+With `max: 1` this request waits for itself. With `max: 10`, ten such requests at once each hold one
+client and each wait for another, and none can move. This is a **self-deadlock**. Without a timeout
+it never ends; with one, `pool.query` throws `timeout exceeded when trying to connect`. Run that
+second query on `client`.
+
+Keep the `ROLLBACK`. Without it, `finally` would hand back a connection whose transaction is still
+open, and the next request's `INSERT` could report success and never be committed.
+
+## A pooler in between
+<StepMeta short="External pooler" kind="technique" />
+
+<Scene label="Many API processes connect to a PgBouncer block, which holds a few connections to Postgres.">
+  <Block id="p1" x={0} y={0} w={2} d={2} variant="server" label="API" />
+  <Block id="p2" x={0} y={4} w={2} d={2} variant="server" label="API" />
+  <Block id="p3" x={0} y={8} w={2} d={2} variant="server" label="API" />
+  <Block id="pb" x={7} y={4} w={2} d={2} variant="gateway" label="PgBouncer" />
+  <Block id="db" x={14} y={4} w={2} d={2} variant="db" label="Postgres" />
+  <Link from="p1" to="pb" packets />
+  <Link from="p2" to="pb" packets />
+  <Link from="p3" to="pb" packets />
+  <Link from="pb" to="db" packets kind="data" />
+  <Tag for="pb">shares</Tag>
+  <Note title="Many in, few out">Hundreds of clients share a few server connections.</Note>
+</Scene>
+
+What if processes multiply past `max_connections`, as with serverless functions? Put a **pooler**
+between them and Postgres. PgBouncer is a common one: apps connect to it, and it lends a small set
+of real connections.
+
+In **transaction mode** it lends a server connection for one transaction only. Your next
+transaction may land on a different one. That is what lets many clients share few connections, and
+it takes away anything that lives in the **session** (the connection between transactions):
+
+- `SET` for the session. Use `SET LOCAL` inside a transaction.
+- Session advisory locks. Use the transaction-level kind.
+- `LISTEN`. Connect listeners directly to Postgres.
+
+Protocol-level prepared statements work since PgBouncer 1.21, through `max_prepared_statements`: off
+by default at first, on by default since 1.24. SQL `PREPARE` still depends on the session. A pooler also does not make
+slow queries fast: it moves the queue to another place.
+
+## What to watch
+<StepMeta short="Monitor" kind="technique" />
+
+<Scene label="Three cards: total 10, idle 0, waiting 3, above the shop API and Postgres.">
+  <Stat id="stat-total" label="totalCount" value="10" />
+  <Stat id="stat-idle" label="idleCount" value="0" />
+  <Stat id="stat-waiting" label="waitingCount" value="3" />
+  {api('hot')}
+  {db()}
+  <Link from="api" to="db" packets />
+  <Note title="Pool is full">Zero idle and a queue: requests wait here.</Note>
+</Scene>
+
+How do you see trouble before users do? The pool has three counters. `totalCount` is the
+connections it has, `idleCount` those doing nothing, and `waitingCount` the requests in the queue.
+Log them or export them as metrics. A `waitingCount` that stays above 0 means hold times are too
+long, the pool is too small, or connections leak.
+
+```ts
+pool.on('error', (err) => {
+  console.error('idle client error', err.message);
+});
+
+const server = app.listen(3000);
+process.on('SIGTERM', () => {
+  server.close(async () => { // runs after open requests have finished
+    await pool.end();        // then close the connections
+  });
+});
+```
+
+An idle connection can die, for example when Postgres restarts. The pool removes it and emits
+`error`. With no listener, Node treats that event as fatal and the process exits. The next query
+opens a fresh connection.
+
+On shutdown, order matters. `server.close` stops new requests and calls back when open ones are
+done. Only then call `pool.end()`, so no request finds the pool closed under it. In production, add
+a deadline, as in [Processes & Threads](#/backend/processes-threads).
+
+## Pooling, in short
+<StepMeta short="Recap" kind="recap" />
+
+<Scene label="Four green blocks in a row labelled borrow, release, size and watch, joined by lines.">
+  {node('b', 'borrow', -6, 0, 'done')}
+  {node('r', 'release', -2, 0, 'done')}
+  {node('s', 'size', 2, 0, 'done')}
+  {node('w', 'watch', 6, 0, 'done')}
+  <Link from="b" to="r" arrow={false} />
+  <Link from="r" to="s" arrow={false} />
+  <Link from="s" to="w" arrow={false} />
+  <Note title="Remember">Few connections, held briefly, always returned.</Note>
+</Scene>
+
+- A connection costs a handshake, a login and a server process. Reuse it.
+- One pool per process. `pool.query` for one statement, `pool.connect` for a transaction.
+- Set `connectionTimeoutMillis`; the default waits for ever.
+- Busy connections are about rate × time held. Pool size × processes must fit `max_connections`.
+- Release in `finally`, and never borrow a second client while holding one.
+- A transaction-mode pooler drops session state.
+- Watch `waitingCount`, listen for `error`, and end the pool after the server closes.
+
+The Go version of the same ideas is in [database/sql](#/go/go-database-sql).
+
+Next: [Schema & Migrations](#/backend/migrations), which changes the schema without breaking the
+running API.

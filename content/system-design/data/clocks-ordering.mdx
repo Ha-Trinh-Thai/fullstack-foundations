@@ -1,0 +1,523 @@
+---
+title: "Clocks & Ordering"
+order: 8.5
+summary: "Why timestamps from different machines mislead you, and how Lamport and vector clocks order events without trusting them."
+minutes: 15
+level: advanced
+status: ready
+learn:
+  - text: Why clocks on different machines disagree, and why skew never reaches zero
+    step: 3
+  - text: What happens-before means, and when two events are concurrent
+    step: 4
+  - text: How a Lamport clock gives every event a number that respects cause
+    step: 5
+  - text: How vector clocks detect concurrent edits
+    step: 7
+  - text: Which ordering tool to choose in a real system
+    step: 9
+---
+
+Three people share one shopping note. Each phone or laptop keeps a copy: call them nodes A, B and C
+(a **node** is any machine that holds data and talks to the others). Edits travel as messages, and
+sometimes a node is offline. When two copies differ, which edit is newer?
+
+The tempting answer is "compare the timestamps". This lesson shows why that loses data, and what to
+compare instead. It builds on [CAP & Consistency](#/system-design/cap), where copies are allowed to
+disagree for a while.
+
+## The newer edit lost
+<StepMeta short="Lost edit" kind="problem" />
+
+<Flow
+  label="Node A's clock is 3 seconds fast. B adds bread after seeing A's note, yet last write wins keeps A's older text because its timestamp is larger."
+  w={24}
+  h={10}
+  nodes={[
+    { id: 'a', label: 'node A', x: 1, y: 1.5, w: 4.5, h: 2, kind: 'client' },
+    { id: 'b', label: 'node B', x: 18.5, y: 1.5, w: 4.5, h: 2, kind: 'client' },
+    { id: 'c', label: 'node C', x: 9.5, y: 7.5, w: 4.5, h: 2, kind: 'client' },
+  ]}
+  hops={[
+    { at: 'a', note: 'A writes milk. Its clock runs 3 s fast, so at a true time of 12:00:00 it stamps the edit 12:00:03.', tag: { a: 'stamp 03.000' } },
+    { from: 'a', to: 'b', label: 'milk @ 03.000', kind: 'data', note: 'The note reaches B 200 ms later, with the stamp inside it.' },
+    { at: 'b', note: 'One second after A wrote, B adds bread. Its clock is correct, so the stamp is 12:00:01.', tag: { b: 'stamp 01.000' } },
+    { from: 'b', to: 'a', label: 'milk, bread @ 01.000', kind: 'data', note: 'B sends the newer note back to A.' },
+    { at: 'a', note: 'A keeps the larger stamp. 03.000 beats 01.000, so the newer note is thrown away.', set: { a: 'down' }, tag: { a: 'bread lost' } },
+  ]}
+/>
+
+How can a newer edit lose to an older one? The note uses **last write wins (LWW)**: every edit
+carries a timestamp, and the copy with the larger timestamp replaces the other.
+
+A's clock is 3 s ahead. That difference between two clocks is called **skew**. B read A's note,
+added bread, and stamped the result with its own correct clock: 12:00:01. A's older edit says
+12:00:03.
+
+```ts
+const edits = [
+  { node: 'A', text: 'milk', stamp: '12:00:03.000' }, // A is 3 s fast
+  { node: 'B', text: 'milk, bread', stamp: '12:00:01.000' },
+];
+
+const winner = edits.reduce((x, y) => (y.stamp > x.stamp ? y : x));
+console.log(winner.text); // milk
+```
+
+The `reduce` keeps whichever stamp is larger, and prints `milk`. Nothing crashed and nothing was
+reported. Bread is gone.
+
+<Callout kind="watch-out">
+  LWW is only as good as the clocks. Even with good clocks, it discards one of two edits made at
+  about the same time.
+</Callout>
+
+## Two kinds of clock
+<StepMeta short="Two clocks" kind="idea" />
+
+<Flow
+  label="A machine has a time-of-day clock that a sync can step back and a monotonic clock that only counts forward."
+  w={24}
+  h={10}
+  nodes={[
+    { id: 'sync', label: 'time sync', x: 1, y: 1.5, w: 4.5, h: 2, kind: 'server' },
+    { id: 'tod', label: 'time of day', sub: 'Date.now()', x: 11, y: 1.5, w: 6, h: 2, kind: 'pattern' },
+    { id: 'mono', label: 'monotonic', sub: 'performance.now()', x: 11, y: 6.5, w: 6, h: 2, kind: 'pattern' },
+  ]}
+  hops={[
+    { at: 'tod', note: 'The time-of-day clock answers: what is the date and time? A save starts at 12:00:00.', tag: { tod: '12:00:00' } },
+    { at: 'mono', note: 'The monotonic clock answers: how long since some fixed point, here boot? It reads 5,000 ms.', tag: { mono: '5000 ms' } },
+    { from: 'sync', to: 'tod', label: 'step back 3 s', kind: 'error', note: 'During the save, a time sync finds this clock fast and moves it back.', set: { tod: 'hot' } },
+    { at: 'tod', note: 'The save took 200 ms, but 12:00:00 to 11:59:57.200 is minus 2,800 ms. A timeout built on this would misfire.', tag: { tod: '-2800 ms' }, set: { tod: 'down' } },
+    { at: 'mono', note: 'The monotonic clock never goes back, so 5,200 minus 5,000 is the true 200 ms.', tag: { mono: '200 ms' }, set: { mono: 'good' } },
+  ]}
+/>
+
+If a clock can jump, how do you time anything? You use a second clock. The **time-of-day clock**
+(`Date.now()`) tells the date and time, and people or sync software can change it. The **monotonic
+clock** (`performance.now()` or `process.hrtime` in Node) counts forward from an arbitrary starting
+point and never goes backwards.
+
+The code below fakes both as plain numbers, so you can see one jump:
+
+```ts
+let wall = 43_200_000; // time of day in ms: 12:00:00.000
+let mono = 5_000; // ms since this machine booted
+
+const wallStart = wall;
+const monoStart = mono;
+
+// the save takes 200 ms, and a clock sync steps the time back 3 s
+wall += 200 - 3_000;
+mono += 200;
+
+console.log(wall - wallStart); // -2800
+console.log(mono - monoStart); // 200
+```
+
+It prints `-2800` and then `200`. Only the second is how long the save took.
+
+Use the monotonic clock for durations, timeouts and retry delays. Its starting point differs on
+every machine, so **never compare its values between machines**. A's "5,200 ms" says nothing about
+B's.
+
+## Skew never reaches zero
+<StepMeta short="Sync limits" kind="problem" />
+
+<Flow
+  label="Node A asks a time server for the time. The request takes 10 milliseconds and the reply 30, so A's estimate is off by 10 milliseconds."
+  w={24}
+  h={8}
+  nodes={[
+    { id: 'a', label: 'node A', x: 1, y: 3, w: 4.5, h: 2, kind: 'client' },
+    { id: 's', label: 'time server', x: 17, y: 3, w: 5.5, h: 2, kind: 'server' },
+  ]}
+  hops={[
+    { at: 'a', note: 'A notes its own time before asking: t0 reads 3,000 ms past 12:00:00, although the true time is 0.', tag: { a: 't0 = 3000' } },
+    { from: 'a', to: 's', label: 'request, 10 ms', note: 'The request takes 10 ms. The server cannot know that.' },
+    { at: 's', note: 'The server records when the request arrived (t1 = 10) and when it replied (t2 = 11).', tag: { s: 't1=10, t2=11' } },
+    { from: 's', to: 'a', label: 'reply, 30 ms', kind: 'response', note: 'The reply takes 30 ms. A reads t3 = 3,041 on arrival.', tag: { a: 't3 = 3041' } },
+    { at: 'a', note: 'A assumes both directions took equally long, so it estimates -3,010 ms. The true error is -3,000: 10 ms remains.', set: { a: 'hot' }, tag: { a: '10 ms off' } },
+  ]}
+/>
+
+Why not synchronise the clocks and be done? Machines ask a time server using **NTP** (Network Time
+Protocol). The answer has to cross a network, and the network takes an unknown time in each
+direction.
+
+A records four times: it sends (t0), the server receives (t1), the server replies (t2) and A receives
+(t3). From these it estimates its **offset**, how far to move its clock.
+
+```ts
+// t0 and t3 are read on A's clock, t1 and t2 on the time server's
+function estimate(t0: number, t1: number, t2: number, t3: number) {
+  return {
+    offset: (t1 - t0 + (t2 - t3)) / 2,
+    roundTrip: t3 - t0 - (t2 - t1),
+  };
+}
+
+// A is 3000 ms fast. The request takes 10 ms, the reply 30 ms.
+console.log(estimate(3000, 10, 11, 3041));
+// { offset: -3010, roundTrip: 40 }
+```
+
+The estimate is -3,010 ms, although A is 3,000 ms fast. The missing 10 ms is half the difference
+between 30 and 10. A cannot detect it. All it knows is that the error is at most half the round trip,
+here 20 ms.
+
+Clocks also **drift**: they run slightly fast or slow. At 20 parts per million, a figure chosen for
+the arithmetic, a clock gains or loses about 1.7 s a day. So sync repeats, and it narrows skew
+without removing it. If sync silently stops, as on A, seconds pile up.
+
+In plain words: a timestamp from another machine is an estimate with an error bar, not a fact.
+
+## Happens-before
+<StepMeta short="Happens-before" kind="idea" />
+
+<Flow
+  label="A writes and sends to B, B receives it and adds bread, then sends it back. Node C edits alone while offline, with no message path to or from the others."
+  w={24}
+  h={10}
+  nodes={[
+    { id: 'a', label: 'node A', x: 1, y: 1.5, w: 4.5, h: 2, kind: 'client' },
+    { id: 'b', label: 'node B', x: 18.5, y: 1.5, w: 4.5, h: 2, kind: 'client' },
+    { id: 'c', label: 'node C', x: 9.5, y: 7.5, w: 4.5, h: 2, kind: 'client' },
+  ]}
+  hops={[
+    { at: 'a', note: 'a1: A writes milk and sends it. Sending comes before anyone can receive it.', tag: { a: 'a1' } },
+    { from: 'a', to: 'b', label: 'milk', kind: 'data', note: 'b1: B receives. So a1 happened before b1, whatever the two clocks say.', tag: { b: 'b1' } },
+    { at: 'b', note: 'b2: B adds bread. Same node, later step, so b1 happened before b2, and therefore a1 did too.', tag: { b: 'b2' } },
+    { from: 'b', to: 'a', label: 'milk, bread', kind: 'data', note: 'a2: A receives it, so b2 happened before a2.', tag: { a: 'a2' } },
+    { at: 'c', note: 'c1: C writes eggs while offline. No chain of steps and messages joins it to a1 or b2.', set: { c: 'active' }, tag: { c: 'c1' } },
+  ]}
+/>
+
+If clocks cannot say which edit came first, what can? Cause can. An edit you have seen came before
+anything you do after seeing it. This relation is called **happens-before**, and it needs no clock.
+Event x happened before event y if:
+
+- both are on the same node and x comes first, or
+- x sends a message and y receives it, or
+- there is a chain of those two rules from x to y.
+
+If neither x happened before y nor y before x, they are **concurrent**: neither writer could have
+known about the other. Concurrent does not mean "at the same instant".
+
+```ts
+// direct links: the next step on one node, or a send and its receive
+const next: Record<string, string[]> = {
+  a1: ['b1', 'a2'], // A writes and sends; A's next event is a2
+  b1: ['b2'],
+  b2: ['a2'], // B sends its edit to A
+  c1: [], // C is offline
+  a2: [],
+};
+
+function before(x: string, y: string): boolean {
+  return next[x].some((n) => n === y || before(n, y));
+}
+
+console.log(before('a1', 'b2')); // true
+console.log(before('c1', 'b2'), before('b2', 'c1')); // false false
+```
+
+`next` lists the direct links, and `before` follows chains of them. `a1` is before `b2`, so it prints
+`true`. For `c1` and `b2` it prints `false false`: they are concurrent.
+
+In step 1, B had seen A's note before adding bread. Happens-before says B's edit is newer. The wall
+clocks said the opposite: B received, at 00.200, a note stamped 03.000.
+
+## Lamport clocks
+<StepMeta short="Lamport" kind="technique" />
+
+<Flow
+  label="Each node keeps a counter and sends it with every message. The receiver takes the larger of the two and adds one, giving 1, 2, 3 and 4 along the chain."
+  w={24}
+  h={10}
+  nodes={[
+    { id: 'a', label: 'node A', x: 1, y: 1.5, w: 4.5, h: 2, kind: 'client' },
+    { id: 'b', label: 'node B', x: 18.5, y: 1.5, w: 4.5, h: 2, kind: 'client' },
+    { id: 'c', label: 'node C', x: 9.5, y: 7.5, w: 4.5, h: 2, kind: 'client' },
+  ]}
+  hops={[
+    { at: 'a', note: 'a1: A adds 1 to its counter before the edit, giving 1.', tag: { a: 'L = 1' } },
+    { from: 'a', to: 'b', label: 'milk, L=1', kind: 'data', note: 'The counter travels with the message, so B learns how far A had got. b1 = max(0, 1) + 1 = 2.', tag: { b: 'L = 2' } },
+    { at: 'b', note: 'b2: B adds bread, a local event, so it adds 1.', tag: { b: 'L = 3' } },
+    { from: 'b', to: 'a', label: 'bread, L=3', kind: 'data', note: 'a2 = max(1, 3) + 1 = 4. Taking the maximum keeps the receiver ahead of everything it has seen.', tag: { a: 'L = 4' } },
+    { at: 'c', note: 'c1: C has heard nothing, so its first edit is simply 1.', tag: { c: 'L = 1' } },
+  ]}
+/>
+
+Can a number capture happens-before? A **Lamport clock** is one counter per node, and it is not a
+time. Two rules maintain it:
+
+1. Before a local event or a send, add 1.
+2. On receive, set it to `max(own, received) + 1`.
+
+```ts
+type Node = { id: string; counter: number };
+
+const tick = (n: Node) => ++n.counter; // a local edit or a send
+const receive = (n: Node, sent: number) =>
+  (n.counter = Math.max(n.counter, sent) + 1);
+
+const A = { id: 'A', counter: 0 };
+const B = { id: 'B', counter: 0 };
+const C = { id: 'C', counter: 0 };
+
+const a1 = tick(A);
+const b1 = receive(B, a1);
+const b2 = tick(B);
+const c1 = tick(C);
+const a2 = receive(A, b2);
+console.log(a1, b1, b2, c1, a2); // 1 2 3 1 4
+```
+
+It prints `1 2 3 1 4`. Read the chain `a1`, `b1`, `b2`, `a2`: 1, 2, 3, 4. Every step of a chain
+raises the number, so this promise holds: **if a happened before b, then `L(a) < L(b)`**.
+
+## What Lamport cannot say
+<StepMeta short="Limits" kind="problem" />
+
+<Flow
+  label="C's edit, made last in real time, has Lamport number 1, smaller than B's 3, although the two are concurrent."
+  w={24}
+  h={10}
+  nodes={[
+    { id: 'b', label: 'node B', x: 1, y: 1.5, w: 4.5, h: 2, kind: 'client' },
+    { id: 'c', label: 'node C', x: 1, y: 6.5, w: 4.5, h: 2, kind: 'client' },
+    { id: 'm', label: 'sorted list', x: 16, y: 4, w: 6, h: 2, kind: 'db' },
+  ]}
+  hops={[
+    { at: 'b', note: 'b2 has number 3. B made it at a true time of 12:00:01.', tag: { b: 'L = 3' } },
+    { at: 'c', note: 'c1 has number 1, yet C typed eggs at 12:00:05, four seconds after b2.', tag: { c: 'L = 1' }, set: { c: 'hot' } },
+    { from: 'b', to: 'm', label: '(3, B)', kind: 'data', note: 'To sort everything, compare numbers first. Ties need a rule, so node ids break them.' },
+    { from: 'c', to: 'm', label: '(1, C)', kind: 'data', note: 'c1 sorts before b2, although it was typed later and neither saw the other.' },
+    { at: 'm', note: 'The order is the same on every node, which is useful. It is not the order things happened in.', tag: { m: 'total order' } },
+  ]}
+/>
+
+If `L(c1) < L(b2)`, did c1 happen first? No. The promise works in one direction only. A smaller
+number does **not** prove "earlier". c1 and b2 are concurrent, and c1 was typed 4 s later.
+
+Adding the node id as a tie-breaker gives a **total order**: any two events compare, and every node
+sorts them the same way.
+
+```ts
+const stamps = [
+  { event: 'a1', L: 1, node: 'A' },
+  { event: 'b1', L: 2, node: 'B' },
+  { event: 'b2', L: 3, node: 'B' },
+  { event: 'c1', L: 1, node: 'C' },
+  { event: 'a2', L: 4, node: 'A' },
+];
+
+stamps.sort((x, y) => x.L - y.L || x.node.localeCompare(y.node));
+console.log(stamps.map((s) => s.event).join(' ')); // a1 c1 b1 b2 a2
+```
+
+It prints `a1 c1 b1 b2 a2`. `a1` and `c1` both have 1, and `A` sorts before `C`. That is enough to
+agree on an order, for example to decide who gets a lock. It is not enough to know whether two edits
+conflict. For that you need more than one number.
+
+## Vector clocks
+<StepMeta short="Vectors" kind="technique" />
+
+<Flow
+  label="Each node keeps one counter per node. A has 1,0,0, B reaches 1,2,0 after receiving it and editing, and C has 0,0,1, which neither covers."
+  w={24}
+  h={10}
+  nodes={[
+    { id: 'a', label: 'node A', x: 1, y: 1.5, w: 4.5, h: 2, kind: 'client' },
+    { id: 'b', label: 'node B', x: 18.5, y: 1.5, w: 4.5, h: 2, kind: 'client' },
+    { id: 'c', label: 'node C', x: 9.5, y: 7.5, w: 4.5, h: 2, kind: 'client' },
+  ]}
+  hops={[
+    { at: 'a', note: 'a1: the three slots count A, B and C. A adds 1 to its own slot.', tag: { a: '[1,0,0]' } },
+    { from: 'a', to: 'b', label: 'milk [1,0,0]', kind: 'data', note: 'b1: B takes the larger value in each slot, then adds 1 to its own.', tag: { b: '[1,1,0]' } },
+    { at: 'b', note: 'b2: B adds bread and counts it in its own slot. The first slot still says: I have seen 1 event from A.', tag: { b: '[1,2,0]' } },
+    { at: 'c', note: 'c1: C has seen nobody, so only its own slot is filled.', tag: { c: '[0,0,1]' } },
+    { at: ['b', 'c'], note: 'Neither vector covers the other: B leads in slots 1 and 2, C in slot 3. So the edits are concurrent.', set: { b: 'hot', c: 'hot' } },
+  ]}
+/>
+
+How can a node tell "newer" from "conflicting"? A **vector clock** is a list with one counter per
+node. Each entry means "how many events from that node I know about".
+
+- Local event: add 1 to your own entry.
+- Receive: take the maximum of each entry, then add 1 to your own. Sending carries your vector.
+
+`V(a)` is before `V(b)` when **every** entry of a is at most the entry in b, and at least one is
+smaller. If neither vector is before the other and they differ, the events are concurrent.
+
+```ts
+type Vec = [a: number, b: number, c: number];
+
+const atMost = (x: Vec, y: Vec) => x.every((n, i) => n <= y[i]);
+
+function compare(x: Vec, y: Vec) {
+  if (atMost(x, y) && atMost(y, x)) return 'equal';
+  if (atMost(x, y)) return 'before';
+  if (atMost(y, x)) return 'after';
+  return 'concurrent';
+}
+
+const a1: Vec = [1, 0, 0];
+const b2: Vec = [1, 2, 0];
+const c1: Vec = [0, 0, 1];
+console.log(compare(a1, b2)); // before
+console.log(compare(b2, c1)); // concurrent
+console.log(compare(a1, c1)); // concurrent
+```
+
+It prints `before`, `concurrent` and `concurrent`. `[1,0,0]` is covered by `[1,2,0]`, so B's note
+safely replaces A's. `[1,2,0]` and `[0,0,1]` each have an entry the other lacks. That is a real
+conflict, and LWW would have hidden it.
+
+The cost is size: one entry per writer. Three phones are cheap, while a million browser tabs are not.
+Systems therefore count replicas (the servers that hold copies) rather than every user.
+
+## Now they conflict, then what?
+<StepMeta short="Resolve" kind="solution" />
+
+<Flow
+  label="C comes back online and sends eggs to B. B sees the vectors are concurrent, merges both lists and records a vector that covers both."
+  w={24}
+  h={10}
+  nodes={[
+    { id: 'a', label: 'node A', x: 1, y: 1.5, w: 4.5, h: 2, kind: 'client' },
+    { id: 'b', label: 'node B', x: 18.5, y: 1.5, w: 4.5, h: 2, kind: 'client' },
+    { id: 'c', label: 'node C', x: 9.5, y: 7.5, w: 4.5, h: 2, kind: 'client' },
+  ]}
+  hops={[
+    { from: 'c', to: 'b', label: 'eggs [0,0,1]', kind: 'data', note: 'C reconnects and sends its note with its vector.' },
+    { at: 'b', note: 'B compares [1,2,0] with [0,0,1]. Neither is before the other, so keeping one would discard a real edit.', tag: { b: 'conflict' }, set: { b: 'hot' } },
+    { at: 'b', note: 'This note is a list of items, so B can merge by taking every item from both.', tag: { b: '3 items' } },
+    { at: 'b', note: 'The new vector takes each maximum and counts the merge: [1,3,1] is after both inputs.', tag: { b: '[1,3,1]' }, set: { b: 'good' } },
+    { from: 'b', to: ['a', 'c'], label: 'merged', kind: 'data', note: 'Here A has not yet received the bread from B and still holds [1,0,0]. The merged vector covers both, so A and C accept the note without another conflict.' },
+  ]}
+/>
+
+A vector clock **detects** a conflict. It does not resolve it. That is a decision about your data,
+and you have three honest choices:
+
+- **Merge**, when the data has a sensible combination, such as a set of items.
+- **Ask** the user, when it does not: two different titles for one note.
+- **Drop** one edit knowingly, when losing it is acceptable, such as a "last seen" position.
+
+```ts
+type Note = { items: string[]; v: number[] };
+
+function merge(x: Note, y: Note, me: number): Note {
+  const items = [...new Set([...x.items, ...y.items])].sort();
+  const v = x.v.map((n, i) => Math.max(n, y.v[i]));
+  v[me] += 1; // the merge is a new event on this node
+  return { items, v };
+}
+
+const fromB = { items: ['milk', 'bread'], v: [1, 2, 0] };
+const fromC = { items: ['eggs'], v: [0, 0, 1] };
+console.log(merge(fromB, fromC, 1));
+// { items: [ 'bread', 'eggs', 'milk' ], v: [ 1, 3, 1 ] }
+```
+
+The result has `bread`, `eggs` and `milk`, with vector `[1,3,1]`. The `me` argument is 1 because B
+does the merge.
+
+A plain union has a catch: if A deletes milk while C still holds it, the merge brings milk back.
+Deletions need their own record, called a **tombstone**. CRDTs, data types built so merges always
+agree, handle this; see [CAP & Consistency](#/system-design/cap).
+
+## What real systems do
+<StepMeta short="In practice" kind="case" />
+
+<Flow
+  label="A hybrid logical clock carries the highest wall time seen plus a counter, so B's edit after receiving A's note sorts after it despite B's slower clock."
+  w={24}
+  h={10}
+  nodes={[
+    { id: 'a', label: 'node A', x: 1, y: 1.5, w: 4.5, h: 2, kind: 'client' },
+    { id: 'b', label: 'node B', x: 18.5, y: 1.5, w: 4.5, h: 2, kind: 'client' },
+    { id: 'c', label: 'node C', x: 9.5, y: 7.5, w: 4.5, h: 2, kind: 'client' },
+  ]}
+  hops={[
+    { at: 'a', note: 'a1: A\'s wall clock is 3 s fast, so the hybrid stamp starts at (3000, 0).', tag: { a: '(3000, 0)' } },
+    { from: 'a', to: 'b', label: '(3000, 0)', kind: 'data', note: 'B\'s wall clock says 200, but it keeps the larger 3000 and counts up. b1 is (3000, 1).', tag: { b: '(3000, 1)' } },
+    { at: 'b', note: 'b2: B\'s clock says 1000, still behind 3000, so only the counter moves. Bread now sorts after milk.', tag: { b: '(3000, 2)' }, set: { b: 'good' } },
+    { at: 'c', note: 'c1: C\'s clock says 5000, ahead of anything it has seen, so the counter restarts at 0.', tag: { c: '(5000, 0)' } },
+    { at: ['b', 'c'], note: 'Hybrid stamps still cannot show that b2 and c1 are concurrent. They respect cause, as Lamport clocks do.' },
+  ]}
+/>
+
+What do large systems use? Mostly one of three tools.
+
+**Hybrid logical clocks** (HLC) keep the highest wall time seen, plus a counter for ties. The stamp
+stays close to real time and still respects happens-before. CockroachDB uses this idea.
+
+```ts
+type HLC = { l: number; c: number }; // l: highest wall time seen
+
+function localEvent(h: HLC, wall: number): HLC {
+  return wall > h.l ? { l: wall, c: 0 } : { l: h.l, c: h.c + 1 };
+}
+
+function receive(h: HLC, msg: HLC, wall: number): HLC {
+  const l = Math.max(h.l, msg.l, wall);
+  const from = [h, msg].filter((x) => x.l === l).map((x) => x.c);
+  return { l, c: from.length ? Math.max(...from) + 1 : 0 };
+}
+
+// wall clocks in ms after 12:00:00; A is 3000 ms fast
+const zero = { l: 0, c: 0 };
+const a1 = localEvent(zero, 3000);
+const b1 = receive(zero, a1, 200);
+const b2 = localEvent(b1, 1000);
+const c1 = localEvent(zero, 5000);
+console.log(a1, b1, b2, c1);
+```
+
+It prints `(3000, 0)`, `(3000, 1)`, `(3000, 2)` and `(5000, 0)` as objects with fields `l` and `c`.
+LWW on these stamps would keep bread over milk. It would still drop bread in favour of C's eggs.
+
+**Bounded uncertainty** admits the error and waits it out. Google's Spanner asks its clock for an
+interval that contains the true time. Say the interval is ±4 ms, an example figure. A commit takes
+the latest edge, 4 ms ahead, then waits until even the earliest possible time has passed it: just
+over 8 ms. After that, any later transaction gets a larger timestamp.
+
+**One log** avoids the question. A single leader appends every change, and the position in the log is
+the order. [Consensus](#/system-design/consensus) keeps that log when machines fail, and
+[replication](#/system-design/replication) copies it. A partitioned log orders events
+[within one partition](#/system-design/pubsub) only.
+
+For id generators, clock jumps cause their own trouble, covered in
+[Unique IDs](#/system-design/unique-ids).
+
+## Recap
+<StepMeta short="Recap" kind="recap" />
+
+<Flow
+  label="The note's journey: a wall clock lost bread, a vector clock shows C's edit is concurrent, and a merge keeps all three items."
+  w={24}
+  h={10}
+  nodes={[
+    { id: 'a', label: 'node A', x: 1, y: 1.5, w: 4.5, h: 2, kind: 'client' },
+    { id: 'b', label: 'node B', x: 18.5, y: 1.5, w: 4.5, h: 2, kind: 'client' },
+    { id: 'c', label: 'node C', x: 9.5, y: 7.5, w: 4.5, h: 2, kind: 'client' },
+  ]}
+  hops={[
+    { from: 'a', to: 'b', label: 'milk [1,0,0]', kind: 'data', note: 'Cause travels with the message, so order does not depend on any wall clock.' },
+    { at: 'b', note: 'B\'s bread is after A\'s milk, whatever their timestamps say.', tag: { b: '[1,2,0]' } },
+    { from: 'c', to: 'b', label: 'eggs [0,0,1]', kind: 'data', note: 'C\'s eggs are concurrent with it.' },
+    { at: 'b', note: 'Detecting that is the vector\'s job. Keeping all three items is yours.', tag: { b: '[1,3,1]' }, set: { b: 'good' } },
+  ]}
+/>
+
+- Wall clocks disagree. Sync narrows skew and never removes it, so LWW can drop the newer edit.
+- Time durations with the monotonic clock, and never compare it between machines.
+- **Happens-before** follows node order and messages. Events with no such chain are concurrent.
+- **Lamport clocks**: `a` before `b` means `L(a) < L(b)`, but not the reverse.
+- **Vector clocks** detect concurrency. You still choose: merge, ask or drop.
+- In real systems, pick hybrid clocks, bounded uncertainty or a single log.
+
+Next: [Consensus & Leaders](#/system-design/consensus), how machines agree on that single log.

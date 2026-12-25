@@ -1,0 +1,470 @@
+---
+title: "Security Testing"
+order: 10.5
+group: "Beyond Functional"
+summary: "Test what your shop API must refuse: an access matrix, someone else's id, bad tokens and hostile input, plus what scanners can and cannot find."
+minutes: 13
+level: intermediate
+status: ready
+learn:
+  - text: How to turn each rule into an abuse case that must be refused
+    step: 2
+  - text: How to test every role against every route with one table
+    step: 3
+  - text: How to send hostile input and check for a refusal with no leak
+    step: 6
+  - text: What code, dependency and running-app scanners can and cannot see
+    step: 8
+  - text: How to report a finding, prove it with a failing test and fix it
+    step: 9
+---
+
+The shop API has customers **Ana** (user 1) and **Ben** (user 2) and one **admin** (user 3). Ana owns order 101, to be shipped to 12 Rose Street. **Security testing** checks what the system must **not** let anyone do.
+
+<Callout kind="watch-out">Test only systems you own, or have written permission to test. Everything here runs against your own copy of the shop, on your machine or on a staging server with made-up data.</Callout>
+
+The examples use **Vitest** and **supertest**, as in [API Testing](#/testing/api-testing). `app` is the Express app, connected to a throwaway Postgres database that is reset and seeded before each test.
+
+## Every test passes
+<StepMeta short="Ben reads it" kind="problem" />
+
+<Flow
+  label="Ana reads her order and the test passes, then Ben asks for the same order and also gets it"
+  w={24}
+  h={10.5}
+  nodes={[
+    { id: 'a', label: 'Ana', sub: 'owns 101', x: 0.5, y: 0.8, w: 4.5, h: 2, kind: 'client' },
+    { id: 'b', label: 'Ben', sub: 'signed in', x: 0.5, y: 7.4, w: 4.5, h: 2, kind: 'client' },
+    { id: 'api', label: 'shop API', x: 10, y: 4.1, w: 4.5, h: 2, kind: 'server' },
+    { id: 'db', label: 'orders db', x: 19, y: 4.1, w: 4.5, h: 2, kind: 'db' },
+  ]}
+  hops={[
+    { from: 'a', to: 'api', label: 'GET /orders/101', note: 'The functional test: the owner reads her order.' },
+    { from: 'api', to: 'a', label: '200', kind: 'response', note: 'It passes. The feature works, so the suite is green.', set: { a: 'good' }, tag: { a: 'PASS' } },
+    { from: 'b', to: 'api', label: 'GET /orders/101', note: 'Ben is signed in with a valid token. He changes only the number in the address.' },
+    { from: 'api', to: 'db', label: 'WHERE id = 101', kind: 'data', note: 'The query asks for the order and never asks whose it is.', set: { api: 'hot' } },
+    { from: 'api', to: 'b', label: '200 + address', kind: 'error', note: 'Ben now has Ana\'s address. No test asked what Ben should get.', set: { b: 'down' } },
+  ]}
+/>
+
+How can a fully green suite ship a serious hole? Look at the only test of this route:
+
+```ts
+it('Ana reads her order', async () => {
+  const res = await request(app).get('/orders/101').set(await as('ana'));
+  expect(res.status).toBe(200);
+  expect(res.body.address).toBe('12 Rose Street');
+});
+```
+
+`as('ana')` is a helper that builds the `Authorization` header with a token for Ana. The test passes. It also passes while the handler runs this:
+
+```ts
+await pool.query('SELECT * FROM orders WHERE id = $1', [id]);
+```
+
+With that query, Ben's request gets `200` and Ana's address. Functional tests ask **what should work**. Nobody asked what should **fail**. This bug is called **broken object-level authorization** (also IDOR, *insecure direct object reference*): the server checks who you are, but not whether the object is yours.
+
+## Think like a misuser
+<StepMeta short="Abuse cases" kind="idea" />
+
+<Flow
+  label="Each rule of the shop is turned into a request that the API must refuse"
+  w={24}
+  h={10}
+  nodes={[
+    { id: 'rule', label: 'rule', sub: 'from the spec', x: 0.5, y: 3.8, w: 4.5, h: 2, kind: 'client' },
+    { id: 'abuse', label: 'abuse case', sub: 'break it', x: 10, y: 3.8, w: 5, h: 2, kind: 'pattern' },
+    { id: 'api', label: 'shop API', x: 19, y: 3.8, w: 4.5, h: 2, kind: 'server' },
+  ]}
+  hops={[
+    { from: 'rule', to: 'abuse', label: 'owner reads', note: 'Rule: a customer reads their own orders. Flip it: a customer asks for another order.' },
+    { from: 'abuse', to: 'api', label: 'Ben gets 101', note: 'The request a polite user never sends.' },
+    { from: 'api', to: 'abuse', label: 'must refuse', kind: 'response', note: 'The expected result of an abuse case is a refusal, and nothing changed.', set: { api: 'good' } },
+    { from: 'rule', to: 'abuse', label: 'admin ships', note: 'Rule: only an admin changes a status. Flip it: a customer changes it.', tag: { abuse: '2 cases' } },
+    { at: 'abuse', note: 'Write these next to the feature, while you still remember the rules.' },
+  ]}
+/>
+
+Where do security test cases come from? From your own rules, read backwards. An **abuse case** is a use case for someone who wants to break a rule. Take each sentence of the specification and ask: who else could try this, and with what input?
+
+| Rule | Abuse case | Expected |
+|---|---|---|
+| A customer reads their own orders | Ben asks for order 101 | 404, no data |
+| Only an admin changes a status | Ana ships her own order | 403, status unchanged |
+| You must sign in | a request with no token | 401 |
+| An order has only items | the body also sets `userId` | 400, no order |
+| Sign-in is for the account owner | many wrong passwords in a row | 429 |
+
+The codes mean different things. **401** means "not authenticated": the API does not know who you are. **403** means "not allowed". For another customer's order this shop answers **404**, so a stranger cannot even learn that order 101 exists.
+
+The risky rules come first. [Risk-Based Testing](#/testing/risk-regression) shows how to rank them.
+
+## The access matrix
+<StepMeta short="Matrix" kind="technique" />
+
+<Flow
+  label="A table of routes and roles is run as one test per cell against the shop API"
+  w={24}
+  h={10}
+  nodes={[
+    { id: 'tab', label: 'matrix', sub: '3 routes x 4 roles', x: 0.5, y: 3.8, w: 5.5, h: 2, kind: 'pattern' },
+    { id: 'api', label: 'shop API', x: 11, y: 3.8, w: 4.5, h: 2, kind: 'server' },
+    { id: 'rep', label: 'report', x: 19.5, y: 3.8, w: 4, h: 2, kind: 'worker' },
+  ]}
+  hops={[
+    { from: 'tab', to: 'api', label: 'anon', note: 'No token on each route. Only the catalogue may answer.' },
+    { from: 'tab', to: 'api', label: 'Ana, Ben', note: 'Two customers: one owns order 101 and one does not.' },
+    { from: 'tab', to: 'api', label: 'admin', note: 'The admin column proves the rules do not refuse everyone.' },
+    { from: 'api', to: 'rep', label: '12 answers', kind: 'response', note: 'Every cell has an expected status, so a gap cannot hide.', tag: { rep: '12 passed' }, set: { rep: 'good' } },
+  ]}
+/>
+
+How do you know no combination was forgotten? Write every **role against every route** as a table. Each cell holds the expected status.
+
+```ts
+const matrix = [
+  // method, path,               anon, ana, ben, admin
+  ['get', '/products', 200, 200, 200, 200],
+  ['get', '/orders/101', 401, 200, 404, 200],
+  ['patch', '/orders/101/status', 401, 403, 403, 200],
+] as const;
+
+describe.each(matrix)('%s %s', (method, path, ...expected) => {
+  const callers = [null, 'ana', 'ben', 'admin'] as const;
+  it.each(callers.map((who, i) => [who ?? 'anon', who, expected[i]]))(
+    'as %s',
+    async (_label, who, status) => {
+      const req = request(app)[method](path).send({ status: 'paid' });
+      if (who) req.set(await as(who));
+      expect((await req).status).toBe(status);
+    },
+  );
+});
+```
+
+`describe.each` makes one group per route, and `it.each` one test per caller, so 3 routes and 4 callers give 12 tests. With the leaky query from step 1, exactly one cell goes red: `get /orders/101 > as ben`, with `expected 200 to be 404`.
+
+A new route means a new row, and you must decide all four answers to write it.
+
+## Someone else's id
+<StepMeta short="Other's id" kind="technique" />
+
+<Flow
+  label="Ben tries to read and then change Ana's order, both get 404, and the row is checked"
+  w={24}
+  h={10}
+  nodes={[
+    { id: 'b', label: 'Ben', x: 0.5, y: 3.8, w: 4.5, h: 2, kind: 'client' },
+    { id: 'api', label: 'shop API', x: 10, y: 3.8, w: 4.5, h: 2, kind: 'server' },
+    { id: 'db', label: 'order 101', sub: 'owner: Ana', x: 19, y: 3.8, w: 4.5, h: 2, kind: 'db' },
+  ]}
+  hops={[
+    { from: 'b', to: 'api', label: 'GET /orders/101', note: 'Reading someone else\'s object.' },
+    { from: 'api', to: 'b', label: '404', kind: 'response', note: 'The body must hold no field of the order.', tag: { b: 'no data' } },
+    { from: 'b', to: 'api', label: 'PATCH address', note: 'Writing is worse than reading: he tries to send her parcel to his door.' },
+    { from: 'api', to: 'db', label: 'UPDATE 0 rows', kind: 'data', note: 'The owner is part of the WHERE clause, so nothing matches.', set: { db: 'good' } },
+    { from: 'api', to: 'b', label: '404', kind: 'response', note: 'The test then reads the row itself. A status code alone proves nothing about the data.', tag: { db: 'unchanged' } },
+  ]}
+/>
+
+Which test will no tool write for you? This one, because only you know that Ana owns order 101. Do it for reads **and** writes:
+
+```ts
+it("Ben cannot read Ana's order", async () => {
+  const res = await request(app).get('/orders/101').set(await as('ben'));
+  expect(res.status).toBe(404);
+  expect(JSON.stringify(res.body)).not.toContain('Rose Street');
+});
+
+it("Ben cannot change Ana's address", async () => {
+  const res = await request(app)
+    .patch('/orders/101')
+    .set(await as('ben'))
+    .send({ address: '9 Elm Road' });
+  expect(res.status).toBe(404);
+  expect((await order()).address).toBe('12 Rose Street');
+});
+```
+
+`order()` is a helper that selects row 101 from the database. The last line matters most. A handler can update the row and then answer `404`, and a status check alone would call that safe. **Assert the side effect**: after a refused `PATCH`, the row is unchanged.
+
+Repeat this pair for every route with an id in it, including nested ones such as an order's invoice. [App Authorization](#/backend/app-authorization) shows where the ownership check belongs in the code.
+
+## Tokens
+<StepMeta short="Tokens" kind="technique" />
+
+<Flow
+  label="Missing, expired and tampered tokens are refused with 401, and a demoted admin is refused with 403"
+  w={24}
+  h={10}
+  nodes={[
+    { id: 't', label: 'bad tokens', x: 0.5, y: 3.8, w: 4.5, h: 2, kind: 'client' },
+    { id: 'api', label: 'shop API', x: 10, y: 3.8, w: 4.5, h: 2, kind: 'server' },
+    { id: 'db', label: 'users db', x: 19, y: 3.8, w: 4.5, h: 2, kind: 'db' },
+  ]}
+  hops={[
+    { from: 't', to: 'api', label: 'none, expired', note: 'No header at all, then a token whose time is over.' },
+    { from: 't', to: 'api', label: 'role edited', note: 'Ben changes his role to admin inside the token. The signature no longer matches.' },
+    { from: 'api', to: 't', label: '401', kind: 'response', note: 'All three are refused before any order is read.', set: { api: 'good' } },
+    { from: 't', to: 'api', label: 'old admin token', note: 'The token is genuine and says admin, but the user was demoted a minute ago.' },
+    { from: 'api', to: 'db', label: 'SELECT role', kind: 'data', note: 'For a status change the shop reads the role again.', tag: { db: 'customer' } },
+    { from: 'api', to: 't', label: '403', kind: 'response', note: 'Refused, and the status is still pending.', set: { t: 'down' } },
+  ]}
+/>
+
+What should happen to a bad token? The shop's token is a signed JWT ([Sessions vs Tokens](#/backend/sessions-tokens)). Test the four ways it goes wrong. `sign` builds a token like the shop's login does, and `read` sends `GET /orders/101` with it:
+
+```ts
+it('refuses an expired token', async () => {
+  const past = Math.floor(Date.now() / 1000) - 60;
+  await read(await sign(users.ana, past)).expect(401);
+});
+
+it('refuses a tampered token', async () => {
+  const [head, body, sig] = (await sign(users.ben)).split('.');
+  const claims = JSON.parse(Buffer.from(body, 'base64url').toString());
+  claims.role = 'admin';
+  const forged = Buffer.from(JSON.stringify(claims)).toString('base64url');
+  await read(`${head}.${forged}.${sig}`).expect(401);
+});
+
+it('stops a demoted admin from changing a status', async () => {
+  const oldToken = await sign(users.admin);
+  await pool.query("UPDATE users SET role = 'customer' WHERE id = 3");
+  await request(app)
+    .patch('/orders/101/status')
+    .set('Authorization', `Bearer ${oldToken}`)
+    .send({ status: 'paid' })
+    .expect(403);
+  expect((await order()).status).toBe('pending');
+});
+```
+
+The tampered test keeps the old signature on new claims, so verification fails. The fourth case, a missing header, is `await read().expect(401)`.
+
+The last test is about **revocation**. A token carries the role from the moment it was signed. The shop re-reads the role for status changes; on other routes the old role lasts until the token expires. Decide that on purpose, and test the decision.
+
+## Hostile input
+<StepMeta short="Bad input" kind="technique" />
+
+<Flow
+  label="Injection strings, an extra field and a huge body are refused with 4xx and the database is untouched"
+  w={24}
+  h={10}
+  nodes={[
+    { id: 't', label: 'hostile tests', x: 0.5, y: 3.8, w: 4.5, h: 2, kind: 'client' },
+    { id: 'api', label: 'shop API', x: 10, y: 3.8, w: 4.5, h: 2, kind: 'server' },
+    { id: 'db', label: 'orders db', x: 19, y: 3.8, w: 4.5, h: 2, kind: 'db' },
+  ]}
+  hops={[
+    { from: 't', to: 'api', label: "101';--", note: 'SQL syntax where an id belongs.' },
+    { from: 'api', to: 't', label: '400', kind: 'response', note: 'Refused, with no query text or stack trace in the body.' },
+    { from: 't', to: 'api', label: 'extra userId', note: 'A field the client has no right to set.' },
+    { from: 'api', to: 't', label: '400', kind: 'response', note: 'Refused, and no row was added.', tag: { db: '1 row' } },
+    { from: 't', to: 'api', label: '20,000 chars', note: 'The body limit is 10kb, so the API stops early.' },
+    { from: 'api', to: 't', label: '413', kind: 'response', note: '413 means the content is too large. It never reached the handler.', set: { api: 'good' } },
+  ]}
+/>
+
+What if the input is built to cause harm? Send it and expect a calm `4xx` that reveals nothing.
+
+```ts
+const leaks = /syntax error|SELECT|node_modules/;
+
+it.each(['101%20OR%201=1', "101';--", 'abc'])(
+  'refuses the order id %s',
+  async (id) => {
+    const res = await request(app).get(`/orders/${id}`).set(await as('ben'));
+    expect(res.status).toBe(400);
+    expect(res.text).not.toMatch(leaks);
+  },
+);
+
+it('refuses an extra field', async () => {
+  const res = await request(app)
+    .post('/orders')
+    .set(await as('ben'))
+    .send({ items: [{ productId: 1, quantity: 1 }], userId: 1 });
+  expect(res.status).toBe(400);
+  const { rows } = await pool.query('SELECT count(*) FROM orders');
+  expect(rows[0].count).toBe('1');
+});
+```
+
+The first test sends three strings that are not ids. The second tries **mass assignment**: slipping in `userId` to create an order in Ana's name. The huge body is the same `POST` with `items: 'x'.repeat(20_000)` and `.expect(413)`.
+
+Free text is different. An address of `'; DROP TABLE orders; --` is a legal string, so the API answers `200`. Test that the same characters come back from the database and the table still exists. Parameterised queries treat them as data. [Web Vulnerabilities](#/backend/web-vulnerabilities) explains these attacks.
+
+## Headers and limits
+<StepMeta short="Headers" kind="technique" />
+
+<Flow
+  label="The login response is checked for cookie flags and headers, and the sixth wrong password gets 429"
+  w={24}
+  h={10}
+  nodes={[
+    { id: 't', label: 'test', x: 0.5, y: 6.8, w: 4.5, h: 2, kind: 'client' },
+    { id: 'lim', label: 'rate limit', sub: '5 per 15 min', x: 9.5, y: 0.8, w: 5, h: 2, kind: 'pattern' },
+    { id: 'api', label: 'login', x: 19, y: 6.8, w: 4.5, h: 2, kind: 'server' },
+  ]}
+  hops={[
+    { from: 't', to: 'api', label: 'right password', note: 'A good sign-in sets the refresh cookie.' },
+    { from: 'api', to: 't', label: 'Set-Cookie', kind: 'response', note: 'The flags on the cookie are behaviour, so assert them.', tag: { t: '4 flags' } },
+    { from: 't', to: 'lim', label: '5 wrong tries', note: 'Each of the five gets 401.' },
+    { from: 't', to: 'lim', label: '6th try', note: 'The limit is reached.', set: { lim: 'hot' } },
+    { from: 'lim', to: 't', label: '429', kind: 'error', note: '429 means too many requests. The password is not even checked.', set: { t: 'good' } },
+  ]}
+/>
+
+Can a test check protections that no screen shows? Yes: they are response headers and status codes.
+
+```ts
+it('sends safe cookie flags and headers', async () => {
+  const res = await request(createApp())
+    .post('/auth/login')
+    .send({ password: 'right-password' })
+    .expect(200);
+  const cookie = res.headers['set-cookie'][0];
+  for (const flag of ['HttpOnly', 'Secure', 'SameSite=Strict', 'Path=/auth']) {
+    expect(cookie).toContain(flag);
+  }
+  expect(res.headers['x-content-type-options']).toBe('nosniff');
+});
+
+it('answers 429 to the sixth bad login', async () => {
+  const fresh = createApp(); // its own limiter, starting at zero
+  const login = () =>
+    request(fresh).post('/auth/login').send({ password: 'wrong' });
+  for (let i = 0; i < 5; i++) await login().expect(401);
+  await login().expect(429);
+});
+```
+
+`createApp()` builds a new app with its own counter, so earlier tests do not use up the five tries. `HttpOnly` hides the cookie from page scripts, `Secure` limits it to HTTPS, `SameSite=Strict` keeps it off cross-site requests, and `nosniff` stops the browser guessing a file type.
+
+A config change can drop any of these while every feature still works. These tests are what notices.
+
+## Scanners
+<StepMeta short="Scanners" kind="idea" />
+
+<Flow
+  label="A code scanner, a dependency scanner and a running-app scanner each look at a different part of the shop"
+  w={24}
+  h={11}
+  nodes={[
+    { id: 'code', label: 'source code', x: 0.5, y: 0.8, w: 5, h: 2, kind: 'plain' },
+    { id: 'deps', label: 'packages', x: 0.5, y: 4.5, w: 5, h: 2, kind: 'plain' },
+    { id: 'app', label: 'running app', sub: 'staging', x: 0.5, y: 8.2, w: 5, h: 2, kind: 'server' },
+    { id: 'rep', label: 'findings', sub: 'to triage', x: 15, y: 4.5, w: 5, h: 2, kind: 'worker' },
+  ]}
+  hops={[
+    { from: 'code', to: 'rep', label: 'risky patterns', kind: 'data', note: 'A static scanner reads the source without running it.' },
+    { from: 'deps', to: 'rep', label: 'known flaws', kind: 'data', note: 'A dependency scanner compares your package versions with published advisories.' },
+    { from: 'app', to: 'rep', label: 'bad responses', kind: 'data', note: 'A running-app scanner sends requests and reads the answers.' },
+    { at: 'rep', note: 'None of the three knows that order 101 belongs to Ana.', tag: { rep: 'no rules' } },
+  ]}
+/>
+
+Can a tool do this work for you? Part of it. **Scanners** look for known kinds of problem.
+
+| Scanner | Example | Finds | Cannot see |
+|---|---|---|---|
+| Code (SAST) | Semgrep, CodeQL | string-built SQL, weak calls | whether your rules are right |
+| Dependencies (SCA) | `npm audit` | known flaws in packages | flaws in your own code |
+| Running app (DAST) | ZAP | missing headers, some injection | pages it never reaches, who owns what |
+
+```bash
+npm audit
+
+# passive check of your own local copy, running on port 3000
+docker run --rm -t ghcr.io/zaproxy/zaproxy:stable \
+  zap-baseline.py -t http://host.docker.internal:3000
+```
+
+`npm audit` sends your dependency list to the registry and reports matching advisories; a clean project prints `found 0 vulnerabilities`. ZAP's **baseline scan** explores the site and then mostly reads what comes back. On a JSON API with no links, it reaches few routes. Its **full scan** (`zap-full-scan.py`) sends attacks that can create, change or delete data, so never aim it at production. On Linux, add `--add-host=host.docker.internal:host-gateway` to reach your machine.
+
+A clean scan does **not** prove an app is secure. A scanner rarely finds broken access rules, because it does not know them. Running these in a pipeline is covered in [Shift-Left Security](#/devops/ops-shift-left-security).
+
+## Finding to fix
+<StepMeta short="Report, fix" kind="case" />
+
+<Flow
+  label="A finding is written down, turned into a failing test, fixed and verified"
+  w={24}
+  h={10}
+  nodes={[
+    { id: 'rep', label: 'report', sub: 'steps to repeat', x: 0.5, y: 3.8, w: 5, h: 2, kind: 'client' },
+    { id: 'test', label: 'test', x: 10, y: 3.8, w: 4.5, h: 2, kind: 'plain' },
+    { id: 'code', label: 'order query', x: 19, y: 3.8, w: 4.5, h: 2, kind: 'pattern' },
+  ]}
+  hops={[
+    { from: 'rep', to: 'test', label: 'Ben gets 101', note: 'The report gives exact steps, so anyone can repeat them.' },
+    { from: 'test', to: 'code', label: 'run', note: 'Against the current code.' },
+    { from: 'code', to: 'test', label: '200, want 404', kind: 'error', note: 'Red: the finding is now proven and repeatable.', set: { test: 'down', code: 'hot' } },
+    { from: 'code', to: 'test', label: '404', kind: 'response', note: 'The owner joins the WHERE clause, and the test turns green.', set: { test: 'good', code: 'good' } },
+    { at: 'test', note: 'The test stays in the suite, so the hole cannot quietly return.', tag: { test: 'kept' } },
+  ]}
+/>
+
+You found a hole. What now? Write a report someone else can follow, without real customer data:
+
+```text
+Title: Any signed-in customer can read any order
+Where: GET /orders/:id, local copy, seeded test data
+Steps: sign in as Ben (user 2), then request /orders/101 (Ana's)
+Expected: 404 and no order data
+Actual: 200 with Ana's order, including the address
+Impact: names and addresses of all customers, by counting ids
+```
+
+Share it privately, not in a public issue. Then turn it into the test from step 4 and watch it fail: `AssertionError: expected 200 to be 404`. Only now change the code:
+
+```ts
+const { rows } = await pool.query(
+  `SELECT * FROM orders
+    WHERE id = $1 AND (user_id = $2 OR $3 = 'admin')`,
+  [id, req.user.id, req.user.role],
+);
+if (!rows[0]) throw new HttpError(404, 'not-found', 'No such order');
+```
+
+A customer now matches only their own rows, and the admin still matches all. Run the whole matrix again, so the fix has not locked out Ana. Then search for the same mistake in other routes: one missing owner check often has siblings.
+
+## Security tests in short
+<StepMeta short="Recap" kind="recap" />
+
+<Flow
+  label="Abuse cases become tests that run on every change, beside scanners"
+  w={24}
+  h={10}
+  nodes={[
+    { id: 'rules', label: 'your rules', x: 0.5, y: 0.8, w: 4.5, h: 2, kind: 'client' },
+    { id: 'tests', label: 'refusal tests', x: 9.5, y: 0.8, w: 5, h: 2, kind: 'pattern' },
+    { id: 'scan', label: 'scanners', x: 9.5, y: 7, w: 5, h: 2, kind: 'worker' },
+    { id: 'api', label: 'shop API', x: 19, y: 3.9, w: 4.5, h: 2, kind: 'server' },
+  ]}
+  hops={[
+    { from: 'rules', to: 'tests', label: 'abuse cases', note: 'You supply the knowledge of who may do what.' },
+    { from: 'tests', to: 'api', label: 'every change', note: 'They run with the rest of the suite.', set: { api: 'good' } },
+    { from: 'scan', to: 'api', label: 'known flaws', note: 'Scanners add breadth: patterns and packages you did not think about.' },
+    { at: 'api', note: 'Together they lower risk. Neither proves that no hole is left.', tag: { api: 'less risk' } },
+  ]}
+/>
+
+| Check | Question it answers |
+|---|---|
+| Access matrix | Does each role get only what it should? |
+| Someone else's id | Can I read or change what is not mine? |
+| Token tests | Are bad and outdated tokens refused? |
+| Hostile input | Is it refused without leaking or writing? |
+| Headers and limits | Are the protections still switched on? |
+| Scanners | Do I use known-bad patterns or packages? |
+
+- Test only what you own or may test, on local or staging copies.
+- Turn each rule into a request that must be refused.
+- Assert the status, the body **and** the stored data.
+- A clean scan is not proof of security.
+- Report a finding with steps, pin it with a failing test, then fix it.
+
+Next, [BDD with Gherkin](#/testing/bdd-gherkin) shows how to write rules like these as examples that the whole team can read.
