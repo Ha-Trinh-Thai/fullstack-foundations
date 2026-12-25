@@ -1,0 +1,420 @@
+---
+title: "Authentication & the Data Access Layer"
+order: 19
+group: "Mutations & Requests"
+summary: "Sessions at login, and access checks next to the data."
+minutes: 11
+level: advanced
+status: ready
+learn:
+  - text: Create a session when a user logs in
+    step: 2
+  - text: Verify the session once per request
+    step: 3
+  - text: Put access checks next to the data
+    step: 4
+  - text: Why layouts and the proxy are not enough
+    step: 5
+  - text: Protect actions and handlers
+    step: 6
+  - text: Log a user out for real
+    step: 8
+---
+
+**Authentication** asks who you are. **Authorization** asks what you may do. The shop needs both:
+Ana (user 1) may see her order 42, and only the admin may change the Mug's price. This lesson uses a
+database session with an opaque `sid` cookie, the design from
+[Sessions vs Tokens](#/backend/sessions-tokens), and no auth library. *Opaque* means the cookie holds
+a random value with no meaning of its own.
+
+## Order 42 is one URL away
+<StepMeta short="Open door" kind="problem" />
+
+<Flow
+  label='A stranger types the order URL and the unprotected page returns Ana’s order'
+  w={24}
+  h={9.5}
+  nodes={[
+    { id: 'ana', label: 'Ana', x: 0.5, y: 0.8, w: 4.5, h: 2, kind: 'client' },
+    { id: 'eve', label: 'Stranger', x: 0.5, y: 6.5, w: 4.5, h: 2, kind: 'external' },
+    { id: 'page', label: 'orders/[id]', sub: 'no checks', x: 10, y: 3.7, w: 5.5, h: 2, kind: 'server' },
+    { id: 'db', label: 'Postgres', x: 19.5, y: 3.7, w: 4, h: 2, kind: 'db' },
+  ]}
+  hops={[
+    { from: 'ana', to: 'page', label: '/orders/42', note: 'Ana opens her own order: 2 Mugs and 1 Cap, 2800 cents.' },
+    { from: 'eve', to: 'page', label: '/orders/42', kind: 'error', note: 'A stranger types the same URL. Order numbers are easy to guess.' },
+    { from: 'page', to: 'db', label: 'order 42', kind: 'data', note: 'The page asks for the row by id and nothing else.' },
+    { from: 'db', to: 'page', label: 'Ana’s row', kind: 'response', note: 'The database answers any query it gets.' },
+    { from: 'page', to: 'eve', label: 'whole order', kind: 'error', note: 'The stranger reads it. Nothing asked who was calling.', set: { page: 'down' }, tag: { eve: 'sees it' } },
+  ]}
+/>
+
+What protects `/orders/42`? So far, nothing. The page takes `42` from the URL, reads that row and
+renders it. Every order in the shop is readable by counting upwards.
+
+Two questions must be answered before the row leaves the server. **Who is asking?** That needs a
+session. **Is this their order?** That needs a check of the owner. The rest of this lesson builds
+both, then shows where else they must run.
+
+## Logging in creates a session
+<StepMeta short="Log in" kind="technique" />
+
+<Flow
+  label='Login checks the password, stores a hash of a new session id and sets the sid cookie'
+  w={24}
+  h={10.5}
+  nodes={[
+    { id: 'br', label: 'LoginForm', x: 0.5, y: 4, w: 5, h: 2, kind: 'client' },
+    { id: 'act', label: 'login', sub: 'Server Action', x: 10, y: 4, w: 5.5, h: 2, kind: 'pattern' },
+    { id: 'db', label: 'Postgres', x: 19.5, y: 4, w: 4, h: 2, kind: 'db' },
+  ]}
+  hops={[
+    { from: 'br', to: 'act', label: 'email + password', note: 'Ana submits the form.' },
+    { from: 'act', to: 'db', label: 'find user', kind: 'data', note: 'The row holds a password hash, never the password.' },
+    { from: 'db', to: 'act', label: 'user 1', kind: 'response', note: 'The action compares the password with the hash.', tag: { act: 'password ok' } },
+    { at: 'act', note: 'It makes 32 random bytes. That is the session id.', tag: { act: 'new sid' } },
+    { from: 'act', to: 'db', label: 'hash(sid), user 1', kind: 'data', note: 'Only the hash is stored, with an expiry 7 days away.' },
+    { from: 'act', to: 'br', label: 'Set-Cookie sid', kind: 'response', note: 'The browser gets the raw value, hidden from scripts.', set: { br: 'good' }, tag: { br: 'signed in' } },
+  ]}
+/>
+
+What does the shop remember after login? A row in the `sessions` table, and a cookie that points at
+it. The row holds `id_hash`, `user_id` and `expires_at`.
+
+```ts
+// app/actions.ts, one export ('use server' at the top of the file)
+
+export async function login(prev: FormState, formData: FormData) {
+  const email = String(formData.get('email'));
+  const password = String(formData.get('password'));
+  const user = await db.users.findByEmail(email);
+  const ok = await checkPassword(password, user?.passwordHash);
+  if (!user || !ok) return { error: 'Wrong email or password.' };
+
+  const sid = randomBytes(32).toString('base64url');
+  const week = 60 * 60 * 24 * 7;
+  await db.sessions.add(hash(sid), user.id, week);
+  (await cookies()).set('sid', sid, {
+    httpOnly: true,
+    secure: true,
+    sameSite: 'lax',
+    path: '/',
+    maxAge: week,
+  });
+  redirect('/orders');
+}
+```
+
+`db` and `checkPassword` are stand-ins. `checkPassword` should compare against a dummy hash when the
+user is missing, so both failures take the same time and give the same message. `randomBytes` comes
+from `node:crypto`, and `hash` is a SHA-256 of the value.
+
+See [Password Hashing](#/backend/password-hashing) for the hash itself. A real login also limits
+attempts, as in [Rate Limiting](#/system-design/rate-limiting).
+
+## verifySession, once per request
+<StepMeta short="Verify" kind="technique" />
+
+<Flow
+  label='Three components ask for the session and React cache turns that into one database query'
+  w={24}
+  h={10.5}
+  nodes={[
+    { id: 'menu', label: 'account menu', x: 0.5, y: 0.8, w: 5.5, h: 2, kind: 'plain' },
+    { id: 'page', label: 'orders page', x: 0.5, y: 4, w: 5.5, h: 2, kind: 'plain' },
+    { id: 'list', label: 'Orders', x: 0.5, y: 7.2, w: 5.5, h: 2, kind: 'plain' },
+    { id: 'dal', label: 'getSession', sub: 'cache()', x: 11, y: 4, w: 5.5, h: 2, kind: 'pattern' },
+    { id: 'db', label: 'sessions', x: 19.5, y: 4, w: 4, h: 2, kind: 'db' },
+  ]}
+  hops={[
+    { from: 'menu', to: 'dal', label: 'who?', note: 'The first call reads the sid cookie.' },
+    { from: 'dal', to: 'db', label: 'hash(sid)', kind: 'data', note: 'One query for an unexpired row.' },
+    { from: 'db', to: 'dal', label: 'user 1', kind: 'response', note: 'Ana, a customer.', tag: { dal: 'remembered' } },
+    { from: 'page', to: 'dal', label: 'who?', note: 'Same request, same answer. No second query.', set: { dal: 'good' } },
+    { from: 'list', to: 'dal', label: 'who?', note: 'The third call is free too. The memory is dropped when the request ends.', tag: { dal: '1 query' } },
+  ]}
+/>
+
+Several components need to know the user. Must each query the database? No. Wrap the lookup in
+React's `cache`, which remembers a result for the rest of one request.
+
+```ts
+// lib/dal.ts
+
+import 'server-only';
+import { cache } from 'react';
+import { cookies } from 'next/headers';
+import { redirect } from 'next/navigation';
+
+export const getSession = cache(async (): Promise<Session | null> => {
+  const sid = (await cookies()).get('sid')?.value;
+  if (!sid) return null;
+  return db.sessions.findActive(hash(sid));
+});
+
+export async function verifySession(): Promise<Session> {
+  const session = await getSession();
+  if (!session) redirect('/login');
+  return session;
+}
+```
+
+`import 'server-only'` makes the build fail if a client component imports this file. `getSession`
+returns `null` for a missing, unknown or expired `sid`. `verifySession` sends that visitor to
+`/login`. `redirect` throws, so the code after it never runs without a session.
+
+This reads a cookie, so the components that call it sit under a `<Suspense>` boundary or a
+`loading.tsx`.
+
+## The Data Access Layer
+<StepMeta short="Data layer" kind="technique" />
+
+<Flow
+  label='getOrder verifies the session, checks the owner and returns a small object'
+  w={24}
+  h={10.5}
+  nodes={[
+    { id: 'page', label: 'order page', x: 0.5, y: 4, w: 5, h: 2, kind: 'plain' },
+    { id: 'dal', label: 'getOrder', sub: 'lib/dal.ts', x: 10, y: 4, w: 5.5, h: 2, kind: 'pattern' },
+    { id: 'db', label: 'Postgres', x: 19.5, y: 4, w: 4, h: 2, kind: 'db' },
+  ]}
+  hops={[
+    { from: 'page', to: 'dal', label: 'getOrder(42)', note: 'The page asks for an order. It cannot reach the table by another way.' },
+    { at: 'dal', note: 'First the session: user 2 is signed in here, not Ana.', tag: { dal: 'user 2' } },
+    { from: 'dal', to: 'db', label: 'order 42', kind: 'data', note: 'Read the row.' },
+    { from: 'db', to: 'dal', label: 'userId: 1', kind: 'response', note: 'The order belongs to user 1.' },
+    { from: 'dal', to: 'page', label: 'null', kind: 'error', note: 'Not the owner. The answer looks the same as for a missing order.', set: { dal: 'good' }, tag: { dal: 'denied' } },
+    { at: 'page', note: 'The page calls notFound(). For Ana, the same call returns the order.', tag: { page: 'not found' } },
+  ]}
+/>
+
+Where should the owner check live? In the function that reads the row, so that no caller can skip
+it. A **Data Access Layer** (DAL) is the one server-only module through which private data is read.
+
+```ts
+// lib/dal.ts (continued)
+
+export async function getOrder(id: number): Promise<Order | null> {
+  const session = await verifySession();
+  const row = await db.orders.find(id);
+  if (!row || row.userId !== session.userId) return null;
+  return {
+    id: row.id,
+    userId: row.userId,
+    status: row.status,
+    total: row.total,
+  };
+}
+```
+
+For Ana, `getOrder(42)` returns `{ id: 42, userId: 1, status: 'pending', total: 2800 }`. For user 2
+it returns `null`, and the page calls `notFound()`. Someone guessing numbers cannot tell a foreign
+order from a missing one. [Authorization in an App](#/backend/app-authorization) weighs 403 against
+404.
+
+The return value is a **DTO** (data transfer object): a small object with only the fields the page
+needs. Extra columns, such as internal notes, never leave this function.
+
+## Layouts and proxy are not enough
+<StepMeta short="Weak spots" kind="case" />
+
+<Flow
+  label='A layout check does not run again on navigation and the proxy only sees that a cookie exists'
+  w={24}
+  h={10.5}
+  nodes={[
+    { id: 'br', label: 'Browser', x: 0.5, y: 4, w: 4.5, h: 2, kind: 'client' },
+    { id: 'px', label: 'proxy.ts', x: 8.5, y: 0.8, w: 5, h: 2, kind: 'plain' },
+    { id: 'lay', label: 'layout', x: 8.5, y: 7.2, w: 5, h: 2, kind: 'plain' },
+    { id: 'page', label: 'order page', sub: 'calls getOrder', x: 17.5, y: 4, w: 5.5, h: 2, kind: 'pattern' },
+  ]}
+  hops={[
+    { from: 'br', to: 'lay', label: 'first visit', note: 'The account layout renders and checks the session.', tag: { lay: 'checked' } },
+    { from: 'br', to: 'page', label: 'next order', note: 'On client-side navigation the layout stays. It does not run again.', tag: { lay: 'skipped' } },
+    { from: 'br', to: 'px', label: 'sid=made-up', kind: 'error', note: 'A forged cookie.' },
+    { from: 'px', to: 'page', label: 'passes', note: 'The proxy saw a cookie, nothing more.', set: { px: 'hot' } },
+    { at: 'page', note: 'getOrder checks the session and the owner on every call. This is the real lock.', set: { page: 'good' }, tag: { page: 'verified' } },
+  ]}
+/>
+
+Could one check high up protect everything below it? It looks tempting and it fails in two ways.
+
+- **The layout does not re-run.** Moving from `/orders` to `/orders/42` keeps
+  `app/(account)/layout.tsx` on screen. Its check ran once, at first load. A session can expire or
+  be deleted in between.
+- **The proxy checks presence only.** It never queries the database, so `sid=made-up` passes it, as
+  [Request Data & Proxy](#/frameworks/next-request-proxy) showed.
+
+Keep both for convenience: the proxy redirects early, and the layout can show the account menu. Do
+not count either as protection. The check belongs where the data is read and changed, because every
+path must go through there.
+
+## Actions and handlers too
+<StepMeta short="Writes" kind="technique" />
+
+<Flow
+  label='A customer calls updatePrice directly and requireAdmin rejects it before any write'
+  w={24}
+  h={10.5}
+  nodes={[
+    { id: 'ana', label: 'Ana', sub: 'customer', x: 0.5, y: 0.8, w: 4.5, h: 2, kind: 'client' },
+    { id: 'adm', label: 'Admin', x: 0.5, y: 7.2, w: 4.5, h: 2, kind: 'client' },
+    { id: 'act', label: 'updatePrice', sub: 'requireAdmin', x: 10, y: 4, w: 6, h: 2, kind: 'pattern' },
+    { id: 'db', label: 'Postgres', x: 19.5, y: 4, w: 4, h: 2, kind: 'db' },
+  ]}
+  hops={[
+    { from: 'ana', to: 'act', label: 'price = 1', kind: 'error', note: 'Ana has no admin page, but an action is a public POST endpoint.' },
+    { at: 'act', note: 'requireAdmin sees role customer and throws. Nothing is written.', set: { act: 'hot' }, tag: { act: 'rejected' } },
+    { from: 'adm', to: 'act', label: 'Mug to 900', note: 'The same action, called by the admin.' },
+    { at: 'act', note: 'The role is admin and 900 is a valid price.', set: { act: 'good' }, tag: { act: 'allowed' } },
+    { from: 'act', to: 'db', label: 'savePrice(1, 900)', kind: 'data', note: 'Then it expires both tags, so the page shows 900 at once.' },
+  ]}
+/>
+
+Is `updatePrice` safe because only the admin sees `PriceForm`? No. Anyone can send the request. So
+the action checks for itself.
+
+```ts
+// lib/dal.ts (continued)
+
+export async function requireAdmin(): Promise<Session> {
+  const session = await verifySession();
+  if (session.role !== 'admin') throw new Error('Not allowed');
+  return session;
+}
+```
+
+`updatePrice` in `app/actions.ts` calls it first, then validates, then writes:
+
+```ts
+export async function updatePrice(prev: FormState, formData: FormData) {
+  await requireAdmin();
+  const id = Number(formData.get('productId'));
+  const price = Number(formData.get('price'));
+  if (!Number.isInteger(id) || !Number.isInteger(price) || price <= 0) {
+    return { error: 'Bad price' };
+  }
+  await savePrice(id, price);
+  updateTag(`product-${id}`);
+  updateTag('products');
+  return { ok: true };
+}
+```
+
+A Route Handler needs the same care, but a redirect would confuse a script. Use `getSession` and
+answer `401`. If the mobile app read orders, `app/api/orders/[id]/route.ts` would start with
+`if (!(await getSession())) return new Response(null, { status: 401 });` and then call `getOrder`.
+
+## Back to where Ana was
+<StepMeta short="Return path" kind="case" />
+
+<Flow
+  label='After login the from value is accepted only if it is a local path'
+  w={24}
+  h={9.5}
+  nodes={[
+    { id: 'br', label: 'Browser', x: 0.5, y: 3.8, w: 4.5, h: 2, kind: 'client' },
+    { id: 'act', label: 'login', sub: 'checks from', x: 10, y: 3.8, w: 5.5, h: 2, kind: 'pattern' },
+    { id: 'ok', label: '/orders/42', x: 18.5, y: 0.8, w: 5, h: 2, kind: 'server' },
+    { id: 'evil', label: '//evil.example', x: 18.5, y: 6.8, w: 5, h: 2, kind: 'external' },
+  ]}
+  hops={[
+    { from: 'br', to: 'act', label: 'from=/orders/42', note: 'The proxy put this in the URL. The login form sends it along.' },
+    { from: 'act', to: 'ok', label: 'redirect', note: 'It is a path on this site, so Ana lands on her order.', set: { ok: 'good' } },
+    { from: 'br', to: 'act', label: 'from=//evil…', kind: 'error', note: 'A crafted link in an email. A leading // means another host.' },
+    { at: 'act', note: 'The value fails the check, so it falls back to /orders.', tag: { act: 'refused' }, set: { evil: 'down' } },
+    { from: 'act', to: 'br', label: 'to /orders', kind: 'response', note: 'Ana stays on the shop.' },
+  ]}
+/>
+
+Ana was on her way to `/orders/42`. Can login send her there? The proxy added `?from=`, and the login
+page puts it in a hidden input. But anyone can edit it. Redirecting to any value is an **open
+redirect**: your real domain sends people to an attacker's copy of the login page.
+
+Allow only the paths that you protect:
+
+```ts
+function safeFrom(from: FormDataEntryValue | null) {
+  const local = /^\/(orders|admin)(\/[\w-]+)*$/;
+  if (typeof from === 'string' && local.test(from)) return from;
+  return '/orders';
+}
+```
+
+Then `login` ends with `redirect(safeFrom(formData.get('from')))`. `/orders/42` passes.
+`https://evil.example` and `//evil.example` do not match and become `/orders`. An allow list is
+safer than a list of bad values, which always misses one.
+
+## Logging out
+<StepMeta short="Log out" kind="technique" />
+
+<Flow
+  label='Logout deletes the session row and then the cookie, so a copied cookie stops working'
+  w={24}
+  h={10.5}
+  nodes={[
+    { id: 'br', label: 'Browser', x: 0.5, y: 0.8, w: 4.5, h: 2, kind: 'client' },
+    { id: 'thief', label: 'Copied sid', x: 0.5, y: 7.2, w: 4.5, h: 2, kind: 'external' },
+    { id: 'act', label: 'logout', sub: 'Server Action', x: 10, y: 4, w: 5.5, h: 2, kind: 'pattern' },
+    { id: 'db', label: 'sessions', x: 19.5, y: 4, w: 4, h: 2, kind: 'db' },
+  ]}
+  hops={[
+    { from: 'br', to: 'act', label: 'log out', note: 'Ana presses the button.' },
+    { from: 'act', to: 'db', label: 'delete row', kind: 'data', note: 'The session ends on the server. This is the step that counts.', tag: { db: 'row gone' } },
+    { from: 'act', to: 'br', label: 'delete sid', kind: 'response', note: 'Then the browser drops the cookie.' },
+    { from: 'thief', to: 'act', label: 'old sid', kind: 'error', note: 'Someone who copied the value earlier tries it.' },
+    { from: 'act', to: 'thief', label: 'no session', kind: 'error', note: 'No row matches the hash, so the copy is worthless.', set: { thief: 'down' } },
+  ]}
+/>
+
+Is deleting the cookie enough? Only for that browser. A copy of the value would still work until the
+row expires. Delete the row first, then the cookie.
+
+```ts
+export async function logout() {
+  const jar = await cookies();
+  const sid = jar.get('sid')?.value;
+  if (sid) await db.sessions.delete(hash(sid));
+  jar.delete('sid');
+  redirect('/login');
+}
+```
+
+If the database call fails, the function throws, the cookie stays, and Ana can try again. The
+reverse order would leave a live session with no way to find it from her browser.
+
+The `cartId` cookie stays, so the cart survives a logout. On a shared computer you may want to delete
+it too.
+
+## Auth, in short
+<StepMeta short="Recap" kind="recap" />
+
+<Flow
+  label='Login creates a session and every read or write verifies it in the data layer'
+  w={24}
+  h={9}
+  nodes={[
+    { id: 'br', label: 'Browser', x: 0.5, y: 3.5, w: 4.5, h: 2, kind: 'client' },
+    { id: 'dal', label: 'lib/dal.ts', sub: 'every check', x: 10, y: 3.5, w: 5.5, h: 2, kind: 'pattern' },
+    { id: 'db', label: 'Postgres', x: 19.5, y: 3.5, w: 4, h: 2, kind: 'db' },
+  ]}
+  hops={[
+    { from: 'br', to: 'dal', label: 'sid cookie', note: 'Every page, action and handler brings only this.' },
+    { from: 'dal', to: 'db', label: 'session row', kind: 'data', note: 'One lookup per request.' },
+    { from: 'db', to: 'dal', label: 'user + role', kind: 'response', note: 'Now who is asking is known.' },
+    { at: 'dal', note: 'Then check ownership or role before reading or writing.', set: { dal: 'good' }, tag: { dal: 'allowed?' } },
+    { from: 'dal', to: 'br', label: 'small DTO', kind: 'response', note: 'Only the needed fields leave.', set: { br: 'good' } },
+  ]}
+/>
+
+- Login stores a hash of a random id and sets it as an `httpOnly` cookie.
+- `getSession` is wrapped in `cache`, so one request queries once.
+- `lib/dal.ts` checks the owner or role where the data is, and returns small objects.
+- Layouts and the proxy are conveniences, not locks.
+- Every action and handler checks for itself.
+- Accept return paths from an allow list. Log out by deleting the row.
+
+Real projects often use an auth library, which still needs these same layers around your data. For
+signing in with another provider see [OAuth Basics](#/backend/oauth-basics), and for many services
+see [Authentication at Scale](#/system-design/authentication). The next lesson,
+[Security](#/frameworks/next-security), looks at the other doors.

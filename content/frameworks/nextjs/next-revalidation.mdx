@@ -1,0 +1,346 @@
+---
+title: "Revalidation"
+order: 14
+group: "Caching"
+summary: "Make a change show up: expire tags and paths, or refresh what is not cached."
+minutes: 8
+level: intermediate
+status: ready
+learn:
+  - text: How updateTag makes your own write visible at once
+    step: 2
+  - text: How revalidateTag refreshes in the background after someone else's change
+    step: 3
+  - text: When to expire a tag and when to expire a path
+    step: 4
+  - text: What refresh does for data that is not cached
+    step: 5
+  - text: How to pick the right call for each kind of change
+    step: 7
+---
+
+The shop caches product names and prices for hours
+([use cache & Lifetimes](#/frameworks/next-use-cache)). Then someone changes a price. **Revalidation**
+means telling Next.js that a stored copy is out of date. This lesson follows the Mug going from 800
+to 900 cents. The idea itself, on a static site, is in
+[Static Generation & Revalidation](#/frontend/dp-static-isr).
+
+## The Mug is still 800
+<StepMeta short="Old price" kind="problem" />
+
+<Flow
+  label="The admin saves a new price but the shopper still gets the old cached one"
+  w={24}
+  h={11}
+  nodes={[
+    { id: 'ad', label: 'Admin', x: 0.5, y: 1, w: 4.5, h: 2, kind: 'client' },
+    { id: 'sh', label: 'Shopper', x: 0.5, y: 8, w: 4.5, h: 2, kind: 'client' },
+    { id: 'db', label: 'Postgres', x: 19, y: 1, w: 4.5, h: 2, kind: 'db' },
+    { id: 'c', label: 'cache', sub: 'product-1', x: 9.5, y: 8, w: 5.5, h: 2, kind: 'cache' },
+  ]}
+  hops={[
+    { from: 'ad', to: 'db', label: 'price = 900', kind: 'data', note: 'The admin saves the new price. The row is now right.', tag: { db: '900' } },
+    { from: 'sh', to: 'c', label: 'Mug page', note: 'A shopper opens the page. The cache was never told about the change.', tag: { c: '800' } },
+    { from: 'c', to: 'sh', label: '800', kind: 'response', note: 'The entry is still within its hour, so the old price goes out.', set: { c: 'hot', sh: 'down' }, tag: { sh: 'sees $8' } },
+    { at: 'db', note: 'Two sources now disagree. Waiting for the timer can take an hour or more.' },
+  ]}
+/>
+
+The admin saved 900. Why does the page still say $8.00? `getProduct(1)` returns the stored entry
+and never looks at the database. With `cacheLife('hours')` the entry counts as current for an hour.
+Even after that, one more visitor gets the old copy while the server refreshes it.
+
+A shorter lifetime narrows the gap but queries the database more often, and it never closes it. The
+fix is to say, at the moment of the change, "this entry is wrong now". You have two tags to aim at:
+`product-1` for the Mug's page and `products` for the list, which shows the price too.
+
+## updateTag
+<StepMeta short="updateTag" kind="technique" />
+
+<Flow
+  label="The price action saves to Postgres and then expires both tags so the next read waits for the new price"
+  w={24}
+  h={12}
+  nodes={[
+    { id: 'f', label: 'PriceForm', x: 0.5, y: 4.5, w: 5, h: 2, kind: 'client' },
+    { id: 'a', label: 'updatePrice', sub: 'actions.ts', x: 9.5, y: 4.5, w: 5.5, h: 2, kind: 'pattern' },
+    { id: 'db', label: 'Postgres', x: 19, y: 4.5, w: 4.5, h: 2, kind: 'db' },
+    { id: 'c', label: 'cache', sub: 'two entries', x: 9.5, y: 9.5, w: 5.5, h: 2, kind: 'cache' },
+  ]}
+  hops={[
+    { from: 'f', to: 'a', label: 'price 900', note: 'The admin submits the form, and the action checks they are an admin.' },
+    { from: 'a', to: 'db', label: 'savePrice(1, 900)', kind: 'data', note: 'Write first, so there is something new to read.', tag: { db: '900' } },
+    { from: 'a', to: 'c', label: 'updateTag x 2', kind: 'event', note: 'Both entries expire at once. No old copy may be served.', set: { c: 'hot' }, tag: { c: 'expired' } },
+    { from: 'c', to: 'db', label: 'read again', kind: 'data', note: 'The next read misses, so it waits for Postgres.' },
+    { from: 'db', to: 'c', label: '900', kind: 'response', note: 'The fresh price is stored.', set: { c: 'good' }, tag: { c: '900' } },
+    { from: 'a', to: 'f', label: 'saved, new page', kind: 'response', note: 'The admin sees their own change. That is read-your-own-write.', set: { f: 'good' }, tag: { f: 'shows $9' } },
+  ]}
+/>
+
+You made the change, so you expect to see it on the very next screen. **`updateTag`** expires every
+entry with a tag immediately. It works **only in a Server Action**, a function on the server that a
+form calls (covered in [Server Actions](#/frameworks/next-server-actions)).
+
+```ts
+// app/actions.ts
+
+'use server';
+
+import { updateTag } from 'next/cache';
+import { requireAdmin } from '@/lib/dal';
+import { savePrice } from '@/lib/products';
+
+export async function updatePrice(prev: FormState, formData: FormData) {
+  await requireAdmin();
+  const id = Number(formData.get('productId'));
+  const price = Number(formData.get('price'));
+  if (!Number.isInteger(id) || !Number.isInteger(price) || price < 1) {
+    return { error: 'Bad product or price' };
+  }
+  await savePrice(id, price);
+  updateTag(`product-${id}`);
+  updateTag('products');
+  return { ok: true };
+}
+```
+
+For the Mug, `id` is 1 and `price` is 900. `savePrice` writes the row, then the two calls expire
+`product-1` and `products`. The next render of either has no entry to use, so it reads 900. Leave
+out the second call and `/products` keeps showing $8.00.
+
+## revalidateTag
+<StepMeta short="revalidateTag" kind="technique" />
+
+<Flow
+  label="A webhook marks entries stale, one visitor gets the old copy and the next gets the new one"
+  w={24}
+  h={11}
+  nodes={[
+    { id: 'cms', label: 'CMS', x: 0.5, y: 1, w: 4.5, h: 2, kind: 'external' },
+    { id: 'h', label: 'webhook', sub: 'route.ts', x: 9.5, y: 1, w: 5.5, h: 2, kind: 'server' },
+    { id: 'c', label: 'cache', sub: 'product-1', x: 9.5, y: 8, w: 5.5, h: 2, kind: 'cache' },
+    { id: 'v', label: 'Visitors', x: 0.5, y: 8, w: 4.5, h: 2, kind: 'client' },
+  ]}
+  hops={[
+    { from: 'cms', to: 'h', label: 'productId: 1', note: 'The content system says the Mug changed, and sends the shared secret.' },
+    { from: 'h', to: 'c', label: "revalidateTag", kind: 'event', note: 'The entry is marked stale, not thrown away.', set: { c: 'hot' }, tag: { c: 'stale 800' } },
+    { from: 'v', to: 'c', label: 'visit 1', note: 'The first visitor arrives after the edit.' },
+    { from: 'c', to: 'v', label: '800 (old)', kind: 'response', note: 'They get the old copy at once, and a refresh starts in the background.', tag: { c: 'refreshing' } },
+    { at: 'c', note: 'The refresh reads 900 and replaces the entry.', set: { c: 'good' }, tag: { c: '900' } },
+    { from: 'v', to: 'c', label: 'visit 2', note: 'The next visitor asks.' },
+    { from: 'c', to: 'v', label: '900', kind: 'response', note: 'They get the new price, and nobody waited for the database.', set: { v: 'good' } },
+  ]}
+/>
+
+What if the change happened somewhere else? Staff edit the Mug in a **CMS** (content management
+system), which then calls the shop. That call is a **webhook**: an HTTP request one system sends to
+another when something happens. `updateTag` is not allowed there, but **`revalidateTag`** is.
+
+```ts
+// app/api/webhooks/catalog/route.ts
+
+import { revalidateTag } from 'next/cache';
+import { secretMatches } from '@/lib/webhook';
+
+export async function POST(request: Request) {
+  if (!secretMatches(request.headers.get('x-webhook-secret'))) {
+    return new Response('Unauthorized', { status: 401 });
+  }
+  const { productId } = await request.json();
+  revalidateTag(`product-${productId}`, 'max');
+  revalidateTag('products', 'max');
+  return Response.json({ ok: true });
+}
+```
+
+The second argument, `'max'`, asks for **stale-while-revalidate**: serve the old entry once more
+while fetching the new one. Always pass it, because the one-argument form is deprecated. The secret
+check matters: without it, anyone could make your server refetch on demand.
+
+`secretMatches` does not compare with `!==`, which can stop at the first different character and
+so leak timing. It hashes both values with SHA-256 and compares the hashes in constant time with
+`crypto.timingSafeEqual`. The hashes have equal lengths, so that call never throws.
+[Route Handlers](#/frameworks/next-route-handlers) shows the helper and the full handler.
+
+## By path
+<StepMeta short="By path" kind="technique" />
+
+<Flow
+  label="Expiring a path names one page while expiring a tag reaches every page that used the data"
+  w={24}
+  h={11}
+  nodes={[
+    { id: 'a', label: 'action', x: 0.5, y: 4.5, w: 4.5, h: 2, kind: 'server' },
+    { id: 'list', label: '/products', x: 10, y: 1, w: 5, h: 2, kind: 'cache' },
+    { id: 'home', label: '/ (home)', x: 10, y: 8, w: 5, h: 2, kind: 'cache' },
+    { id: 't', label: 'tag: products', x: 18.5, y: 4.5, w: 5, h: 2, kind: 'pattern' },
+  ]}
+  hops={[
+    { from: 'a', to: 'list', label: 'revalidatePath', kind: 'event', note: 'You name a URL. That page is rebuilt on the next visit.', set: { list: 'good' }, tag: { list: 'fresh' } },
+    { at: 'home', note: 'The home page shows the price too, but you did not name it.', set: { home: 'hot' }, tag: { home: 'not named' } },
+    { from: 'a', to: 't', label: 'updateTag', kind: 'event', note: 'Naming the data instead covers the pages that read that entry.' },
+    { from: 't', to: ['list', 'home'], label: 'expired', kind: 'event', note: 'Both pages read the tagged entry, so both change.', set: { home: 'good' }, tag: { home: 'fresh' } },
+  ]}
+/>
+
+Can you name a page instead of a tag? Yes: **`revalidatePath`** takes a URL path and works in Server
+Actions and Route Handlers.
+
+```ts
+import { revalidatePath } from 'next/cache';
+
+revalidatePath('/products');
+revalidatePath('/', 'layout');
+```
+
+The first line refreshes the product list page. The second argument is `'page'` or `'layout'`:
+`'layout'` on `/` covers everything under the root layout, which is a very wide net.
+
+A path is about **where** data appears, and you have to remember every place. The Mug's price shows
+on `/`, `/products` and `/products/1`. A tag is about **what** data is: `products` covers `/` and
+`/products`, and `product-1` covers the Mug page. So a price change names both.
+Use a path when one page is the thing that changed. Use a tag when a record changed.
+
+## refresh
+<StepMeta short="refresh" kind="technique" />
+
+<Flow
+  label="After a cart change refresh re-renders the uncached badge and leaves cached product entries alone"
+  w={24}
+  h={11}
+  nodes={[
+    { id: 'u', label: 'Browser', x: 0.5, y: 4.5, w: 4.5, h: 2, kind: 'client' },
+    { id: 'a', label: 'changeQty', sub: 'actions.ts', x: 9.5, y: 4.5, w: 5.5, h: 2, kind: 'pattern' },
+    { id: 'b', label: 'CartBadge', sub: 'not cached', x: 18.5, y: 1, w: 5, h: 2, kind: 'server' },
+    { id: 'c', label: 'cache', sub: 'products', x: 18.5, y: 8, w: 5, h: 2, kind: 'cache' },
+  ]}
+  hops={[
+    { from: 'u', to: 'a', label: 'qty 3', note: 'Ana changes 2 Mugs to 3.' },
+    { at: 'a', note: 'The action writes the cart line. No tag describes a cart.', tag: { a: 'saved' } },
+    { from: 'a', to: 'b', label: 'refresh()', kind: 'event', note: 'The page is rendered again, and the badge reads the cart fresh.', set: { b: 'good' }, tag: { b: 'now 4' } },
+    { at: 'c', note: 'Cached product entries are not touched. A refresh is not an expiry.', tag: { c: 'unchanged' } },
+    { from: 'a', to: 'u', label: 'new page data', kind: 'response', note: 'The count updates on screen with no full reload.', set: { u: 'good' } },
+  ]}
+/>
+
+The cart is not cached, so there is nothing to expire. The screen is still old, though: it was
+drawn before the write. **`refresh`**, from `next/cache` and only in Server Actions, asks the
+browser to re-render the current page with new server data.
+
+```ts
+export async function changeQty(productId: number, formData: FormData) {
+  const cartId = (await cookies()).get('cartId')?.value;
+  const qty = Number(formData.get('qty'));
+  if (!cartId || !Number.isInteger(qty) || qty < 1 || qty > 10) return;
+  await setLineQty(cartId, productId, qty);
+  refresh();
+}
+```
+
+With Ana's 2 Mugs and 1 Cap, the badge reads 3. After `setLineQty(cartId, 1, 3)` and `refresh()`,
+it reads 4. The cart comes from the `cartId` cookie, so a shopper can only change their own.
+`refresh()` does **not** revalidate tagged data: calling it after a price change would draw the same
+cached 800 again.
+
+## After the write, never before
+<StepMeta short="Order" kind="case" />
+
+<Flow
+  label="Expiring before the write can let a reader put the old price back into the cache"
+  w={24}
+  h={11}
+  nodes={[
+    { id: 'a', label: 'updatePrice', sub: 'wrong order', x: 0.5, y: 1, w: 5.5, h: 2, kind: 'pattern' },
+    { id: 'c', label: 'cache', sub: 'product-1', x: 9.5, y: 4.5, w: 5.5, h: 2, kind: 'cache' },
+    { id: 'db', label: 'Postgres', x: 19, y: 1, w: 4.5, h: 2, kind: 'db' },
+    { id: 'r', label: 'a shopper', x: 0.5, y: 8, w: 5.5, h: 2, kind: 'client' },
+  ]}
+  hops={[
+    { from: 'a', to: 'c', label: '1. expire', kind: 'event', note: 'The tag is expired first. The row still says 800.', set: { c: 'hot' }, tag: { c: 'empty', db: '800' } },
+    { from: 'r', to: 'c', label: '2. read', note: 'A shopper can arrive in the gap and miss.' },
+    { from: 'c', to: 'db', label: 'SELECT', kind: 'data', note: 'If so, the cache is filled from the old row.' },
+    { from: 'db', to: 'c', label: '800', kind: 'response', note: 'The old price can be stored again, as if it were new.', tag: { c: '800 again' } },
+    { from: 'a', to: 'db', label: '3. write 900', kind: 'data', note: 'The save happens now, but nobody will expire the entry again.', tag: { db: '900' } },
+    { at: 'c', note: 'The Mug can then show 800 until the timer. Writing first avoids this.', set: { c: 'down' }, tag: { c: 'stuck' } },
+  ]}
+/>
+
+Does the order of two lines matter? Yes. Expiring before the write can let a reader store the old
+price: a request in the gap misses the cache, reads the old row and saves it again.
+
+```ts
+updateTag('product-1'); // error: expires before the write
+await savePrice(1, 900);
+```
+
+The correct order is save, then expire:
+
+```ts
+await savePrice(1, 900);
+updateTag('product-1');
+updateTag('products');
+```
+
+`await` matters as well. Without it, `updateTag` runs while the write is still on its way. If the
+write fails and throws, the lines below never run, which is right: nothing changed.
+
+## Choosing
+<StepMeta short="Choosing" kind="solution" />
+
+<Flow
+  label="Four kinds of change map to four different tools"
+  w={24}
+  h={12}
+  nodes={[
+    { id: 'q', label: 'What changed?', x: 0.5, y: 5, w: 5.5, h: 2, kind: 'pattern' },
+    { id: 'o', label: 'updateTag', sub: 'own write', x: 11, y: 0.5, w: 6, h: 2, kind: 'server' },
+    { id: 's', label: 'revalidateTag', sub: 'someone else', x: 11, y: 3.5, w: 6, h: 2, kind: 'server' },
+    { id: 'u', label: 'refresh', sub: 'not cached', x: 11, y: 6.5, w: 6, h: 2, kind: 'server' },
+    { id: 't', label: 'cacheLife', sub: 'timer only', x: 11, y: 9.5, w: 6, h: 2, kind: 'cache' },
+  ]}
+  hops={[
+    { from: 'q', to: 'o', label: 'my write', note: 'The admin edits a price in your action: expire now, so they see it.', set: { o: 'good' } },
+    { from: 'q', to: 's', label: 'a webhook', note: 'The CMS calls you: refresh in the background.', set: { s: 'good' } },
+    { from: 'q', to: 'u', label: 'my cart', note: 'The data is never cached: just render again.', set: { u: 'good' } },
+    { from: 'q', to: 't', label: 'no signal', note: 'Nothing tells you about the change: the timer is all you have.', set: { t: 'good' } },
+  ]}
+/>
+
+Which call fits? Ask who made the change and whether the data is cached.
+
+- **Your own write, in a Server Action**: `updateTag`. The next read waits for the new value.
+- **Someone else's write, through a webhook**: `revalidateTag(tag, 'max')`. Visitors never wait.
+- **Uncached data**, such as the cart: `refresh()`.
+- **No notification at all**: `cacheLife`. Pick a lifetime you can live with.
+- **A whole page**: `revalidatePath`, when the thing that changed is the page.
+
+Keeping a timer as well as tags is sensible. If a webhook gets lost, the entry still refreshes
+later, though only as late as its lifetime allows.
+
+## Revalidation, in short
+<StepMeta short="Recap" kind="recap" />
+
+<Flow
+  label="Write the data, then expire it, then the next read is fresh"
+  w={24}
+  h={9}
+  nodes={[
+    { id: 'w', label: 'write', sub: 'Postgres', x: 0.5, y: 3.5, w: 5, h: 2, kind: 'db' },
+    { id: 'e', label: 'expire', sub: 'tag or path', x: 9.5, y: 3.5, w: 5, h: 2, kind: 'pattern' },
+    { id: 'r', label: 'next read', sub: '900', x: 18.5, y: 3.5, w: 5, h: 2, kind: 'cache' },
+  ]}
+  hops={[
+    { from: 'w', to: 'e', label: 'then', kind: 'data', note: 'Save first, always.' },
+    { from: 'e', to: 'r', label: 'then', kind: 'event', note: 'Name what is now out of date.' },
+    { at: 'r', note: 'The next read shows the new price.', set: { r: 'good' } },
+  ]}
+/>
+
+- A cached value does not know the database changed. You must say so.
+- `updateTag`: your write, visible at once. Server Actions only.
+- `revalidateTag(tag, 'max')`: stale once, then fresh. Actions and Route Handlers.
+- `revalidatePath`: one page or layout. A tag covers the pages that read its entries.
+- `refresh()`: re-renders uncached data. It expires nothing.
+- A price change expires both `product-1` and `products`, after the save.
+
+Next: the functions that do the writing, in [Server Actions](#/frameworks/next-server-actions).

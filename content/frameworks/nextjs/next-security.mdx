@@ -1,0 +1,415 @@
+---
+title: "Security"
+order: 20
+group: "Mutations & Requests"
+summary: "Entry points, private data, headers and CSP in Next.js."
+minutes: 11
+level: advanced
+status: ready
+learn:
+  - text: Find every entry point of the app
+    step: 1
+  - text: Keep private data out of what the browser receives
+    step: 2
+  - text: What Next.js checks for actions, and what it does not
+    step: 3
+  - text: Set security headers on every page
+    step: 5
+  - text: Add a CSP with a nonce
+    step: 6
+  - text: Weigh a nonce against the static shell
+    step: 7
+---
+
+[Authentication & the Data Access Layer](#/frameworks/next-authentication) locked order 42. This
+lesson walks round the rest of the house: what a stranger can reach, what leaks by accident, and
+which headers limit the damage. The general attacks are taught in
+[Browser Security: XSS, CSP & Clickjacking](#/frontend/browser-security).
+
+## Every door into the shop
+<StepMeta short="Entry points" kind="problem" />
+
+<Flow
+  label='Forms, scripts, URLs and third-party code all reach the shop through different doors'
+  w={24}
+  h={10.5}
+  nodes={[
+    { id: 'you', label: 'Anyone', x: 0.5, y: 4, w: 4.5, h: 2, kind: 'external' },
+    { id: 'act', label: 'Server Actions', x: 11, y: 0.6, w: 6, h: 2, kind: 'server' },
+    { id: 'rh', label: 'Route Handlers', x: 11, y: 4, w: 6, h: 2, kind: 'server' },
+    { id: 'url', label: 'Pages + URLs', x: 11, y: 7.4, w: 6, h: 2, kind: 'server' },
+  ]}
+  hops={[
+    { from: 'you', to: 'act', label: 'forged POST', kind: 'error', note: 'Every action is a public endpoint, with or without your form.' },
+    { from: 'you', to: 'rh', label: 'curl', kind: 'error', note: 'Every route.ts is a public URL.' },
+    { from: 'you', to: 'url', label: '?q=, /orders/43', kind: 'error', note: 'Params and query strings are input that anyone can type.' },
+    { from: 'url', to: 'you', label: 'HTML + props', kind: 'response', note: 'What the server sends out is also a surface: private fields can ride along.' },
+    { at: 'you', note: 'Review each door on its own. A check on one does not cover the next.', tag: { you: 'tries all' } },
+  ]}
+/>
+
+Where can a stranger touch the shop? Make the list before you defend anything.
+
+| Door | Example | Check it with |
+|---|---|---|
+| Server Action | `updatePrice` | `requireAdmin()` and validation |
+| Route Handler | `/api/webhooks/catalog` | A secret or a session |
+| URL | `/orders/43`, `?page=-1` | Ownership and parsing |
+| Data sent out | Props to `Checkout` | Small objects only |
+| Scripts in the page | Analytics, user text | Escaping and a CSP |
+
+Assume every request is written by hand. Your UI is one client among many, and it is the polite one.
+
+## What leaves the server
+<StepMeta short="Leaks" kind="technique" />
+
+<Flow
+  label='A whole user row passed to a client component ends up in the page, a small object does not'
+  w={24}
+  h={9.5}
+  nodes={[
+    { id: 'db', label: 'users row', x: 0.5, y: 3.8, w: 4.5, h: 2, kind: 'db' },
+    { id: 'page', label: 'cart page', sub: 'server', x: 9.5, y: 3.8, w: 5.5, h: 2, kind: 'server' },
+    { id: 'br', label: 'Checkout', sub: 'use client', x: 18.5, y: 3.8, w: 5, h: 2, kind: 'client' },
+  ]}
+  hops={[
+    { from: 'db', to: 'page', label: 'all columns', kind: 'data', note: 'The row includes the password hash and the role.' },
+    { from: 'page', to: 'br', label: 'user={row}', kind: 'error', note: 'Props of a client component are written into the page. Anyone can read the hash in View Source.', set: { br: 'down' }, tag: { br: 'leaked' } },
+    { from: 'db', to: 'page', label: 'same row', kind: 'data', note: 'Now the data layer picks the fields first.' },
+    { at: 'page', note: 'Only the email is kept.', tag: { page: 'DTO' } },
+    { from: 'page', to: 'br', label: 'email only', kind: 'response', note: 'Nothing secret is in the payload, whatever the component does.', set: { br: 'good' }, tag: { br: 'safe' } },
+  ]}
+/>
+
+Does a Server Component keep its data on the server? Its code, yes. But whatever it passes to a
+client component is sent to the browser. A whole row is the easy mistake:
+
+```tsx
+const user = await db.users.find(session.userId);
+return <Checkout user={user} />; // sends passwordHash to the browser
+```
+
+Fix it where the data is read. Add a function to the data layer that returns only what the screen
+needs:
+
+```ts
+// lib/dal.ts (continued)
+
+export async function getViewer() {
+  const session = await getSession();
+  if (!session) return null;
+  const row = await db.users.find(session.userId);
+  return { email: row.email };
+}
+```
+
+Guests may open `/cart`, so this uses `getSession`, which returns `null` instead of redirecting. The
+page renders `<Checkout email={viewer?.email} />`, and `Checkout` types the prop as
+`{ email?: string }`. For `ana@shop.test` the payload holds the email and nothing else. TypeScript types do not remove fields at run time, so copy the ones you want.
+`import 'server-only'` in `lib/dal.ts` also stops a client component from importing it. Environment
+variables stay on the server too, except those named `NEXT_PUBLIC_*`, which are inlined into the
+browser code. Never put a secret in one.
+
+## Built in for actions
+<StepMeta short="Actions" kind="idea" />
+
+<Flow
+  label='Next.js compares Origin with Host before running an action, then your own checks run'
+  w={24}
+  h={10.5}
+  nodes={[
+    { id: 'evil', label: 'evil.example', x: 0.5, y: 0.8, w: 5, h: 2, kind: 'external' },
+    { id: 'me', label: 'shop.example', x: 0.5, y: 7.2, w: 5, h: 2, kind: 'client' },
+    { id: 'next', label: 'Next.js', sub: 'Origin = Host?', x: 10, y: 4, w: 5.5, h: 2, kind: 'pattern' },
+    { id: 'act', label: 'your action', x: 19, y: 4, w: 4.5, h: 2, kind: 'server' },
+  ]}
+  hops={[
+    { from: 'evil', to: 'next', label: 'POST', kind: 'error', note: 'Another site makes Ana’s browser send a request. The Origin is evil.example.' },
+    { at: 'next', note: 'Origin does not match Host, so the action is not run.', tag: { next: 'blocked' } },
+    { from: 'me', to: 'next', label: 'POST', note: 'The shop’s own form. The two match.' },
+    { from: 'next', to: 'act', label: 'run', note: 'The action starts.' },
+    { at: 'act', note: 'It still has to ask who this is and check every value. A script can set any Origin it likes.', tag: { act: 'own checks' } },
+  ]}
+/>
+
+What does Next.js do for you? Three things for Server Actions:
+
+- **Origin against Host.** A request whose `Origin` header differs from the `Host` is refused, which
+  stops another website from using Ana's cookie.
+- **Encrypted closures.** Values that an inline action captures are encrypted before they reach the
+  browser. Do not rely on that alone for secrets.
+- **A body limit** of 1 MB, so one call cannot post gigabytes.
+
+Behind a proxy or load balancer the `Host` may differ from the public name. List the public domain:
+
+```ts
+// next.config.ts
+
+const nextConfig: NextConfig = {
+  cacheComponents: true,
+  partialPrefetching: true,
+  experimental: {
+    serverActions: {
+      allowedOrigins: ['shop.example'],
+    },
+  },
+};
+```
+
+The limit can be raised with `experimental.serverActions.bodySizeLimit`. None of this authenticates,
+authorizes or validates. A script can send any `Origin`, so `requireAdmin()` and input checks stay.
+
+## Handlers check for themselves
+<StepMeta short="Handlers" kind="technique" />
+
+<Flow
+  label='The webhook checks a secret and a cookie-based handler checks the Origin header itself'
+  w={24}
+  h={10.5}
+  nodes={[
+    { id: 'cms', label: 'CMS', x: 0.5, y: 0.8, w: 5, h: 2, kind: 'external' },
+    { id: 'evil', label: 'evil.example', x: 0.5, y: 7.2, w: 5, h: 2, kind: 'external' },
+    { id: 'hook', label: 'webhook', sub: 'secret', x: 11, y: 0.8, w: 5.5, h: 2, kind: 'pattern' },
+    { id: 'post', label: 'cookie handler', sub: 'Origin check', x: 11, y: 7.2, w: 5.5, h: 2, kind: 'pattern' },
+  ]}
+  hops={[
+    { from: 'cms', to: 'hook', label: 'secret header', note: 'No cookie is involved. The shared secret proves who is calling.', set: { hook: 'good' } },
+    { from: 'evil', to: 'post', label: 'POST + cookie', kind: 'error', note: 'A browser attaches cookies to requests that other pages start.' },
+    { at: 'post', note: 'The handler reads Origin itself and finds another site.', tag: { post: 'compare' } },
+    { from: 'post', to: 'evil', label: '403', kind: 'error', note: 'Nothing is changed.', set: { post: 'good' } },
+  ]}
+/>
+
+Do Route Handlers get the same Origin check? Do not assume so. Write each handler as if it were
+open to the world.
+
+**The webhook** compares `x-webhook-secret` with `WEBHOOK_SECRET`. A browser cannot be tricked into
+sending a header it does not know.
+
+**A handler that writes using the `sid` cookie** is different. The browser adds the cookie by itself,
+so another site may be able to make Ana's browser send a request she never meant. That is **CSRF**
+(cross-site request forgery). The general defences work here: `sameSite: 'lax'` on the cookie, plus
+a check that the `Origin` header is `https://shop.example` for every method that changes data, or a
+CSRF token. [Common Web Vulnerabilities](#/backend/web-vulnerabilities) walks through both.
+
+Never change data on `GET`. A `Lax` cookie still goes with a clicked link. For CORS and rate limits
+in an Express API, see [Security Hardening](#/frameworks/ex-security).
+
+## Headers for every page
+<StepMeta short="Headers" kind="technique" />
+
+<Flow
+  label='next.config.ts adds security headers to each response and the browser enforces them'
+  w={24}
+  h={9.5}
+  nodes={[
+    { id: 'br', label: 'Browser', x: 0.5, y: 3.8, w: 4.5, h: 2, kind: 'client' },
+    { id: 'cfg', label: 'headers()', sub: 'next.config.ts', x: 10, y: 3.8, w: 5.5, h: 2, kind: 'pattern' },
+    { id: 'ext', label: 'other.example', x: 18.5, y: 0.5, w: 5, h: 2, kind: 'external' },
+  ]}
+  hops={[
+    { from: 'br', to: 'cfg', label: 'GET /products/1', note: 'Every path matches the rule.' },
+    { from: 'cfg', to: 'br', label: 'page + headers', kind: 'response', note: 'The rules travel with the page, so the browser can enforce them.', tag: { br: 'CSP on' } },
+    { from: 'br', to: 'ext', label: 'load script?', note: 'A script from another host is injected into a review.' },
+    { at: 'br', note: 'script-src lists only our own origin, so the browser refuses it.', set: { ext: 'down' }, tag: { br: 'refused' } },
+    { at: 'br', note: 'The other headers force HTTPS, stop type guessing and trim the Referer.', set: { br: 'good' } },
+  ]}
+/>
+
+Which headers should every page carry? Set them once in `next.config.ts`:
+
+```ts
+const csp = [
+  "default-src 'self'",
+  "script-src 'self' 'unsafe-inline'",
+  "style-src 'self' 'unsafe-inline'",
+  "img-src 'self' data: https://images.shop.example",
+  "object-src 'none'",
+  "base-uri 'self'",
+  "form-action 'self'",
+  "frame-ancestors 'none'",
+].join('; ');
+
+const security = [
+  { key: 'Content-Security-Policy', value: csp },
+  { key: 'Strict-Transport-Security', value: 'max-age=31536000' },
+  { key: 'X-Content-Type-Options', value: 'nosniff' },
+  { key: 'Referrer-Policy', value: 'strict-origin-when-cross-origin' },
+];
+```
+
+Then add the method to the config object:
+
+```ts
+  async headers() {
+    return [{ source: '/:path*', headers: security }];
+  },
+```
+
+A **Content Security Policy** (CSP) lists where the page may load code from. **HSTS**
+(`Strict-Transport-Security`) makes the browser use HTTPS for a year. `nosniff` stops it guessing
+file types. `Referrer-Policy` sends other sites only your origin. `form-action` needs its own line,
+because `default-src` does not cover it.
+
+Third-party scripts need an entry too. To load the `stats.example` and `chat.example` scripts from
+[Images, Fonts & Scripts](#/frameworks/next-images-fonts-scripts), add each host to `script-src`.
+Usually add it to `connect-src` as well, so the script can send requests back.
+
+This CSP has a weakness: Next.js writes small inline scripts, so `script-src` needs
+`'unsafe-inline'`, and injected inline code would run too. Try the policy on a production build
+first, because development tools need more freedom.
+
+## A nonce per request
+<StepMeta short="Nonce" kind="technique" />
+
+<Flow
+  label='The proxy makes a random nonce, sends it to Next and to the browser, and only marked scripts run'
+  w={24}
+  h={10.5}
+  nodes={[
+    { id: 'br', label: 'Browser', x: 0.5, y: 4, w: 4.5, h: 2, kind: 'client' },
+    { id: 'px', label: 'proxy.ts', x: 9.5, y: 4, w: 5.5, h: 2, kind: 'pattern' },
+    { id: 'next', label: 'Next render', x: 18.5, y: 4, w: 5, h: 2, kind: 'server' },
+  ]}
+  hops={[
+    { from: 'br', to: 'px', label: 'GET /', note: 'A new request arrives.' },
+    { at: 'px', note: 'It makes a random value that is used for this response only.', tag: { px: 'new nonce' } },
+    { from: 'px', to: 'next', label: 'request + CSP', note: 'Next reads the nonce from the request headers.' },
+    { from: 'next', to: 'px', label: 'marked scripts', kind: 'response', note: 'It puts the nonce on its own script tags.' },
+    { from: 'px', to: 'br', label: 'response + CSP', kind: 'response', note: 'The browser runs scripts that carry this nonce. An injected one has none.', set: { br: 'good' }, tag: { br: 'strict' } },
+  ]}
+/>
+
+How can you allow your own inline scripts but no others? A **nonce** is a random value used once. The
+CSP names it, and only script tags that carry it run. It must differ on every response, so it is made
+in the proxy:
+
+```ts
+export function proxy(request: NextRequest) {
+  const nonce = Buffer.from(crypto.randomUUID()).toString('base64');
+  const csp = [
+    "default-src 'self'",
+    `script-src 'self' 'nonce-${nonce}' 'strict-dynamic'`,
+    "style-src 'self' 'unsafe-inline'",
+    "img-src 'self' data: https://images.shop.example",
+    "object-src 'none'",
+    "base-uri 'self'",
+    "form-action 'self'",
+    "frame-ancestors 'none'",
+  ].join('; ');
+  const headers = new Headers(request.headers);
+  headers.set('x-nonce', nonce);
+  headers.set('Content-Security-Policy', csp);
+  const response = NextResponse.next({ request: { headers } });
+  response.headers.set('Content-Security-Policy', csp);
+  return response;
+}
+```
+
+The header goes on the **request** so that Next.js can read it while rendering, and on the
+**response** so that the browser enforces it. `'strict-dynamic'` lets a trusted script load others.
+
+Only `script-src` changes from the static policy. The other directives stay. The matcher must cover all pages, not just `/orders` and `/admin`, and
+the sign-in redirect must stay limited to those two. Remove the static CSP from `headers()`.
+
+## Nonce or static shell?
+<StepMeta short="Trade-off" kind="case" />
+
+<Flow
+  label='A prebuilt shell cannot contain a nonce that changes on every request'
+  w={24}
+  h={10.5}
+  nodes={[
+    { id: 'build', label: 'Build', x: 0.5, y: 0.8, w: 4.5, h: 2, kind: 'worker' },
+    { id: 'shell', label: 'Static shell', x: 9.5, y: 0.8, w: 5.5, h: 2, kind: 'cache' },
+    { id: 'px', label: 'proxy.ts', sub: 'nonce b7f…', x: 9.5, y: 7.2, w: 5.5, h: 2, kind: 'pattern' },
+    { id: 'br', label: 'Browser', x: 19, y: 4, w: 4.5, h: 2, kind: 'client' },
+  ]}
+  hops={[
+    { from: 'build', to: 'shell', label: 'prerender', note: 'The HTML, with its script tags, is written before any request exists.' },
+    { from: 'px', to: 'br', label: 'CSP: nonce b7f', note: 'At request time a new nonce is announced.' },
+    { from: 'shell', to: 'br', label: 'no nonce', kind: 'error', note: 'The prebuilt scripts carry none, so the browser blocks them.', set: { br: 'down' } },
+    { at: 'px', note: 'A nonce needs the page rendered per request. You give up Partial Prerendering.', tag: { px: 'dynamic only' } },
+    { from: 'shell', to: 'br', label: 'static CSP', note: 'The shop keeps the fast shell and the weaker, fixed policy.', set: { br: 'good' }, tag: { br: 'fast' } },
+  ]}
+/>
+
+Why not always use a nonce? **Partial Prerendering** builds a static part of each page in advance and
+streams the rest. HTML that was written at build time cannot contain a value chosen per request. So
+nonces require dynamic rendering and are incompatible with Partial Prerendering.
+
+| | Static CSP | Nonce CSP |
+|---|---|---|
+| Inline scripts | Allowed (`'unsafe-inline'`) | Only with the nonce |
+| Static shell | Kept | Lost |
+| Set in | `next.config.ts` | `proxy.ts` |
+
+The shop keeps the shell and uses the static policy, so its CSP does not block injected inline code.
+A banking app might choose the other way. SRI (hashes of script files) is experimental in Next.js.
+See [The Static Shell & Cache Components](#/frameworks/next-static-shell).
+
+## A review with a script
+<StepMeta short="XSS" kind="case" />
+
+<Flow
+  label='React shows a script in a review as text, while raw HTML would run it'
+  w={24}
+  h={10.5}
+  nodes={[
+    { id: 'eve', label: 'Attacker', x: 0.5, y: 4, w: 4.5, h: 2, kind: 'external' },
+    { id: 'db', label: 'reviews', x: 8.5, y: 4, w: 4.5, h: 2, kind: 'db' },
+    { id: 'safe', label: '{review.text}', x: 17.5, y: 0.8, w: 6, h: 2, kind: 'pattern' },
+    { id: 'raw', label: 'raw HTML', x: 17.5, y: 7.2, w: 6, h: 2, kind: 'server' },
+  ]}
+  hops={[
+    { from: 'eve', to: 'db', label: '<img onerror>', kind: 'error', note: 'The review text is markup that tries to run code.' },
+    { from: 'db', to: 'safe', label: 'same text', kind: 'data', note: 'React escapes it.', set: { safe: 'good' } },
+    { at: 'safe', note: 'The reader sees the characters on screen. No tag is created.', tag: { safe: 'shown' } },
+    { from: 'db', to: 'raw', label: 'same text', kind: 'error', note: 'dangerouslySetInnerHTML inserts it as markup.' },
+    { at: 'raw', note: 'The handler runs as the reader. With unsafe-inline, the static CSP does not stop it.', set: { raw: 'down' }, tag: { raw: 'runs' } },
+  ]}
+/>
+
+What happens when someone posts `<img src=x onerror="steal()">` as a review of the Mug? `Reviews`
+renders `{review.text}`, and React escapes it. The shopper sees those characters as text, and nothing
+runs.
+
+```tsx
+<p>{review.text}</p>
+```
+
+The dangerous version is `dangerouslySetInnerHTML`, which parses the string as HTML. Use it only for
+content you wrote or cleaned with a trusted sanitiser.
+
+The CSP is a **second** net. The shop's static policy blocks outside script hosts, but allows inline
+code, so escaping must do the real work. See
+[Browser Security: XSS, CSP & Clickjacking](#/frontend/browser-security) for the other places where
+input turns into code, and [Security Testing](#/testing/security-testing) to check your defences.
+
+## Security, in short
+<StepMeta short="Recap" kind="recap" />
+
+<Flow
+  label='A request passes headers, checks and the data layer before a small answer returns'
+  w={24}
+  h={9}
+  nodes={[
+    { id: 'any', label: 'Anyone', x: 0.5, y: 3.5, w: 4.5, h: 2, kind: 'external' },
+    { id: 'door', label: 'action / route', x: 9, y: 3.5, w: 5.5, h: 2, kind: 'pattern' },
+    { id: 'dal', label: 'lib/dal.ts', x: 18, y: 3.5, w: 5.5, h: 2, kind: 'pattern' },
+  ]}
+  hops={[
+    { from: 'any', to: 'door', label: 'any input', note: 'Treat every value as hostile.' },
+    { at: 'door', note: 'Authenticate, authorize and validate inside.', tag: { door: 'checks' } },
+    { from: 'door', to: 'dal', label: 'read or write', kind: 'data', note: 'Private data passes through one place.' },
+    { from: 'dal', to: 'door', label: 'small DTO', kind: 'response', note: 'Only what the screen needs.' },
+    { from: 'door', to: 'any', label: 'page + headers', kind: 'response', note: 'The headers limit what the page may load.', set: { door: 'good' } },
+  ]}
+/>
+
+- List every door: actions, handlers, URLs, outgoing data and scripts.
+- Pass small objects to client components. The props are public.
+- Next.js checks `Origin` for actions and limits body size. You check identity and input.
+- Each handler defends itself. Cookie-based writes need a CSRF defence.
+- Send CSP, HSTS, `nosniff` and `Referrer-Policy` on every page.
+- A nonce is stricter but gives up the static shell. The shop chose the shell.
