@@ -539,7 +539,7 @@ A reader should be able to follow every step without knowing the topic. Length i
 | DevOps | bash, yaml, ini (systemd units, env files), hcl (illustrative provider), dockerfile, json, sql, http, ts (the shop's own code), text |
 | Frontend | `html`, `css`, `js`, `ts`, `tsx` |
 | Backend | the language the lesson already uses for Express and `pg` (`js` or `ts`), plus `sql`, `http`, `bash` |
-| Frameworks | `tsx` (React; Next.js, plus `ts`, `json`, `bash`, `dockerfile`, `http`, `text`), `vue`, `angular-ts`, `angular-html`, `ts` (NestJS, plus `bash`, `json`, `http`, `text`) |
+| Frameworks | `tsx` (React; Next.js, plus `ts`, `json`, `bash`, `dockerfile`, `http`, `text`), `vue` (Nuxt, plus `ts`, `json`, `bash`, `ini`, `sql`, `dockerfile`, `css`, `http`, `text`), `angular-ts`, `angular-html`, `ts` (NestJS, plus `bash`, `json`, `http`, `text`) |
 
 ### Code
 

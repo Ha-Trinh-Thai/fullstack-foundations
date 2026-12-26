@@ -30,6 +30,7 @@ export const MODULE_ICONS: Record<string, IconName> = {
   react: 'react',
   nextjs: 'nextjs',
   vue: 'vue',
+  nuxt: 'nuxt',
   angular: 'angular',
   express: 'express',
   nestjs: 'nestjs',

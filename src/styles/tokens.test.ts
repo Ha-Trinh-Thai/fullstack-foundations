@@ -183,7 +183,7 @@ describe('track title colours', () => {
 });
 
 describe('brand logo colours', () => {
-  const brands = ['rust', 'go', 'python', 'react', 'nextjs', 'vue', 'angular', 'express', 'nestjs', 'docker', 'kubernetes'];
+  const brands = ['rust', 'go', 'python', 'react', 'nextjs', 'vue', 'nuxt', 'angular', 'express', 'nestjs', 'docker', 'kubernetes'];
   /** Official colours that stay as published, below 3:1 on the light paper. */
   const officialLowContrast = new Set(['go light']);
   /** Black marks that sit on a light tile in dark mode instead of on the paper. */
@@ -212,6 +212,10 @@ describe('brand logo colours', () => {
   it('Go uses its official blue #00ADD8 in both themes', () => {
     expect(light['--brand-go']).toBe('#00add8');
     expect(dark['--brand-go']).toBe('#00add8');
+  });
+  it('Nuxt is a darker green in light and its official #00DC82 in dark', () => {
+    expect(light['--brand-nuxt']).toBe('#00915a');
+    expect(dark['--brand-nuxt']).toBe('#00dc82');
   });
   it('Kubernetes is #326ce5 in light and #5b8def in dark', () => {
     expect(light['--brand-kubernetes']).toBe('#326ce5');
