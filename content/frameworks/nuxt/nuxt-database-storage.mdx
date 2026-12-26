@@ -1,0 +1,470 @@
+---
+title: "Database & Storage"
+order: 17
+group: "Server"
+summary: "One Postgres pool, safe queries, a transaction for checkout and a key-value store."
+minutes: 10
+level: intermediate
+status: ready
+learn:
+  - text: Open one Postgres pool for the whole server
+    step: 2
+  - text: Write queries that user input cannot rewrite
+    step: 3
+  - text: Keep SQL out of pages
+    step: 4
+  - text: Save an order in one transaction
+    step: 5
+  - text: Store small values with useStorage
+    step: 6
+  - text: Know what useDatabase offers, and why the shop does not use it
+    step: 7
+---
+
+The shop's endpoints need somewhere to keep products and orders. Nuxt's server can use any Node.js library, so the
+shop uses Postgres through `pg`. This lesson puts that code in `server/utils/`, then looks at the two storage tools
+that Nitro, the server inside Nuxt, brings along.
+
+## Too many connections
+<StepMeta short="Too many" kind="problem" />
+
+<Flow
+  label="Each request opens its own database connection until Postgres refuses a new one"
+  w={24}
+  h={9}
+  nodes={[
+    { id: 'b', label: 'Browsers', x: 0.5, y: 3.5, w: 4.5, h: 2, kind: 'client' },
+    { id: 'h', label: 'handler', sub: 'new Client', x: 9.5, y: 3.5, w: 5.5, h: 2, kind: 'server' },
+    { id: 'd', label: 'Postgres', sub: 'limit 100', x: 19, y: 3.5, w: 4.5, h: 2, kind: 'db' },
+  ]}
+  hops={[
+    { from: 'b', to: 'h', label: '1 request', note: 'A visitor asks for the Mug.' },
+    { from: 'h', to: 'd', label: 'connect', kind: 'data', note: 'The handler opens a connection just for this request. That costs a handshake and a login.', tag: { d: '1 open' } },
+    { from: 'b', to: 'h', label: '150 requests', note: 'A sale starts and many visitors arrive at once.' },
+    { from: 'h', to: 'd', label: '150 connects', kind: 'data', note: 'Each request wants its own connection, but Postgres allows about 100 by default.', set: { d: 'hot' }, tag: { d: 'full' } },
+    { from: 'd', to: 'h', label: 'too many clients', kind: 'error', note: 'The extra requests fail, although the database has little real work to do.', set: { h: 'down' } },
+  ]}
+/>
+
+What goes wrong if every handler connects for itself? A *connection* is a session between your server and Postgres.
+Opening one takes time, and Postgres gives each one a server process, so it caps how many can exist. The default cap
+is 100.
+
+With one connection per request, 150 visitors at once need 150 connections. About 50 of them get an error. The same
+happens quietly if a handler forgets to close its connection: they pile up until the cap is reached.
+
+The fix is a *pool*: a small set of open connections that requests borrow and give back. See
+[Connection Pooling](#/backend/connection-pooling) for how to size one.
+
+## One pool for the whole server
+<StepMeta short="One pool" kind="technique" />
+
+<Flow
+  label="Handlers share one pool, which holds a few connections to Postgres"
+  w={24}
+  h={10}
+  nodes={[
+    { id: 'h', label: 'handlers', x: 0.5, y: 4, w: 4.5, h: 2, kind: 'server' },
+    { id: 'p', label: 'pg Pool', sub: 'utils/db.ts', x: 9.5, y: 4, w: 5.5, h: 2, kind: 'pattern' },
+    { id: 'd', label: 'Postgres', x: 19, y: 4, w: 4.5, h: 2, kind: 'db' },
+  ]}
+  hops={[
+    { from: 'h', to: 'p', label: 'query()', note: 'The first call finds no pool yet.' },
+    { at: 'p', note: 'It reads databaseUrl from runtime config and creates the pool, once.', tag: { p: 'created' } },
+    { from: 'p', to: 'd', label: 'up to 10', kind: 'data', note: 'The pool never opens more than 10 connections, however many requests wait.', tag: { d: 'max 10' } },
+    { from: 'h', to: 'p', label: 'query()', note: 'Later calls reuse the same pool, so there is no new handshake.' },
+    { from: 'p', to: 'h', label: 'rows', kind: 'response', note: 'The connection goes back to the pool when the query ends.', set: { p: 'good' } },
+  ]}
+/>
+
+Where should the pool live? In `server/utils/`. Nuxt auto-imports what that folder exports into server code, so
+every handler can call `query` without an import.
+
+```ts
+// server/utils/db.ts
+
+import { Pool } from 'pg';
+import { useRuntimeConfig } from 'nuxt/server';
+
+let pool: Pool | undefined;
+
+export function getPool() {
+  if (!pool) {
+    pool = new Pool({
+      connectionString: useRuntimeConfig().databaseUrl,
+      max: 10,
+    });
+    pool.on('error', (error) => console.error('idle client', error));
+  }
+  return pool;
+}
+
+export function query(sql: string, params: unknown[] = []) {
+  return getPool().query(sql, params);
+}
+```
+
+The `if` runs only while `pool` is still empty, so the first call creates it and the rest reuse it. The `error`
+listener matters: a connection can break while it sits idle, for example when Postgres restarts. Without a listener,
+that error ends the Node process. [Connection Pooling](#/backend/connection-pooling) covers the pool's other settings.
+
+A variable at module level is wrong for visitor data, because all visitors share it. For a pool, sharing is the
+point.
+
+`databaseUrl` must be declared as `runtimeConfig: { databaseUrl: '' }` in `nuxt.config.ts`. You then set
+`NUXT_DATABASE_URL` on the server. [Runtime Config & App Config](#/frameworks/nuxt-config) explains the rule.
+
+## Parameters, not strings
+<StepMeta short="Parameters" kind="technique" />
+
+<Flow
+  label="The query text and the value travel to Postgres separately"
+  w={24}
+  h={9}
+  nodes={[
+    { id: 'h', label: 'handler', x: 0.5, y: 3.5, w: 4.5, h: 2, kind: 'server' },
+    { id: 'f', label: 'findProduct', sub: 'utils/products.ts', x: 9.5, y: 3.5, w: 5.5, h: 2, kind: 'pattern' },
+    { id: 'd', label: 'Postgres', x: 19, y: 3.5, w: 4.5, h: 2, kind: 'db' },
+  ]}
+  hops={[
+    { from: 'h', to: 'f', label: 'findProduct(1)', note: 'The id came from the URL, so a visitor chose it.' },
+    { from: 'f', to: 'd', label: 'SQL with $1, [1]', kind: 'data', note: 'The statement and the value travel apart. Postgres never reads the value as SQL.' },
+    { from: 'd', to: 'f', label: 'the Mug row', kind: 'response', note: 'One row: id 1, name Mug, price 800.' },
+    { from: 'f', to: 'h', label: 'Product', kind: 'response', note: 'The handler gets an object, or undefined when no row matches.', set: { h: 'good' } },
+  ]}
+/>
+
+What if the id in the URL is not a number but a piece of SQL? If you glue it into the query string, Postgres runs it.
+That is *SQL injection*. A *parameter* prevents it: you write `$1` in the text and send the value beside it.
+
+```ts
+// server/utils/products.ts
+
+export async function findProduct(id: number) {
+  const { rows } = await query(
+    'SELECT id, name, price FROM products WHERE id = $1',
+    [id],
+  );
+  return rows[0] as Product | undefined;
+}
+```
+
+`findProduct(1)` returns the Mug: `{ id: 1, name: 'Mug', price: 800 }`. `findProduct(99)` returns `undefined`, which
+the endpoint turns into a 404. The `Product` type comes from `shared/types/shop.ts`, so it needs no import.
+
+The query names its columns. `SELECT *` would also return whatever column someone adds next, and an endpoint sends
+what it gets to the browser. More on injection in
+[Common Web Vulnerabilities](#/backend/web-vulnerabilities).
+
+## Page, endpoint, util, table
+<StepMeta short="Layers" kind="idea" />
+
+<Flow
+  label="The page calls the endpoint, the endpoint calls the util and only the util talks to the table"
+  w={24}
+  h={10}
+  nodes={[
+    { id: 'p', label: 'page', sub: 'products/[id].vue', x: 0.5, y: 1, w: 5.5, h: 2, kind: 'server' },
+    { id: 'e', label: 'endpoint', sub: 'index.get.ts', x: 10, y: 1, w: 5.5, h: 2, kind: 'server' },
+    { id: 'u', label: 'findProduct', sub: 'server/utils', x: 10, y: 7, w: 5.5, h: 2, kind: 'pattern' },
+    { id: 't', label: 'products', sub: 'table', x: 19, y: 7, w: 4.5, h: 2, kind: 'db' },
+  ]}
+  hops={[
+    { from: 'p', to: 'e', label: 'GET /api/.../1', note: 'The page knows a URL and a shape of JSON. It knows nothing about tables.' },
+    { from: 'e', to: 'u', label: 'findProduct(1)', note: 'The endpoint checks the input and picks the status code.' },
+    { from: 'u', to: 't', label: 'SELECT', kind: 'data', note: 'Only this function knows the column names.' },
+    { from: 't', to: 'u', label: 'row', kind: 'response', note: 'Rename a column, and only this file changes.' },
+    { from: 'u', to: 'e', label: 'Product', kind: 'response', note: 'A plain object comes back.' },
+    { from: 'e', to: 'p', label: '200 JSON', kind: 'response', note: 'The page receives the Mug.', set: { p: 'good' } },
+  ]}
+/>
+
+Why not query the database straight from the page? A page's code also runs in the browser, after the first load.
+The browser has no database connection, and it must never have the database password.
+
+So each layer has one job. The page asks `/api/products/1`. The endpoint validates and answers. The util in
+`server/utils/products.ts` holds the SQL. The table holds the data.
+
+```ts
+// server/api/products/[id]/index.get.ts
+
+import { createError, defineHandler, getRouterParam } from 'nuxt/server';
+
+export default defineHandler(async (event) => {
+  const id = Number(getRouterParam(event, 'id'));
+  const valid = Number.isSafeInteger(id) && id > 0;
+  const product = valid ? await findProduct(id) : undefined;
+  if (!product) throw createError({ status: 404 });
+  return product;
+});
+```
+
+`/api/products/1` returns the Mug. `/api/products/abc` gives `NaN`, so no query runs and the answer is 404.
+[Server Routes & Validation](#/frameworks/nuxt-server-routes) covers handlers in full.
+
+## An order in one transaction
+<StepMeta short="Transaction" kind="technique" />
+
+<Flow
+  label="Checkout inserts the order, empties the cart, takes stock and adds lines, then commits"
+  w={24}
+  h={9}
+  nodes={[
+    { id: 'c', label: 'createOrder', sub: 'utils/orders.ts', x: 2, y: 3.5, w: 5.5, h: 2, kind: 'pattern' },
+    { id: 'd', label: 'Postgres', sub: 'one client', x: 15, y: 3.5, w: 6, h: 2, kind: 'db' },
+  ]}
+  hops={[
+    { from: 'c', to: 'd', label: 'BEGIN', kind: 'data', note: 'From here on, other requests see none of these changes.' },
+    { from: 'c', to: 'd', label: 'INSERT order 43', kind: 'data', note: 'The order exists only inside this transaction.', tag: { d: 'not saved' } },
+    { from: 'c', to: 'd', label: 'DELETE cart lines', kind: 'data', note: 'The cart is emptied here, and the deleted rows become the order.' },
+    { from: 'c', to: 'd', label: 'take stock', kind: 'data', note: 'The Mug goes from 12 to 11 and the Cap from 4 to 3. Each update also returns the real price.' },
+    { from: 'c', to: 'd', label: 'INSERT lines', kind: 'data', note: 'One line per product, with the price the database gave.' },
+    { from: 'c', to: 'd', label: 'COMMIT', kind: 'data', note: 'All changes appear at once. A failure before this point undoes them all.', set: { d: 'good' }, tag: { d: 'total 2000' } },
+  ]}
+/>
+
+What if the server crashes after saving the order but before saving its lines? You would have an order with nothing
+in it. A *transaction* is a group of statements that succeed together or not at all.
+
+The cart is rows in `cart_lines (cart_id, product_id, qty)`, found through the `cartId` cookie. Checkout must also
+empty it, or a reload would order the same things again. So the order is built from the rows it deletes.
+
+A transaction belongs to one connection, so you borrow one with `connect()` and give it back with `release()`. In
+`server/utils/orders.ts`, start with two helpers: one takes the cart, one takes stock for a line.
+
+```ts
+import type { PoolClient } from 'pg';
+import { createError } from 'nuxt/server';
+
+async function takeCart(db: PoolClient, cartId: string) {
+  const { rows } = await db.query(
+    'DELETE FROM cart_lines WHERE cart_id = $1 ' +
+      'RETURNING product_id AS "productId", qty', [cartId]);
+  if (!rows.length) throw createError({ status: 400 });
+  return rows.sort((a, b) => a.productId - b.productId);
+}
+
+async function addLine(db: PoolClient, id: number, line: CartLine) {
+  const { rows: [p] } = await db.query(
+    'UPDATE products SET stock = stock - $2 ' +
+      'WHERE id = $1 AND stock >= $2 RETURNING price',
+    [line.productId, line.qty]);
+  if (!p) throw createError({ status: 409, message: 'Out of stock' });
+  await db.query(
+    'INSERT INTO order_lines (order_id, product_id, qty, price) ' +
+      'VALUES ($1, $2, $3, $4)', [id, line.productId, line.qty, p.price]);
+  return p.price * line.qty;
+}
+```
+
+Then the order itself, in the same file:
+
+```ts
+export async function createOrder(userId: number, cartId: string) {
+  const db = await getPool().connect();
+  try {
+    await db.query('BEGIN');
+    const { rows: [{ id }] } = await db.query(
+      'INSERT INTO orders (user_id, status, total) ' +
+        "VALUES ($1, 'pending', 0) RETURNING id", [userId]);
+    let total = 0;
+    const lines = await takeCart(db, cartId);
+    for (const line of lines) total += await addLine(db, id, line);
+    const { rows: [order] } = await db.query(
+      'UPDATE orders SET total = $2 WHERE id = $1 ' +
+        'RETURNING id, user_id AS "userId", status, total', [id, total]);
+    await db.query('COMMIT');
+    return order as Order;
+  } catch (error) {
+    await db.query('ROLLBACK');
+    throw error;
+  } finally {
+    db.release();
+  }
+}
+```
+
+One Mug and one Cap make order 43 with a total of 2000. Prices come from the `products` table, never from the browser.
+The Tote has stock 0, so ordering it throws. `ROLLBACK` then undoes everything, and the cart lines come back.
+`finally` releases the connection on success and on failure.
+
+The cart empties **in the same transaction**, so two tabs make one order. The second tab's `DELETE` waits for the
+first to commit, then finds no rows. It gets 400, and its new order row is rolled back.
+
+The lines are sorted by `productId` so that every checkout locks product rows in the same order. Otherwise two
+checkouts could each hold a row the other waits for, which is a *deadlock*.
+
+## Small values with useStorage
+<StepMeta short="useStorage" kind="technique" />
+
+<Flow
+  label="The same storage call writes to memory, disk or Redis depending on the mount"
+  w={24}
+  h={11}
+  nodes={[
+    { id: 'u', label: 'updatePrice', x: 0.5, y: 4.5, w: 4.5, h: 2, kind: 'server' },
+    { id: 's', label: 'useStorage', sub: 'key and value', x: 9.5, y: 4.5, w: 5.5, h: 2, kind: 'pattern' },
+    { id: 'm', label: 'memory', sub: 'no mount', x: 19, y: 1, w: 4.5, h: 2, kind: 'cache' },
+    { id: 'f', label: '.data/kv', sub: 'data mount', x: 19, y: 8, w: 4.5, h: 2, kind: 'db' },
+  ]}
+  hops={[
+    { from: 'u', to: 's', label: 'setItem', note: 'The code names a key, not a place.' },
+    { from: 's', to: 'm', label: 'no mount', kind: 'data', note: 'A key outside every mount stays in memory.', tag: { m: 'lost on restart' } },
+    { from: 's', to: 'f', label: 'data: price:1', kind: 'data', note: 'The data mount writes to disk on a Node server, so the value survives a restart.', set: { f: 'good' } },
+    { from: 'f', to: 's', label: 'getItem', kind: 'response', note: 'Reading uses the same key.' },
+  ]}
+/>
+
+Does every small value need a table? Nitro has a *key-value store*: you save a value under a name and read it back.
+A *driver* decides where the bytes go, and a *mount* attaches a driver to a key prefix.
+
+```ts
+// server/utils/price-log.ts
+
+import { useStorage } from 'nitropack/runtime';
+
+export async function logPrice(id: number, price: number) {
+  const change = { price, at: Date.now() };
+  await useStorage('data').setItem(`price:${id}`, change);
+}
+
+export function lastPrice(id: number) {
+  return useStorage('data').getItem<{ price: number }>(`price:${id}`);
+}
+```
+
+After the admin changes the Mug to 900, `logPrice(1, 900)` saves it and `lastPrice(1)` returns an object with price
+900. Import `useStorage` from `nitropack/runtime`; `nuxt/server` does not export it.
+
+`useStorage()` with no mount keeps values in memory. They vanish on restart, and two server instances do not share
+them. The `data` mount writes under `.data/kv` on one machine, so it is not shared between machines either. Keep
+orders and stock in Postgres, where transactions protect them.
+
+## What useDatabase offers
+<StepMeta short="useDatabase" kind="idea" />
+
+<Flow
+  label="The built-in database layer takes its settings at build time, the pg pool takes them at run time"
+  w={24}
+  h={10}
+  zones={[
+    { x: 0.3, y: 0.5, w: 8, h: 9, title: 'build' },
+    { x: 14, y: 0.5, w: 9.7, h: 9, title: 'server' },
+  ]}
+  nodes={[
+    { id: 'c', label: 'nuxt.config', x: 1, y: 2, w: 6, h: 2, kind: 'plain' },
+    { id: 'n', label: 'useDatabase', sub: 'experimental', x: 15, y: 2, w: 6, h: 2, kind: 'server' },
+    { id: 'e', label: 'environment', x: 1, y: 6.5, w: 6, h: 2, kind: 'external' },
+    { id: 'p', label: 'pg Pool', x: 15, y: 6.5, w: 6, h: 2, kind: 'pattern' },
+  ]}
+  hops={[
+    { from: 'c', to: 'n', label: 'baked in', note: 'Connector settings are written into the build output.' },
+    { at: 'n', note: 'To point it at another database, you build again. A password set here sits in the build files.', set: { n: 'hot' }, tag: { n: 'fixed' } },
+    { from: 'e', to: 'p', label: 'DATABASE_URL', kind: 'data', note: 'NUXT_DATABASE_URL is read when the server runs, so one build serves test and production.' },
+    { at: 'p', note: 'The shop keeps pg for this reason.', set: { p: 'good' }, tag: { p: 'at run time' } },
+  ]}
+/>
+
+Nuxt has a database tool already, so why install `pg`? Nitro offers `useDatabase()`, a thin SQL layer with connectors
+for SQLite, Postgres, MySQL and others. You turn it on like this:
+
+```ts
+// nuxt.config.ts
+
+export default defineNuxtConfig({
+  nitro: { experimental: { database: true } },
+});
+```
+
+With no other setting it uses SQLite in `.data/db.sqlite`. Values you place in its `sql` template tag are bound as
+parameters. Two facts keep it out of the shop:
+
+- The documentation marks database support as **experimental**, so it may change.
+- Connector options are fixed **at build time** and are not read from runtime config.
+
+It is handy for a prototype. For a shop with a real password and several environments, a `pg` pool is the safer
+choice.
+
+## Mount Redis when the server starts
+<StepMeta short="Mount" kind="case" />
+
+<Flow
+  label="A server plugin reads the secret at start and mounts Redis"
+  w={24}
+  h={9}
+  nodes={[
+    { id: 'e', label: 'environment', x: 0.5, y: 3.5, w: 5, h: 2, kind: 'external' },
+    { id: 'p', label: 'plugin', sub: 'storage.ts', x: 9.5, y: 3.5, w: 5, h: 2, kind: 'pattern' },
+    { id: 'r', label: 'Redis', x: 19, y: 3.5, w: 4.5, h: 2, kind: 'cache' },
+  ]}
+  hops={[
+    { at: 'p', note: 'The plugin runs once, before the first request.' },
+    { from: 'e', to: 'p', label: 'password', kind: 'data', note: 'NUXT_REDIS_PASSWORD arrives through runtime config, so it is never part of the build.' },
+    { from: 'p', to: 'r', label: 'mount redis', kind: 'data', note: 'Every key under redis: now goes to this server.', set: { r: 'good' }, tag: { r: 'shared' } },
+  ]}
+/>
+
+How do you give a driver a password without baking it into the build? Options under `nitro.storage` are written into
+the build. So you mount the driver yourself in a *server plugin*, a file in `server/plugins/` that runs once when the
+server starts.
+
+```ts
+// server/plugins/storage.ts
+
+import { defineNitroPlugin, useStorage } from 'nitropack/runtime';
+import redisDriver from 'unstorage/drivers/redis';
+import { useRuntimeConfig } from 'nuxt/server';
+
+export default defineNitroPlugin(() => {
+  const { redis } = useRuntimeConfig();
+
+  useStorage().mount('redis', redisDriver({
+    base: 'redis',
+    host: redis.host,
+    port: redis.port,
+    password: redis.password,
+  }));
+});
+```
+
+Declare `runtimeConfig.redis` with `host: ''`, `port: 6379` and `password: ''`, install `ioredis`, and set
+`NUXT_REDIS_HOST` and `NUXT_REDIS_PASSWORD`. Then `useStorage('redis')` is shared by every instance.
+
+<Callout kind="watch-out">
+Nitro does not wait for a plugin. If a plugin returns a promise, requests can arrive before it finishes. Mounting is
+synchronous, so this one is safe.
+</Callout>
+
+To share cached results between instances, mount a driver on `cache` in the same way.
+See [Caching with Nitro](#/frameworks/nuxt-nitro-cache).
+
+## Database and storage, in short
+<StepMeta short="Recap" kind="recap" />
+
+<Flow
+  label="Endpoints call utils, which use Postgres for records and storage for small values"
+  w={24}
+  h={10}
+  nodes={[
+    { id: 'e', label: 'endpoint', x: 0.5, y: 4, w: 4.5, h: 2, kind: 'server' },
+    { id: 'u', label: 'server/utils', x: 9.5, y: 4, w: 5.5, h: 2, kind: 'pattern' },
+    { id: 'd', label: 'Postgres', x: 19, y: 1, w: 4.5, h: 2, kind: 'db' },
+    { id: 's', label: 'storage', x: 19, y: 7, w: 4.5, h: 2, kind: 'cache' },
+  ]}
+  hops={[
+    { from: 'e', to: 'u', label: 'call', note: 'The endpoint validates, then calls a util.' },
+    { from: 'u', to: 'd', label: 'pool, $1', kind: 'data', note: 'Records go through one pool, with parameters.', set: { d: 'good' } },
+    { from: 'u', to: 's', label: 'key, value', kind: 'data', note: 'Small values that can be rebuilt go to a mount.', set: { s: 'good' } },
+    { from: 'u', to: 'e', label: 'result', kind: 'response', note: 'The endpoint answers.' },
+  ]}
+/>
+
+- Create **one pool** in `server/utils/db.ts`, from runtime config.
+- Send values as **parameters** (`$1`), and name your columns.
+- Keep SQL in utils. Pages ask endpoints.
+- Put a checkout in a **transaction** on one client: empty the cart, read prices from the database, and release the
+  client in `finally`.
+- `useStorage` is memory until a driver is mounted. Mount drivers that need secrets in a server plugin.
+- `useDatabase()` is experimental and configured at build time.
+
+Next, [Forms & Mutations](#/frameworks/nuxt-forms) sends changes from the browser to these utils.
