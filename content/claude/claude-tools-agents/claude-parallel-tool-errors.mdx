@@ -3,7 +3,7 @@ title: "Parallel Calls & Tool Errors"
 order: 4
 group: "Tool Use"
 summary: "Handle several tool calls in one reply: run them together, answer them in one message, report failures with is_error, and keep writes from happening twice."
-minutes: 12
+minutes: 13
 level: intermediate
 status: ready
 learn:
@@ -318,36 +318,67 @@ and Ana could be refunded twice. Check the money before you insert, in one trans
 
 ```ts
 export async function fileRefund(
-  toolUseId: string,
-  { order_id, amount_cents, reason }: z.infer<typeof RefundInput>,
-  ctx: ToolContext,
+  toolUseId: string, input: z.infer<typeof RefundInput>, ctx: ToolContext,
 ) {
+  const { order_id, amount_cents } = input;
   return inTransaction(async (db) => {
     const order = await lockOrder(db, order_id, ctx.customerId);
     const known =
       (await findByToolUse(db, toolUseId)) ?? (await findWaiting(db, order_id));
     if (known) return toResult(known);
+    const total = order.totalCents;
+    if (amount_cents <= 0 || amount_cents > total) {
+      throw new ToolError(`Amount must be 1 to ${total} cents for this order.`);
+    }
     const spent = await approvedCents(db, order_id);
-    if (spent + amount_cents > order.totalCents) {
+    if (spent + amount_cents > total) {
       throw new ToolError('Refunds would exceed the order total.');
     }
-    const row = { toolUseId, order_id, amount_cents, reason };
-    return toResult(await insertRefund(db, row));
+    return toResult(await insertRefund(db, { toolUseId, ...input }));
   });
 }
 ```
 
-The helpers are one query each. `lockOrder` also checks the owner, and throws the "not found"
-`ToolError`:
+For order 57, `total` is 2000. An amount of 0 or -500 stops at the first `if`, with the same
+message as in [Defining Good Tools](#/claude/claude-defining-tools). Without that line, only the
+table's `CHECK` would stop it, and the model would read "the lookup failed" instead of what to
+fix. After an approved 500, a request for 1000 passes, and a request for 2000 does not.
 
-```sql
-SELECT total_cents FROM orders
-WHERE id = $1 AND customer_id = $2
-FOR UPDATE;
+`findByToolUse`, `findWaiting` and `insertRefund` are one query each on `refund_requests`.
+`lockOrder` runs `SELECT total_cents ... FOR UPDATE` with the order id and the customer id, and
+throws the "not found" `ToolError` when there is no row. The other two helpers carry the idea:
 
-SELECT COALESCE(SUM(amount_cents), 0) FROM refund_requests
-WHERE order_id = $1 AND status IN ('approved', 'paid');
+```ts
+import type { PoolClient } from 'pg';
+
+async function inTransaction<T>(work: (db: PoolClient) => Promise<T>) {
+  const db = await pool.connect();
+  try {
+    await db.query('BEGIN');
+    const value = await work(db);
+    await db.query('COMMIT');
+    return value;
+  } catch (err) {
+    await db.query('ROLLBACK');
+    throw err;
+  } finally {
+    db.release();
+  }
+}
+async function approvedCents(db: PoolClient, orderId: number) {
+  const { rows } = await db.query(
+    `SELECT COALESCE(SUM(amount_cents), 0)::int AS spent FROM refund_requests
+     WHERE order_id = $1 AND status IN ('approved', 'paid')`,
+    [orderId],
+  );
+  return rows[0].spent as number;
+}
 ```
+
+`inTransaction` gives every query the same connection, so the row lock lasts until `COMMIT`, and
+a thrown `ToolError` rolls everything back. The `::int` matters: Postgres sums integers into a
+`bigint`, which `pg` returns as a string. Without the cast, `"500" + 1000` is `"5001000"`, and a
+valid second refund is rejected.
 
 `toResult` returns `requestId` and `status`, and reports `paid` as `approved`. So a call that
 runs again after Sam decided gets his decision, found by `tool_use_id`. Run write calls one at a
