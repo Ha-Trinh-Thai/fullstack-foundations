@@ -1,0 +1,439 @@
+---
+title: "Dependencies"
+order: 7
+group: "Core"
+summary: "Declare what a route needs, and FastAPI builds it, shares it and cleans it up."
+minutes: 10
+level: intermediate
+status: ready
+learn:
+  - text: How Depends turns a function with its own parameters into a route argument
+    step: 2
+  - text: How one dependency builds on another, and runs once per request
+    step: 4
+  - text: How to refuse a request with a guard before the route runs
+    step: 5
+  - text: How a dependency with yield sets up a resource and cleans it up
+    step: 6
+  - text: When the cleanup runs, before or after the reply is sent
+    step: 7
+  - text: Why an except without raise hides the error from your logs
+    step: 8
+---
+
+[async def & def](#/ai/fa-async) covered how routes run. This lesson covers what they need before they run: who is
+asking, which order they may see, which resource to open.
+
+The example is `GET /orders/42`. Order 42 belongs to Ana, customer 1. Order 43 belongs to customer 7. Until
+[Login with JWT](#/ai/fa-auth-jwt), the header `X-Customer-Id: 1` stands in for a login. Anyone can type any number
+there, so it proves nothing.
+
+## The same five lines
+<StepMeta short="Copied lines" kind="problem" />
+
+<Flow
+  label="Three routes each copy the order lookup, and one copy forgets to check the owner"
+  w={24}
+  h={11}
+  nodes={[
+    { id: 'c', label: 'Ana', x: 0.5, y: 4.4, w: 4, h: 2, kind: 'client' },
+    { id: 'a', label: 'read order', sub: 'checks owner', x: 9.5, y: 0.6, w: 5, h: 2, kind: 'server' },
+    { id: 'b', label: 'cancel order', sub: 'checks owner', x: 9.5, y: 4.4, w: 5, h: 2, kind: 'server' },
+    { id: 'f', label: 'invoice', sub: 'no owner check', x: 9.5, y: 8.2, w: 5, h: 2, kind: 'server', tone: 'hot' },
+    { id: 'o', label: 'ORDERS', x: 19, y: 4.4, w: 4.5, h: 2, kind: 'db' },
+  ]}
+  hops={[
+    { from: 'c', to: 'a', label: 'order 43', note: 'Ana asks for an order that is not hers.' },
+    { from: 'a', to: 'c', label: '404', kind: 'error', note: 'This route compares the owner, so it refuses.' },
+    { from: 'c', to: 'f', label: 'invoice of 43', note: 'She asks the invoice route for the same order.' },
+    { from: 'f', to: 'o', label: 'get 43', kind: 'data', note: 'The copy here stops at "does it exist?".' },
+    { from: 'f', to: 'c', label: '200', kind: 'response', note: 'Ana reads the total of customer 7. One forgotten line is a data leak.', set: { f: 'down' } },
+  ]}
+/>
+
+What does every order route have to do first? Find the order, check that the caller owns it, and answer 404 if not.
+Copy that into each route and sooner or later one copy is incomplete:
+
+```python
+@app.get('/orders/{order_id}')
+def get_order(order_id: int, x_customer_id: Annotated[int, Header()]) -> dict:
+    order = ORDERS.get(order_id)
+    if order is None or order['customer_id'] != x_customer_id:
+        raise HTTPException(404, f'Order {order_id} was not found')
+    return {'id': order_id, 'total_cents': order['total_cents']}
+
+@app.get('/orders/{order_id}/invoice')
+def get_invoice(order_id: int) -> dict:  # no owner check
+    order = ORDERS[order_id]
+    return {'order_id': order_id, 'total_cents': order['total_cents']}
+```
+
+`ORDERS` holds 42 (Ana, 2800 cents) and 43 (customer 7, 800 cents). `Header()` reads a request header, and FastAPI
+turns the name `x_customer_id` into `X-Customer-Id`. For Ana, `/orders/43` returns 404, and `/orders/43/invoice`
+happily returns the 800 cents. The rule should be written once, in a place a route cannot forget to call.
+
+## Depends
+<StepMeta short="Depends" kind="technique" />
+
+<Flow
+  label="The header goes to the dependency, and the value it returns becomes the route argument"
+  w={24}
+  h={10}
+  nodes={[
+    { id: 'c', label: 'Ana', x: 0.5, y: 7.2, w: 4, h: 2, kind: 'client' },
+    { id: 'd', label: 'current_customer', sub: 'dependency', x: 9, y: 0.6, w: 6, h: 2, kind: 'pattern' },
+    { id: 'r', label: 'whoami', sub: 'route', x: 19, y: 7.2, w: 4, h: 2, kind: 'server' },
+  ]}
+  hops={[
+    { from: 'c', to: 'd', label: 'X-Customer-Id: 1', note: 'FastAPI reads the header because the dependency declares it.' },
+    { at: 'd', note: 'It looks up customer 1. An unknown number would stop here with a 401.', tag: { d: 'Ana' }, set: { d: 'good' } },
+    { from: 'd', to: 'r', label: 'customer', kind: 'data', note: 'The return value is passed in as the argument.', set: { r: 'active' } },
+    { from: 'r', to: 'c', label: '200', kind: 'response', note: 'The route never saw the header or the lookup.' },
+  ]}
+/>
+
+How can a route say "give me the current customer" without doing the lookup itself? A **dependency** is a function
+whose result FastAPI passes into your route. `Depends(function)` asks for it:
+
+```python
+from typing import Annotated
+from fastapi import Depends, Header, HTTPException
+
+CUSTOMERS = {1: {'id': 1, 'role': 'customer'},  # Ana
+             2: {'id': 2, 'role': 'staff'},     # Sam
+             7: {'id': 7, 'role': 'customer'}}
+
+def current_customer(x_customer_id: Annotated[int, Header()]) -> dict:
+    customer = CUSTOMERS.get(x_customer_id)
+    if customer is None:
+        raise HTTPException(401, 'Unknown customer')
+    return customer
+
+@app.get('/whoami')
+def whoami(customer: Annotated[dict, Depends(current_customer)]) -> dict:
+    return customer
+```
+
+The dependency's parameters are read the same way as a route's: headers, query values, even the body. They show up
+in `/docs` too. `GET /whoami` with `X-Customer-Id: 1` returns `{"id":1,"role":"customer"}`. With 9 it returns 401
+and `{"detail":"Unknown customer"}`. With `ana` it returns 422, because the header is not an integer.
+
+You do not call `current_customer` yourself. You hand FastAPI the function, without parentheses.
+[Dependency Injection](#/backend/dp-dependency-injection) explains the idea behind it.
+
+## A named alias
+<StepMeta short="Alias" kind="technique" />
+
+<Flow
+  label="One type alias is shared by four routes, so the dependency is written in one place"
+  w={24}
+  h={12}
+  nodes={[
+    { id: 'a', label: 'CustomerDep', sub: 'one alias', x: 0.5, y: 4.9, w: 5, h: 2, kind: 'pattern' },
+    { id: 'r1', label: 'whoami', x: 16, y: 0.4, w: 6, h: 1.8, kind: 'server' },
+    { id: 'r2', label: 'read order', x: 16, y: 3.4, w: 6, h: 1.8, kind: 'server' },
+    { id: 'r3', label: 'place order', x: 16, y: 6.4, w: 6, h: 1.8, kind: 'server' },
+    { id: 'r4', label: 'ask', x: 16, y: 9.4, w: 6, h: 1.8, kind: 'server' },
+  ]}
+  hops={[
+    { at: 'a', note: 'The alias holds two things: the type (dict) and how to get it.', tag: { a: 'written once' } },
+    { from: 'a', to: ['r1', 'r2', 'r3', 'r4'], label: 'customer', kind: 'data', note: 'Each route that names the alias gets the same rule.' },
+    { at: 'a', note: 'In lesson 12 the body of current_customer changes to check a token. No route changes.', set: { a: 'active' } },
+    { at: ['r1', 'r2', 'r3', 'r4'], note: 'Every route now checks the token.', set: { r1: 'good', r2: 'good', r3: 'good', r4: 'good' } },
+  ]}
+/>
+
+`Annotated[dict, Depends(current_customer)]` is long, and four routes would repeat it. Give it a name:
+
+```python
+CustomerDep = Annotated[dict, Depends(current_customer)]
+
+@app.get('/whoami')
+def whoami(customer: CustomerDep) -> dict:
+    return customer
+```
+
+`Annotated[T, extra]` means "a `T`, plus a note for tools". Your editor sees a `dict`. FastAPI reads the note and
+runs the dependency. A **type alias** is only a second name for a type, so this costs nothing.
+
+The reply is the same as before. The gain is that one line decides how every route learns who is asking. When the
+header is replaced by a real token, you edit `current_customer` and nothing else.
+
+In plain words: the route writes what it wants, `customer: CustomerDep`, and FastAPI works out how to get it.
+
+## A tree
+<StepMeta short="A tree" kind="solution" />
+
+<Flow
+  label="The order dependency needs the customer, FastAPI resolves it first and computes it once"
+  w={24}
+  h={10}
+  nodes={[
+    { id: 'c', label: 'Ana', x: 0.5, y: 7.2, w: 3.6, h: 2, kind: 'client' },
+    { id: 'u', label: 'current_customer', x: 6.6, y: 0.6, w: 5.6, h: 2, kind: 'pattern' },
+    { id: 'o', label: 'get_own_order', x: 15, y: 0.6, w: 5, h: 2, kind: 'pattern' },
+    { id: 'r', label: 'get_order', sub: 'route', x: 19.6, y: 7.2, w: 4, h: 2, kind: 'server' },
+  ]}
+  hops={[
+    { from: 'c', to: 'u', label: 'header 1', note: 'The deepest dependency runs first.', tag: { u: 'Ana' } },
+    { from: 'u', to: 'o', label: 'customer', kind: 'data', note: 'get_own_order declared that it needs the customer.' },
+    { at: 'o', note: 'Order 42 is Ana\'s. For 43 it would raise 404 here.', set: { o: 'good' }, tag: { o: 'owned' } },
+    { from: 'o', to: 'r', label: 'order 42', kind: 'data', note: 'The route receives only an order that passed the check.' },
+    { at: 'u', note: 'The route also asks for the customer. FastAPI reuses the first result.', tag: { u: 'run once' }, set: { u: 'good' } },
+  ]}
+/>
+
+The ownership check needs the order id and the customer. A dependency can depend on another one:
+
+```python
+def get_own_order(order_id: int, customer: CustomerDep) -> dict:
+    order = ORDERS.get(order_id)
+    if order is None or order['customer_id'] != customer['id']:
+        raise HTTPException(404, f'Order {order_id} was not found')
+    return order
+
+OwnOrderDep = Annotated[dict, Depends(get_own_order)]
+
+@app.get('/orders/{order_id}', response_model=OrderOut)
+def get_order(order: OwnOrderDep, customer: CustomerDep) -> dict:
+    return order
+```
+
+`order_id` comes from the path, even though it is declared in the dependency. FastAPI builds the whole **tree** of
+dependencies and resolves it from the bottom. `OrderOut`, from
+[Response Models](#/ai/fa-response-models), drops `customer_id` and `staff_note`.
+
+For Ana, `/orders/42` returns:
+
+```json
+{"id":42,"status":"shipped","total_cents":2800,
+ "shipped_at":"2026-12-23","delivered_at":null,
+ "lines":[{"product_id":1,"qty":2},{"product_id":2,"qty":1}]}
+```
+
+`/orders/43` returns `{"detail":"Order 43 was not found"}` with 404, the same answer as an order that does not exist.
+If two places ask for `current_customer` in one request, it runs once and the value is **cached** for that request.
+`Depends(current_customer, use_cache=False)` turns that off.
+
+## Guards
+<StepMeta short="Guards" kind="technique" />
+
+<Flow
+  label="A staff guard refuses Ana before the route runs, and lets Sam through"
+  w={24}
+  h={10}
+  nodes={[
+    { id: 'a', label: 'Ana', x: 0.5, y: 0.6, w: 4, h: 2, kind: 'client' },
+    { id: 's', label: 'Sam', x: 0.5, y: 7.2, w: 4, h: 2, kind: 'client' },
+    { id: 'g', label: 'require_staff', sub: 'guard', x: 10, y: 3.9, w: 5, h: 2, kind: 'pattern' },
+    { id: 'r', label: 'order_report', sub: 'route', x: 19, y: 3.9, w: 4.5, h: 2, kind: 'server' },
+  ]}
+  hops={[
+    { from: 'a', to: 'g', label: 'report', note: 'Ana is a customer, not staff.' },
+    { from: 'g', to: 'a', label: '403', kind: 'error', note: 'The guard raises, so the route never starts.', set: { g: 'hot' } },
+    { from: 's', to: 'g', label: 'report', note: 'Sam sends customer id 2.', set: { g: 'normal' } },
+    { from: 'g', to: 'r', label: 'allowed', kind: 'data', note: 'The guard returns nothing. Passing is enough.', set: { r: 'active' } },
+    { from: 'g', to: 's', label: '{"orders": 4}', kind: 'response', note: 'Only after the guard passed does the route body run and answer.' },
+  ]}
+/>
+
+What if the route does not need a value, only a check? Put the dependency on the decorator, in `dependencies=`:
+
+```python
+def require_staff(customer: CustomerDep) -> None:
+    if customer['role'] != 'staff':
+        raise HTTPException(403, 'Staff only')
+
+@app.get('/reports/orders', dependencies=[Depends(require_staff)])
+def order_report() -> dict:
+    return {'orders': len(ORDERS)}
+```
+
+A **guard** is a dependency used to refuse. It raises or returns nothing, and its return value is thrown away.
+`ORDERS` holds 42, 57, 31 and 43, so Sam (`X-Customer-Id: 2`) gets `{"orders":4}`. Ana gets 403 and
+`{"detail":"Staff only"}`.
+
+403 means "I know who you are, and no". The report is a route that customers may know about, so hiding it is not
+needed. A single customer's order is different, and gets 404.
+
+## yield
+<StepMeta short="yield" kind="technique" />
+
+<Flow
+  label="The dependency opens a connection, the route uses it, and the cleanup closes it"
+  w={24}
+  h={10}
+  nodes={[
+    { id: 'd', label: 'get_db', sub: 'yield', x: 1, y: 3.9, w: 5, h: 2, kind: 'pattern' },
+    { id: 'r', label: 'route', x: 10, y: 0.6, w: 4.5, h: 2, kind: 'server' },
+    { id: 'b', label: 'database', x: 18.5, y: 7.2, w: 4.5, h: 2, kind: 'db' },
+  ]}
+  hops={[
+    { from: 'd', to: 'b', label: 'open', kind: 'data', note: 'The code before yield runs first.' },
+    { from: 'd', to: 'r', label: 'connection', kind: 'data', note: 'The yielded value goes into the route.' },
+    { from: 'r', to: 'b', label: 'query', kind: 'data', note: 'The route uses it. It did not open it and will not close it.' },
+    { at: 'r', note: 'The route returns, or raises an error.' },
+    { from: 'd', to: 'b', label: 'close', kind: 'event', note: 'The finally block runs in both cases, so nothing is left open.', set: { d: 'good' } },
+  ]}
+/>
+
+A connection must be closed after use, even when the route fails. A dependency with `yield` has two halves: setup
+before it, cleanup after it.
+
+```python
+from typing import Iterator
+
+def get_db() -> Iterator[list]:
+    print('open')
+    rows: list = []  # stands in for a database connection
+    try:
+        yield rows
+    finally:
+        print('close')
+
+DbDep = Annotated[list, Depends(get_db)]
+```
+
+Everything up to `yield` runs before the route. The yielded object is the route's argument. The `finally` block runs
+when the request is done with it, whether the route returned or raised. This is the shape of a
+[context manager](#/python/py-context-managers).
+
+If the route raises, the exception is thrown into the dependency at the `yield` line. So you can also write
+`except` there, for example to roll back a transaction. Step 8 shows the trap.
+
+## When cleanup runs
+<StepMeta short="Cleanup time" kind="case" />
+
+<Flow
+  label="With the default scope the reply leaves before the cleanup, with function scope after it"
+  w={24}
+  h={11}
+  zones={[
+    { x: 0.5, y: 0.3, w: 23, h: 4.6, title: 'scope request (default)' },
+    { x: 0.5, y: 5.8, w: 23, h: 4.6, title: 'scope function' },
+  ]}
+  nodes={[
+    { id: 'a1', label: 'route', x: 1.5, y: 2, w: 4, h: 2, kind: 'server' },
+    { id: 'b1', label: 'reply sent', x: 10, y: 2, w: 4.5, h: 2, kind: 'client' },
+    { id: 'c1', label: 'close', x: 18.5, y: 2, w: 4, h: 2, kind: 'db' },
+    { id: 'a2', label: 'route', x: 1.5, y: 7.5, w: 4, h: 2, kind: 'server' },
+    { id: 'b2', label: 'close', x: 10, y: 7.5, w: 4.5, h: 2, kind: 'db' },
+    { id: 'c2', label: 'reply sent', x: 18.5, y: 7.5, w: 4, h: 2, kind: 'client' },
+  ]}
+  hops={[
+    { from: 'a1', to: 'b1', label: 'result', kind: 'response', note: 'Default: the client gets the reply first.' },
+    { from: 'b1', to: 'c1', label: 'then cleanup', kind: 'event', note: 'The connection closes after the reply and after background tasks.' },
+    { from: 'a2', to: 'b2', label: 'return', kind: 'event', note: 'Function scope: cleanup runs as soon as the route returns.' },
+    { from: 'b2', to: 'c2', label: 'then reply', kind: 'response', note: 'A failed commit in the cleanup can still change the reply to a 500.', set: { c2: 'good' } },
+  ]}
+/>
+
+Is the connection closed before the client gets the answer, or after? You choose with `scope`:
+
+```python
+@app.get('/orders')
+def list_orders(
+    db: Annotated[list, Depends(get_db, scope='function')],
+    tasks: BackgroundTasks,
+) -> dict:
+    print('route runs')
+    tasks.add_task(print, 'background task')
+    return {'orders': db}
+```
+
+A background task is work that runs after the reply, the subject of
+[lesson 10](#/ai/fa-middleware-background). With a line printed as the reply leaves, one request prints:
+
+| `scope='request'` (default) | `scope='function'` |
+|---|---|
+| `open` | `open` |
+| `route runs` | `route runs` |
+| reply sent | `close` |
+| `background task` | reply sent |
+| `close` | `background task` |
+
+Use `'function'` when the cleanup does work the reply depends on, such as a commit. [Postgres](#/ai/fa-database) does
+that. Use the default when the value is still needed while the reply is being sent.
+
+## Swallowed errors
+<StepMeta short="Swallowed" kind="problem" />
+
+<Flow
+  label="An except without raise turns an error into a 500 that leaves no trace in the log"
+  w={24}
+  h={10}
+  nodes={[
+    { id: 'c', label: 'client', x: 0.5, y: 0.6, w: 4, h: 2, kind: 'client' },
+    { id: 'r', label: 'route', x: 10, y: 0.6, w: 4.5, h: 2, kind: 'server' },
+    { id: 'd', label: 'get_db', sub: 'except', x: 10, y: 7.2, w: 4.5, h: 2, kind: 'pattern' },
+    { id: 'l', label: 'server log', x: 19, y: 7.2, w: 4.5, h: 2, kind: 'db' },
+  ]}
+  hops={[
+    { from: 'c', to: 'r', label: 'GET', note: 'The route has a bug and raises KeyError.' },
+    { from: 'r', to: 'd', label: 'KeyError', kind: 'error', note: 'The exception is thrown into the dependency at yield.', set: { r: 'hot' } },
+    { at: 'd', note: 'except rolls back and ends without raise. The error disappears.', set: { d: 'hot' }, tag: { d: 'swallowed' } },
+    { from: 'r', to: 'c', label: '500', kind: 'error', note: 'The client still gets a 500, because there is no result to send.' },
+    { at: 'l', note: 'Nothing was logged but the access line. You cannot tell what broke.', tag: { l: 'empty' } },
+  ]}
+/>
+
+What if the cleanup catches the exception? Here `db` has a `rollback()` method that prints `rollback`:
+
+```python
+def get_db() -> Iterator[Db]:
+    db = Db()
+    try:
+        yield db
+    except Exception:
+        db.rollback()  # and no raise
+
+@app.get('/swallow')
+def swallow(db: Annotated[Db, Depends(get_db)]) -> dict:
+    return {'total': {}['total']}
+```
+
+The client gets `500 Internal Server Error`, and the log shows only this:
+
+```text
+rollback
+INFO:     127.0.0.1:55673 - "GET /swallow HTTP/1.1" 500 Internal Server Error
+```
+
+There is no traceback. Add `raise` as the last line of the `except` block and the log ends with `KeyError: 'total'`,
+with the file and line. An `HTTPException` raised in the route passes through the same `except`, so a swallowed 404
+also reaches the client as a 500.
+
+<Callout kind="rule">In a dependency with yield, every except either raises again or raises a new exception. Use finally for cleanup that needs no reaction.</Callout>
+
+## Recap
+<StepMeta short="Recap" kind="recap" />
+
+<Flow
+  label="The header identifies the customer, the order is checked, the route replies and cleanup runs"
+  w={24}
+  h={10}
+  nodes={[
+    { id: 'c', label: 'Ana', x: 0.5, y: 7.2, w: 3.6, h: 2, kind: 'client' },
+    { id: 'u', label: 'customer', x: 6.9, y: 0.6, w: 3.8, h: 2, kind: 'pattern' },
+    { id: 'o', label: 'own order', x: 13.5, y: 0.6, w: 3.8, h: 2, kind: 'pattern' },
+    { id: 'r', label: 'route', x: 20, y: 7.2, w: 3.6, h: 2, kind: 'server' },
+  ]}
+  hops={[
+    { from: 'c', to: 'u', label: 'GET 42', note: 'The header names Ana.' },
+    { from: 'u', to: 'o', label: 'Ana', kind: 'data', note: 'The order is looked up with her id.' },
+    { from: 'o', to: 'r', label: 'order 42', kind: 'data', note: 'A route that gets an order can trust it.', set: { r: 'good' } },
+    { from: 'r', to: 'c', label: '200', kind: 'response', note: 'Any yield dependency then cleans up, before or after this reply.' },
+  ]}
+/>
+
+A route declares what it needs, and FastAPI provides it. What to remember:
+
+- `Depends(function)` runs the function and passes in its result. Its parameters come from the request.
+- Name the pair with `Annotated` once, as `CustomerDep`.
+- Dependencies form a tree. Each one runs once per request.
+- Put guards in `dependencies=`.
+- `yield` gives setup and cleanup. `scope` decides whether cleanup comes before or after the reply.
+- Never swallow an exception after `yield`.
+
+Some things should not be built per request at all. Next,
+[Settings & Lifespan](#/ai/fa-lifespan-settings).

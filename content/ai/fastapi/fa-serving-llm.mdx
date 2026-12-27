@@ -1,0 +1,496 @@
+---
+title: "Serving a Model Behind an API"
+order: 15
+group: "Serving AI"
+summary: "Put retrieval and a model behind /ask, with limits on time, load and cost."
+minutes: 12
+level: advanced
+status: ready
+learn:
+  - text: The whole path from a question to a checked answer
+    step: 2
+  - text: How to keep client retries inside a time budget
+    step: 3
+  - text: How to turn model errors into one safe 503
+    step: 5
+  - text: How to limit concurrent model calls with max_concurrency
+    step: 6
+  - text: Four gates that bound what a question can cost
+    step: 7
+  - text: What to log about an answer, and what to leave out
+    step: 8
+---
+
+[Streaming](#/ai/fa-streaming) sent a fake answer. Now the service answers for real: it searches the help pages, asks a
+model and returns the answer with its sources.
+
+The pieces already exist. `retrieve()` comes from [Retrieval](#/ai/rag-retrieval), and `SYSTEM` and `build_prompt()`
+from [Grounded Answers](#/ai/rag-grounded-answers). The examples are "Can I return the tote from order 57?", answered
+by section P2, and "Do you ship to Norway?", which no section covers. Model replies shown here are examples.
+
+## The slowest dependency
+<StepMeta short="Slow call" kind="problem" />
+
+<Flow
+  label="A database query takes milliseconds while the model call takes seconds, can fail and costs money"
+  w={24}
+  h={11}
+  nodes={[
+    { id: 'c', label: 'browser', x: 0.5, y: 4.4, w: 4, h: 2.2, kind: 'client' },
+    { id: 's', label: 'shop-ai', sub: 'holds the key', x: 9, y: 4.4, w: 5, h: 2.2, kind: 'server' },
+    { id: 'd', label: 'Postgres', sub: '5 ms', x: 18.5, y: 0.5, w: 5, h: 2.2, kind: 'db' },
+    { id: 'm', label: 'model API', sub: '6 s, paid', x: 18.5, y: 8.3, w: 5, h: 2.2, kind: 'external' },
+  ]}
+  hops={[
+    { from: 'c', to: 's', label: 'question', note: 'The browser talks only to your service.' },
+    { from: 's', to: 'd', label: 'query', kind: 'data', note: 'A query is quick and runs on your own hardware.' },
+    { from: 's', to: 'm', label: 'prompt', note: 'The model call takes about a thousand times as long, on someone else\'s machines.', set: { m: 'active' } },
+    { from: 'm', to: 's', label: 'fail or reply', kind: 'response', note: 'It can be slow, refuse because of load, or fail. Each try is paid work.', tag: { m: 'bill' } },
+    { at: 's', note: 'The API key stays here. A key in the browser would let anyone spend your money.', set: { s: 'good' } },
+  ]}
+/>
+
+What is different about calling a model? Compare it with the database, using illustrative times:
+
+| | Postgres query | Model call |
+|---|---|---|
+| Time | 5 ms | 6 s |
+| Runs on | your server | a provider's service |
+| Fails | rarely | rate limits, overload, timeouts |
+| Cost per call | none extra | paid per token |
+
+A **token** is the unit a model reads and writes, a few characters long. So the route needs limits that a database
+route gets by without: a time budget, a cap on calls at once and a cap on cost. It also means the browser never calls
+the provider itself. The **API key**, the secret that identifies your account, stays in the service's environment.
+
+## The whole path
+<StepMeta short="The path" kind="idea" />
+
+<Flow
+  label="A question is authenticated, validated, retrieved, turned into a prompt, answered and returned with sources"
+  w={24}
+  h={11}
+  nodes={[
+    { id: 'c', label: 'Ana', x: 0.5, y: 0.6, w: 3.6, h: 2.2, kind: 'client' },
+    { id: 'v', label: 'checks', sub: 'token, body', x: 8, y: 0.6, w: 4.5, h: 2.2, kind: 'pattern' },
+    { id: 'r', label: 'retrieve', sub: 'k = 4', x: 17.5, y: 0.6, w: 5, h: 2.2, kind: 'db' },
+    { id: 'p', label: 'prompt', x: 17.5, y: 8, w: 5, h: 2.2, kind: 'pattern' },
+    { id: 'm', label: 'model', x: 8, y: 8, w: 4.5, h: 2.2, kind: 'external' },
+  ]}
+  hops={[
+    { from: 'c', to: 'v', label: 'the tote?', note: 'The login and the 3 to 500 character rule run first. Both are cheap.' },
+    { from: 'v', to: 'r', label: 'question', note: 'Retrieval finds the four nearest help sections.' },
+    { from: 'r', to: 'p', label: 'P2, P1, P3, P4', kind: 'data', note: 'The chunks become labelled sources.' },
+    { from: 'p', to: 'm', label: 'rules + sources', note: 'The model sees the rules, the sources and the question.' },
+    { from: 'm', to: 'c', label: 'AskOut, P2', kind: 'response', note: 'The reply names only the sections that the answer cites.', set: { c: 'good' } },
+  ]}
+/>
+
+What happens between the question and the answer? The work before the model is a dependency. The route calls the model
+and shapes the reply:
+
+```python
+@dataclass
+class Asked:
+    question: str
+    chunks: list[Chunk]
+
+async def prepare(body: AskIn) -> Asked:
+    try:
+        chunks = await run_in_threadpool(retrieve, body.question)
+    except (psycopg.Error, VoyageError):
+        raise HTTPException(503, 'The assistant is unavailable. Try again.')
+    return Asked(body.question, chunks)
+
+AskedDep = Annotated[Asked, Depends(prepare)]
+
+@router.post('/ask')
+async def ask(asked: AskedDep, client: ClientDep) -> AskOut:
+    message = await client.messages.create(
+        model=MODEL, max_tokens=500, system=SYSTEM,
+        messages=[{'role': 'user', 'content': build_prompt(
+            asked.question, asked.chunks)}])
+    text = ''.join(b.text for b in message.content if b.type == 'text')
+    cited = set(re.findall(r'\[(\w+)\]', text))
+    return AskOut(answer=text, sources=[
+        c.section for c in asked.chunks if c.section in cited])
+```
+
+The router carries `dependencies=[Depends(current_customer)]`, so nothing runs without a login. `retrieve` is a
+blocking function, so it goes to the [threadpool](#/ai/fa-async). A failed search, in Postgres or in Voyage
+(`VoyageError` comes from `voyageai.error`), is a 503 too. The model was told to cite labels such as `[P2]`, and
+`sources` keeps the sections that appear. Example replies:
+
+```text
+tote    {"answer": "Unused items can be returned within 30 days [P2].",
+         "sources": ["P2"]}
+Norway  {"answer": "The help pages do not cover that. Shall I ask a person?",
+         "sources": []}
+```
+
+## One client
+<StepMeta short="One client" kind="technique" />
+
+<Flow
+  label="One shared client retries inside a total budget of 45 seconds"
+  w={24}
+  h={10}
+  nodes={[
+    { id: 'r', label: 'ask', sub: 'budget 45 s', x: 0.5, y: 3.8, w: 5, h: 2.4, kind: 'server' },
+    { id: 'c', label: 'client', sub: '30 s, 2 retries', x: 9.5, y: 3.8, w: 5.5, h: 2.4, kind: 'pattern' },
+    { id: 'm', label: 'model API', x: 19, y: 3.8, w: 4.5, h: 2.4, kind: 'external' },
+  ]}
+  hops={[
+    { from: 'r', to: 'c', label: 'create', note: 'The route uses the client that was opened at startup.' },
+    { from: 'c', to: 'm', label: 'try 1', note: 'The first attempt.' },
+    { from: 'm', to: 'c', label: '529 overloaded', kind: 'error', note: 'A temporary failure. The client waits a moment.' },
+    { from: 'c', to: 'm', label: 'try 2', note: 'It tries again by itself, up to two more times.' },
+    { from: 'm', to: 'c', label: '200', kind: 'response', note: 'The reply arrives inside the budget, so the route never saw the failure.', set: { m: 'good' } },
+    { at: 'r', note: 'Had the budget run out first, the route would have stopped all attempts.', tag: { r: 'deadline' } },
+  ]}
+/>
+
+How long may a question take? Create the client once, in a [lifespan dependency](#/ai/fa-lifespan-settings), and give
+it limits:
+
+```python
+async def open_client() -> AsyncIterator[AsyncAnthropic]:
+    async with AsyncAnthropic(timeout=30.0, max_retries=2) as client:
+        yield client
+
+ClientDep = Annotated[
+    AsyncAnthropic, Depends(open_client, scope='lifespan')]
+```
+
+`AsyncAnthropic` reads the key from the `ANTHROPIC_API_KEY` environment variable. Without settings, its timeout is 10
+minutes, far longer than a customer waits. It already retries rate limits, server errors, connection errors and
+timeouts, twice by default, with a growing pause. So do not write a second retry loop around it.
+
+The timeout applies to each attempt. Three attempts of 30 seconds can take 90. Put a **budget** for the whole call
+around it, inside the route:
+
+```python
+async with asyncio.timeout(45):
+    message = await client.messages.create(...)
+```
+
+When 45 seconds pass, the block raises `TimeoutError` and abandons the attempt in progress. This covers `/ask` only.
+On the stream, the client's 30 seconds limits the silence between pieces. Check a deadline after each piece, and raise
+`TimeoutError` when it has passed.
+
+## Streaming the reply
+<StepMeta short="Stream it" kind="technique" />
+
+<Flow
+  label="Text chunks from the SDK become token events, and the final message becomes the done event"
+  w={24}
+  h={10}
+  nodes={[
+    { id: 'm', label: 'model API', x: 0.5, y: 3.8, w: 4.5, h: 2.4, kind: 'external' },
+    { id: 's', label: 'stream_answer', sub: 'llm.py', x: 9.5, y: 3.8, w: 5, h: 2.4, kind: 'pattern' },
+    { id: 'c', label: 'browser', x: 19, y: 3.8, w: 4.5, h: 2.4, kind: 'client' },
+  ]}
+  hops={[
+    { from: 's', to: 'c', label: 'sources', kind: 'event', note: 'Retrieval is done, so the sections go out before the model starts.' },
+    { from: 'm', to: 's', label: 'text chunk', kind: 'data', note: 'The SDK parses the provider\'s events and gives you plain text.' },
+    { from: 's', to: 'c', label: 'token', kind: 'response', note: 'Each chunk becomes one event of your own.' },
+    { from: 'm', to: 's', label: 'final message', kind: 'data', note: 'At the end you get the whole message, with stop reason and token counts.' },
+    { from: 's', to: 'c', label: 'done', kind: 'response', note: 'The stop reason tells the browser whether the answer was cut short.', set: { c: 'good' } },
+  ]}
+/>
+
+How does the model's stream become your stream? `client.messages.stream()` gives text pieces as they arrive and the
+complete message at the end. Keep that in one function:
+
+```python
+async def stream_answer(
+    client: AsyncAnthropic, prompt: str,
+) -> AsyncIterator[str | Message]:
+    async with client.messages.stream(
+        model=MODEL, max_tokens=500, system=SYSTEM,
+        messages=[{'role': 'user', 'content': prompt}],
+    ) as stream:
+        async for text in stream.text_stream:
+            yield text
+        yield await stream.get_final_message()
+```
+
+The route sends `sources` first, then turns every `str` into a `token` event and reads the `Message` for `done`:
+
+```python
+    async for item in stream_answer(client, prompt):
+        if isinstance(item, Message):
+            message = item
+            continue
+        yield ServerSentEvent(event='token', data={'text': item})
+    yield ServerSentEvent(
+        event='done', data={'stop_reason': message.stop_reason})
+```
+
+Here `sources` lists every section given to the model, such as `["P2","P1","P3","P4"]`, because nothing is cited yet
+when it leaves. The browser links the labels that appear in the text. A `stop_reason` of `max_tokens` means the answer
+hit the limit, so mark it as cut off. Leaving the `async with` block, also by
+[cancellation](#/ai/fa-streaming), closes the provider's stream.
+
+## Mapping failures
+<StepMeta short="Failures" kind="case" />
+
+<Flow
+  label="Rate limit, timeout and server error all become the same 503 without vendor text"
+  w={24}
+  h={11}
+  nodes={[
+    { id: 'a', label: 'rate limit', x: 0.5, y: 0.6, w: 5, h: 2, kind: 'external' },
+    { id: 'b', label: 'timeout', x: 0.5, y: 4.4, w: 5, h: 2, kind: 'external' },
+    { id: 'e', label: 'server error', x: 0.5, y: 8.2, w: 5, h: 2, kind: 'external' },
+    { id: 'h', label: 'one handler', x: 10, y: 4.4, w: 5, h: 2, kind: 'pattern' },
+    { id: 'c', label: 'browser', x: 19, y: 4.4, w: 4.5, h: 2, kind: 'client' },
+  ]}
+  hops={[
+    { from: 'a', to: 'h', label: '429', kind: 'error', note: 'The provider says you are sending too much.' },
+    { from: 'b', to: 'h', label: 'no reply', kind: 'error', note: 'Or nothing comes back in time.' },
+    { from: 'e', to: 'h', label: '500 or 529', kind: 'error', note: 'Or the provider fails.' },
+    { at: 'h', note: 'The handler logs the exception type for you.', tag: { h: 'logged' } },
+    { from: 'h', to: 'c', label: '503', kind: 'response', note: 'The customer gets one calm message, with no vendor text or account detail.', set: { c: 'good' } },
+  ]}
+/>
+
+What does the customer see when the model call fails? The same thing in every case. Each of the SDK's errors, such as
+`RateLimitError`, `APITimeoutError` and `APIStatusError`, is a subclass of `APIError`, so one handler covers them:
+
+```python
+@app.exception_handler(APIError)
+@app.exception_handler(TimeoutError)
+def model_unavailable(request: Request, exc: Exception) -> JSONResponse:
+    log.warning('model call failed: %s', type(exc).__name__)
+    return JSONResponse(
+        {'detail': 'The assistant is unavailable. Try again.'},
+        status_code=503)
+```
+
+With a stub provider, a 429 and a 529 were each tried 3 times before the 503. A wrong key was tried once, because
+retrying cannot fix it. It gives the same 503, so read your logs: `AuthenticationError` is your bug.
+
+On the stream, the `200` is already out. Catch `(APIError, TimeoutError)` inside the generator and yield the `error` event from
+[Streaming](#/ai/fa-streaming). Do not put the exception's text in either reply.
+[Errors & Limits](#/ai/claude-errors-limits) lists the errors, and
+[Retry & Circuit Breaker](#/backend/dp-retry-circuit-breaker) covers what to do when failures last.
+
+## Too many at once
+<StepMeta short="Slots" kind="solution" />
+
+<Flow
+  label="Twenty slots are taken, and request twenty-one waits until one is free"
+  w={24}
+  h={10}
+  nodes={[
+    { id: 'c', label: 'request 21', x: 0.5, y: 3.8, w: 4.5, h: 2.4, kind: 'client' },
+    { id: 's', label: 'SlotDep', sub: '20 slots', x: 9.5, y: 3.8, w: 5, h: 2.4, kind: 'pattern' },
+    { id: 'm', label: 'model API', x: 19, y: 3.8, w: 4.5, h: 2.4, kind: 'external' },
+  ]}
+  hops={[
+    { from: 's', to: 'm', label: '20 calls', note: 'Twenty answers are being written.', tag: { s: '20 of 20' } },
+    { from: 'c', to: 's', label: 'wait', note: 'The next request waits for a slot. It holds no thread while it waits.', set: { c: 'hot' } },
+    { from: 'm', to: 's', label: 'one ends', kind: 'response', note: 'The slot is held until the whole stream has been sent.', tag: { s: '19 of 20' } },
+    { from: 's', to: 'm', label: 'call 21', note: 'The waiting request gets the slot and starts.', set: { c: 'good' }, tag: { s: '20 of 20' } },
+  ]}
+/>
+
+What if 200 customers ask at the same moment? Without a limit, you send 200 calls, hit the provider's rate limit and
+fail many of them. A dependency with `yield` and `max_concurrency` acts as a set of **slots**:
+
+```python
+async def model_slot() -> AsyncIterator[None]:
+    yield
+
+SlotDep = Annotated[None, Depends(model_slot, max_concurrency=20)]
+
+@router.post('/ask')
+async def ask(
+    asked: AskedDep, slot: SlotDep, client: ClientDep,
+) -> AskOut:
+    ...
+```
+
+A request takes a slot before the route runs. It gives it back when the dependency's cleanup runs, which with the
+default request scope is after the reply, or the whole stream, has been sent. Use the same `SlotDep` on both routes so
+that they share the 20. With the limit set to 2, three streams of 1.5 seconds ended after 1.5, 1.5 and 3.1 seconds.
+
+Declare `slot` after `asked`, so that a slot is not held during retrieval. A waiting request waits as long as it takes,
+so the browser needs its own timeout. The limit is per process: 4 workers allow 80 calls.
+
+## Bounding cost
+<StepMeta short="Cost gates" kind="solution" />
+
+<Flow
+  label="A question passes four gates: length, chunk count, reply length and a daily count"
+  w={24}
+  h={10}
+  nodes={[
+    { id: 'a', label: 'length', sub: '500 chars', x: 0.3, y: 3.8, w: 3.7, h: 2.4, kind: 'pattern' },
+    { id: 'b', label: 'daily count', sub: '20', x: 6.9, y: 3.8, w: 3.7, h: 2.4, kind: 'db' },
+    { id: 'c', label: 'chunks', sub: 'k = 4', x: 13.5, y: 3.8, w: 3.7, h: 2.4, kind: 'pattern' },
+    { id: 'd', label: 'reply', sub: '500 tokens', x: 20.1, y: 3.8, w: 3.7, h: 2.4, kind: 'external' },
+  ]}
+  hops={[
+    { from: 'a', to: 'b', label: 'short', note: 'A longer question is a 422 before anything costs money.' },
+    { from: 'b', to: 'c', label: 'under 20', note: 'Question 21 of the day is a 429, before retrieval.', set: { b: 'good' } },
+    { from: 'c', to: 'd', label: '4 sections', kind: 'data', note: 'A fixed k bounds how much text goes in.' },
+    { at: 'd', note: 'max_tokens bounds how much comes out.', set: { d: 'good' } },
+  ]}
+/>
+
+How large can the bill for one customer get? As large as you let it. Four gates give it a ceiling:
+
+| Gate | Limit | Stops |
+|---|---|---|
+| Question length | 500 characters (422) | huge inputs |
+| Questions per day | 20 (429) | a script in a loop |
+| Retrieved chunks | `k = 4` | an ever-growing prompt |
+| Reply length | `max_tokens=500` | endless answers |
+
+The daily count must be shared by all workers, so it lives in Postgres, in a table `ask_usage` with the key
+`(customer_id, day)`:
+
+```sql
+CREATE TABLE ask_usage (customer_id bigint NOT NULL, day date NOT NULL,
+  asked int NOT NULL, PRIMARY KEY (customer_id, day));
+```
+
+Put it in `schema.sql`, and add it to the `TRUNCATE` in `seed.sql`.
+
+```python
+COUNT = '''INSERT INTO ask_usage (customer_id, day, asked)
+VALUES (%s, current_date, 1)
+ON CONFLICT (customer_id, day) DO UPDATE SET asked = ask_usage.asked + 1
+WHERE ask_usage.asked < 20 RETURNING asked'''
+
+async def count_question(
+    body: AskIn, customer: CustomerDep, pool: PoolDep,
+) -> str:
+    async with pool.connection() as conn:
+        cur = await conn.execute(COUNT, (customer['id'],))
+        if await cur.fetchone() is None:
+            raise HTTPException(429, 'Daily question limit reached')
+    return body.question
+```
+
+The statement counts and checks in one step, so two requests cannot both take the last place. `prepare` now takes
+`question: Annotated[str, Depends(count_question)]` instead of `body` and passes it to `retrieve`, so the count comes before retrieval. An invalid
+body is not counted. A question the model fails to answer is. [Cost & Batches](#/ai/claude-cost-batches) covers prices.
+
+## What to record
+<StepMeta short="Logging" kind="technique" />
+
+<Flow
+  label="One log line collects the request id, sections, token counts, first token time and stop reason"
+  w={24}
+  h={10}
+  nodes={[
+    { id: 'r', label: 'stream route', x: 0.5, y: 3.8, w: 5, h: 2.4, kind: 'server' },
+    { id: 'l', label: 'log line', sub: 'one per answer', x: 17, y: 3.8, w: 6.5, h: 2.4, kind: 'db' },
+  ]}
+  hops={[
+    { from: 'r', to: 'l', label: 'req_8f2a', kind: 'data', note: 'The request id links this line to the rest of the request.', tag: { l: 'id' } },
+    { from: 'r', to: 'l', label: 'P2,P1,P3,P4', kind: 'data', note: 'The sections explain what the model was given.', tag: { l: 'sections' } },
+    { from: 'r', to: 'l', label: 'first token', kind: 'data', note: 'The time to the first token is what the customer felt.', tag: { l: 'timing' } },
+    { from: 'r', to: 'l', label: 'tokens, stop', kind: 'data', note: 'Token counts become the bill, and the stop reason shows cut answers.', set: { l: 'good' }, tag: { l: 'complete' } },
+  ]}
+/>
+
+When a customer says an answer was wrong or slow, what will you wish you had written down? One line per answer. Write
+it in a `finally`, so that failed and abandoned answers leave a line too:
+
+```python
+    start, first, message = time.perf_counter(), None, None
+    try:
+        ...  # the loop sets first on the first piece, and message at the end
+    finally:
+        usage = message.usage if message else None
+        log.info(
+            'ask id=%s sections=%s in=%s out=%s first=%.2f stop=%s',
+            request.state.request_id, ','.join(sections),
+            usage.input_tokens if usage else '-',
+            usage.output_tokens if usage else '-',
+            first or -1, message.stop_reason if message else '-')
+```
+
+Here `log` is the `shop_ai` logger from [Login](#/ai/fa-auth-jwt), so its `info` lines need the same `basicConfig` call.
+With a stub model, one complete answer logs a line like this:
+
+```text
+ask id=req_8f2a sections=P2,P1,P3,P4 in=182 out=21 first=0.31 stop=end_turn
+```
+
+A line with `stop=-` never finished. The question and the answer are **not** in the line: customers type names,
+addresses and order details. If you must keep them for review, store them apart, with access rules and a deletion date.
+The [timing middleware](#/ai/fa-middleware-background) cannot measure this, because it stops when the stream starts.
+[RAG in Production](#/ai/rag-production) covers what to watch across many answers, and
+[Safety & Guardrails](#/ai/genai-safety-guardrails) covers what users may try.
+
+## An agent behind it
+<StepMeta short="Agent" kind="case" />
+
+<Flow
+  label="An agent replaces the single model call and keeps the same events, and long work becomes a job with a status address"
+  w={24}
+  h={11}
+  nodes={[
+    { id: 'c', label: 'browser', x: 0.5, y: 0.8, w: 4, h: 2.4, kind: 'client' },
+    { id: 'a', label: 'agent', sub: 'loop + tools', x: 10, y: 0.8, w: 4.5, h: 2.4, kind: 'pattern' },
+    { id: 'j', label: 'job + status', sub: 'long runs', x: 10, y: 7.8, w: 4.5, h: 2.4, kind: 'queue' },
+    { id: 't', label: 'tools', sub: 'orders, search', x: 19, y: 0.8, w: 4.5, h: 2.4, kind: 'server' },
+  ]}
+  hops={[
+    { from: 'c', to: 'a', label: '/ask/stream', note: 'The same route and the same request.' },
+    { from: 'a', to: 't', label: 'tool calls', kind: 'data', note: 'An agent may look up an order before it answers. That takes several model calls.' },
+    { from: 'a', to: 'c', label: 'same events', kind: 'response', note: 'The browser still gets sources, token and done, so it does not change.', set: { a: 'good' } },
+    { from: 'c', to: 'j', label: 'long task', note: 'Work that takes minutes should not depend on one open connection.' },
+    { from: 'j', to: 'c', label: '202 + URL', kind: 'response', note: 'The reply is an address where the browser can ask for progress.', set: { j: 'good' } },
+  ]}
+/>
+
+What changes if the single model call becomes an **agent**, a loop in which the model calls tools until it has an
+answer? Less than you might expect. The route, the login, the gates and the four event names stay. The generator reads
+from the agent in place of `stream_answer`, as in [LangGraph Streaming](#/ai/lg-streaming).
+
+Three limits need another look:
+
+- One question now costs several model calls, so count and log each one.
+- The 45 second budget covers the whole loop, not one call.
+- A run of minutes is a poor fit for an open request. Start a [job](#/backend/background-jobs), answer `202 Accepted`
+  with a status URL, and let the browser poll it.
+
+A tool that reads orders must take the customer from the token, never from the model's arguments.
+
+## Recap
+<StepMeta short="Recap" kind="recap" />
+
+<Flow
+  label="The question passes the gates and retrieval, the model answers, and the reply returns with a log line"
+  w={24}
+  h={10}
+  nodes={[
+    { id: 'c', label: 'Ana', x: 0.5, y: 6.8, w: 3.6, h: 2.4, kind: 'client' },
+    { id: 'g', label: 'gates', x: 6.8, y: 0.8, w: 4, h: 2.4, kind: 'pattern' },
+    { id: 'r', label: 'retrieve', x: 13.6, y: 0.8, w: 4.2, h: 2.4, kind: 'db' },
+    { id: 'm', label: 'model', x: 20, y: 6.8, w: 3.6, h: 2.4, kind: 'external' },
+  ]}
+  hops={[
+    { from: 'c', to: 'g', label: 'question', note: 'Login, length and daily count.' },
+    { from: 'g', to: 'r', label: 'allowed', kind: 'data', note: 'Four sections are retrieved.' },
+    { from: 'r', to: 'm', label: 'prompt', note: 'A slot is taken, and the budget starts.' },
+    { from: 'm', to: 'c', label: 'answer, P2', kind: 'response', note: 'The reply goes out whole or as a stream, and one line is logged.', set: { c: 'good' } },
+  ]}
+/>
+
+Treat the model as a slow, paid, unreliable service, and wrap it in limits. What to remember:
+
+- Retrieve and check in dependencies, then call the model.
+- One client per process. Let the SDK retry, and set a total budget.
+- Every model error becomes one 503, or one `error` event.
+- `max_concurrency` on a request-scoped `yield` dependency caps calls in flight.
+- Bound the question, the chunks, the reply and the questions per day.
+- Log ids, sections, tokens and timing, not the words.
+
+The service works on your laptop. Next, [Deployment](#/ai/fa-deployment).

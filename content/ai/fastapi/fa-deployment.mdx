@@ -1,0 +1,432 @@
+---
+title: "Deployment"
+order: 16
+group: "Serving AI"
+summary: "Package the service, size it, put it behind a proxy and restart it without cutting answers."
+minutes: 12
+level: advanced
+status: ready
+learn:
+  - text: How to build a small image that runs as an ordinary user
+    step: 2
+  - text: How processes multiply database connections and model calls
+    step: 4
+  - text: How the service learns the public address from a proxy
+    step: 5
+  - text: What a liveness check and a readiness check should touch
+    step: 6
+  - text: How to stop without cutting answers that are still streaming
+    step: 7
+  - text: How to export traces with the built-in OpenTelemetry
+    step: 9
+---
+
+`shop-ai` [answers questions](#/ai/fa-serving-llm) on your laptop. This lesson puts it on a server that restarts,
+updates and fails without customers noticing.
+
+The example is one `shop-ai` container with 4 processes, each with a database pool of 5 connections and 20 model
+slots. The Dockerfile and settings follow the FastAPI, uvicorn and Docker documentation. Docker was not run for this
+lesson. The server behaviour shown was run with uvicorn directly.
+
+## Works on my laptop
+<StepMeta short="Laptop only" kind="problem" />
+
+<Flow
+  label="The development server listens only on localhost, so a request from another machine is refused"
+  w={24}
+  h={10}
+  nodes={[
+    { id: 'o', label: 'colleague', sub: 'another machine', x: 0.5, y: 0.8, w: 5, h: 2.4, kind: 'client' },
+    { id: 'y', label: 'you', sub: 'same machine', x: 0.5, y: 6.8, w: 5, h: 2.4, kind: 'client' },
+    { id: 's', label: 'fastapi dev', sub: '127.0.0.1:8000', x: 15, y: 3.8, w: 6.5, h: 2.4, kind: 'server' },
+  ]}
+  hops={[
+    { from: 'y', to: 's', label: 'localhost', note: 'From the same machine it answers.', set: { s: 'good' } },
+    { from: 'o', to: 's', label: 'your IP :8000', kind: 'error', note: 'From outside, nothing listens on that address. The connection is refused.', set: { o: 'hot' } },
+    { at: 's', note: 'It also reloads on every file change. Both choices suit a laptop, not a server.', tag: { s: 'reload on' } },
+    { from: 'o', to: 's', label: '0.0.0.0', note: 'fastapi run listens on all interfaces and does not reload.', set: { o: 'good' }, tag: { s: 'fastapi run' } },
+  ]}
+/>
+
+Why can nobody else reach your running service? `fastapi dev` listens on `127.0.0.1`, the **loopback** address that
+only the same machine can use. That is on purpose.
+
+| Command | Listens on | Reloads on change | Use |
+|---|---|---|---|
+| `fastapi dev` | `127.0.0.1` | yes | your laptop |
+| `fastapi run` | `0.0.0.0` | no | a server or container |
+
+`0.0.0.0` means every network interface of the machine. Both use port 8000 unless you say otherwise. A container has
+its own loopback, so a `dev` server inside one is unreachable from outside it.
+
+## The image
+<StepMeta short="Image" kind="technique" />
+
+<Flow
+  label="A code change rebuilds only the last layers, while the installed packages come from the cache"
+  w={24}
+  h={11}
+  nodes={[
+    { id: 'b', label: 'python:3.12-slim', x: 0.5, y: 0.8, w: 6, h: 2.2, kind: 'plain' },
+    { id: 'r', label: 'requirements', sub: 'copy + install', x: 9.5, y: 0.8, w: 5.5, h: 2.2, kind: 'cache' },
+    { id: 'k', label: 'your code', sub: 'copy', x: 18, y: 0.8, w: 5.5, h: 2.2, kind: 'pattern' },
+    { id: 'i', label: 'image', sub: 'user app', x: 9.5, y: 8, w: 5.5, h: 2.2, kind: 'server' },
+  ]}
+  hops={[
+    { from: 'b', to: 'r', label: 'layer', kind: 'data', note: 'Start from a small official Python image.' },
+    { from: 'r', to: 'k', label: 'layer', kind: 'data', note: 'Dependencies are installed before the code is copied.' },
+    { from: 'k', to: 'i', label: 'build', kind: 'data', note: 'The result runs as an ordinary user, not as root.', set: { i: 'good' } },
+    { at: 'r', note: 'Next build: only the code changed, so this layer is reused and nothing is downloaded.', tag: { r: 'cached' }, set: { r: 'good' } },
+  ]}
+/>
+
+How do you ship the service with everything it needs? Build a **container image**, a packaged filesystem plus the
+command that starts the program:
+
+```dockerfile
+FROM python:3.12-slim
+WORKDIR /code
+COPY requirements.txt .
+RUN pip install --no-cache-dir -r requirements.txt
+COPY pyproject.toml .
+COPY shop_ai ./shop_ai
+RUN useradd --create-home --uid 10001 app
+USER app
+CMD ["fastapi", "run"]
+```
+
+`requirements.txt` lists `fastapi[standard]`, `anthropic`, `psycopg[binary,pool]` and the rest, with pinned versions.
+`pyproject.toml` tells the CLI where the app is:
+
+```toml
+[tool.fastapi]
+entrypoint = "shop_ai.main:app"
+```
+
+Each instruction makes a **layer**, and Docker reuses a layer whose inputs did not change. So the slow install sits
+above the code. `CMD` uses the **exec form**, a JSON list, so that your program receives stop signals itself. Only
+named files are copied, so a local `.env` stays out. See
+[Dockerfile Instructions](#/devops/docker-dockerfile-instructions) and
+[Image Security](#/devops/docker-image-security).
+
+## How many processes
+<StepMeta short="Processes" kind="idea" />
+
+<Flow
+  label="One host runs four worker processes in one container, while a cluster runs four containers with one process each"
+  w={24}
+  h={11}
+  zones={[
+    { x: 0.5, y: 0.3, w: 23, h: 4.8, title: 'one host' },
+    { x: 0.5, y: 5.8, w: 23, h: 4.8, title: 'a cluster' },
+  ]}
+  nodes={[
+    { id: 'a', label: 'container', x: 1.5, y: 1.8, w: 4.5, h: 2.2, kind: 'server' },
+    { id: 'w', label: '4 workers', sub: '--workers 4', x: 17, y: 1.8, w: 5.5, h: 2.2, kind: 'worker' },
+    { id: 'l', label: 'balancer', x: 1.5, y: 7.3, w: 4.5, h: 2.2, kind: 'pattern' },
+    { id: 'p', label: '4 containers', sub: '1 process each', x: 17, y: 7.3, w: 5.5, h: 2.2, kind: 'worker' },
+  ]}
+  hops={[
+    { from: 'a', to: 'w', label: 'starts', kind: 'event', note: 'On one machine, one container starts four copies of the app.' },
+    { at: 'w', note: 'A parent process supervises them, and they share one listening port.', set: { w: 'good' } },
+    { from: 'l', to: 'p', label: 'spreads', note: 'On a cluster, the platform runs copies of the container.' },
+    { at: 'p', note: 'It restarts and adds them one by one, so each needs just one process.', set: { p: 'good' } },
+  ]}
+/>
+
+How many copies of the app should run? A Python process runs your async code on one core. To use 4 cores, run 4
+**worker processes**, separate copies of the app that share the incoming requests.
+
+- **One host**, such as a single virtual machine with Docker: add `--workers 4` to the command.
+- **A cluster**, such as Kubernetes: run one process per container and ask for 4 containers. The platform already
+  restarts, spreads and scales containers.
+
+```bash
+fastapi run --workers 4
+```
+
+Each worker runs startup by itself. In a test with `--workers 4`, the log showed
+`Application startup complete.` four times. The old `uvicorn-gunicorn-fastapi` image, which managed workers for you,
+is deprecated: build from the official Python image.
+
+## Do the sums
+<StepMeta short="The sums" kind="case" />
+
+<Flow
+  label="Four processes with five connections and twenty slots each add up to twenty connections and eighty model calls"
+  w={24}
+  h={11}
+  nodes={[
+    { id: 'w', label: '4 processes', x: 0.5, y: 4.4, w: 5, h: 2.2, kind: 'worker' },
+    { id: 'p', label: 'Postgres', sub: 'limit 100', x: 18, y: 0.8, w: 5.5, h: 2.2, kind: 'db' },
+    { id: 'm', label: 'model API', sub: 'rate limit', x: 18, y: 8, w: 5.5, h: 2.2, kind: 'external' },
+  ]}
+  hops={[
+    { from: 'w', to: 'p', label: '4 x 5 = 20', kind: 'data', note: 'Each process opens its own pool.', tag: { p: '20 used' } },
+    { from: 'w', to: 'm', label: '4 x 20 = 80', note: 'Each process has its own 20 slots.', tag: { m: '80 calls' } },
+    { at: 'p', note: 'A deploy that starts new processes before old ones stop doubles the number for a while.', tag: { p: '40 used' }, set: { p: 'hot' } },
+    { at: 'w', note: 'So count the worst case, not the normal one.', set: { w: 'good' } },
+  ]}
+/>
+
+What does 4 processes mean for the things they use? Pools and limits are **per process**, so multiply:
+
+| Resource | Per process | 4 processes | During a deploy, 8 |
+|---|---|---|---|
+| Pool connections | 5 | 20 | 40 |
+| Model calls at once | 20 | 80 | 160 |
+
+Postgres accepts 100 connections by default, shared with every other service, such as `shop-api`. Also count what
+opens connections outside the pool. The `retrieve()` from the [RAG module](#/ai/rag-retrieval) connects for each call,
+so busy threads add to the total. Give it a pool, or leave room.
+
+The model calls count against your account's rate limit. If 80 at once is more than you are allowed, lower
+`max_concurrency`. The daily question count stays correct, because it lives in Postgres.
+
+## Behind a proxy
+<StepMeta short="Proxy" kind="case" />
+
+<Flow
+  label="The proxy takes HTTPS and forwards HTTP, and the service trusts its forwarded headers"
+  w={24}
+  h={10}
+  nodes={[
+    { id: 'c', label: 'browser', x: 0.5, y: 3.8, w: 4, h: 2.4, kind: 'client' },
+    { id: 'p', label: 'proxy', sub: '10.0.0.5', x: 10, y: 3.8, w: 4.5, h: 2.4, kind: 'worker' },
+    { id: 's', label: 'shop-ai', x: 19.5, y: 3.8, w: 4, h: 2.4, kind: 'server' },
+  ]}
+  hops={[
+    { from: 'c', to: 'p', label: 'https', note: 'Encryption ends at the proxy.' },
+    { from: 'p', to: 's', label: 'http + headers', note: 'The inner request is plain HTTP, with X-Forwarded-Proto: https and the real client address.' },
+    { at: 's', note: 'The sender is trusted, so the service believes the headers and builds https links.', set: { s: 'good' }, tag: { s: 'https' } },
+    { from: 's', to: 'p', label: 'events', kind: 'response', note: 'The stream must pass the proxy without buffering.' },
+    { from: 'p', to: 'c', label: 'token', kind: 'response', note: 'Each event reaches Ana as it is written.', set: { c: 'good' } },
+  ]}
+/>
+
+The service sits behind a **proxy**, a server that receives HTTPS and passes plain HTTP inward. How does the app know
+the original request was `https`? The proxy says so in `X-Forwarded-*` headers. Uvicorn believes them only from
+addresses you list:
+
+```bash
+uvicorn shop_ai.main:app --host 0.0.0.0 --port 8000 \
+  --forwarded-allow-ips 10.0.0.5 --root-path /ai
+```
+
+The default list is `127.0.0.1,::1`, so a proxy on another machine is ignored until you add it. The environment
+variable `FORWARDED_ALLOW_IPS` sets the same list. A test route that returns `request.url` showed the difference for
+the same headers:
+
+```text
+sender trusted       https://shop.example.com/where
+sender not trusted   http://shop.example.com/where
+```
+
+`--root-path /ai` tells the app that the proxy serves it under `/ai` and strips that prefix. Use the option, not
+`FastAPI(root_path=...)`, which is deprecated. Check that `/ask/stream` arrives in pieces:
+[some proxies buffer](#/ai/fa-streaming) until told not to. See [Proxies & TLS](#/devops/ops-proxies-tls).
+
+## Alive or ready
+<StepMeta short="Health checks" kind="technique" />
+
+<Flow
+  label="With the database down, liveness still passes and readiness fails, so traffic stops but nothing restarts"
+  w={24}
+  h={11}
+  nodes={[
+    { id: 'k', label: 'platform', x: 0.5, y: 4.4, w: 4.5, h: 2.2, kind: 'worker' },
+    { id: 'h', label: '/healthz', sub: 'touches nothing', x: 10, y: 0.8, w: 5.5, h: 2.2, kind: 'server' },
+    { id: 'r', label: '/readyz', sub: 'SELECT 1', x: 10, y: 8, w: 5.5, h: 2.2, kind: 'server' },
+    { id: 'd', label: 'Postgres', x: 19, y: 8, w: 4.5, h: 2.2, kind: 'db' },
+  ]}
+  hops={[
+    { at: 'd', note: 'The database goes down.', set: { d: 'down' } },
+    { from: 'k', to: 'h', label: 'alive?', note: 'The process answers, so restarting it would fix nothing.', set: { h: 'good' } },
+    { from: 'k', to: 'r', label: 'ready?', note: 'This check needs the database.' },
+    { from: 'r', to: 'd', label: 'SELECT 1', kind: 'data', note: 'The query fails.', set: { r: 'hot' } },
+    { from: 'r', to: 'k', label: '503', kind: 'error', note: 'The platform stops sending requests here until the check passes again.', tag: { k: 'no traffic' } },
+  ]}
+/>
+
+How does the platform know whether a process is well? It asks over HTTP. There are two questions, with two answers:
+
+- **Liveness**: is the process working at all? If not, restart it.
+- **Readiness**: can it serve a request now? If not, send requests elsewhere.
+
+```python
+@app.get('/healthz')
+async def healthz() -> dict[str, str]:
+    return {'status': 'ok'}
+
+@app.get('/readyz')
+async def readyz(pool: PoolDep) -> dict[str, str]:
+    try:
+        async with pool.connection(timeout=2) as conn:
+            await conn.execute('SELECT 1')
+    except psycopg.Error:
+        raise HTTPException(503, 'Database unavailable')
+    return {'status': 'ok'}
+```
+
+With Postgres stopped, `/healthz` still returned 200 and `/readyz` returned 503 with
+`{"detail":"Database unavailable"}`. Both routes have no login. Neither calls the model: a paid call every few
+seconds is waste, and a provider's bad hour would take your whole service out. See
+[Probes & Lifecycle](#/devops/k8s-probes-lifecycle).
+
+## Stopping cleanly
+<StepMeta short="Stopping" kind="solution" />
+
+<Flow
+  label="After the stop signal no new requests arrive, open streams finish, then the pool closes"
+  w={24}
+  h={10}
+  nodes={[
+    { id: 'k', label: 'platform', sub: 'kills at 40 s', x: 0.5, y: 3.8, w: 5, h: 2.4, kind: 'worker' },
+    { id: 's', label: 'uvicorn', sub: 'drains up to 30 s', x: 9.5, y: 3.8, w: 5.5, h: 2.4, kind: 'server' },
+    { id: 'p', label: 'pool', x: 19, y: 3.8, w: 4.5, h: 2.4, kind: 'db' },
+  ]}
+  hops={[
+    { from: 'k', to: 's', label: 'SIGTERM', kind: 'event', note: 'The platform asks the process to stop.' },
+    { at: 's', note: 'It stops accepting connections at once.', tag: { s: 'no new ones' } },
+    { at: 's', note: 'Answers that are streaming continue to their done event.', tag: { s: 'draining' }, set: { s: 'active' } },
+    { from: 's', to: 'p', label: 'close', kind: 'event', note: 'Then the lifespan cleanup closes the pool and the client.', set: { p: 'good' } },
+    { from: 's', to: 'k', label: 'exit', kind: 'response', note: 'The process is gone before the platform has to kill it.', set: { k: 'good' } },
+  ]}
+/>
+
+A deploy stops the old process while Ana's answer is half written. What happens to it? On `SIGTERM`, the signal that
+asks a process to stop, uvicorn refuses new connections, waits for open requests, then runs the shutdown cleanup. Set
+how long it waits. Only the `uvicorn` command has that option, so change the last line of the Dockerfile:
+
+```dockerfile
+CMD ["uvicorn", "shop_ai.main:app", "--host", "0.0.0.0", "--port", "8000", \
+     "--timeout-graceful-shutdown", "30"]
+```
+
+On one host, also add `"--workers", "4"`. Without the timeout option, uvicorn waits with no limit. A test stream of 4 seconds, stopped at its start, finished under a limit of
+30. Under a limit of 1 it was cut, and the log said:
+
+```text
+ERROR:    Cancel 1 running task(s), timeout graceful shutdown exceeded
+```
+
+The platform has its own timer, after which it kills the process. Keep it longer than yours: `docker stop` waits 10
+seconds by default, so use `docker stop -t 40`. In Kubernetes, set `terminationGracePeriodSeconds: 40`. See
+[PID 1 & Signals](#/devops/docker-pid1-healthcheck).
+
+## Before traffic
+<StepMeta short="Before traffic" kind="case" />
+
+<Flow
+  label="Migrations run once as their own step, then the new processes start and pass readiness"
+  w={24}
+  h={11}
+  nodes={[
+    { id: 'm', label: 'migrate', sub: 'runs once', x: 0.5, y: 0.8, w: 5, h: 2.2, kind: 'worker' },
+    { id: 'd', label: 'Postgres', x: 0.5, y: 8, w: 5, h: 2.2, kind: 'db' },
+    { id: 's', label: 'new processes', sub: 'secrets from platform', x: 10, y: 0.8, w: 6, h: 2.2, kind: 'server' },
+    { id: 't', label: 'traffic', x: 19.5, y: 0.8, w: 4, h: 2.2, kind: 'client' },
+  ]}
+  hops={[
+    { from: 'm', to: 'd', label: 'schema change', kind: 'data', note: 'One job changes the schema, before any new process starts.', set: { m: 'good' } },
+    { from: 'm', to: 's', label: 'then start', kind: 'event', note: 'Four processes do not race to run the same migration.' },
+    { at: 's', note: 'Keys and passwords arrive as environment variables, not from the image.', tag: { s: 'configured' } },
+    { from: 's', to: 't', label: 'ready', kind: 'response', note: 'Only after /readyz passes does traffic arrive.', set: { s: 'good', t: 'good' } },
+  ]}
+/>
+
+What must be true before the first request arrives?
+
+- **The schema is updated**, by a separate step that runs once. Old processes are still serving during a deploy, so a
+  change must work with the old code too: [Rollbacks & Migrations](#/devops/ops-rollbacks-migrations).
+- **Secrets come from the platform.** `DATABASE_URL`, `JWT_SECRET` and `ANTHROPIC_API_KEY` are environment variables
+  set at run time. Anyone who can pull the image can read what is baked into it.
+- **The docs pages are a choice.** You can turn them off in production:
+
+```python
+import os
+
+production = os.environ.get('ENV') == 'production'
+app = FastAPI(openapi_url=None if production else '/openapi.json')
+```
+
+With `ENV=production`, `/openapi.json` and `/docs` both answered 404. This hides the map and protects nothing: every
+route still needs its own login check.
+
+## Seeing it run
+<StepMeta short="Telemetry" kind="technique" />
+
+<Flow
+  label="A request becomes one trace with spans for dependencies, the route and serialisation, sent to a collector"
+  w={24}
+  h={11}
+  nodes={[
+    { id: 'r', label: 'POST /ask', sub: 'request span', x: 0.5, y: 4.4, w: 5, h: 2.2, kind: 'server' },
+    { id: 'd', label: 'dependencies', sub: 'span', x: 9, y: 0.6, w: 5.5, h: 2.2, kind: 'plain' },
+    { id: 'e', label: 'endpoint', sub: 'span', x: 9, y: 8.2, w: 5.5, h: 2.2, kind: 'plain' },
+    { id: 'c', label: 'collector', sub: 'OTLP', x: 19, y: 4.4, w: 4.5, h: 2.2, kind: 'db' },
+  ]}
+  hops={[
+    { from: 'r', to: 'd', label: 'search', kind: 'data', note: 'Retrieval runs in a dependency, so its time shows here.' },
+    { from: 'r', to: 'e', label: 'model call', kind: 'data', note: 'The route\'s time is mostly the model.', tag: { e: 'slowest' } },
+    { from: 'r', to: 'c', label: 'trace', kind: 'event', note: 'The spans form one trace, sent only if you switch export on.', set: { c: 'good' } },
+    { at: 'r', note: 'Health checks are left out, or they would drown the real requests.', tag: { r: '/healthz no' } },
+  ]}
+/>
+
+It is live, and someone says it is slow. Where did the time go? A **trace** is the record of one request, made of
+**spans**, one per timed operation. FastAPI creates them with OpenTelemetry built in: a span for the request, with
+spans for the dependencies, the route function and the serialisation.
+
+Nothing is sent until you ask. With `fastapi[standard]` installed, set:
+
+```bash
+export FASTAPI_OTEL_AUTO_CONFIGURE=true
+export OTEL_SERVICE_NAME=shop-ai
+export OTEL_EXPORTER_OTLP_ENDPOINT=https://collector.example.com
+```
+
+The endpoint is a **collector**, a service that receives telemetry in the OTLP protocol. To skip the health checks:
+
+```python
+app = FastAPI(telemetry={
+    'exclude': lambda scope: scope['path'].endswith(('/healthz', '/readyz'))})
+```
+
+Exception logs include the message and stack trace, which may hold private data, so filter them or set `logs` to
+`False`. [Tracing](#/devops/ops-tracing) explains how to read a trace.
+
+## Recap
+<StepMeta short="Recap" kind="recap" />
+
+<Flow
+  label="The image is built, migrations run, processes start behind a proxy and drain before they stop"
+  w={24}
+  h={10}
+  nodes={[
+    { id: 'i', label: 'image', x: 0.5, y: 6.8, w: 3.6, h: 2.4, kind: 'plain' },
+    { id: 'm', label: 'migrate', x: 6.8, y: 0.8, w: 4, h: 2.4, kind: 'worker' },
+    { id: 's', label: 'shop-ai', sub: '4 processes', x: 13.4, y: 0.8, w: 4.6, h: 2.4, kind: 'server' },
+    { id: 'p', label: 'proxy', x: 20, y: 6.8, w: 3.6, h: 2.4, kind: 'worker' },
+  ]}
+  hops={[
+    { from: 'i', to: 'm', label: 'deploy', kind: 'event', note: 'The schema is updated first.' },
+    { from: 'm', to: 's', label: 'start', kind: 'event', note: 'Processes start and read their settings.' },
+    { from: 'p', to: 's', label: 'traffic', note: 'The proxy sends requests to ready processes.', set: { s: 'good' } },
+    { from: 's', to: 'p', label: 'drain', kind: 'response', note: 'On the next deploy, open streams finish before the old process exits.' },
+  ]}
+/>
+
+Build once, count what multiplies, and let answers finish. What to remember:
+
+- `fastapi run` for servers, `fastapi dev` for your laptop.
+- Install dependencies before copying code, run as an ordinary user, use the exec form of `CMD`.
+- One host: `--workers`. A cluster: one process per container.
+- Multiply pools and limits by the number of processes, including during a deploy.
+- Trust forwarded headers only from your proxy.
+- `/healthz` touches nothing, `/readyz` checks the database, and neither calls the model.
+- Set `--timeout-graceful-shutdown` below the platform's kill timer.
+- Migrate first, pass secrets at run time, and switch telemetry export on.
+
+This ends the FastAPI module. [LangGraph Deployment](#/ai/lg-deployment) covers hosting an agent's state, and the next
+module starts with [Claude's models](#/ai/claude-language-models).

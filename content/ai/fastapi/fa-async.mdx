@@ -1,0 +1,379 @@
+---
+title: "async def, def & the Threadpool"
+order: 6
+group: "Core"
+summary: "Choose async def or def for each route, and never block the event loop with a slow call."
+minutes: 9
+level: intermediate
+status: ready
+learn:
+  - text: Why one blocking call in an async def route makes every caller wait
+    step: 1
+  - text: How awaiting a slow call lets ten requests overlap
+    step: 2
+  - text: How FastAPI runs a def route in a threadpool of 40 threads
+    step: 3
+  - text: How to choose between async def and def for a route
+    step: 5
+  - text: How to call a blocking helper from an async route
+    step: 6
+  - text: How to run two waits side by side in one request
+    step: 8
+---
+
+[Errors](#/ai/fa-errors) finished the basics. Now the service has to wait for a model, and a model is slow.
+
+The example is `/ask`, the route that answers customers' questions. The model call is **simulated** with a 1 second
+sleep, and 10 customers ask at once. All timings here come from one run of the code on a laptop, so yours will differ
+a little. You need [asyncio](#/python/py-asyncio) ideas: a **coroutine** is what an `async def` function returns, and
+`await` pauses it so something else can run.
+
+## Ten callers, ten seconds
+<StepMeta short="Ten seconds" kind="problem" />
+
+<Flow
+  label="A blocking sleep inside an async route holds the event loop, so the other callers wait in line"
+  w={24}
+  h={11}
+  nodes={[
+    { id: 'a', label: 'caller 1', x: 0.5, y: 0.8, w: 4, h: 1.8, kind: 'client' },
+    { id: 'b', label: 'caller 2', x: 0.5, y: 4.6, w: 4, h: 1.8, kind: 'client' },
+    { id: 'c', label: 'caller 10', x: 0.5, y: 8.4, w: 4, h: 1.8, kind: 'client' },
+    { id: 'l', label: 'event loop', sub: 'one thread', x: 11, y: 4.4, w: 5, h: 2.2, kind: 'worker' },
+    { id: 'm', label: 'model', sub: 'sleep 1 s', x: 19.5, y: 4.4, w: 4, h: 2.2, kind: 'external' },
+  ]}
+  hops={[
+    { from: 'a', to: 'l', label: 'ask', note: 'The server runs async routes on one event loop.' },
+    { from: 'b', to: 'l', label: 'ask', note: 'More requests arrive while the first is being handled.' },
+    { from: 'c', to: 'l', label: 'ask', note: 'All ten are waiting at the door.' },
+    { from: 'l', to: 'm', label: 'time.sleep(1)', kind: 'data', note: 'The sleep never gives the loop back, so nothing else can run.', set: { l: 'down' }, tag: { l: 'frozen' } },
+    { from: 'l', to: 'a', label: 'ok at 1 s', kind: 'response', note: 'Only the first caller is served. The loop then starts the second.' },
+    { at: 'c', note: 'Ten calls of 1 second run one after another: the last waits about 10 seconds.', tag: { c: '10 s' }, set: { c: 'hot' } },
+  ]}
+/>
+
+What goes wrong if an async route calls something slow that does not `await`?
+
+```python
+import asyncio
+import time
+
+from fastapi import FastAPI
+
+app = FastAPI()
+
+@app.get('/blocked')
+async def blocked() -> dict:
+    time.sleep(1)  # stands in for a blocking model call
+    return {'answer': 'ok'}
+```
+
+Ten requests sent together took **10.06 s** in total. An **event loop** is the single thread that runs all
+coroutines, one at a time, switching only at an `await`. `time.sleep` has none, so the loop cannot switch. It cannot
+even answer a health check: a second route asked 0.1 s into one blocked request waited 0.90 s.
+
+## On the loop
+<StepMeta short="await" kind="technique" />
+
+<Flow
+  label="Ten awaited sleeps overlap on one thread, so all ten finish in about one second"
+  w={24}
+  h={11}
+  nodes={[
+    { id: 'a', label: 'caller 1', x: 0.5, y: 0.8, w: 4, h: 1.8, kind: 'client' },
+    { id: 'b', label: 'caller 2', x: 0.5, y: 4.6, w: 4, h: 1.8, kind: 'client' },
+    { id: 'c', label: 'caller 10', x: 0.5, y: 8.4, w: 4, h: 1.8, kind: 'client' },
+    { id: 'l', label: 'event loop', sub: 'one thread', x: 11, y: 4.4, w: 5, h: 2.2, kind: 'worker' },
+    { id: 'm', label: 'model', sub: 'sleep 1 s', x: 19.5, y: 4.4, w: 4, h: 2.2, kind: 'external' },
+  ]}
+  hops={[
+    { from: 'a', to: 'l', label: 'ask', note: 'The first request starts.' },
+    { from: 'l', to: 'm', label: 'await', kind: 'data', note: 'await hands the loop back while the wait goes on.', set: { l: 'good' } },
+    { from: 'b', to: 'l', label: 'ask', note: 'So the loop can start the second request right away.' },
+    { from: 'c', to: 'l', label: 'ask', note: 'And all the others. Each one is paused at its own await.', tag: { l: '10 waiting' } },
+    { from: 'm', to: 'l', label: 'answers', kind: 'response', note: 'The waits end about together, and the loop resumes each coroutine.' },
+    { from: 'l', to: 'c', label: 'ok at 1 s', kind: 'response', note: 'The tenth caller waits about 1 second, not 10.', tag: { c: '1 s' }, set: { c: 'good' } },
+  ]}
+/>
+
+Swap the sleep for one that can be awaited:
+
+```python
+@app.get('/awaited')
+async def awaited() -> dict:
+    await asyncio.sleep(1)  # stands in for an async model client
+    return {'answer': 'ok'}
+```
+
+The same 10 requests took **1.01 s**. The loop still uses one thread. It overlaps the **waits**, not the work: while
+request 1 waits for its answer, the loop starts request 2.
+
+This works only if the slow thing has an `await`. An async client library, one whose calls you write `await` in front
+of, has it. A plain library does not.
+
+## In the threadpool
+<StepMeta short="Threadpool" kind="idea" />
+
+<Flow
+  label="A def route runs on a worker thread, so the event loop stays free for other requests"
+  w={24}
+  h={10}
+  nodes={[
+    { id: 'c', label: 'callers', x: 0.5, y: 7.2, w: 4, h: 2, kind: 'client' },
+    { id: 'l', label: 'event loop', sub: 'stays free', x: 9.5, y: 0.6, w: 5.5, h: 2, kind: 'worker' },
+    { id: 't', label: 'threadpool', sub: 'def routes', x: 18.5, y: 7.2, w: 5, h: 2, kind: 'pattern' },
+  ]}
+  hops={[
+    { from: 'c', to: 'l', label: '10 requests', note: 'They arrive on the loop as usual.' },
+    { from: 'l', to: 't', label: 'run in thread', kind: 'data', note: 'FastAPI sees a plain def and sends each call to a worker thread.', tag: { t: '10 busy' } },
+    { at: 't', note: 'Each thread sleeps on its own. A sleeping thread does not stop the others.', set: { t: 'active' } },
+    { at: 'l', note: 'The loop is idle and can take new requests, such as a health check.', tag: { l: 'free' }, set: { l: 'good' } },
+    { from: 't', to: 'l', label: 'results', kind: 'response', note: 'Each result comes back to the loop.' },
+    { from: 'l', to: 'c', label: 'ok at 1 s', kind: 'response', note: 'The replies are sent after about a second in total.' },
+  ]}
+/>
+
+What if the library you use cannot be awaited? Write the route with plain `def`. FastAPI then runs it in a
+**threadpool**, a set of spare threads kept ready, and awaits the thread for you.
+
+```python
+@app.get('/threaded')
+def threaded() -> dict:
+    time.sleep(1)  # blocking is fine here
+    return {'answer': 'ok'}
+```
+
+The body is the same `time.sleep(1)` as in `blocked`. Only `async` is gone, and 10 requests took **1.02 s**. A route
+asked during one of these calls replied at once, because the loop was free.
+
+The same rule covers dependencies, functions FastAPI calls before your route, which have
+[their own lesson](#/ai/fa-dependencies).
+
+## Forty threads
+<StepMeta short="40 threads" kind="case" />
+
+<Flow
+  label="One hundred blocking calls run in three waves of 40, 40 and 20 threads"
+  w={24}
+  h={11}
+  nodes={[
+    { id: 'q', label: '100 calls', x: 0.5, y: 4.4, w: 4.5, h: 2.2, kind: 'client' },
+    { id: 'p', label: 'threadpool', sub: '40 threads', x: 9.5, y: 4.4, w: 5, h: 2.2, kind: 'pattern' },
+    { id: 'o', label: 'done', x: 19, y: 4.4, w: 4.5, h: 2.2, kind: 'server' },
+  ]}
+  hops={[
+    { from: 'q', to: 'p', label: 'all 100', note: 'A hundred callers hit the def route at once.' },
+    { at: 'p', note: 'The pool holds 40 threads, so 40 calls start and 60 wait in a queue.', tag: { p: '40 busy' }, set: { p: 'hot' } },
+    { from: 'p', to: 'o', label: 'wave 1: 40', kind: 'response', note: 'After 1 second the first 40 finish.', tag: { o: '40' } },
+    { from: 'p', to: 'o', label: 'wave 2: 40', kind: 'response', note: 'The next 40 take the free threads and finish at 2 seconds.', tag: { o: '80' } },
+    { from: 'p', to: 'o', label: 'wave 3: 20', kind: 'response', note: 'The last 20 finish at 3 seconds.', tag: { o: '100', p: 'idle' }, set: { p: 'normal' } },
+  ]}
+/>
+
+Can the threadpool take any load? No. By default it has **40 threads**, shared by every `def` route, `def`
+dependency and `run_in_threadpool` call in the process.
+
+In a run with 100 requests to `/threaded`, the total was **3.06 s**, and at most 40 calls were inside the function at
+once. The arithmetic is 100 / 40 = 2.5, rounded up to 3 waves of 1 second.
+
+| Calls at once | Waves | Total |
+|---|---|---|
+| 10 | 1 | about 1 s |
+| 40 | 1 | about 1 s |
+| 100 | 3 | about 3 s |
+
+A model call of 6 seconds with 100 callers would hold all 40 threads, and every other `def` route would queue behind
+them. Waiting on the loop has no such cap, because a paused coroutine costs no thread.
+
+## Choosing
+<StepMeta short="Choosing" kind="idea" />
+
+<Flow
+  label="Three kinds of library lead to async def, def, or async def"
+  w={24}
+  h={11}
+  nodes={[
+    { id: 'q', label: 'your route', sub: 'what it calls', x: 0.5, y: 4.4, w: 5, h: 2.2, kind: 'pattern' },
+    { id: 'a', label: 'async def', sub: 'awaitable client', x: 17, y: 0.6, w: 6.5, h: 2, kind: 'server' },
+    { id: 'd', label: 'def', sub: 'blocking client', x: 17, y: 4.5, w: 6.5, h: 2, kind: 'server' },
+    { id: 'n', label: 'async def', sub: 'no I/O at all', x: 17, y: 8.4, w: 6.5, h: 2, kind: 'server' },
+  ]}
+  hops={[
+    { at: 'q', note: 'Look at the slowest thing the route calls, not at the route itself.' },
+    { from: 'q', to: 'a', label: 'has await', note: 'An async client, such as AsyncAnthropic: write async def and await it.', set: { a: 'good' } },
+    { from: 'q', to: 'd', label: 'blocks', note: 'A sync client, or time.sleep: write def and let the pool hold the wait.', set: { d: 'good' } },
+    { from: 'q', to: 'n', label: 'neither', note: 'A few dict lookups: async def, with no thread hop to pay for.', set: { n: 'good' } },
+    { at: 'a', note: 'The one forbidden mix is a blocking call inside async def.', tag: { a: 'never block' } },
+  ]}
+/>
+
+Which one do you write? Ask what the route waits on. **I/O** means input and output: a network or disk call.
+
+| The route calls | Write |
+|---|---|
+| a library with `await` (async database or model client) | `async def` |
+| a blocking library (a sync client, `time.sleep`) | `def` |
+| no I/O, or very quick work | `async def` |
+
+A `def` route costs one trip to a thread, which is small but not free. An `async def` route costs nothing extra,
+until you put a blocking call in it. When you do not know whether a library blocks, use `def`: it is the safe choice.
+
+In plain words: `await` if you can, `def` if you must, and never block inside `async def`.
+
+## Mixing
+<StepMeta short="Mixing" kind="technique" />
+
+<Flow
+  label="An async route sends the blocking retrieve call to a thread and awaits the result"
+  w={24}
+  h={10}
+  nodes={[
+    { id: 'r', label: 'ask route', sub: 'async def', x: 0.5, y: 3.9, w: 5, h: 2.2, kind: 'server' },
+    { id: 'h', label: 'retrieve', sub: 'blocking def', x: 17.5, y: 0.6, w: 6, h: 2, kind: 'pattern' },
+    { id: 'l', label: 'event loop', sub: 'other requests', x: 17.5, y: 7.2, w: 6, h: 2, kind: 'worker' },
+  ]}
+  hops={[
+    { from: 'r', to: 'h', label: 'to a thread', kind: 'data', note: 'run_in_threadpool moves this one call off the loop.' },
+    { from: 'r', to: 'l', label: 'await', note: 'The route pauses, and the loop serves other requests.', set: { l: 'good' } },
+    { at: 'h', note: 'retrieve blocks its own thread for 0.3 seconds here.', set: { h: 'active' }, tag: { h: '0.3 s' } },
+    { from: 'h', to: 'r', label: 'sections', kind: 'response', note: 'The result comes back as a normal value.', tag: { r: "['P2']" } },
+    { at: 'r', note: 'A plain call to retrieve would have frozen the loop: FastAPI does not move helpers for you.', tag: { r: 'call it right' } },
+  ]}
+/>
+
+The real `/ask` needs both: a blocking `retrieve` (the search over help pages) and an async model client. FastAPI
+moves only what **it** calls (routes and dependencies). A helper you call yourself runs where you call it.
+
+```python
+from fastapi.concurrency import run_in_threadpool
+
+def retrieve(question: str) -> list[str]:
+    time.sleep(0.3)  # stands in for a blocking search
+    return ['P2']
+
+@app.get('/mixed')
+async def mixed() -> dict:
+    sections = await run_in_threadpool(retrieve, 'Can I return it?')
+    await asyncio.sleep(0.2)  # stands in for the model
+    return {'sources': sections}
+```
+
+Pass the function and its arguments separately: `run_in_threadpool(retrieve, question)`, not
+`run_in_threadpool(retrieve(question))`, which would run it first and freeze the loop anyway. One request to
+`/mixed` took 0.51 s: 0.3 s of search, then 0.2 s of model.
+
+## CPU work
+<StepMeta short="CPU work" kind="case" />
+
+<Flow
+  label="Heavy computation goes to a thread, a separate process or another service"
+  w={24}
+  h={11}
+  nodes={[
+    { id: 'r', label: 'route', sub: 'heavy math', x: 0.5, y: 4.4, w: 4.5, h: 2.2, kind: 'server' },
+    { id: 't', label: 'thread', sub: 'loop stays free', x: 16.5, y: 0.6, w: 7, h: 2, kind: 'pattern' },
+    { id: 'p', label: 'process pool', sub: 'more cores', x: 16.5, y: 4.5, w: 7, h: 2, kind: 'worker' },
+    { id: 's', label: 'another service', sub: 'its own machine', x: 16.5, y: 8.4, w: 7, h: 2, kind: 'external' },
+  ]}
+  hops={[
+    { at: 'r', note: 'Hashing a password or running a local model uses the processor, with nothing to await.', set: { r: 'hot' }, tag: { r: 'CPU busy' } },
+    { from: 'r', to: 't', label: 'short work', kind: 'data', note: 'A thread keeps the loop answering, though the work is no faster.' },
+    { from: 'r', to: 'p', label: 'pure Python', kind: 'data', note: 'Separate processes each get their own interpreter lock.' },
+    { from: 'r', to: 's', label: 'large model', kind: 'data', note: 'A model server can be scaled on its own.' },
+    { at: 'r', note: 'In every case the point is the same: keep the event loop free.', set: { r: 'normal' }, tag: { r: '' } },
+  ]}
+/>
+
+What if the slow part is computing, not waiting? **CPU work** keeps a processor core busy: hashing a password with
+Argon2, or running a model inside your process. There is no `await` to give the loop back.
+
+The **GIL**, a lock in CPython that lets only one thread run Python code at a time, matters here. See
+[Threads & the GIL](#/python/py-threads-gil). The options:
+
+| Work | Where to put it |
+|---|---|
+| short, such as one password hash | a thread (`def` or `run_in_threadpool`) |
+| long pure-Python work | a process pool |
+| a model that needs much memory or a GPU | a separate service |
+
+A thread does not make the work faster. It stops the work from freezing the loop. Libraries written in C may release
+the GIL while they run, so their threads can use more cores. Check the library's documentation.
+
+## Together
+<StepMeta short="TaskGroup" kind="technique" />
+
+<Flow
+  label="The help search and the order lookup run at the same time, so the wait is the longer of the two"
+  w={24}
+  h={10}
+  nodes={[
+    { id: 'r', label: 'route', sub: 'TaskGroup', x: 0.5, y: 3.9, w: 5, h: 2.2, kind: 'server' },
+    { id: 's', label: 'search_help', sub: '0.3 s', x: 17.5, y: 0.6, w: 6, h: 2, kind: 'pattern' },
+    { id: 'o', label: 'load_order', sub: '0.2 s', x: 17.5, y: 7.2, w: 6, h: 2, kind: 'db' },
+  ]}
+  hops={[
+    { from: 'r', to: ['s', 'o'], label: 'start both', kind: 'data', note: 'create_task starts each coroutine without waiting for the other.' },
+    { at: ['s', 'o'], note: 'Both waits are running at once on the same loop.', set: { s: 'active', o: 'active' } },
+    { from: 'o', to: 'r', label: 'order 57', kind: 'response', note: 'The shorter one ends first, at 0.2 seconds.', set: { o: 'good' } },
+    { from: 's', to: 'r', label: 'P2', kind: 'response', note: 'The longer one ends at 0.3 seconds.', set: { s: 'good' } },
+    { at: 'r', note: 'The block exits when both are done: 0.3 seconds, not 0.5.', tag: { r: '0.3 s' } },
+  ]}
+/>
+
+A tote question for order 57 needs the order and the policy text. They do not depend on each other, so why wait for
+one and then the other?
+
+```python
+async def search_help() -> list[str]:
+    await asyncio.sleep(0.3)  # stands in for the search
+    return ['P2']
+
+async def load_order() -> dict:
+    await asyncio.sleep(0.2)  # stands in for the database
+    return {'id': 57}
+
+@app.get('/together')
+async def together() -> dict:
+    async with asyncio.TaskGroup() as tg:
+        sections = tg.create_task(search_help())
+        order = tg.create_task(load_order())
+    return {'order': order.result()['id'], 'sources': sections.result()}
+```
+
+A **task** is a coroutine that the loop runs on its own. The `async with` block ends only when all its tasks have
+finished, and if one fails it cancels the other. The reply is `{"order":57,"sources":["P2"]}` after **0.30 s**.
+Awaiting them one after the other took 0.50 s. More patterns are in
+[asyncio Patterns](#/python/py-asyncio-patterns).
+
+## Recap
+<StepMeta short="Recap" kind="recap" />
+
+<Flow
+  label="A request is handled on the loop, and blocking work is moved to a thread"
+  w={24}
+  h={10}
+  nodes={[
+    { id: 'c', label: 'callers', x: 0.5, y: 3.9, w: 4, h: 2, kind: 'client' },
+    { id: 'l', label: 'event loop', sub: 'async def', x: 9, y: 3.9, w: 5.5, h: 2, kind: 'worker' },
+    { id: 'a', label: 'awaitable I/O', x: 18.5, y: 0.6, w: 5, h: 2, kind: 'external' },
+    { id: 't', label: 'threadpool', sub: 'def, 40', x: 18.5, y: 7.2, w: 5, h: 2, kind: 'pattern' },
+  ]}
+  hops={[
+    { from: 'c', to: 'l', label: 'requests', note: 'One loop accepts them all.' },
+    { from: 'l', to: 'a', label: 'await', kind: 'data', note: 'Awaitable waits overlap and cost no thread.', set: { a: 'good' } },
+    { from: 'l', to: 't', label: 'blocking', kind: 'data', note: 'Blocking calls go to threads, at most 40 at once.', set: { t: 'good' } },
+    { from: 'a', to: 'l', label: 'results', kind: 'response', note: 'The loop resumes each request as its result arrives.' },
+    { from: 'l', to: 'c', label: 'replies', kind: 'response', note: 'Nobody waits behind somebody else\'s sleep.' },
+  ]}
+/>
+
+One rule covers most of it: never block the event loop. What to remember:
+
+- `time.sleep` in `async def` served 10 callers in 10 s. `await` did it in 1 s.
+- A `def` route or dependency runs in a threadpool of 40 threads.
+- A helper you call is not moved: use `await run_in_threadpool(f, x)`.
+- CPU work needs a thread, a process or another service.
+- `asyncio.TaskGroup` runs independent waits together.
+
+More on the models behind these choices is in [Concurrency Models](#/backend/concurrency-models). Next,
+[Dependencies](#/ai/fa-dependencies) share setup between routes.

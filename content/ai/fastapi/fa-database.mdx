@@ -1,0 +1,435 @@
+---
+title: "Postgres with psycopg"
+order: 11
+group: "Data & Security"
+summary: "Move shop-ai from dicts to Postgres: one pool, one transaction per request, and SQL that values cannot rewrite."
+minutes: 11
+level: intermediate
+status: ready
+learn:
+  - text: How one connection pool is opened at startup and shared
+    step: 2
+  - text: Why values go into %s placeholders and never into the SQL string
+    step: 4
+  - text: How one request places an order in a single transaction
+    step: 5
+  - text: How a failing line undoes the lines before it
+    step: 6
+  - text: Why the commit must happen before the reply is sent
+    step: 7
+  - text: How a pool of 5 treats a sixth request
+    step: 8
+---
+
+[Middleware & Background Tasks](#/ai/fa-middleware-background) finished the frame of the service. It still keeps
+products and orders in dicts. This lesson moves them into Postgres with **psycopg 3**, the Python driver.
+
+The example is Ana's order of 2 Mugs. Mug stock goes from 12 to 10, the order gets id 58 and costs 1600 cents. Then
+she asks for 5 Caps, and the shop has 4.
+
+## Gone after a restart
+<StepMeta short="Lost data" kind="problem" />
+
+<Flow
+  label="Orders live in a dict inside each process, so a second worker does not see them and a restart loses them"
+  w={24}
+  h={11}
+  nodes={[
+    { id: 'c', label: 'web shop', x: 0.5, y: 4.4, w: 4, h: 2, kind: 'client' },
+    { id: 'a', label: 'worker 1', sub: 'ORDERS dict', x: 14, y: 0.6, w: 6, h: 2, kind: 'server' },
+    { id: 'b', label: 'worker 2', sub: 'ORDERS dict', x: 14, y: 8.4, w: 6, h: 2, kind: 'server' },
+  ]}
+  hops={[
+    { from: 'c', to: 'a', label: 'POST /orders', note: 'Worker 1 stores order 58 in its own memory.', tag: { a: 'has 58' }, set: { a: 'good' } },
+    { from: 'c', to: 'b', label: 'GET /orders/58', note: 'The next request lands on worker 2. Processes do not share memory.' },
+    { from: 'b', to: 'c', label: '404', kind: 'error', note: 'Its dict never heard of 58.', tag: { b: 'no 58' }, set: { b: 'hot' } },
+    { at: 'a', note: 'A deploy restarts the process. The dict starts again from the code, and order 58 is gone.', tag: { a: 'restarted' }, set: { a: 'down' } },
+    { at: ['a', 'b'], note: 'Data that must survive and be shared belongs in one place outside the processes.' },
+  ]}
+/>
+
+What happens to an order held in a Python dict? It lives in one process's memory. With 4 workers there are 4 dicts, and
+a request may reach any of them. A restart empties all four.
+
+A dict also gives you no safety when two requests change the same stock, and no way to undo half an order.
+
+A database solves all of these. **Postgres** stores the data on disk, every worker sends it the same queries, and it
+groups changes into transactions. The routes, the models and the JSON stay as they were. Only the storage changes.
+
+## The pool
+<StepMeta short="Pool" kind="technique" />
+
+<Flow
+  label="At startup the app opens a pool and waits for a connection, and each request borrows from it"
+  w={24}
+  h={10}
+  nodes={[
+    { id: 's', label: 'startup', sub: 'lifespan', x: 0.5, y: 0.8, w: 4.5, h: 2, kind: 'worker' },
+    { id: 'p', label: 'open_pool', sub: 'max 5', x: 9.5, y: 4, w: 5, h: 2, kind: 'pattern' },
+    { id: 'd', label: 'Postgres', x: 19, y: 4, w: 4.5, h: 2, kind: 'db' },
+    { id: 'r', label: 'a request', x: 0.5, y: 7.2, w: 4.5, h: 2, kind: 'client' },
+  ]}
+  hops={[
+    { from: 's', to: 'p', label: 'open', note: 'The pool is created once, before the first request.' },
+    { from: 'p', to: 'd', label: 'connect', kind: 'data', note: 'wait() returns only when a connection works, so a wrong URL stops startup.', tag: { p: '1 ready' }, set: { p: 'good' } },
+    { from: 'r', to: 'p', label: 'borrow', note: 'A request takes an open connection instead of making one.' },
+    { from: 'p', to: 'r', label: 'connection', kind: 'response', note: 'No new TCP handshake and no new login.' },
+    { at: 'p', note: 'At shutdown, leaving the async with block closes every connection.' },
+  ]}
+/>
+
+Opening a Postgres connection costs a network handshake and a login, and Postgres allows a limited number of them. A
+**pool** keeps a few connections open and lends them out. See
+[Connection Pooling](#/backend/connection-pooling).
+
+```python
+AppSettings = Annotated[Settings, Depends(get_settings, scope='lifespan')]
+
+async def open_pool(
+    settings: AppSettings,
+) -> AsyncIterator[AsyncConnectionPool]:
+    pool = AsyncConnectionPool(
+        settings.database_url, min_size=1, max_size=settings.pool_size,
+        open=False, kwargs={'row_factory': dict_row},
+    )
+    async with pool:
+        await pool.wait()
+        yield pool
+
+PoolDep = Annotated[
+    AsyncConnectionPool, Depends(open_pool, scope='lifespan')]
+```
+
+This is the lifespan dependency from [Settings & Lifespan](#/ai/fa-lifespan-settings): it runs once at startup.
+`open=False` means the constructor connects to nothing. `async with` opens the pool, and `wait()` blocks until
+`min_size` connections exist. `pool_size` defaults to 5. `dict_row` makes each row a dict.
+
+The tables the pool talks to:
+
+```sql
+CREATE TABLE customers (id bigint PRIMARY KEY, email text UNIQUE NOT NULL,
+  password_hash text NOT NULL, role text NOT NULL DEFAULT 'customer');
+CREATE TABLE products (id bigint PRIMARY KEY, name text NOT NULL,
+  price_cents int NOT NULL, stock int NOT NULL CHECK (stock >= 0));
+CREATE TABLE orders (
+  id bigint GENERATED BY DEFAULT AS IDENTITY (START 58) PRIMARY KEY,
+  customer_id bigint NOT NULL REFERENCES customers,
+  status text NOT NULL DEFAULT 'pending', total_cents int NOT NULL,
+  shipped_at date, delivered_at date, staff_note text);
+CREATE TABLE order_lines (order_id bigint REFERENCES orders,
+  product_id bigint REFERENCES products, qty int NOT NULL,
+  PRIMARY KEY (order_id, product_id));
+```
+
+Ids of new orders start at 58. The table refuses a stock below zero. [Migrations](#/backend/migrations) covers how to
+change these tables later.
+
+## A connection per request
+<StepMeta short="Per request" kind="technique" />
+
+<Flow
+  label="get_conn borrows a connection for one request, the route uses it, then it is committed and returned"
+  w={24}
+  h={10}
+  nodes={[
+    { id: 'p', label: 'pool', x: 0.5, y: 7.2, w: 4.5, h: 2, kind: 'db' },
+    { id: 'g', label: 'get_conn', sub: 'yield', x: 9.5, y: 0.6, w: 5.5, h: 2, kind: 'pattern' },
+    { id: 'r', label: 'route', x: 19, y: 7.2, w: 4.5, h: 2, kind: 'server' },
+  ]}
+  hops={[
+    { from: 'p', to: 'g', label: 'borrow', kind: 'data', note: 'Before the route runs, the dependency takes one connection.', tag: { p: '1 lent' } },
+    { from: 'g', to: 'r', label: 'conn', kind: 'data', note: 'yield hands it to the route.' },
+    { at: 'r', note: 'Every query of this request runs on the same connection, in the same transaction.', tag: { r: 'queries' }, set: { r: 'active' } },
+    { from: 'r', to: 'g', label: 'returned', kind: 'response', note: 'The code after yield runs when the route has returned.', set: { r: 'normal' } },
+    { from: 'g', to: 'p', label: 'give back', kind: 'data', note: 'The block commits, or rolls back after an exception, and returns the connection.', tag: { p: '0 lent' }, set: { p: 'good' } },
+  ]}
+/>
+
+How does a route get a connection, and who gives it back? A `yield` dependency, as in
+[Dependencies](#/ai/fa-dependencies):
+
+```python
+async def get_conn(pool: PoolDep) -> AsyncIterator[AsyncConnection]:
+    async with pool.connection() as conn:  # commits, or rolls back on error
+        yield conn
+
+ConnDep = Annotated[AsyncConnection, Depends(get_conn, scope='function')]
+```
+
+A **transaction** is a group of statements that all take effect or none do. psycopg starts one with your first
+statement. When the `async with` block ends normally, the pool **commits** it, which makes it permanent. When an
+exception passes through, it **rolls back**, which throws it away. Then the connection goes back to the pool.
+
+So one request is one transaction, and a route never calls `commit` itself. The route asks for the connection by type:
+
+```python
+@router.get('/{order_id}', response_model=OrderOut)
+async def get_order(order_id: int, customer: CustomerDep, conn: ConnDep):
+    return await find_order(conn, order_id, customer['id'])
+```
+
+`CustomerDep` is the signed-in customer. [The next lesson](#/ai/fa-auth-jwt) builds it from a token. `customer` comes
+before `conn`: the login check borrows a connection of its own, and a request that holds one while waiting for a second
+can stall the pool. `scope='function'`
+is explained in step 7.
+
+## Reading rows
+<StepMeta short="Reading" kind="technique" />
+
+<Flow
+  label="The SQL text and the value travel to Postgres separately, so the value can never become SQL"
+  w={24}
+  h={10}
+  nodes={[
+    { id: 'r', label: 'find_order', x: 0.5, y: 3.9, w: 5, h: 2, kind: 'server' },
+    { id: 's', label: 'SQL text', sub: 'with %s', x: 9.5, y: 0.6, w: 5, h: 2, kind: 'plain' },
+    { id: 'v', label: 'value', sub: '42', x: 9.5, y: 7.2, w: 5, h: 2, kind: 'plain' },
+    { id: 'd', label: 'Postgres', x: 19, y: 3.9, w: 4.5, h: 2, kind: 'db' },
+  ]}
+  hops={[
+    { from: 'r', to: ['s', 'v'], label: 'execute', note: 'You pass two things: a statement with placeholders, and a tuple of values.' },
+    { from: 's', to: 'd', label: 'statement', kind: 'data', note: 'Postgres reads the statement. Its shape is now fixed.' },
+    { from: 'v', to: 'd', label: 'value', kind: 'data', note: 'The value arrives separately and is only ever treated as data.', set: { d: 'good' } },
+    { from: 'd', to: 'r', label: 'a dict', kind: 'response', note: 'dict_row turns the row into a dict keyed by column name.' },
+  ]}
+/>
+
+How do you read order 42? Write the SQL with `%s` **placeholders** and pass the values as a tuple.
+
+```python
+async def find_order(
+    conn: AsyncConnection, order_id: int, customer_id: int
+) -> dict:
+    cur = await conn.execute(
+        'SELECT id, status, total_cents, shipped_at, delivered_at '
+        'FROM orders WHERE id = %s AND customer_id = %s',
+        (order_id, customer_id))
+    order = await cur.fetchone()
+    if order is None:
+        raise OrderNotFound(order_id)
+    cur = await conn.execute(
+        'SELECT product_id, qty FROM order_lines '
+        'WHERE order_id = %s ORDER BY product_id', (order_id,))
+    order['lines'] = await cur.fetchall()
+    return order
+```
+
+`(order_id,)` needs the comma: it makes a tuple of one. `fetchone` returns one row or `None`. `OrderNotFound` becomes
+a 404 through the handler from [Errors](#/ai/fa-errors). `staff_note` is not selected, so it cannot leak.
+
+Why not an f-string? Take a search by name, where the value is text that a visitor typed:
+
+```python
+name = "x' OR '1'='1"
+conn.execute(f"SELECT name FROM products WHERE name = '{name}'")
+# Mug, Cap, Tote: the value rewrote the condition
+conn.execute('SELECT name FROM products WHERE name = %s', (name,))
+# no rows: no product has that odd name
+```
+
+This is **SQL injection**: input that becomes part of the statement. See
+[Web Vulnerabilities](#/backend/web-vulnerabilities). Use a placeholder for every value, even an `int`.
+
+## Placing an order
+<StepMeta short="Place order" kind="solution" />
+
+<Flow
+  label="For each line the service takes stock with one UPDATE, then inserts the order and its lines"
+  w={24}
+  h={10}
+  nodes={[
+    { id: 's', label: 'place_order', x: 0.5, y: 3.9, w: 5.5, h: 2, kind: 'server' },
+    { id: 'p', label: 'products', sub: 'Mug 12', x: 17.5, y: 0.6, w: 6, h: 2, kind: 'db' },
+    { id: 'o', label: 'orders', sub: 'and lines', x: 17.5, y: 7.2, w: 6, h: 2, kind: 'db' },
+  ]}
+  hops={[
+    { from: 's', to: 'p', label: 'UPDATE qty 2', kind: 'data', note: 'Take 2 Mugs, but only if at least 2 are left.' },
+    { from: 'p', to: 's', label: '800 cents', kind: 'response', note: 'RETURNING sends back the price. No row would mean not enough stock.', tag: { p: 'Mug 10' }, set: { p: 'good' } },
+    { from: 's', to: 'o', label: 'INSERT order', kind: 'data', note: 'The total is 2 x 800 = 1600. The database picks id 58.', tag: { o: 'id 58' } },
+    { from: 's', to: 'o', label: 'INSERT lines', kind: 'data', note: 'One row for each product in the order.', set: { o: 'good' } },
+  ]}
+/>
+
+Why not `SELECT` the stock, check it in Python, then `UPDATE`? Two requests could both read 4 Caps and both sell them.
+Put the check inside the change instead. Postgres locks the row while it updates it.
+
+```python
+total = 0
+for line in sorted(order.lines, key=lambda x: x.product_id):
+    cur = await conn.execute(
+        'UPDATE products SET stock = stock - %s '
+        'WHERE id = %s AND stock >= %s RETURNING price_cents',
+        (line.qty, line.product_id, line.qty))
+    product = await cur.fetchone()
+    if product is None:
+        raise await sold_out(conn, line.product_id)
+    total += product['price_cents'] * line.qty
+cur = await conn.execute(
+    'INSERT INTO orders (customer_id, total_cents) VALUES (%s, %s) '
+    'RETURNING id, status, total_cents', (customer_id, total))
+created = await cur.fetchone()
+for line in order.lines:
+    await conn.execute(
+        'INSERT INTO order_lines (order_id, product_id, qty) '
+        'VALUES (%s, %s, %s)', (created['id'], line.product_id, line.qty))
+```
+
+This is the body of `place_order(conn, order, customer_id)`. It returns `created` with the lines added. The helper
+`sold_out` reads the product's `name` and `stock` and builds `OutOfStock(name, stock)`, using 0 for an id that does
+not exist. Sorting makes all orders lock rows in the same sequence, which avoids a
+[deadlock](#/backend/transactions).
+
+For 2 Mugs the reply is `201`, `Location: /orders/58` and `"total_cents":1600`. The Mug row now says 10.
+
+## All or nothing
+<StepMeta short="Rollback" kind="case" />
+
+<Flow
+  label="The second line fails, and the rollback also undoes the stock taken by the first line"
+  w={24}
+  h={10}
+  nodes={[
+    { id: 's', label: 'place_order', x: 0.5, y: 3.9, w: 5.5, h: 2, kind: 'server' },
+    { id: 'p', label: 'products', sub: 'Mug 12, Cap 4', x: 17.5, y: 0.6, w: 6, h: 2, kind: 'db' },
+    { id: 'h', label: 'handler', sub: '409', x: 17.5, y: 7.2, w: 6, h: 2, kind: 'pattern' },
+  ]}
+  hops={[
+    { from: 's', to: 'p', label: '2 Mugs', kind: 'data', note: 'Line one succeeds. Inside this transaction the Mug stock is 10.', tag: { p: 'Mug 10' } },
+    { from: 's', to: 'p', label: '5 Caps', kind: 'data', note: 'Line two asks for more than the 4 in stock, so no row is updated.' },
+    { from: 's', to: 'h', label: 'OutOfStock', kind: 'error', note: 'The exception leaves the route and passes through get_conn.', set: { h: 'hot' } },
+    { at: 'p', note: 'The pool rolls back, so line one is undone as well. No order row exists.', tag: { p: 'Mug 12' }, set: { p: 'good' } },
+    { at: 'h', note: 'The handler answers 409 with the reason.', tag: { h: '409' } },
+  ]}
+/>
+
+What if the first line works and the second fails? Ana sends 2 Mugs and 5 Caps in one order:
+
+```json
+{"lines":[{"product_id":1,"qty":2},{"product_id":2,"qty":5}]}
+```
+
+The reply is `409` with `{"detail":"Only 4 of Cap left"}`. Now look at the table:
+
+```sql
+SELECT name, stock FROM products ORDER BY id;
+-- Mug 12, Cap 4, Tote 7
+```
+
+The Mug stock is 12 again, although its `UPDATE` ran and succeeded. You wrote no undo code. `OutOfStock` travelled
+through `get_conn`, the `async with` block saw it, and the whole transaction was rolled back.
+
+This works because every statement used the **same connection**. Two connections would be two transactions, and the
+first could commit while the second fails.
+
+<Callout kind="watch-out">If you catch the exception inside the route and return a normal reply, the block ends normally and commits the half order. Let it propagate.</Callout>
+
+## Commit before the reply
+<StepMeta short="Commit first" kind="case" />
+
+<Flow
+  label="With function scope a failed commit gives a 500, with request scope the client already has its 201"
+  w={24}
+  h={11}
+  nodes={[
+    { id: 'f', label: 'function scope', x: 0.5, y: 0.8, w: 6, h: 2, kind: 'pattern' },
+    { id: 'r', label: 'request scope', x: 0.5, y: 8.2, w: 6, h: 2, kind: 'plain' },
+    { id: 'd', label: 'Postgres', sub: 'commit fails', x: 10, y: 4.4, w: 5, h: 2, kind: 'db' },
+    { id: 'c', label: 'client', x: 19, y: 4.4, w: 4.5, h: 2, kind: 'client' },
+  ]}
+  hops={[
+    { from: 'f', to: 'd', label: 'COMMIT', kind: 'data', note: 'The commit runs before any reply is sent.' },
+    { from: 'f', to: 'c', label: '500', kind: 'error', note: 'It failed, so the client is told the truth and can retry.', set: { f: 'good' } },
+    { from: 'r', to: 'c', label: '201', kind: 'response', note: 'With the default scope the reply leaves first.', set: { c: 'good' } },
+    { from: 'r', to: 'd', label: 'COMMIT', kind: 'data', note: 'Then the commit fails. Nothing was saved, and nobody can tell the client.', set: { r: 'down' } },
+    { at: 'c', note: 'The client believes it has an order that does not exist.', tag: { c: 'false 201' }, set: { c: 'down' } },
+  ]}
+/>
+
+A commit can fail: a constraint checked at commit time, a lost connection, a conflict between transactions. So when
+must it run? **Before** the client hears "created".
+
+The code after `yield` runs at a time set by the dependency's `scope`, as
+[Dependencies](#/ai/fa-dependencies) showed. `'function'` means after the route returns and before the reply is sent.
+The default, `'request'`, means after the reply is sent.
+
+To see the difference, a test table got a rule that Postgres checks only at commit and that always fails:
+
+| Dependency scope | What the client gets | Rows saved |
+|---|---|---|
+| `'function'` | `500 Internal Server Error` | 0 |
+| `'request'` (default) | `201` with an order id | 0 |
+
+The second line is the dangerous one. The server log shows the error, but the client already has its success. This is
+why `ConnDep` sets `scope='function'`. Keep it for any connection that writes.
+
+## Pool size
+<StepMeta short="Pool size" kind="idea" />
+
+<Flow
+  label="Five requests each hold a connection and a sixth waits until one comes back"
+  w={24}
+  h={11}
+  nodes={[
+    { id: 'a', label: 'requests 1-5', x: 0.5, y: 0.8, w: 5.5, h: 2, kind: 'server' },
+    { id: 'b', label: 'request 6', x: 0.5, y: 8.2, w: 5.5, h: 2, kind: 'client' },
+    { id: 'p', label: 'pool', sub: 'max 5', x: 11, y: 4.4, w: 5, h: 2, kind: 'pattern' },
+    { id: 'd', label: 'Postgres', x: 19, y: 4.4, w: 4.5, h: 2, kind: 'db' },
+  ]}
+  hops={[
+    { from: 'a', to: 'p', label: 'borrow 5', note: 'Each of the five holds its connection for 1 second.', tag: { p: '5 lent' }, set: { p: 'hot' } },
+    { from: 'p', to: 'd', label: '5 queries', kind: 'data', note: 'Postgres works on all five at once.' },
+    { from: 'b', to: 'p', label: 'borrow', note: 'No connection is free, so the sixth waits in line.', tag: { b: 'waiting' } },
+    { from: 'a', to: 'p', label: 'returned', kind: 'response', note: 'The first ones finish at 1 second.', tag: { p: 'free' }, set: { p: 'good' } },
+    { from: 'p', to: 'b', label: 'connection', kind: 'response', note: 'The sixth starts now and finishes at about 2 seconds.', tag: { b: 'done 2 s' } },
+  ]}
+/>
+
+What happens when all connections are lent out? The next request **waits**. In a run with `max_size=5`, six requests
+each ran a 1 second query. Five finished after about 1 second and the sixth after about 2.
+
+The wait has a limit, 30 seconds by default. After it, the pool raises `PoolTimeout`, and without a handler the client
+gets a 500.
+
+The pool is small on purpose. Each process has its own: 4 workers with `pool_size=5` can open 20 connections, and
+Postgres has a limit for all clients together.
+
+The rule that follows: **hold a connection only while you use the database**. A model call takes seconds. Five `/ask`
+requests that each keep a connection while the model writes would stall every order behind them. Read what you need,
+give the connection back, then call the model. A route that declares `ConnDep` keeps it until it returns, so take
+`PoolDep` and open a short `async with pool.connection()` block instead.
+
+## Recap
+<StepMeta short="Recap" kind="recap" />
+
+<Flow
+  label="A request borrows a connection, runs its statements, commits, and only then replies"
+  w={24}
+  h={10}
+  nodes={[
+    { id: 'c', label: 'web shop', x: 0.5, y: 7.2, w: 4, h: 2, kind: 'client' },
+    { id: 'r', label: 'route', x: 6.4, y: 0.6, w: 4.6, h: 2, kind: 'server' },
+    { id: 'p', label: 'pool', x: 13.7, y: 0.6, w: 4.6, h: 2, kind: 'pattern' },
+    { id: 'd', label: 'Postgres', x: 19.3, y: 7.2, w: 4.4, h: 2, kind: 'db' },
+  ]}
+  hops={[
+    { from: 'c', to: 'r', label: '2 Mugs', note: 'The body is checked before anything else.' },
+    { from: 'r', to: 'p', label: 'borrow', note: 'One connection for this request.' },
+    { from: 'p', to: 'd', label: 'UPDATE, INSERT', kind: 'data', note: 'Stock check and order in one transaction.' },
+    { from: 'p', to: 'd', label: 'COMMIT', kind: 'data', note: 'It runs before the reply.', set: { d: 'good' } },
+    { from: 'r', to: 'c', label: '201', kind: 'response', note: 'Order 58 exists when the client hears about it.' },
+  ]}
+/>
+
+The dicts are gone, and the JSON did not change. What to remember:
+
+- One pool per process, opened by a lifespan dependency.
+- One connection and one transaction per request, through `ConnDep`.
+- Values go into `%s` placeholders.
+- Put the stock check inside the `UPDATE`.
+- An exception rolls everything back, so let it propagate.
+- `scope='function'` commits before the reply.
+- Never hold a connection while you wait for a model.
+
+This lesson writes SQL by hand. A library such as SQLAlchemy can build it from Python classes instead. The same ideas
+in Express are in [Transactions](#/frameworks/ex-transactions), and [pgvector](#/ai/vdb-pgvector) stores the help
+pages in this same database. Next, [Login with JWT](#/ai/fa-auth-jwt) replaces the header that says who you are.

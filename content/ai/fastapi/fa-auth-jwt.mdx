@@ -1,0 +1,472 @@
+---
+title: "Login with JWT"
+order: 12
+group: "Data & Security"
+summary: "Check a password, issue a short-lived token, and let every route know which customer is asking."
+minutes: 11
+level: intermediate
+status: ready
+learn:
+  - text: How to store a password as a hash that cannot be reversed
+    step: 2
+  - text: How a login route gives one vague answer for every failure
+    step: 3
+  - text: What goes into a signed token and who can read it
+    step: 4
+  - text: How current_customer turns a token into a customer
+    step: 5
+  - text: Why another customer's order answers 404
+    step: 7
+  - text: How a role check answers 403
+    step: 8
+---
+
+[Postgres](#/ai/fa-database) stored the orders, and each query takes a customer id. Where does that id come from? So far
+from an `X-Customer-Id` header, a stand-in since [Dependencies](#/ai/fa-dependencies). This lesson replaces it with a
+login.
+
+The example is Ana, customer 1. She may read her order 42 and must be refused order 43, which belongs to customer 7.
+
+## A header is not proof
+<StepMeta short="Forged header" kind="problem" />
+
+<Flow
+  label="Ana changes the customer id in a header and reads the order of customer 7"
+  w={24}
+  h={10}
+  nodes={[
+    { id: 'c', label: 'Ana', sub: 'customer 1', x: 0.5, y: 3.9, w: 4.5, h: 2, kind: 'client' },
+    { id: 's', label: 'shop-ai', sub: 'trusts header', x: 10, y: 3.9, w: 5, h: 2, kind: 'server' },
+    { id: 'd', label: 'orders', sub: '43: customer 7', x: 19, y: 3.9, w: 4.5, h: 2, kind: 'db' },
+  ]}
+  hops={[
+    { from: 'c', to: 's', label: 'X-Customer-Id: 1', note: 'The honest request: Ana says who she is.' },
+    { from: 'c', to: 's', label: 'X-Customer-Id: 7', kind: 'error', note: 'Nothing stops her from typing another number.', tag: { c: 'types 7' } },
+    { from: 's', to: 'd', label: 'order 43 of 7', kind: 'data', note: 'The query is correct. Its input is a lie.' },
+    { from: 's', to: 'c', label: 'order 43', kind: 'response', note: 'She reads an order that is not hers.', set: { s: 'down', c: 'hot' } },
+    { at: 's', note: 'The server needs something the client cannot make up.', tag: { s: 'need proof' } },
+  ]}
+/>
+
+What does the header prove? Nothing. It is text that the client wrote:
+
+```bash
+curl localhost:8000/orders/43 -H 'X-Customer-Id: 7'
+```
+
+With the header version of `current_customer`, this returns order 43 to anyone who asks.
+
+**Authentication** means proving who you are. **Authorisation** means deciding what you may do. The plan has two
+parts. Ana logs in once with her password and gets a **token**, a signed piece of text that names her. Every later
+request carries the token, and the server checks the signature. She cannot change the number inside without breaking
+it.
+
+## Storing the password
+<StepMeta short="Password hash" kind="technique" />
+
+<Flow
+  label="A password becomes a hash that is stored, and a later attempt is checked against the hash"
+  w={24}
+  h={10}
+  nodes={[
+    { id: 'p', label: 'password', x: 0.5, y: 7.2, w: 4.5, h: 2, kind: 'client' },
+    { id: 'h', label: 'PasswordHash', sub: 'Argon2', x: 9.5, y: 0.6, w: 5.5, h: 2, kind: 'pattern' },
+    { id: 'd', label: 'customers', sub: 'password_hash', x: 19, y: 7.2, w: 4.5, h: 2, kind: 'db' },
+  ]}
+  hops={[
+    { from: 'p', to: 'h', label: 'hash()', note: 'At sign-up the password goes into a one-way function.' },
+    { from: 'h', to: 'd', label: '$argon2id$...', kind: 'data', note: 'Only the result is stored. There is no way back to the password.', set: { d: 'good' } },
+    { from: 'p', to: 'h', label: 'verify()', note: 'At login the new attempt arrives.' },
+    { from: 'd', to: 'h', label: 'stored hash', kind: 'data', note: 'The stored text holds the salt and the settings that made it.' },
+    { at: 'h', note: 'It hashes the attempt the same way and compares. The answer is True or False.', tag: { h: 'True/False' } },
+  ]}
+/>
+
+What if someone copies the `customers` table? Plain passwords would hand over every account. Store a **hash**: the
+output of a one-way function. [Password Hashing](#/backend/password-hashing) explains why a slow one.
+
+The service uses **pwdlib** with the **Argon2** algorithm:
+
+```python
+from pwdlib import PasswordHash
+
+passwords = PasswordHash.recommended()
+stored = passwords.hash('correct-horse')
+
+print(stored[:31])  # $argon2id$v=19$m=65536,t=3,p=4$
+print(passwords.verify('correct-horse', stored))  # True
+print(passwords.verify('wrong', stored))  # False
+print(passwords.hash('correct-horse') == stored)  # False
+```
+
+The last line is `False` because every hash gets a random **salt**, extra bytes mixed in. Two customers with the same
+password store different text. So you never compare hashes yourself: you call `verify`, which reads the salt and the
+settings out of the stored string.
+
+## The login route
+<StepMeta short="Login route" kind="technique" />
+
+<Flow
+  label="A wrong password and an unknown email both do one hash check and get the same 401"
+  w={24}
+  h={11}
+  nodes={[
+    { id: 'a', label: 'wrong password', x: 0.5, y: 0.8, w: 5.5, h: 2, kind: 'client' },
+    { id: 'b', label: 'unknown email', x: 0.5, y: 8.2, w: 5.5, h: 2, kind: 'client' },
+    { id: 'l', label: '/auth/token', sub: 'verify', x: 11, y: 4.4, w: 5, h: 2, kind: 'server' },
+    { id: 'o', label: '401', sub: 'one answer', x: 19, y: 4.4, w: 4.5, h: 2, kind: 'pattern' },
+  ]}
+  hops={[
+    { from: 'a', to: 'l', label: 'ana, nope', note: 'The account exists, so the stored hash is checked.' },
+    { from: 'l', to: 'o', label: '401', kind: 'error', note: 'The password does not match.', tag: { l: '1 verify' } },
+    { from: 'b', to: 'l', label: 'zed, nope', note: 'No such customer. A dummy hash is checked anyway.' },
+    { from: 'l', to: 'o', label: '401', kind: 'error', note: 'Same work, same body, so neither time nor text reveals who has an account.', tag: { l: '1 verify' } },
+    { at: 'o', note: 'Only a matching password returns a token.', tag: { o: 'identical' } },
+  ]}
+/>
+
+The login is a `POST` with form fields, the shape OAuth2 calls the password flow.
+`OAuth2PasswordRequestForm` reads it. Its field is named `username`, and in the shop it holds the email.
+
+```python
+@router.post('/token')
+async def login(
+    form: Annotated[OAuth2PasswordRequestForm, Depends()],
+    pool: PoolDep, settings: AppSettings,
+) -> dict:
+    async with pool.connection() as conn:
+        cur = await conn.execute(
+            'SELECT id, password_hash FROM customers WHERE email = %s',
+            (form.username,))
+        row = await cur.fetchone()
+    stored = row['password_hash'] if row else DUMMY_HASH
+    ok = await run_in_threadpool(passwords.verify, form.password, stored)
+    if row is None or not ok:
+        raise unauthorized()
+    secret = settings.jwt_secret.get_secret_value()
+    return {'access_token': create_token(row['id'], secret),
+            'token_type': 'bearer'}
+```
+
+The `async with` block ends before the check, so the connection is back in the pool while Argon2 runs.
+`DUMMY_HASH = passwords.hash('no such customer')` is computed once. Argon2 is slow on purpose and uses a CPU core, so
+`run_in_threadpool` keeps the event loop free, as in [async def & def](#/ai/fa-async). `unauthorized()` returns
+`HTTPException(401, 'Not authenticated', headers={'WWW-Authenticate': 'Bearer'})`.
+
+Both failures answer `401` with `{"detail":"Not authenticated"}`.
+
+<Callout kind="watch-out">Nothing here limits how often someone may try. Add a rate limit on this route before it faces the internet.</Callout>
+
+## Signing the token
+<StepMeta short="Signing" kind="technique" />
+
+<Flow
+  label="Claims and the secret are combined into a signed token that anyone can read but not change"
+  w={24}
+  h={10}
+  nodes={[
+    { id: 'c', label: 'claims', sub: 'sub, iss, aud, exp', x: 0.5, y: 0.8, w: 6, h: 2, kind: 'plain' },
+    { id: 'k', label: 'jwt_secret', x: 0.5, y: 7.2, w: 6, h: 2, kind: 'plain' },
+    { id: 'e', label: 'jwt.encode', sub: 'HS256', x: 10, y: 4, w: 5, h: 2, kind: 'pattern' },
+    { id: 'a', label: 'Ana', x: 19, y: 4, w: 4.5, h: 2, kind: 'client' },
+  ]}
+  hops={[
+    { from: 'c', to: 'e', label: 'claims', kind: 'data', note: 'Who she is, who issued this, who it is for, and when it ends.' },
+    { from: 'k', to: 'e', label: 'secret', kind: 'data', note: 'Only the server knows the secret.' },
+    { from: 'e', to: 'a', label: 'a.b.c', kind: 'response', note: 'Three parts: header, claims and signature.', set: { a: 'good' }, tag: { a: '15 min' } },
+    { at: 'a', note: 'The first two parts are only encoded, so Ana can read them. She cannot re-sign them.', tag: { a: 'readable' } },
+  ]}
+/>
+
+What is in the token? It is a **JWT** (JSON Web Token): a JSON object of **claims** plus a signature. See
+[Sessions & Tokens](#/backend/sessions-tokens). The service uses the **PyJWT** package, imported as `jwt`.
+
+```python
+from datetime import datetime, timedelta, timezone
+
+import jwt
+
+def create_token(customer_id: int, secret: str) -> str:
+    now = datetime.now(timezone.utc)
+    claims = {'sub': str(customer_id), 'iss': 'shop-ai', 'aud': 'shop-web',
+              'exp': now + timedelta(minutes=15)}
+    return jwt.encode(claims, secret, algorithm='HS256')
+```
+
+| Claim | Meaning | Value |
+|---|---|---|
+| `sub` | subject: whose token | `"1"`, always a string |
+| `iss` | issuer: who signed | `shop-ai` |
+| `aud` | audience: who should accept it | `shop-web` |
+| `exp` | expiry time | 15 minutes from now |
+
+**HS256** is a signature made with one shared secret. The claims are **not encrypted**. Anyone who holds the token can
+decode them, so put no password or private data inside. Read the secret from the environment, make it long and random,
+and never write it in the code.
+
+A short life limits the damage of a stolen token: it stops working in 15 minutes.
+
+## current_customer
+<StepMeta short="Current customer" kind="solution" />
+
+<Flow
+  label="The token from the header is verified, then the customer is looked up and handed to the route"
+  w={24}
+  h={10}
+  nodes={[
+    { id: 'c', label: 'web shop', x: 0.5, y: 7.2, w: 4, h: 2, kind: 'client' },
+    { id: 'o', label: 'oauth2', sub: 'reads header', x: 6.3, y: 0.6, w: 4.6, h: 2, kind: 'server' },
+    { id: 'v', label: 'jwt.decode', sub: 'checks', x: 13.6, y: 0.6, w: 4.6, h: 2, kind: 'pattern' },
+    { id: 'd', label: 'customers', x: 19.3, y: 7.2, w: 4.4, h: 2, kind: 'db' },
+  ]}
+  hops={[
+    { from: 'c', to: 'o', label: 'Bearer a.b.c', note: 'The token travels in the Authorization header.' },
+    { from: 'o', to: 'v', label: 'token', kind: 'data', note: 'No header means a 401 right here.' },
+    { at: 'v', note: 'Signature, algorithm, issuer, audience and expiry are all checked.', tag: { v: 'sub 1' }, set: { v: 'good' } },
+    { from: 'v', to: 'd', label: 'id 1', kind: 'data', note: 'The row gives the current role, and confirms the account exists.' },
+    { from: 'd', to: 'c', label: 'id, role', kind: 'response', note: 'The route receives a dict with id 1 and the role.' },
+  ]}
+/>
+
+`OAuth2PasswordBearer(tokenUrl='auth/token')` takes the text after `Bearer` in the header. It also tells `/docs` where
+to log in, which adds the **Authorize** button. The dependency does the rest:
+
+```python
+async def current_customer(
+    token: Annotated[str, Depends(oauth2)],
+    settings: AppSettings, pool: PoolDep,
+) -> dict:
+    try:
+        claims = jwt.decode(
+            token, settings.jwt_secret.get_secret_value(),
+            algorithms=['HS256'], audience='shop-web',
+            issuer=['shop-ai', 'shop-api'],
+            options={'require': ['sub', 'iss', 'aud', 'exp']})
+    except InvalidTokenError as error:
+        log.info('token refused: %s', error)
+        raise unauthorized()
+    async with pool.connection() as conn:
+        cur = await conn.execute(
+            'SELECT id, role FROM customers WHERE id = %s',
+            (int(claims['sub']),))
+        row = await cur.fetchone()
+    if row is None:
+        raise unauthorized()
+    return row
+```
+
+`InvalidTokenError` comes from `jwt.exceptions`, and `log` is `logging.getLogger('shop_ai')`. Python hides `info` lines
+by default, so call `logging.basicConfig(level=logging.INFO)` once in `main.py`. The return value has the same shape as in
+[Dependencies](#/ai/fa-dependencies), a dict with `id` and `role`. So `CustomerDep` stays
+`Annotated[dict, Depends(current_customer)]`, and no route changes. The browser now sends `Authorization`, so in the
+[CORS settings](#/ai/fa-middleware-background) replace `'X-Customer-Id'` with `'Authorization'`.
+
+`algorithms=['HS256']` matters. The token's header names an algorithm, and you must not let the token choose how it is
+checked. It takes the pool, not `ConnDep`, so its connection goes back at once. Declare `CustomerDep` before `ConnDep` in every
+route.
+
+## Three failures
+<StepMeta short="Three failures" kind="case" />
+
+<Flow
+  label="A missing, an expired and a tampered token all get the same 401, and the log says why"
+  w={24}
+  h={12}
+  nodes={[
+    { id: 'a', label: 'no token', x: 0.5, y: 0.6, w: 5, h: 2, kind: 'client' },
+    { id: 'b', label: 'expired', x: 0.5, y: 5, w: 5, h: 2, kind: 'client' },
+    { id: 'c', label: 'tampered', sub: 'sub 1 to 7', x: 0.5, y: 9.4, w: 5, h: 2, kind: 'client' },
+    { id: 's', label: 'shop-ai', x: 11, y: 5, w: 4.5, h: 2, kind: 'server' },
+    { id: 'l', label: 'server log', x: 19, y: 5, w: 4.5, h: 2, kind: 'db' },
+  ]}
+  hops={[
+    { from: 'a', to: 's', label: 'GET /orders/42', note: 'There is no Authorization header: 401 before your code runs.', tag: { s: '401' } },
+    { from: 'b', to: 's', label: 'old token', kind: 'error', note: 'The signature is fine, but exp is in the past.' },
+    { from: 's', to: 'l', label: 'expired', kind: 'data', note: 'The reason is written for you, not for the caller.', tag: { l: 'expired' } },
+    { from: 'c', to: 's', label: 'edited token', kind: 'error', note: 'Ana changed sub to 7. The signature no longer matches.' },
+    { from: 's', to: 'l', label: 'bad signature', kind: 'data', note: 'Same 401 outside, a different line inside.', tag: { l: 'signature' } },
+  ]}
+/>
+
+What does a caller learn from a bad token? Only that it was refused. All three requests answer:
+
+```http
+HTTP/1.1 401 Unauthorized
+www-authenticate: Bearer
+content-type: application/json
+
+{"detail":"Not authenticated"}
+```
+
+The log tells them apart. These two lines come from a run:
+
+```text
+token refused: Signature has expired
+token refused: Signature verification failed
+```
+
+The request with no header writes neither line, because `OAuth2PasswordBearer` rejects it before `current_customer`
+runs.
+
+The tampered case is the important one. To forge it, decode the middle part, change `"sub":"1"` to `"sub":"7"`, encode
+it again and keep the old signature. Without the secret you cannot produce a matching one. That is the whole point of
+signing.
+
+## Whose order
+<StepMeta short="Whose order" kind="case" />
+
+<Flow
+  label="The query names both the order and the signed-in customer, so another customer's order finds no row"
+  w={24}
+  h={10}
+  nodes={[
+    { id: 'c', label: 'Ana', sub: 'token sub 1', x: 0.5, y: 3.9, w: 4.5, h: 2, kind: 'client' },
+    { id: 's', label: 'find_order', x: 10, y: 3.9, w: 5, h: 2, kind: 'server' },
+    { id: 'd', label: 'orders', x: 19, y: 3.9, w: 4.5, h: 2, kind: 'db' },
+  ]}
+  hops={[
+    { from: 'c', to: 's', label: 'GET /orders/42', note: 'The token says customer 1.' },
+    { from: 's', to: 'd', label: 'id 42, cust 1', kind: 'data', note: 'The customer id comes from the verified token.' },
+    { from: 's', to: 'c', label: '200', kind: 'response', note: 'One row matches both conditions.', set: { s: 'good' } },
+    { from: 'c', to: 's', label: 'GET /orders/43', note: 'Ana tries a neighbouring id.' },
+    { from: 's', to: 'd', label: 'id 43, cust 1', kind: 'data', note: 'Order 43 exists, but not for customer 1.' },
+    { from: 's', to: 'c', label: '404', kind: 'error', note: 'No row, so the answer is the same as for an order that does not exist.' },
+  ]}
+/>
+
+Being logged in does not mean you may read every order. The check is in the query, from
+[Postgres](#/ai/fa-database):
+
+```sql
+SELECT id, status, total_cents, shipped_at, delivered_at
+FROM orders WHERE id = %s AND customer_id = %s
+```
+
+| Ana asks for | Reply |
+|---|---|
+| `/orders/42` | `200` with the order |
+| `/orders/43` | `404` `{"detail":"Order 43 was not found"}` |
+| `/orders/99` | `404` `{"detail":"Order 99 was not found"}` |
+
+A 403 for order 43 would confirm that it exists, so someone could count your orders by trying ids.
+[App Authorization](#/backend/app-authorization) calls this an object-level check.
+
+**The customer id comes from the verified token, and from nowhere else.** Not from the URL, not from the body and not
+from a model. A model that calls your tools can be talked into any id by a message. Pass it the signed-in id from your
+code.
+
+## Roles
+<StepMeta short="Roles" kind="technique" />
+
+<Flow
+  label="The staff guard lets Sam through and stops Ana with 403"
+  w={24}
+  h={10}
+  nodes={[
+    { id: 'a', label: 'Ana', sub: 'customer', x: 0.5, y: 0.8, w: 4.5, h: 2, kind: 'client' },
+    { id: 'b', label: 'Sam', sub: 'staff', x: 0.5, y: 7.2, w: 4.5, h: 2, kind: 'client' },
+    { id: 'g', label: 'require_staff', x: 9.5, y: 4, w: 5.5, h: 2, kind: 'pattern' },
+    { id: 'r', label: 'low_stock', sub: 'staff route', x: 19, y: 7.2, w: 4.5, h: 2, kind: 'server' },
+  ]}
+  hops={[
+    { from: 'a', to: 'g', label: 'valid token', note: 'Ana is who she says she is.' },
+    { from: 'g', to: 'a', label: '403', kind: 'error', note: 'Her role is customer, so this is refused.', tag: { g: 'customer' }, set: { g: 'hot' } },
+    { from: 'b', to: 'g', label: 'valid token', note: 'Sam logs in the same way.' },
+    { from: 'g', to: 'r', label: 'pass', note: 'His row says staff, so the route runs.', tag: { g: 'staff' }, set: { g: 'good' } },
+    { from: 'r', to: 'b', label: '["Cap"]', kind: 'response', note: 'The Cap has 4 left, under the limit of 5.' },
+  ]}
+/>
+
+Some routes are for staff. A **role** is a label on an account that grants rights. The `customers` table has one, and
+Sam's row says `staff`. The guard is the one from
+[Dependencies](#/ai/fa-dependencies), now fed by the token.
+
+```python
+def require_staff(customer: CustomerDep) -> None:
+    if customer['role'] != 'staff':
+        raise HTTPException(403, 'Staff only')
+
+@app.get('/staff/low-stock', dependencies=[Depends(require_staff)])
+async def low_stock(conn: ConnDep) -> list[str]:
+    cur = await conn.execute('SELECT name FROM products WHERE stock < 5')
+    return [row['name'] for row in await cur.fetchall()]
+```
+
+With Ana's token the reply is `403` `{"detail":"Staff only"}`. With Sam's it is `200` `["Cap"]`. With no token it is
+401, because `require_staff` depends on `current_customer`.
+
+**401** means "I do not know who you are". **403** means "I know, and the answer is no". A route tells nothing about
+one record here, so 403 is fine. The role comes from the database, so removing it takes effect on the next request,
+not when the token expires.
+
+## One login, two services
+<StepMeta short="Two services" kind="idea" />
+
+<Flow
+  label="A token from shop-api is accepted by shop-ai because the issuer is allowed and the secret is shared"
+  w={24}
+  h={11}
+  nodes={[
+    { id: 'a', label: 'shop-api', sub: 'Express, signs', x: 0.5, y: 0.8, w: 5.5, h: 2, kind: 'external' },
+    { id: 'w', label: 'web shop', x: 9.5, y: 4.4, w: 4.5, h: 2, kind: 'client' },
+    { id: 's', label: 'shop-ai', sub: 'verifies', x: 18, y: 0.8, w: 5.5, h: 2, kind: 'server' },
+    { id: 'k', label: 'key', sub: 'who holds it?', x: 9.5, y: 8.4, w: 4.5, h: 2, kind: 'plain' },
+  ]}
+  hops={[
+    { from: 'a', to: 'w', label: 'token', kind: 'data', note: 'Ana logged in to the Express shop. Its token says iss shop-api.', tag: { w: 'iss shop-api' } },
+    { from: 'w', to: 's', label: 'Bearer token', note: 'She asks shop-ai a question with the same token.' },
+    { at: 's', note: 'shop-api is in the issuer list and the audience is shop-web, so it passes.', tag: { s: '200' }, set: { s: 'good' } },
+    { at: 'k', note: 'With HS256, both services hold one secret. Either of them could sign any token.', tag: { k: 'can sign' }, set: { k: 'hot' } },
+    { at: 'a', note: 'With a key pair, only shop-api signs, and shop-ai holds a public key that can only verify.', tag: { a: 'private key' } },
+  ]}
+/>
+
+The web shop already logs customers in through the Express `shop-api`
+([JWT Authentication](#/frameworks/ex-jwt-auth)). Must Ana log in twice? No. `current_customer` lists both issuers,
+`issuer=['shop-ai', 'shop-api']`, and in a run a `shop-api` shaped token for user 1 read order 42 with a `200`.
+
+Three things must match for this to be safe:
+
+- **The same secret.** Give both services the same `jwt_secret` value.
+- **The same ids.** `sub` `"1"` must mean Ana in both.
+- **The same audience**, `shop-web`.
+
+The extra `email` and `role` claims are ignored. `shop-ai` reads the role from its own table.
+
+A shared secret has a cost. Whoever can verify can also sign, so a leak or a bug in `shop-ai` lets someone forge
+`shop-api` logins. The alternative is a **key pair** (for example RS256): `shop-api` signs with a private key, and
+`shop-ai` verifies with the public key, which cannot sign. PyJWT needs its `crypto` extra for that. See
+[OAuth Basics](#/backend/oauth-basics) for a separate login service.
+
+## Recap
+<StepMeta short="Recap" kind="recap" />
+
+<Flow
+  label="Login gives a token, and every later request is verified and scoped to its customer"
+  w={24}
+  h={10}
+  nodes={[
+    { id: 'c', label: 'web shop', x: 0.5, y: 7.2, w: 4, h: 2, kind: 'client' },
+    { id: 'l', label: '/auth/token', x: 6.4, y: 0.6, w: 4.6, h: 2, kind: 'server' },
+    { id: 'u', label: 'current_customer', x: 13.4, y: 0.6, w: 5.2, h: 2, kind: 'pattern' },
+    { id: 'd', label: 'Postgres', x: 19.3, y: 7.2, w: 4.4, h: 2, kind: 'db' },
+  ]}
+  hops={[
+    { from: 'c', to: 'l', label: 'password', note: 'Checked once against the stored hash.' },
+    { from: 'l', to: 'c', label: 'token', kind: 'response', note: 'Signed, readable, valid for 15 minutes.' },
+    { from: 'c', to: 'u', label: 'Bearer token', note: 'Sent with every request.' },
+    { from: 'u', to: 'd', label: 'customer_id = 1', kind: 'data', note: 'Queries are limited to the verified id.', set: { d: 'good' } },
+    { from: 'u', to: 'c', label: 'her data', kind: 'response', note: 'Or 401, 403 or 404.' },
+  ]}
+/>
+
+The server no longer takes the client's word. What to remember:
+
+- Store an Argon2 hash, and check it with `verify`.
+- Give one vague 401 for every login failure.
+- A token is signed, not secret. Keep it short lived.
+- Pin `algorithms`, `issuer` and `audience` when you decode.
+- Scope every query by the id from the token. Answer 404 for other people's records.
+- 401 asks who you are. 403 says you may not.
+
+The guards are in place. Next, [Testing the API](#/ai/fa-testing) checks that they stay that way.

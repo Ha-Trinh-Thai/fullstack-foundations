@@ -1,0 +1,391 @@
+---
+title: "Errors & Exception Handlers"
+order: 5
+group: "Getting Started"
+summary: "Answer failures with the right status, translate domain errors in one place, and keep internals private."
+minutes: 10
+level: beginner
+status: ready
+learn:
+  - text: Why a missing record that returns None becomes a 500
+    step: 1
+  - text: How HTTPException stops a request with a status and a message
+    step: 2
+  - text: How one exception handler turns a domain error into a 409
+    step: 4
+  - text: Which status code fits which failure
+    step: 5
+  - text: How to reshape the 422 body without echoing what the client sent
+    step: 6
+  - text: How to answer an unexpected error without leaking details
+    step: 7
+---
+
+[Response Models](#/ai/fa-response-models) shaped the replies that succeed. Now the ones that fail: order 99, which
+does not exist, and 5 Caps when the shop has 4.
+
+The client needs two things from a failure: a status code that says what kind of problem it is, and a short message.
+It must not get your stack trace.
+
+## None is not an answer
+<StepMeta short="None" kind="problem" />
+
+<Flow
+  label="Looking up order 99 gives None, reading a key from it raises TypeError, and the client gets a 500"
+  w={24}
+  h={10}
+  nodes={[
+    { id: 'c', label: 'web shop', x: 0.5, y: 7.2, w: 4, h: 2, kind: 'client' },
+    { id: 'f', label: 'get_order', x: 9.5, y: 0.6, w: 5.5, h: 2, kind: 'server' },
+    { id: 'o', label: 'ORDERS', sub: 'no 99', x: 18.5, y: 7.2, w: 5, h: 2, kind: 'db' },
+  ]}
+  hops={[
+    { from: 'c', to: 'f', label: '/orders/99', note: '99 is a valid integer, so the type check passes.' },
+    { from: 'f', to: 'o', label: 'get(99)', kind: 'data', note: 'The route asks the dict for the order.' },
+    { from: 'o', to: 'f', label: 'None', kind: 'data', note: 'There is no such order, so get returns None.', tag: { f: 'order=None' } },
+    { at: 'f', note: 'Reading a key from None raises TypeError. Nothing catches it.', set: { f: 'down' }, tag: { f: 'TypeError' } },
+    { from: 'f', to: 'c', label: '500', kind: 'error', note: 'The client is told the server broke, though it only asked for something that is not there.' },
+  ]}
+/>
+
+What happens when the order is not found?
+
+```python
+ORDERS = {42: {'id': 42, 'status': 'shipped', 'total_cents': 2800}}
+
+@app.get('/orders/{order_id}')
+def get_order(order_id: int) -> dict:
+    order = ORDERS.get(order_id)  # None for 99
+    return {'id': order_id, 'total_cents': order['total_cents']}
+```
+
+`GET /orders/99` returns `500` with the text `Internal Server Error`, and the log says:
+
+```text
+TypeError: 'NoneType' object is not subscriptable
+```
+
+"Not subscriptable" means you cannot use `[...]` on it. The status is wrong twice over. A 500 makes a monitor page
+someone for a bug, and it tells the web shop to retry later, which will never help. The honest answer is
+**404 Not Found**.
+
+## HTTPException
+<StepMeta short="HTTPException" kind="technique" />
+
+<Flow
+  label="load_order raises HTTPException two calls deep, and FastAPI sends a 404 straight from there"
+  w={24}
+  h={10}
+  nodes={[
+    { id: 'c', label: 'web shop', x: 0.5, y: 3.9, w: 4, h: 2, kind: 'client' },
+    { id: 'r', label: 'get_order', sub: 'route', x: 9.5, y: 0.6, w: 5.5, h: 2, kind: 'server' },
+    { id: 'h', label: 'load_order', sub: 'helper', x: 18.5, y: 7.2, w: 5, h: 2, kind: 'server' },
+  ]}
+  hops={[
+    { from: 'c', to: 'r', label: '/orders/99', note: 'The route receives the request.' },
+    { from: 'r', to: 'h', label: 'load_order(99)', note: 'It delegates the lookup to a helper.' },
+    { at: 'h', note: 'The helper finds nothing and raises. It does not return None.', tag: { h: 'raise 404' }, set: { h: 'hot' } },
+    { from: 'h', to: 'c', label: '404 detail', kind: 'error', note: 'The exception passes the route, and FastAPI turns it into the reply.' },
+    { at: 'r', note: 'The code after the call never runs, so the route needs no if.', tag: { r: 'skipped' } },
+  ]}
+/>
+
+How do you stop a request from anywhere in your code? **Raise** an `HTTPException`. It carries a status and a
+`detail`:
+
+```python
+from fastapi import HTTPException
+
+def load_order(order_id: int) -> dict:
+    order = ORDERS.get(order_id)
+    if order is None:
+        raise HTTPException(404, f'Order {order_id} was not found')
+    return order
+
+@app.get('/orders/{order_id}')
+def get_order(order_id: int) -> dict:
+    return load_order(order_id)
+```
+
+`GET /orders/99` now returns `404`, and `/orders/42` returns the order as before:
+
+```json
+{"detail":"Order 99 was not found"}
+```
+
+`raise` ends the function at once and unwinds every caller, as any [Python exception](#/python/py-exceptions) does.
+FastAPI catches this one and builds the reply. A URL that matches no route gets the same shape,
+`{"detail":"Not Found"}`.
+
+Return an error and every caller must remember to check it. Raise it, and nobody can forget.
+
+## Domain errors
+<StepMeta short="Domain errors" kind="idea" />
+
+<Flow
+  label="The same place_order function raises OutOfStock for a web route and for a script"
+  w={24}
+  h={10}
+  nodes={[
+    { id: 'r', label: 'POST /orders', sub: 'web route', x: 0.5, y: 0.8, w: 5, h: 2, kind: 'client' },
+    { id: 's', label: 'import script', sub: 'no HTTP', x: 0.5, y: 7.2, w: 5, h: 2, kind: 'worker' },
+    { id: 'p', label: 'place_order', sub: 'shop rules', x: 17.5, y: 4, w: 6, h: 2, kind: 'pattern' },
+  ]}
+  hops={[
+    { from: 'r', to: 'p', label: '5 Caps', note: 'A customer orders more Caps than exist.' },
+    { at: 'p', note: 'The function raises OutOfStock. It knows the shop, not status codes.', tag: { p: 'stock 4' }, set: { p: 'hot' } },
+    { from: 'p', to: 'r', label: 'OutOfStock', kind: 'error', note: 'The web layer will decide what HTTP reply this means.' },
+    { from: 's', to: 'p', label: '5 Caps', note: 'A script calls the same function with no web server at all.', set: { p: 'normal' } },
+    { from: 'p', to: 's', label: 'OutOfStock', kind: 'error', note: 'The script can print the message and go on. A 409 would mean nothing to it.' },
+  ]}
+/>
+
+Should `place_order` raise `HTTPException` too? Then your shop rules would depend on the web. A **domain error** is
+an exception named after a business problem, not after HTTP.
+
+```python
+class OutOfStock(Exception):
+    def __init__(self, name: str, left: int) -> None:
+        super().__init__(f'Only {left} of {name} left')
+
+def place_order(order: OrderCreate) -> dict:
+    for line in order.lines:
+        product = PRODUCTS[line.product_id]
+        if line.qty > product['stock']:
+            raise OutOfStock(product['name'], product['stock'])
+    total = 0
+    for line in order.lines:
+        product = PRODUCTS[line.product_id]
+        product['stock'] -= line.qty
+        total += product['price_cents'] * line.qty
+    order_id = max([57, *ORDERS]) + 1
+    ORDERS[order_id] = {'id': order_id, 'status': 'pending',
+                        'total_cents': total}
+    return ORDERS[order_id]
+```
+
+It checks every line before it changes any stock. For 5 Caps with 4 in stock it raises, with the message
+`Only 4 of Cap left`. A script uses `try` and `except OutOfStock` around the same call.
+
+## One handler
+<StepMeta short="One handler" kind="solution" />
+
+<Flow
+  label="Three routes raise OutOfStock and one handler turns it into a 409 reply"
+  w={24}
+  h={11}
+  nodes={[
+    { id: 'a', label: 'POST /orders', x: 0.5, y: 0.5, w: 5, h: 1.8, kind: 'server' },
+    { id: 'b', label: 'reorder route', x: 0.5, y: 4.6, w: 5, h: 1.8, kind: 'server' },
+    { id: 'd', label: 'staff route', x: 0.5, y: 8.7, w: 5, h: 1.8, kind: 'server' },
+    { id: 'h', label: 'out_of_stock', sub: 'one handler', x: 10, y: 4.4, w: 5.5, h: 2.2, kind: 'pattern' },
+    { id: 'c', label: 'client', x: 20, y: 4.4, w: 3.5, h: 2.2, kind: 'client' },
+  ]}
+  hops={[
+    { from: 'a', to: 'h', label: 'OutOfStock', kind: 'error', note: 'The route has no try block. The exception travels up.' },
+    { from: 'h', to: 'c', label: '409', kind: 'response', note: 'The handler builds the reply for this exception type.', set: { h: 'good' } },
+    { from: 'b', to: 'h', label: 'OutOfStock', kind: 'error', note: 'A later reorder route raises the same error.' },
+    { from: 'd', to: 'h', label: 'OutOfStock', kind: 'error', note: 'So would a staff route. None of them repeats the mapping.' },
+    { at: 'h', note: 'Change the status or the wording here, and every route changes with it.', tag: { h: '1 place' } },
+  ]}
+/>
+
+Who turns `OutOfStock` into HTTP? An **exception handler**: a function FastAPI calls when a given exception type
+escapes a route.
+
+```python
+from fastapi import Request
+from fastapi.responses import JSONResponse
+
+@app.post('/orders', status_code=201)
+def create_order(order: OrderCreate) -> dict:
+    return place_order(order)
+
+@app.exception_handler(OutOfStock)
+def out_of_stock(request: Request, exc: OutOfStock) -> JSONResponse:
+    return JSONResponse({'detail': str(exc)}, status_code=409)
+```
+
+For 5 Caps, the client gets `409 Conflict` and:
+
+```json
+{"detail":"Only 4 of Cap left"}
+```
+
+The route is one line. The reply uses the same `detail` key as `HTTPException`, so the client reads one shape.
+In the shop, `OrderNotFound` and `OutOfStock` live in `errors.py`, and their handlers sit next to the app.
+
+## Which status
+<StepMeta short="Which status" kind="idea" />
+
+<Flow
+  label="Six failures of the shop are sorted into the status codes 400, 401, 404, 409, 422 and 503"
+  w={24}
+  h={12}
+  nodes={[
+    { id: 'q', label: 'what failed?', x: 0.5, y: 5, w: 5, h: 2, kind: 'pattern' },
+    { id: 'a', label: '400', sub: 'bad cursor', x: 9, y: 0.6, w: 5, h: 1.8, kind: 'server' },
+    { id: 'b', label: '401', sub: 'no token', x: 9, y: 4.8, w: 5, h: 1.8, kind: 'server' },
+    { id: 'd', label: '404', sub: 'order 99', x: 9, y: 9, w: 5, h: 1.8, kind: 'server' },
+    { id: 'e', label: '409', sub: '5 Caps', x: 18, y: 0.6, w: 5, h: 1.8, kind: 'server' },
+    { id: 'f', label: '422', sub: 'qty 0', x: 18, y: 4.8, w: 5, h: 1.8, kind: 'server' },
+    { id: 'g', label: '503', sub: 'model down', x: 18, y: 9, w: 5, h: 1.8, kind: 'server' },
+  ]}
+  hops={[
+    { from: 'q', to: 'a', label: 'unreadable', note: '400: the request is garbled in a way your models do not describe.' },
+    { from: 'q', to: 'b', label: 'who are you', note: '401: no valid proof of identity. Login is a later lesson.' },
+    { from: 'q', to: 'd', label: 'no record', note: '404: nothing lives at that address, or it is not yours to see.' },
+    { at: 'e', note: '409: the request is fine, but the current stock does not allow it.', set: { e: 'active' } },
+    { at: 'f', note: '422: a value breaks a type or a rule. FastAPI sends this one for you.', set: { f: 'active' } },
+    { at: 'g', note: '503: a service you depend on is unavailable, so try again later.', set: { g: 'active' } },
+  ]}
+/>
+
+How do you pick the number? Ask whose fault it is and whether trying again could help. A **4xx** code means the
+request must change. A **5xx** code means the server side failed.
+
+| Shop case | Status |
+|---|---|
+| A pagination cursor that will not decode | 400 Bad Request |
+| No token, or an expired one | 401 Unauthorized |
+| `GET /orders/99` | 404 Not Found |
+| 5 Caps with 4 in stock | 409 Conflict |
+| `qty` 0 | 422 Unprocessable Content |
+| `/ask` cannot reach the model | 503 Service Unavailable |
+
+A **403 Forbidden** says "I know who you are, and no". For another customer's order the shop answers 404 instead, so
+it does not confirm that the order exists. Constants are in `fastapi.status`, such as
+`status.HTTP_422_UNPROCESSABLE_CONTENT`.
+
+## Reshape the 422
+<StepMeta short="Reshape 422" kind="technique" />
+
+<Flow
+  label="The detailed validation errors are reduced to field and message, so the submitted value is not echoed"
+  w={24}
+  h={10}
+  nodes={[
+    { id: 'c', label: 'client', x: 0.5, y: 3.9, w: 4, h: 2, kind: 'client' },
+    { id: 'v', label: 'validation', sub: 'full errors', x: 9.5, y: 0.6, w: 5.5, h: 2, kind: 'server' },
+    { id: 'h', label: 'short_422', sub: 'your handler', x: 18.5, y: 7.2, w: 5, h: 2, kind: 'pattern' },
+  ]}
+  hops={[
+    { from: 'c', to: 'v', label: 'qty 0', note: 'The body breaks a rule.' },
+    { from: 'v', to: 'h', label: 'error list', kind: 'data', note: 'Each entry holds type, loc, msg, input and sometimes ctx.' },
+    { at: 'h', note: 'The handler joins the location into one field name and keeps the message.', tag: { h: 'lines.0.qty' }, set: { h: 'good' } },
+    { at: 'h', note: 'input is dropped, so a mistyped password never comes back.', tag: { h: 'no input' } },
+    { from: 'h', to: 'c', label: '422 short', kind: 'error', note: 'Same status, smaller body.' },
+  ]}
+/>
+
+Why change a body that already works? It repeats what was sent. A login with a password that is too short gets this
+entry back:
+
+```json
+{"type": "string_too_short", "loc": ["body", "password"],
+ "msg": "String should have at least 12 characters",
+ "input": "hunter2", "ctx": {"min_length": 12}}
+```
+
+A password in a reply can end up in a log or an error tracker. Validation failures raise `RequestValidationError`, so
+give it a handler:
+
+```python
+from fastapi.exceptions import RequestValidationError
+
+@app.exception_handler(RequestValidationError)
+def short_422(
+    request: Request, exc: RequestValidationError
+) -> JSONResponse:
+    errors = [
+        {'field': '.'.join(str(p) for p in e['loc'][1:]),
+         'message': e['msg']}
+        for e in exc.errors()
+    ]
+    return JSONResponse({'detail': errors}, status_code=422)
+```
+
+`loc[1:]` drops `body` or `query`, so the path reads `lines.0.qty`. For `qty` 0 the reply is now
+`{"detail":[{"field":"lines.0.qty","message":"Input should be greater than or equal to 1"}]}`. For broken JSON the
+"field" is a character position. `/docs` still shows the old shape unless you document the new one.
+
+## Unexpected errors
+<StepMeta short="Unexpected" kind="case" />
+
+<Flow
+  label="An unexpected KeyError is logged with its traceback while the client gets a generic 500"
+  w={24}
+  h={10}
+  nodes={[
+    { id: 'c', label: 'client', x: 0.5, y: 0.8, w: 4.5, h: 2, kind: 'client' },
+    { id: 'f', label: 'route', sub: 'has a bug', x: 9.5, y: 7.2, w: 5, h: 2, kind: 'server' },
+    { id: 'h', label: 'unexpected', sub: 'catch-all', x: 9.5, y: 0.8, w: 5, h: 2, kind: 'pattern' },
+    { id: 'l', label: 'server log', x: 19, y: 3.9, w: 4.5, h: 2, kind: 'db' },
+  ]}
+  hops={[
+    { from: 'c', to: 'f', label: '/boom', note: 'A request hits a bug that nobody planned for.' },
+    { from: 'f', to: 'h', label: 'KeyError', kind: 'error', note: 'No handler matches KeyError, so the catch-all takes it.' },
+    { from: 'h', to: 'l', label: 'traceback', kind: 'data', note: 'The log gets everything you need to fix it.', set: { l: 'active' } },
+    { from: 'h', to: 'c', label: '500 generic', kind: 'error', note: 'The client gets one fixed sentence, with no names or file paths.' },
+    { at: 'c', note: 'The text is the same for every bug, so it gives an attacker nothing to learn.', tag: { c: 'no details' } },
+  ]}
+/>
+
+What about a failure you did not foresee? Without a handler the reply is the plain text `Internal Server Error`. It
+leaks nothing, but it is not JSON. Register a handler for `Exception`, the base class of ordinary errors:
+
+```python
+import logging
+
+logger = logging.getLogger('shop_ai')
+
+@app.exception_handler(Exception)
+def unexpected(request: Request, exc: Exception) -> JSONResponse:
+    logger.error('unhandled error on %s %s', request.method,
+                 request.url.path, exc_info=exc)
+    return JSONResponse({'detail': 'Internal server error'}, status_code=500)
+
+@app.get('/boom')
+def boom() -> dict:
+    return {'item': PRODUCTS[99]}  # KeyError: there is no product 99
+```
+
+`GET /boom` returns `500` with `{"detail":"Internal server error"}`. The log starts with
+`unhandled error on GET /boom` and ends with `KeyError: 99`. The server still logs the exception itself too, so you
+see the traceback twice.
+
+<Callout kind="watch-out">Never put `str(exc)` in a 500 reply. Messages of unexpected errors can hold SQL, file paths or data. See [Web Vulnerabilities](#/backend/web-vulnerabilities).</Callout>
+
+## Recap
+<StepMeta short="Recap" kind="recap" />
+
+<Flow
+  label="Expected errors are translated by handlers and unexpected ones become a generic 500"
+  w={24}
+  h={10}
+  nodes={[
+    { id: 'c', label: 'client', x: 0.5, y: 7.2, w: 3.8, h: 2, kind: 'client' },
+    { id: 'v', label: 'validation', sub: '422', x: 6.4, y: 0.6, w: 4.6, h: 2, kind: 'server' },
+    { id: 's', label: 'service', sub: 'domain errors', x: 13.7, y: 0.6, w: 4.6, h: 2, kind: 'server' },
+    { id: 'h', label: 'handlers', sub: 'translate', x: 19, y: 7.2, w: 4.6, h: 2, kind: 'pattern' },
+  ]}
+  hops={[
+    { from: 'c', to: 'v', label: 'request', note: 'Bad shapes are refused first.' },
+    { from: 'v', to: 's', label: 'valid', kind: 'data', note: 'Good ones reach your rules.' },
+    { from: 's', to: 'h', label: 'raise', kind: 'error', note: 'Rules raise errors named after shop problems.' },
+    { at: 'h', note: 'One place picks the status and hides what is private.', set: { h: 'good' }, tag: { h: '4xx or 500' } },
+    { from: 'h', to: 'c', label: 'detail', kind: 'response', note: 'The client reads one shape.' },
+  ]}
+/>
+
+Failures are part of the API, so design them. What to remember:
+
+- A `None` that slips through is a 500. Check for it and answer 404.
+- `raise HTTPException(404, ...)` stops the request from any depth.
+- Keep shop rules free of HTTP. Raise domain errors and translate them in handlers.
+- 4xx means the request must change. 5xx means the server side failed.
+- The default 422 echoes `input`. Reshape it if that can hold secrets.
+- Log the traceback, and send a fixed sentence.
+
+[Validation & Errors](#/backend/validation-errors) makes the same case for Express, and
+[Error Handling](#/frameworks/ex-error-handling) shows its code. Next, [async def & def](#/ai/fa-async).

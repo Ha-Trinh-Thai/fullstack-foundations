@@ -1,0 +1,462 @@
+---
+title: "Streaming with Server-Sent Events"
+order: 14
+group: "Serving AI"
+summary: "Send an answer while it is written, check everything before the 200, and end the stream properly."
+minutes: 12
+level: advanced
+status: ready
+learn:
+  - text: How a route with yield sends a reply piece by piece
+    step: 2
+  - text: What Server-Sent Events look like on the wire
+    step: 3
+  - text: How to send named events with EventSourceResponse
+    step: 4
+  - text: Which checks must finish before the status line goes out
+    step: 6
+  - text: How to report a failure after a 200
+    step: 7
+  - text: What happens when the reader closes the tab
+    step: 8
+---
+
+A model writes an answer a few words at a time. A normal route waits for the last word and sends everything at once.
+This lesson sends each piece as soon as it exists.
+
+The example is `POST /ask/stream` for "Can I return the tote from order 57?". The model is a fake generator that yields
+three pieces: `'Unused items '`, `'can be returned '` and `'within 30 days of delivery.'`. The real model arrives in
+[Serving a Model](#/ai/fa-serving-llm).
+
+## Six silent seconds
+<StepMeta short="Silent wait" kind="problem" />
+
+<Flow
+  label="Without streaming the browser waits six seconds, with streaming the first words arrive after one"
+  w={24}
+  h={10}
+  nodes={[
+    { id: 'a', label: 'Ana', sub: 'browser', x: 0.5, y: 3.8, w: 4, h: 2.4, kind: 'client' },
+    { id: 's', label: 'shop-ai', x: 10, y: 3.8, w: 4.5, h: 2.4, kind: 'server' },
+    { id: 'm', label: 'model', x: 19.5, y: 3.8, w: 4, h: 2.4, kind: 'external' },
+  ]}
+  hops={[
+    { from: 'a', to: 's', label: 'question', note: 'The clock starts for Ana here.' },
+    { from: 's', to: 'm', label: 'prompt', note: 'The service asks the model.' },
+    { from: 'm', to: 's', label: 'all, at 6 s', kind: 'error', note: 'Without streaming, nothing moves until the last word is written. The chat looks broken.', set: { a: 'hot' }, tag: { a: 'waiting' } },
+    { from: 'm', to: 's', label: 'piece, at 1 s', kind: 'data', note: 'With streaming, each piece leaves as it is written. The total is still 6 seconds.' },
+    { from: 's', to: 'a', label: 'first words', kind: 'response', note: 'Ana starts reading after 1 second, so the same work feels shorter.', set: { a: 'good' }, tag: { a: 'reading' } },
+  ]}
+/>
+
+Why bother, if the answer is not ready sooner? Because people judge a wait by when something happens. Say the whole
+reply takes 6 seconds and the first words exist after 1 (both numbers are illustrative).
+
+- **Without streaming**, Ana looks at an empty bubble for 6 seconds.
+- **With streaming**, she reads from second 1, and the rest grows under her eyes.
+
+**Streaming** means sending the reply body in pieces while you produce it. It changes when Ana sees words. It does not
+make the model faster, and you pay for the same tokens.
+
+## yield
+<StepMeta short="yield" kind="technique" />
+
+<Flow
+  label="A generator route sends each yielded item as soon as it is produced"
+  w={24}
+  h={10}
+  nodes={[
+    { id: 'g', label: 'fake_tokens', sub: 'generator', x: 0.5, y: 3.8, w: 5, h: 2.4, kind: 'worker' },
+    { id: 'r', label: '/lines', sub: 'route with yield', x: 9.5, y: 3.8, w: 5, h: 2.4, kind: 'pattern' },
+    { id: 'c', label: 'client', x: 19, y: 3.8, w: 4.5, h: 2.4, kind: 'client' },
+  ]}
+  hops={[
+    { from: 'g', to: 'r', label: 'piece 1', kind: 'data', note: 'The generator produces one piece and pauses.' },
+    { from: 'r', to: 'c', label: 'line 1', kind: 'response', note: 'The route passes it on at once, as one line of JSON.' },
+    { from: 'g', to: 'r', label: 'piece 2', kind: 'data', note: 'Only now does the generator continue.' },
+    { from: 'r', to: 'c', label: 'line 2', kind: 'response', note: 'The client has two lines while the third does not exist yet.' },
+    { from: 'r', to: 'c', label: 'line 3', kind: 'response', note: 'The generator ends, and so does the response.', set: { c: 'good' } },
+  ]}
+/>
+
+How can a function return something before it has finished? It uses `yield`. A function with `yield` is a
+[generator](#/python/py-generators): it hands out one value, pauses, and continues when asked for the next.
+
+```python
+TOKENS = ['Unused items ', 'can be returned ', 'within 30 days of delivery.']
+
+async def fake_tokens() -> AsyncIterator[str]:
+    for text in TOKENS:
+        await asyncio.sleep(0.5)  # stands in for the model
+        yield text
+
+@app.get('/lines')
+async def lines() -> AsyncIterator[str]:
+    async for text in fake_tokens():
+        yield text
+```
+
+`AsyncIterator` comes from `collections.abc`. When the route itself uses `yield`, FastAPI streams the values. With no
+response class named, each value becomes one line of JSON. The reply is:
+
+```http
+HTTP/1.1 200 OK
+content-type: application/jsonl
+transfer-encoding: chunked
+
+"Unused items "
+"can be returned "
+"within 30 days of delivery."
+```
+
+This format is **JSON Lines**: one JSON value per line. `chunked` means the server does not know the length up front.
+It is fine for a program reading rows. A chat also needs to say what each piece is, and when the answer is complete.
+
+## The SSE format
+<StepMeta short="SSE format" kind="idea" />
+
+<Flow
+  label="The stream carries a sources event, three token events and a done event"
+  w={24}
+  h={10}
+  nodes={[
+    { id: 's', label: 'shop-ai', x: 0.5, y: 3.8, w: 4.5, h: 2.4, kind: 'server' },
+    { id: 'c', label: 'browser', sub: 'builds the answer', x: 17.5, y: 3.8, w: 6, h: 2.4, kind: 'client' },
+  ]}
+  hops={[
+    { from: 's', to: 'c', label: 'sources: P2', kind: 'event', note: 'First, which help page sections the answer rests on.', tag: { c: 'P2' } },
+    { from: 's', to: 'c', label: 'token', kind: 'data', note: 'Each token event carries one piece of text to append.', tag: { c: 'Unused...' } },
+    { from: 's', to: 'c', label: 'token', kind: 'data', note: 'The browser adds it to the bubble.' },
+    { from: 's', to: 'c', label: 'token', kind: 'data', note: 'The last piece of text.' },
+    { from: 's', to: 'c', label: 'done', kind: 'response', note: 'This says the answer is whole. Without it, half a sentence looks finished.', set: { c: 'good' }, tag: { c: 'complete' } },
+  ]}
+/>
+
+How does a browser know where one piece ends, and what it means? **Server-sent events (SSE)** is a text format for
+exactly this. An **event** is a few lines, ended by a blank line:
+
+- `event:` names the kind of event.
+- `data:` carries the payload, here as JSON.
+- A line starting with `:` is a comment, which the reader ignores.
+
+The content type is `text/event-stream`. This is what `/ask/stream` sends for the tote question:
+
+```text
+event: sources
+data: {"sources": ["P2"]}
+
+event: token
+data: {"text": "Unused items "}
+
+event: token
+data: {"text": "can be returned "}
+
+event: token
+data: {"text": "within 30 days of delivery."}
+
+event: done
+data: {"stop_reason": "end_turn"}
+```
+
+The service and the browser agree on four names. `sources` comes once and first. `token` comes many times. Then either
+`done` or `error` ends the answer. `stop_reason` says why the model stopped: `end_turn` means it finished what it had
+to say.
+
+## EventSourceResponse
+<StepMeta short="SSE route" kind="technique" />
+
+<Flow
+  label="The route yields event objects and FastAPI writes them as SSE text"
+  w={24}
+  h={10}
+  nodes={[
+    { id: 'r', label: 'ask_stream', sub: 'yields objects', x: 0.5, y: 3.8, w: 5, h: 2.4, kind: 'server' },
+    { id: 'f', label: 'FastAPI', sub: 'EventSourceResponse', x: 9, y: 3.8, w: 6, h: 2.4, kind: 'pattern' },
+    { id: 'c', label: 'browser', x: 19, y: 3.8, w: 4.5, h: 2.4, kind: 'client' },
+  ]}
+  hops={[
+    { from: 'r', to: 'f', label: 'ServerSentEvent', kind: 'data', note: 'The route says what happened: a name and a payload.' },
+    { at: 'f', note: 'FastAPI turns the payload into JSON and adds the event and data lines.', tag: { f: 'encode' } },
+    { from: 'f', to: 'c', label: 'event: token', kind: 'response', note: 'The text goes out at once.' },
+    { from: 'f', to: 'c', label: 'headers', kind: 'event', note: 'It also sent no-cache and a hint to proxies not to buffer.', set: { c: 'good' } },
+  ]}
+/>
+
+Do you have to build those lines by hand? No. Name `EventSourceResponse` as the response class and yield
+`ServerSentEvent` objects:
+
+```python
+from fastapi.sse import EventSourceResponse, ServerSentEvent
+
+@app.post('/ask/stream', response_class=EventSourceResponse)
+async def ask_stream(body: AskIn) -> AsyncIterator[ServerSentEvent]:
+    yield ServerSentEvent(event='sources', data={'sources': ['P2']})
+    async for text in fake_tokens():
+        yield ServerSentEvent(event='token', data={'text': text})
+    yield ServerSentEvent(event='done', data={'stop_reason': 'end_turn'})
+```
+
+`data` is always encoded as JSON, so a line break inside a piece cannot split an event. `AskIn` is the question model
+from the earlier lessons, 3 to 500 characters.
+
+The response also carries `cache-control: no-cache` and `x-accel-buffering: no`. The first stops caches from keeping the
+stream. The second asks proxies such as nginx not to hold it back. The route is a `POST`, which SSE allows with FastAPI
+and which you need here, because the question travels in the body.
+
+## Reading it
+<StepMeta short="Reading it" kind="technique" />
+
+<Flow
+  label="The reader takes chunks from the response, splits them into events and appends text to the bubble"
+  w={24}
+  h={10}
+  nodes={[
+    { id: 's', label: 'shop-ai', x: 0.5, y: 3.8, w: 4.5, h: 2.4, kind: 'server' },
+    { id: 'p', label: 'parser', sub: 'lines to events', x: 9.5, y: 3.8, w: 5, h: 2.4, kind: 'pattern' },
+    { id: 'b', label: 'chat bubble', x: 19, y: 3.8, w: 4.5, h: 2.4, kind: 'client' },
+  ]}
+  hops={[
+    { from: 's', to: 'p', label: 'chunk', kind: 'data', note: 'Bytes arrive in chunks, which need not match event boundaries.' },
+    { at: 'p', note: 'The parser splits on lines and remembers the current event name.', tag: { p: 'token' } },
+    { from: 'p', to: 'b', label: 'append text', kind: 'data', note: 'Only token events change the text.' },
+    { from: 's', to: 'p', label: 'done', kind: 'response', note: 'The reader learns that the answer is complete.' },
+    { from: 'p', to: 'b', label: 'mark complete', kind: 'response', note: 'Without this event, the bubble stays marked as incomplete.', set: { b: 'good' } },
+  ]}
+/>
+
+How do you try it from a terminal? `curl -N` turns off curl's own buffering, so you watch the events arrive:
+
+```bash
+curl -N -X POST localhost:8000/ask/stream \
+  -H 'Content-Type: application/json' \
+  -d '{"question": "Can I return the tote from order 57?"}'
+```
+
+In a browser, the built-in `EventSource` object reads SSE but only sends `GET` requests, so it cannot post a question.
+Use `fetch` and read the response body piece by piece. Any client does the same steps as this Python one:
+
+```python
+answer, event, done = '', '', False
+with httpx2.stream('POST', url, json=question, timeout=30) as response:
+    response.raise_for_status()
+    for line in response.iter_lines():
+        if line.startswith('event: '):
+            event = line.removeprefix('event: ')
+        elif line.startswith('data: '):
+            data = json.loads(line.removeprefix('data: '))
+            if event == 'token':
+                answer += data['text']
+            done = done or event == 'done'
+```
+
+`iter_lines` collects chunks into whole lines, so a line cut in half by the network is no problem. After the loop,
+`answer` holds the three pieces joined, and `done` is `True`. Comment lines match neither branch and are skipped.
+[WebSockets & Server-Sent Events](#/frameworks/ex-realtime) shows the browser side in more depth.
+
+## Check before the 200
+<StepMeta short="Check first" kind="solution" />
+
+<Flow
+  label="Token, body and retrieval are checked in dependencies before the status 200 is sent"
+  w={24}
+  h={10}
+  zones={[
+    { x: 0.5, y: 0.5, w: 14, h: 8.5, title: 'before the 200: any status' },
+    { x: 16, y: 0.5, w: 7.5, h: 8.5, title: 'after: only events' },
+  ]}
+  nodes={[
+    { id: 'c', label: 'client', x: 1, y: 5.8, w: 3.5, h: 2.4, kind: 'client' },
+    { id: 'd', label: 'dependencies', sub: 'token, body, search', x: 8, y: 1.2, w: 6, h: 2.4, kind: 'pattern' },
+    { id: 'g', label: 'generator', x: 17.5, y: 5.8, w: 5, h: 2.4, kind: 'server' },
+  ]}
+  hops={[
+    { from: 'c', to: 'd', label: 'POST', note: 'Every dependency runs before the route starts to yield.' },
+    { from: 'd', to: 'c', label: '401', kind: 'error', note: 'A bad token still gets a normal status and a JSON body.', set: { d: 'hot' } },
+    { from: 'c', to: 'd', label: 'POST', note: 'A request with a valid login and body.', set: { d: 'good' } },
+    { from: 'd', to: 'g', label: 'sections', kind: 'data', note: 'Retrieval has finished. Only now does the generator run.' },
+    { from: 'g', to: 'c', label: '200 + events', kind: 'response', note: 'The status line has left. It cannot be changed any more.', tag: { g: 'no way back' } },
+  ]}
+/>
+
+When is the status decided? As soon as the stream starts, the client has `200 OK`. An exception raised inside the
+generator cannot turn it into a 401 or a 503. So put everything that can refuse the request into dependencies:
+
+```python
+def find_sections(body: AskIn) -> list[str]:
+    return ['P2']  # retrieval goes here; raise 503 if it fails
+
+SectionsDep = Annotated[list[str], Depends(find_sections)]
+
+@app.post('/ask/stream', response_class=EventSourceResponse,
+          dependencies=[Depends(current_customer)])
+async def ask_stream(
+    sections: SectionsDep,
+) -> AsyncIterator[ServerSentEvent]:
+    yield ServerSentEvent(event='sources', data={'sources': sections})
+    # tokens and done, as before
+```
+
+`current_customer` is the login check from [Login with JWT](#/ai/fa-auth-jwt). A bad login gets `401`, and a question
+of one letter gets `422`, both as ordinary JSON. In both cases `find_sections` never runs, and no model is called.
+
+## Failing after the 200
+<StepMeta short="Error event" kind="case" />
+
+<Flow
+  label="The model breaks after the first piece, so the service sends an error event instead of done"
+  w={24}
+  h={10}
+  nodes={[
+    { id: 'c', label: 'browser', x: 0.5, y: 3.8, w: 4, h: 2.4, kind: 'client' },
+    { id: 's', label: 'shop-ai', x: 10, y: 3.8, w: 4.5, h: 2.4, kind: 'server' },
+    { id: 'm', label: 'model', x: 19.5, y: 3.8, w: 4, h: 2.4, kind: 'external' },
+  ]}
+  hops={[
+    { from: 'm', to: 's', label: 'piece 1', kind: 'data', note: 'The status 200 and the first words are already gone.' },
+    { from: 's', to: 'c', label: 'token', kind: 'response', note: 'Ana is reading "Unused items".' },
+    { from: 'm', to: 's', label: 'breaks', kind: 'error', note: 'The model call fails halfway.', set: { m: 'down' } },
+    { from: 's', to: 'c', label: 'event: error', kind: 'error', note: 'The browser must be told, or two words look like the whole answer.', tag: { c: 'try again' } },
+    { at: 'c', note: 'No done arrived, so the browser marks the answer as incomplete.', set: { c: 'hot' } },
+  ]}
+/>
+
+What if the model fails halfway? You cannot take back the `200`, so say it inside the stream. Catch the failure and
+send an `error` event in place of `done`:
+
+```python
+    try:
+        async for text in fake_tokens():
+            yield ServerSentEvent(event='token', data={'text': text})
+    except RuntimeError:  # the model call's errors go here
+        yield ServerSentEvent(
+            event='error',
+            data={'message': 'The answer stopped. Try again.'})
+    else:
+        yield ServerSentEvent(event='done', data={'stop_reason': 'end_turn'})
+```
+
+When the fake raises after its first piece, the client receives `sources`, one `token` and then:
+
+```text
+event: error
+data: {"message": "The answer stopped. Try again."}
+```
+
+The message is fixed text. Details go to your log, not to the customer. The browser has a second rule of its own: a
+stream that ends without `done` is incomplete, even with no `error` event. That covers a crashed server and a lost
+network, which can send nothing at all.
+
+## Ana closes the tab
+<StepMeta short="Disconnect" kind="case" />
+
+<Flow
+  label="Closing the tab cancels the generator, which closes the model call"
+  w={24}
+  h={10}
+  nodes={[
+    { id: 'c', label: 'browser', x: 0.5, y: 3.8, w: 4, h: 2.4, kind: 'client' },
+    { id: 's', label: 'generator', x: 10, y: 3.8, w: 4.5, h: 2.4, kind: 'server' },
+    { id: 'm', label: 'model call', x: 19.5, y: 3.8, w: 4, h: 2.4, kind: 'external' },
+  ]}
+  hops={[
+    { from: 'm', to: 's', label: 'piece 1', kind: 'data', note: 'The answer is half written.' },
+    { from: 'c', to: 's', label: 'tab closed', kind: 'error', note: 'Nobody will read the rest.', set: { c: 'down' } },
+    { at: 's', note: 'FastAPI cancels the generator at the await where it is waiting.', tag: { s: 'cancelled' } },
+    { from: 's', to: 'm', label: 'close', kind: 'event', note: 'The finally block closes the model call, so it stops costing money and capacity.', set: { s: 'good' }, tag: { m: 'closed' } },
+  ]}
+/>
+
+Who tells the model to stop when the reader is gone? Cancellation does. When the client disconnects, the generator
+receives `asyncio.CancelledError` at its current `await`. The exception travels out through your code, and every
+`finally` and `async with` on the way runs.
+
+```python
+    try:
+        async for text in fake_tokens():
+            yield ServerSentEvent(event='token', data={'text': text})
+    except asyncio.CancelledError:
+        print('cancelled')  # note it, then pass it on
+        raise
+    finally:
+        print('finally')
+```
+
+`fake_tokens` has a `finally` of its own that prints `model call closed`. Stopping `curl` after the first token printed
+`model call closed`, `cancelled` and `finally` in the server.
+
+<Callout kind="watch-out">Never swallow CancelledError. A bare except BaseException, or a CancelledError branch without raise, keeps the work running for a reader who has left.</Callout>
+
+`except Exception` is safe, because `CancelledError` is not a subclass of `Exception`.
+
+## What sits between
+<StepMeta short="In between" kind="case" />
+
+<Flow
+  label="A buffering proxy holds the tokens back, and pings keep a quiet connection open"
+  w={24}
+  h={10}
+  nodes={[
+    { id: 's', label: 'shop-ai', x: 0.5, y: 3.8, w: 4.5, h: 2.4, kind: 'server' },
+    { id: 'p', label: 'proxy', sub: 'in between', x: 10, y: 3.8, w: 4.5, h: 2.4, kind: 'worker' },
+    { id: 'c', label: 'browser', x: 19.5, y: 3.8, w: 4, h: 2.4, kind: 'client' },
+  ]}
+  hops={[
+    { from: 's', to: 'p', label: 'tokens', kind: 'data', note: 'The service sends each piece at once.' },
+    { at: 'p', note: 'A proxy that buffers keeps them until it has the whole reply.', set: { p: 'hot' }, tag: { p: 'buffering' } },
+    { from: 'p', to: 'c', label: 'all at once', kind: 'error', note: 'Ana waits six seconds again, although your code streams.' },
+    { from: 's', to: 'p', label: ': ping', kind: 'event', note: 'With buffering off, a quiet stream still gets a comment every 15 seconds.', set: { p: 'good' }, tag: { p: 'passes on' } },
+    { from: 'p', to: 'c', label: 'alive', kind: 'response', note: 'The connection is not idle, so it is not closed for being idle.' },
+  ]}
+/>
+
+Your route streams, and the browser still gets everything at once. Why? Something between them may **buffer**: collect
+the bytes before passing them on. Three things to know:
+
+| Risk | What helps |
+|---|---|
+| A proxy buffers the reply | `x-accel-buffering: no` (sent for you), or its own setting |
+| An idle connection is closed | FastAPI sends `: ping` after 15 quiet seconds |
+| A resource is held for minutes | hold no database connection while streaming |
+
+A route that waited 16 seconds before its first event sent `: ping` first, then the event.
+
+The last row matters as much. A dependency with `yield` and the default request scope stays open until the whole
+stream has been sent. If that resource were a database connection, 5 slow answers would use up a pool of 5. Borrow a
+connection, finish the query and return it before the model starts. [Proxies & TLS](#/devops/ops-proxies-tls) covers
+what a proxy does.
+
+## Recap
+<StepMeta short="Recap" kind="recap" />
+
+<Flow
+  label="The request is checked, then events stream from the model to the browser and end with done"
+  w={24}
+  h={10}
+  nodes={[
+    { id: 'c', label: 'browser', x: 0.5, y: 6.8, w: 3.8, h: 2.4, kind: 'client' },
+    { id: 'd', label: 'checks', x: 6.8, y: 0.8, w: 4, h: 2.4, kind: 'pattern' },
+    { id: 'g', label: 'generator', x: 13.6, y: 0.8, w: 4.2, h: 2.4, kind: 'server' },
+    { id: 'm', label: 'model', x: 20, y: 6.8, w: 3.6, h: 2.4, kind: 'external' },
+  ]}
+  hops={[
+    { from: 'c', to: 'd', label: 'POST', note: 'Login, body and retrieval, while any status is still possible.' },
+    { from: 'd', to: 'g', label: 'sections', kind: 'data', note: 'The generator starts, and the 200 goes out.' },
+    { from: 'm', to: 'g', label: 'pieces', kind: 'data', note: 'The model writes.' },
+    { from: 'g', to: 'c', label: 'token', kind: 'response', note: 'Each piece is one event.' },
+    { from: 'g', to: 'c', label: 'done', kind: 'response', note: 'Only this says the answer is whole.', set: { c: 'good' } },
+  ]}
+/>
+
+Check first, then stream, then say how it ended. What to remember:
+
+- A route with `yield` sends each value as it is produced.
+- SSE is `event:` and `data:` lines, ended by a blank line.
+- `EventSourceResponse` with `ServerSentEvent` writes that format for you.
+- Whatever can refuse a request belongs before the `200`.
+- After it, report failures with an `error` event. No `done` means incomplete.
+- A disconnect cancels the generator. Let cancellation through, and clean up in `finally`.
+- Watch for buffering proxies, and hold no database connection during a stream.
+
+[Streaming Replies](#/ai/claude-streaming) shows the model's own event stream, and
+[Streaming in LangChain](#/ai/lc-streaming) stops at the Python iterator that a route like this one can consume. Next,
+[Serving a Model](#/ai/fa-serving-llm) replaces the fake.

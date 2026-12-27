@@ -1,0 +1,433 @@
+---
+title: "Request Bodies with Pydantic"
+order: 3
+group: "Getting Started"
+summary: "Describe a JSON body as a class and receive a checked object, with every problem reported in one 422."
+minutes: 10
+level: beginner
+status: ready
+learn:
+  - text: Why a body read by hand can put bad data into your service
+    step: 1
+  - text: How a Pydantic model and field rules check a nested body
+    step: 3
+  - text: How to read a 422 that reports several errors at once
+    step: 4
+  - text: When Pydantic converts a value and when strict mode refuses it
+    step: 5
+  - text: Which checks belong to the model and which need the database
+    step: 7
+  - text: How the Content-Type header and a size limit stop a body early
+    step: 8
+---
+
+[Path & Query Parameters](#/ai/fa-path-query) read small values from a URL. An order is bigger: a list of lines, each
+with a product and a quantity. It travels in the **request body**, the data sent after the headers, as JSON.
+
+The example is `POST /orders` for 2 Mugs: `{"lines": [{"product_id": 1, "qty": 2}]}`. Its bad twin asks for 0 Mugs and
+adds `"is_admin": true`. [Validation & Errors](#/backend/validation-errors) covers the general idea, and
+[Validation with Zod](#/frameworks/ex-validation) shows the Express version.
+
+## The body that lied
+<StepMeta short="Lying body" kind="problem" />
+
+<Flow
+  label="A body with qty 0 and an is_admin key is valid JSON, so it goes straight into the order list"
+  w={24}
+  h={10}
+  nodes={[
+    { id: 'c', label: 'client', x: 0.5, y: 3.9, w: 4, h: 2, kind: 'client' },
+    { id: 'j', label: 'request.json()', sub: 'checks syntax', x: 9, y: 3.9, w: 5.5, h: 2, kind: 'plain' },
+    { id: 'o', label: 'ORDERS', sub: 'saved orders', x: 19, y: 3.9, w: 4.5, h: 2, kind: 'db' },
+  ]}
+  hops={[
+    { from: 'c', to: 'j', label: 'POST /orders', note: 'The body asks for 0 Mugs and claims to be an admin.' },
+    { at: 'j', note: 'Braces match and quotes close. That is all the parser checks.', tag: { j: 'valid JSON' } },
+    { from: 'j', to: 'o', label: 'save qty 0', kind: 'data', note: 'Whatever the client wrote is now an order.', set: { o: 'hot' } },
+    { from: 'j', to: 'c', label: '201 Created', kind: 'response', note: 'The client is told all is well, and the data is wrong.', set: { j: 'down' } },
+  ]}
+/>
+
+What can go wrong if you read the body yourself?
+
+```python
+from fastapi import Request
+
+ORDERS: list[dict] = []
+
+@app.post('/orders', status_code=201)
+async def create_order(request: Request) -> dict:
+    body = await request.json()  # any JSON at all
+    ORDERS.append(body)
+    return body
+```
+
+`status_code=201` means "Created". `async def` and `await` are needed here because reading the body waits for the
+network. [async def & def](#/ai/fa-async) explains the choice. Send the bad body:
+
+```json
+{"lines": [{"product_id": 1, "qty": 0}], "is_admin": true}
+```
+
+The reply is `201 Created`, and `ORDERS` now holds an order for nothing with an `is_admin` flag. If later code copies
+the body into a database row, a client has tried to promote itself. A body that is not JSON at all is no better: it
+raises an error inside your function, and the client gets a 500.
+
+## A model
+<StepMeta short="Model" kind="technique" />
+
+<Flow
+  label="The JSON body is turned into an OrderCreate object before the function runs"
+  w={24}
+  h={10}
+  nodes={[
+    { id: 'c', label: 'client', x: 0.5, y: 7.2, w: 4, h: 2, kind: 'client' },
+    { id: 'm', label: 'OrderCreate', sub: 'a BaseModel', x: 9.5, y: 0.6, w: 5.5, h: 2, kind: 'pattern' },
+    { id: 'f', label: 'create_order', sub: 'gets an object', x: 18.5, y: 7.2, w: 4.5, h: 2, kind: 'server' },
+  ]}
+  hops={[
+    { from: 'c', to: 'm', label: 'JSON, 2 Mugs', kind: 'data', note: 'The parameter type is a model, so FastAPI reads the body and passes it to Pydantic.' },
+    { at: 'm', note: 'Pydantic checks that lines is a list of objects with two integers each.', tag: { m: 'checked' }, set: { m: 'good' } },
+    { from: 'm', to: 'f', label: 'order', kind: 'data', note: 'The function receives an object with attributes, not a bare dict.', set: { f: 'active' } },
+    { from: 'f', to: 'c', label: '201 order 58', kind: 'response', note: 'The new order gets the next id and is returned.' },
+  ]}
+/>
+
+How do you state what an order looks like? Write it as a class. A **model** is a class that inherits from Pydantic's
+`BaseModel`, and its annotated attributes are the **fields**:
+
+```python
+from pydantic import BaseModel
+
+class OrderLine(BaseModel):
+    product_id: int
+    qty: int
+
+class OrderCreate(BaseModel):
+    lines: list[OrderLine]
+
+ORDERS: dict[int, dict] = {57: {}}  # stands in for earlier orders
+
+@app.post('/orders', status_code=201)
+def create_order(order: OrderCreate) -> dict:
+    order_id = max(ORDERS) + 1
+    ORDERS[order_id] = order.model_dump()
+    return {'id': order_id, **ORDERS[order_id]}
+```
+
+FastAPI's rule: a parameter typed as a model comes from the body. There is no `await` and no parsing in your code.
+Inside the function, `order.lines[0].qty` is an `int`, and your editor knows it. `model_dump()` turns the object back
+into a dict. Sending 2 Mugs returns:
+
+```json
+{"id":58,"lines":[{"product_id":1,"qty":2}]}
+```
+
+Models look like [dataclasses](#/python/py-dataclasses-enums), with one difference: a model checks its values when it is
+built.
+
+## Rules on fields
+<StepMeta short="Field rules" kind="technique" />
+
+<Flow
+  label="Each order line is checked against a minimum of 1 and a maximum of 10, and the list must not be empty"
+  w={24}
+  h={11}
+  nodes={[
+    { id: 'b', label: 'body', sub: '2 lines', x: 0.5, y: 4.4, w: 4, h: 2, kind: 'client' },
+    { id: 'm', label: 'OrderCreate', sub: 'min 1 line', x: 8, y: 4.4, w: 5.5, h: 2, kind: 'pattern' },
+    { id: 'a', label: 'line 0', sub: 'Mug, qty 2', x: 18, y: 0.6, w: 5, h: 2, kind: 'server' },
+    { id: 'z', label: 'line 1', sub: 'Cap, qty 11', x: 18, y: 8.2, w: 5, h: 2, kind: 'server' },
+  ]}
+  hops={[
+    { from: 'b', to: 'm', label: 'JSON', kind: 'data', note: 'The list has two lines, so the minimum of one is met.' },
+    { from: 'm', to: ['a', 'z'], label: 'OrderLine', kind: 'data', note: 'Each element of the list is validated as its own OrderLine.' },
+    { at: 'a', note: 'qty 2 is between 1 and 10.', set: { a: 'good' }, tag: { a: 'ok' } },
+    { at: 'z', note: 'qty 11 is above the maximum, so the whole body is refused.', set: { z: 'hot' }, tag: { z: 'too big' } },
+    { from: 'm', to: 'b', label: '422', kind: 'error', note: 'One bad line rejects the order. Nothing is half saved.' },
+  ]}
+/>
+
+A type says `qty` is an integer, but 0 and -5 are integers. The shop sells 1 to 10 of a product per line. Add the rule
+to the field with `Field`, and use these two models in place of the earlier ones:
+
+```python
+from pydantic import BaseModel, ConfigDict, Field
+
+class OrderLine(BaseModel):
+    product_id: int
+    qty: int = Field(ge=1, le=10)
+
+class OrderCreate(BaseModel):
+    model_config = ConfigDict(extra='forbid')
+    lines: list[OrderLine] = Field(min_length=1)
+```
+
+`ge` and `le` mean "greater or equal" and "less or equal". `min_length=1` refuses an empty list. `extra='forbid'`
+rejects keys the model does not name, so `is_admin` can no longer slip through. Without it, Pydantic drops unknown keys
+silently.
+
+Models nest: `list[OrderLine]` means every element is checked with the rules of `OrderLine`. A line with `qty` 11 fails,
+and the error names that line.
+
+## The 422 body
+<StepMeta short="422 body" kind="case" />
+
+<Flow
+  label="Both problems of the bad body are collected and returned together in one 422 reply"
+  w={24}
+  h={10}
+  nodes={[
+    { id: 'c', label: 'web shop', x: 0.5, y: 3.9, w: 4, h: 2, kind: 'client' },
+    { id: 'm', label: 'OrderCreate', sub: 'checks all', x: 9, y: 3.9, w: 5.5, h: 2, kind: 'pattern' },
+    { id: 'f', label: 'create_order', sub: 'never called', x: 19, y: 3.9, w: 4.5, h: 2, kind: 'server' },
+  ]}
+  hops={[
+    { from: 'c', to: 'm', label: 'bad body', note: 'The body has qty 0 and an is_admin key.' },
+    { at: 'm', note: 'Line 0 breaks ge=1. Pydantic notes it and keeps checking.', tag: { m: 'qty 0' } },
+    { at: 'm', note: 'is_admin is not a field of the model.', tag: { m: '2 errors' }, set: { m: 'hot' } },
+    { from: 'm', to: 'c', label: '422, 2 errors', kind: 'error', note: 'One reply lists both, so the client can fix everything in one go.' },
+    { at: 'f', note: 'Your function is not called, so no code of yours ever sees the bad data.', tag: { f: 'untouched' } },
+  ]}
+/>
+
+What does the client get back for the bad twin?
+
+```json
+{"lines": [{"product_id": 1, "qty": 0}], "is_admin": true}
+```
+
+```json
+{
+  "detail": [
+    {
+      "type": "greater_than_equal",
+      "loc": ["body", "lines", 0, "qty"],
+      "msg": "Input should be greater than or equal to 1",
+      "input": 0,
+      "ctx": {"ge": 1}
+    },
+    {
+      "type": "extra_forbidden",
+      "loc": ["body", "is_admin"],
+      "msg": "Extra inputs are not permitted",
+      "input": true
+    }
+  ]
+}
+```
+
+Read `loc` from left to right: the `body`, the field `lines`, element `0`, its field `qty`. A web form can use that path
+to mark the right input. The second error points straight at `is_admin`.
+
+This is the same shape as the 422 for a URL value. You wrote no error handling to get it.
+
+## Lax by default
+<StepMeta short="Lax mode" kind="idea" />
+
+<Flow
+  label="The string 2 is converted to the number 2 by a normal model, and refused by a strict one"
+  w={24}
+  h={10}
+  nodes={[
+    { id: 'v', label: 'qty "2"', sub: 'a string', x: 0.5, y: 3.9, w: 4, h: 2, kind: 'client' },
+    { id: 'l', label: 'lax model', sub: 'the default', x: 10, y: 0.6, w: 5, h: 2, kind: 'server' },
+    { id: 's', label: 'strict model', sub: 'strict=True', x: 10, y: 7.2, w: 5, h: 2, kind: 'pattern' },
+    { id: 'o', label: 'outcome', x: 20, y: 3.9, w: 3.5, h: 2, kind: 'plain' },
+  ]}
+  hops={[
+    { from: 'v', to: 'l', label: '"2"', kind: 'data', note: 'The JSON value is text, but it spells a number.' },
+    { from: 'l', to: 'o', label: '2', kind: 'response', note: 'Lax mode converts it, then checks 1 to 10.', tag: { o: 'int 2' } },
+    { from: 'v', to: 's', label: '"2"', kind: 'data', note: 'The same value goes to a strict model.' },
+    { from: 's', to: 'o', label: 'int_type', kind: 'error', note: 'Strict mode converts nothing: a string is not an integer.', tag: { o: '422' }, set: { s: 'hot' } },
+  ]}
+/>
+
+What if a client sends `"qty": "2"`, in quotes? It is accepted, and `order.lines[0].qty` is the number `2`. Pydantic is
+**lax** by default: it converts a value when the meaning is clear.
+
+| Sent | Lax result |
+|---|---|
+| `"2"` | `2` |
+| `2.0` | `2` |
+| `true` | `1` |
+| `2.5` | error `int_from_float` |
+
+Lax mode forgives clients that send numbers as text. If that would hide a bug, use **strict** mode:
+
+```python
+class StrictLine(BaseModel):
+    model_config = ConfigDict(strict=True)
+    product_id: int
+    qty: int = Field(ge=1, le=10)
+```
+
+With `StrictLine`, `"2"`, `2.0` and `true` each give a 422 with the message `Input should be a valid integer`. You can
+also set it for one field: `Field(strict=True)`.
+
+<Callout kind="watch-out">`true` becoming `1` surprises people. For money or quantities that must be exact, strict mode is worth the extra care.</Callout>
+
+## Your own rule
+<StepMeta short="Validator" kind="technique" />
+
+<Flow
+  label="Field rules run first, and a custom validator then refuses an order that repeats a product"
+  w={24}
+  h={10}
+  nodes={[
+    { id: 'b', label: 'body', sub: 'Mug, Mug', x: 0.5, y: 7.2, w: 4, h: 2, kind: 'client' },
+    { id: 'f', label: 'field rules', sub: 'per line', x: 9.5, y: 0.6, w: 5, h: 2, kind: 'server' },
+    { id: 'v', label: 'validator', sub: 'whole list', x: 18.5, y: 7.2, w: 5, h: 2, kind: 'pattern' },
+  ]}
+  hops={[
+    { from: 'b', to: 'f', label: '2 lines', kind: 'data', note: 'Two lines both ask for product 1.' },
+    { at: 'f', note: 'Each line alone is fine: an int id and a quantity from 1 to 10.', tag: { f: 'all pass' }, set: { f: 'good' } },
+    { from: 'f', to: 'v', label: 'lines', kind: 'data', note: 'Only now does your rule run, on values that are already typed.' },
+    { at: 'v', note: 'The ids are 1 and 1, so the set is shorter than the list. The validator raises ValueError.', tag: { v: 'repeated' }, set: { v: 'hot' } },
+    { from: 'v', to: 'b', label: '422', kind: 'error', note: 'Pydantic turns your ValueError into the same error shape.' },
+  ]}
+/>
+
+`Field` looks at one value. What about a rule across values, such as "each product appears once"? Write a
+**validator**, a method that Pydantic calls while it builds the model:
+
+```python
+from pydantic import field_validator
+
+class OrderCreate(BaseModel):
+    model_config = ConfigDict(extra='forbid')
+    lines: list[OrderLine] = Field(min_length=1)
+
+    @field_validator('lines')
+    @classmethod
+    def one_line_per_product(cls, lines: list[OrderLine]) -> list[OrderLine]:
+        ids = [line.product_id for line in lines]
+        if len(ids) != len(set(ids)):
+            raise ValueError('each product may appear once')
+        return lines
+```
+
+The validator returns the value to keep, or raises `ValueError`. Two lines for the Mug give:
+
+```json
+{"type": "value_error", "loc": ["body", "lines"],
+ "msg": "Value error, each product may appear once"}
+```
+
+That is one entry of `detail`, with `input` and `ctx` left out here. By default the validator runs only after the field's
+own checks pass, so it never has to handle a `qty` of 0.
+
+## Shape, not stock
+<StepMeta short="Not stock" kind="idea" />
+
+<Flow
+  label="The model checks the shape of the order, and the service checks stock and answers 409"
+  w={24}
+  h={10}
+  nodes={[
+    { id: 'c', label: 'web shop', x: 0.5, y: 7.2, w: 4, h: 2, kind: 'client' },
+    { id: 'm', label: 'model gate', sub: 'shape', x: 9.5, y: 0.6, w: 4.5, h: 2, kind: 'pattern' },
+    { id: 's', label: 'service gate', sub: 'stock', x: 18.5, y: 7.2, w: 5, h: 2, kind: 'server' },
+  ]}
+  hops={[
+    { from: 'c', to: 'm', label: '5 Caps', note: 'The body says product 2, quantity 5.' },
+    { at: 'm', note: '5 is between 1 and 10, so the shape is correct.', set: { m: 'good' }, tag: { m: 'valid' } },
+    { from: 'm', to: 's', label: 'order', kind: 'data', note: 'Only well-formed orders get this far.' },
+    { at: 's', note: 'There are 4 Caps in stock. The model cannot know that, and the number changes all the time.', tag: { s: 'stock 4' }, set: { s: 'hot' } },
+    { from: 's', to: 'c', label: '409', kind: 'error', note: 'The request is fine, but it conflicts with the current state of the shop.' },
+  ]}
+/>
+
+Should the model also check that 5 Caps are in stock? No. A model sees one request. It answers "is this shaped like an
+order?" and nothing else.
+
+| Question | Needs | Who answers | Status |
+|---|---|---|---|
+| Is `qty` from 1 to 10? | the request | the model | 422 |
+| Does a product repeat? | the request | a validator | 422 |
+| Are 5 Caps in stock? | the database | the service | 409 |
+| Is order 42 yours? | the database and you | the service | 404 |
+
+A **409 Conflict** means the request is valid, but the current state does not allow it. 4 Caps are in stock, so the
+service answers with a message such as `Only 4 of Cap left`. Tomorrow, after a delivery, the same body succeeds.
+
+Do not query the database inside a validator. The answer can change between the check and the write, so the check
+belongs where the write happens. [Errors](#/ai/fa-errors) builds this 409.
+
+## What counts as JSON
+<StepMeta short="Stopped early" kind="case" />
+
+<Flow
+  label="A body without the JSON content type is refused with 422, and a body over the size limit with 413"
+  w={24}
+  h={10}
+  nodes={[
+    { id: 'c', label: 'client', x: 0.5, y: 3.9, w: 4, h: 2, kind: 'client' },
+    { id: 'h', label: 'Content-Type', sub: 'is it JSON?', x: 9, y: 0.6, w: 5.5, h: 2, kind: 'server' },
+    { id: 'z', label: 'size limit', sub: '65536 bytes', x: 9, y: 7.2, w: 5.5, h: 2, kind: 'pattern' },
+    { id: 'm', label: 'model', sub: 'not reached', x: 19, y: 3.9, w: 4.5, h: 2, kind: 'server' },
+  ]}
+  hops={[
+    { from: 'c', to: 'h', label: 'no JSON type', note: 'The body holds good JSON, but the header does not say so.' },
+    { from: 'h', to: 'c', label: '422', kind: 'error', note: 'FastAPI does not parse it as JSON, so the model sees one long string.', set: { h: 'hot' } },
+    { from: 'c', to: 'z', label: '70 KB body', note: 'A second client sends far more than an order needs.', set: { h: 'normal' } },
+    { from: 'z', to: 'c', label: '413', kind: 'error', note: 'The server stops at the limit, before spending memory and time on the rest.', set: { z: 'hot' } },
+    { at: 'm', note: 'Neither body reached your model.', tag: { m: 'untouched' } },
+  ]}
+/>
+
+Why does a correct body sometimes come back with a 422? Because `curl -d` alone labels it as form data:
+
+```bash
+curl -i http://127.0.0.1:8000/orders \
+  -d '{"lines":[{"product_id":1,"qty":2}]}'
+
+# the same body, now labelled as JSON
+curl -i http://127.0.0.1:8000/orders \
+  -H 'Content-Type: application/json' \
+  -d '{"lines":[{"product_id":1,"qty":2}]}'
+```
+
+The first call gets a 422 with `"type": "model_attributes_type"` and `"loc": ["body"]`, and its `input` is your JSON as one
+string. FastAPI parses JSON only when the `Content-Type` header names JSON. The second call adds it, and gets 201.
+
+The second guard is size. By default a body has **no limit**. Set one on the app:
+
+```python
+app = FastAPI(max_body_size=65536)
+```
+
+A body over 65536 bytes gets `413` with the text `Content Too Large`. A router or a single route can set its own value.
+Broken JSON, such as a missing quote, gets a 422 with `"type": "json_invalid"`.
+
+## Recap
+<StepMeta short="Recap" kind="recap" />
+
+<Flow
+  label="A body passes the size and type guards, then the model, then the service that checks stock"
+  w={24}
+  h={10}
+  nodes={[
+    { id: 'c', label: 'client', x: 0.5, y: 7.2, w: 3.6, h: 2, kind: 'client' },
+    { id: 'g', label: 'guards', sub: 'type, size', x: 6.9, y: 0.6, w: 3.8, h: 2, kind: 'server' },
+    { id: 'm', label: 'model', sub: 'shape', x: 13.5, y: 0.6, w: 3.8, h: 2, kind: 'pattern' },
+    { id: 's', label: 'service', sub: 'stock', x: 20.1, y: 7.2, w: 3.6, h: 2, kind: 'server' },
+  ]}
+  hops={[
+    { from: 'c', to: 'g', label: 'POST', note: 'The body arrives with its headers.' },
+    { from: 'g', to: 'm', label: 'JSON', kind: 'data', note: 'It must be labelled as JSON and be small enough.' },
+    { from: 'm', to: 's', label: 'object', kind: 'data', note: 'Types, ranges, extra keys and your validators have passed.', set: { s: 'good' } },
+    { from: 's', to: 'c', label: '201 or 409', kind: 'response', note: 'The service decides with the current data.' },
+  ]}
+/>
+
+A model turns untrusted text into an object you can rely on. What to remember:
+
+- A parameter typed as a `BaseModel` is read from the body.
+- `Field(ge=1, le=10)` and `min_length` state rules. `extra='forbid'` rejects unknown keys.
+- All errors come back in one 422, each with `type`, `loc`, `msg` and `input`.
+- Pydantic converts `"2"` to 2 unless you choose strict mode.
+- `field_validator` adds your own rules. Stock and ownership stay in the service.
+- Send `Content-Type: application/json`, and set `max_body_size`.
+
+Next, [Response Models](#/ai/fa-response-models) applies the same idea to what goes out.

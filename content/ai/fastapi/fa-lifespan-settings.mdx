@@ -1,0 +1,373 @@
+---
+title: "Settings & Lifespan"
+order: 8
+group: "Core"
+summary: "Read configuration once, open shared resources at startup and close them at shutdown."
+minutes: 9
+level: intermediate
+status: ready
+learn:
+  - text: Why opening a client for every request wastes time
+    step: 1
+  - text: How BaseSettings turns environment variables into typed values
+    step: 2
+  - text: How to make a missing setting stop the process at startup
+    step: 3
+  - text: How a lifespan dependency opens one resource and closes it at shutdown
+    step: 5
+  - text: Which things a lifespan dependency may not depend on
+    step: 6
+  - text: Why every worker process has its own client and memory
+    step: 8
+---
+
+[Dependencies](#/ai/fa-dependencies) built a value for each request. Some things must outlive a request: the
+settings of the service, and clients that hold open connections to other services.
+
+The example is `Settings`, with a database URL, a signing secret and a pool size, and one `httpx2.AsyncClient`, an
+object that calls other services over HTTP.
+
+## A client per request
+<StepMeta short="Per request" kind="problem" />
+
+<Flow
+  label="Three requests each open a new client and pay for a new connection every time"
+  w={24}
+  h={10}
+  nodes={[
+    { id: 'c', label: '3 requests', x: 0.5, y: 3.9, w: 4, h: 2, kind: 'client' },
+    { id: 's', label: 'route', sub: 'new client', x: 9.5, y: 3.9, w: 5, h: 2, kind: 'server' },
+    { id: 'm', label: 'other service', x: 19, y: 3.9, w: 4.5, h: 2, kind: 'external' },
+  ]}
+  hops={[
+    { from: 'c', to: 's', label: 'request 1', note: 'The route creates a client of its own.' },
+    { from: 's', to: 'm', label: 'TLS handshake', note: 'A new connection needs a handshake before any data.', tag: { s: '1' } },
+    { from: 'c', to: 's', label: 'request 2', note: 'The first client was closed, so its connection is gone.' },
+    { from: 's', to: 'm', label: 'TLS handshake', note: 'The same work again.', tag: { s: '2' } },
+    { from: 'c', to: 's', label: 'request 3', note: 'And again, for every request.' },
+    { from: 's', to: 'm', label: 'TLS handshake', note: 'Three requests, three handshakes. One shared client would do one.', tag: { s: '3' }, set: { s: 'hot' } },
+  ]}
+/>
+
+What happens if a route creates its own HTTP client? It opens a connection, sends one request and closes it. An
+HTTPS connection starts with a **TLS handshake**: extra trips back and forth to agree on encryption, before any
+useful byte moves.
+
+A client that lives as long as the process keeps its connections open and reuses them. This is
+[connection pooling](#/backend/connection-pooling), and it applies to database pools too. The questions are where to
+create such a client, and who closes it. The same goes for settings: read them once, not on every request.
+
+## Settings
+<StepMeta short="Settings" kind="technique" />
+
+<Flow
+  label="Environment strings are parsed into a typed settings object, with the secret hidden"
+  w={24}
+  h={10}
+  nodes={[
+    { id: 'e', label: 'environment', sub: 'only strings', x: 0.5, y: 3.9, w: 5, h: 2, kind: 'plain' },
+    { id: 's', label: 'Settings', sub: 'BaseSettings', x: 10, y: 3.9, w: 5, h: 2, kind: 'pattern' },
+    { id: 'a', label: 'your code', sub: 'typed values', x: 19, y: 3.9, w: 4.5, h: 2, kind: 'server' },
+  ]}
+  hops={[
+    { from: 'e', to: 's', label: 'POOL_SIZE="8"', kind: 'data', note: 'An environment variable is always text.' },
+    { at: 's', note: 'The annotation says int, so "8" becomes 8.', tag: { s: 'int 8' } },
+    { at: 's', note: 'The secret is wrapped so that printing the object hides it.', tag: { s: 'hidden' }, set: { s: 'good' } },
+    { from: 's', to: 'a', label: 'settings', kind: 'data', note: 'Your code reads settings.pool_size and gets a number.' },
+  ]}
+/>
+
+How do you avoid `int(os.environ['POOL_SIZE'])` scattered through the code? Declare the configuration as a class.
+`BaseSettings`, from the `pydantic-settings` package, fills each field from the environment variable of the same
+name, ignoring case:
+
+```python
+from pydantic import SecretStr
+from pydantic_settings import BaseSettings, SettingsConfigDict
+
+class Settings(BaseSettings):
+    model_config = SettingsConfigDict(env_file='.env')
+    database_url: str
+    jwt_secret: SecretStr
+    pool_size: int = 5
+```
+
+Run with `DATABASE_URL=postgresql://localhost/shop`, `JWT_SECRET=change-me` and `POOL_SIZE=8`, `print(Settings())`
+shows:
+
+```text
+database_url='postgresql://localhost/shop' jwt_secret=SecretStr('**********') pool_size=8
+```
+
+A field with a default, such as `pool_size`, is optional. `SecretStr` prints as stars. Your code gets the real text
+only by asking: `settings.jwt_secret.get_secret_value()`. See
+[Config & Environments](#/devops/ops-config-environments) and [Secrets](#/devops/ops-secrets).
+
+## Fail at the start
+<StepMeta short="Fail early" kind="case" />
+
+<Flow
+  label="A missing DATABASE_URL stops the process during startup, before any traffic arrives"
+  w={24}
+  h={10}
+  nodes={[
+    { id: 'u', label: 'server start', x: 0.5, y: 3.9, w: 4.5, h: 2, kind: 'worker' },
+    { id: 's', label: 'Settings', sub: 'validates', x: 10, y: 3.9, w: 5, h: 2, kind: 'pattern' },
+    { id: 'c', label: 'customers', x: 19, y: 3.9, w: 4.5, h: 2, kind: 'client' },
+  ]}
+  hops={[
+    { from: 'u', to: 's', label: 'startup', kind: 'event', note: 'The settings are built before the server accepts connections.' },
+    { at: 's', note: 'DATABASE_URL is not set, so validation fails.', set: { s: 'hot' }, tag: { s: 'missing' } },
+    { from: 's', to: 'u', label: 'exit', kind: 'error', note: 'The process stops. The deployment tool sees the failure at once.', set: { u: 'down' } },
+    { at: 'c', note: 'No customer ever reached a half-configured service.', tag: { c: 'untouched' } },
+  ]}
+/>
+
+When do you want to learn that a setting is missing? At deploy time, not when the first customer needs it. If the
+settings are built during startup (step 5 shows how), the server refuses to start. Without `DATABASE_URL`, the log
+ends like this, after the traceback:
+
+```text
+pydantic_core._pydantic_core.ValidationError: 1 validation error for Settings
+database_url
+  Field required [type=missing, input_value={'jwt_secret': 'change-me'}, input_type=dict]
+    For further information visit https://errors.pydantic.dev/2.14/v/missing
+
+ERROR:    Application startup failed. Exiting.
+```
+
+The process exits with code 3. The message names the variable, so the fix is obvious.
+
+<Callout kind="watch-out">Look at input_value: the error printed the value of JWT_SECRET into the log. Add hide_input_in_errors=True to SettingsConfigDict, and the line ends at type=missing.</Callout>
+
+## get_settings
+<StepMeta short="get_settings" kind="technique" />
+
+<Flow
+  label="The first call reads the environment and later calls reuse the same object"
+  w={24}
+  h={10}
+  nodes={[
+    { id: 'a', label: 'callers', x: 0.5, y: 3.9, w: 4, h: 2, kind: 'server' },
+    { id: 'g', label: 'get_settings', sub: 'lru_cache', x: 9.5, y: 3.9, w: 5.5, h: 2, kind: 'pattern' },
+    { id: 'e', label: 'env and .env', x: 19, y: 3.9, w: 4.5, h: 2, kind: 'db' },
+  ]}
+  hops={[
+    { from: 'a', to: 'g', label: 'first call', note: 'Nothing is cached yet.' },
+    { from: 'g', to: 'e', label: 'read', kind: 'data', note: 'The environment and the file are read and validated.', set: { g: 'good' }, tag: { g: 'cached' } },
+    { from: 'a', to: 'g', label: 'later call', note: 'Another part of the app asks.' },
+    { from: 'g', to: 'a', label: 'same object', kind: 'response', note: 'No file is read again. A test can replace the whole function.' },
+  ]}
+/>
+
+Why wrap `Settings()` in a function? So that the object is built once, when somebody first asks, and so that tests can
+swap it:
+
+```python
+from functools import lru_cache
+
+@lru_cache
+def get_settings() -> Settings:
+    return Settings()
+```
+
+`lru_cache` remembers the result of a call. The function has no arguments, so every later call returns the same
+object. Importing the module reads nothing.
+
+`env_file='.env'` is for a laptop: a file of `NAME=value` lines, kept out of git. A real environment variable wins
+over the file. With `POOL_SIZE=3` in `.env` and `POOL_SIZE=9` in the environment, the value is 9. A missing `.env`
+file is not an error, so a server needs none.
+
+## Lifespan scope
+<StepMeta short="Lifespan" kind="solution" />
+
+<Flow
+  label="The client is opened once at startup, shared by every request and closed at shutdown"
+  w={24}
+  h={10}
+  nodes={[
+    { id: 'l', label: 'open_client', sub: 'lifespan', x: 0.5, y: 3.9, w: 5, h: 2, kind: 'pattern' },
+    { id: 'c', label: 'AsyncClient', sub: 'one object', x: 10, y: 3.9, w: 5, h: 2, kind: 'worker' },
+    { id: 'r', label: 'requests', x: 19, y: 3.9, w: 4.5, h: 2, kind: 'client' },
+  ]}
+  hops={[
+    { from: 'l', to: 'c', label: 'startup: open', kind: 'event', note: 'The code before yield runs once, before traffic.', tag: { c: 'open' } },
+    { from: 'r', to: 'c', label: 'request 1', note: 'The route gets the client that already exists.' },
+    { from: 'r', to: 'c', label: 'request 2', note: 'The same object, with its open connections.' },
+    { from: 'r', to: 'c', label: 'request 3', note: 'No handshake is repeated while the connection stays open.', set: { c: 'good' } },
+    { from: 'l', to: 'c', label: 'shutdown: close', kind: 'event', note: 'The code after yield runs when the server stops.', tag: { c: 'closed' } },
+  ]}
+/>
+
+How do you say "one client for the whole process"? Give the dependency **lifespan scope**. It runs once at startup,
+and its cleanup runs at shutdown:
+
+```python
+AppSettings = Annotated[Settings, Depends(get_settings, scope='lifespan')]
+
+async def open_client(
+    settings: AppSettings,
+) -> AsyncIterator[httpx2.AsyncClient]:
+    async with httpx2.AsyncClient(timeout=5.0) as client:
+        print('client opened, pool size', settings.pool_size)
+        yield client
+    print('client closed')
+
+ClientDep = Annotated[
+    httpx2.AsyncClient, Depends(open_client, scope='lifespan')]
+
+@app.get('/client')
+def client_id(client: ClientDep) -> dict:
+    return {'client': id(client)}
+```
+
+`id()` is a number that identifies an object. Three requests to one server returned the same number three times, for
+example `{"client":4353812400}`. The server printed `client opened, pool size 5` once during startup, and
+`client closed` once after `Application shutdown complete`.
+
+`open_client` needs the settings, so it declares them, with lifespan scope as well. This is how a missing variable
+stops the server: startup builds `get_settings` first.
+
+## What it may depend on
+<StepMeta short="Limits" kind="case" />
+
+<Flow
+  label="A lifespan dependency cannot read a request header, so FastAPI refuses it at import time"
+  w={24}
+  h={10}
+  nodes={[
+    { id: 'h', label: 'request header', sub: 'per request', x: 0.5, y: 3.9, w: 5, h: 2, kind: 'client' },
+    { id: 'l', label: 'tenant', sub: 'lifespan', x: 10, y: 3.9, w: 4.5, h: 2, kind: 'pattern' },
+    { id: 's', label: 'startup', sub: 'no request', x: 19, y: 3.9, w: 4.5, h: 2, kind: 'worker' },
+  ]}
+  hops={[
+    { from: 's', to: 'l', label: 'call once', kind: 'event', note: 'A lifespan dependency runs before the first request.' },
+    { from: 'l', to: 'h', label: 'read header', kind: 'error', note: 'There is no request yet, so there is no header to read.', set: { l: 'hot' } },
+    { at: 'l', note: 'FastAPI raises DependencyScopeError while you define the route.', tag: { l: 'refused' } },
+  ]}
+/>
+
+What if the resource depends on who is asking? Then it cannot be a lifespan resource:
+
+```python
+def tenant(x_customer_id: Annotated[int, Header()]) -> int:
+    return x_customer_id
+
+@app.get('/x')
+def x(t: Annotated[int, Depends(tenant, scope='lifespan')]) -> int:
+    return t
+```
+
+Importing this file fails with:
+
+```text
+fastapi.exceptions.DependencyScopeError: Lifespan dependency "tenant" requires
+"x_customer_id" to be a dependency with scope="lifespan".
+```
+
+A lifespan dependency may use only other lifespan dependencies. It cannot read the path, the query, headers or the
+body, and it cannot use a per-request `yield` dependency. Anything per customer belongs in a request dependency that
+*uses* the shared client.
+
+## Older ways
+<StepMeta short="Older ways" kind="idea" />
+
+<Flow
+  label="Two event handlers for startup and shutdown become one function with a yield"
+  w={24}
+  h={10}
+  nodes={[
+    { id: 'a', label: 'on startup', sub: 'deprecated', x: 0.5, y: 0.6, w: 5.5, h: 2, kind: 'plain' },
+    { id: 'b', label: 'on shutdown', sub: 'deprecated', x: 0.5, y: 7.2, w: 5.5, h: 2, kind: 'plain' },
+    { id: 'n', label: 'one function', sub: 'with yield', x: 15, y: 3.9, w: 6, h: 2, kind: 'pattern' },
+  ]}
+  hops={[
+    { from: 'a', to: 'n', label: 'before yield', kind: 'data', note: 'Setup code goes above the yield.' },
+    { from: 'b', to: 'n', label: 'after yield', kind: 'data', note: 'Cleanup goes below it, next to the setup it undoes.' },
+    { at: 'n', note: 'The open object is a local variable, so no global is needed to reach it at shutdown.', set: { n: 'good' } },
+  ]}
+/>
+
+You will meet two other styles in existing code. The first is still supported, one function passed to the app:
+
+```python
+@asynccontextmanager
+async def lifespan(app: FastAPI):
+    client = httpx2.AsyncClient()  # startup
+    yield {'client': client}       # read it as request.state.client
+    await client.aclose()          # shutdown
+
+app = FastAPI(lifespan=lifespan)
+```
+
+Use it when you already have such a function or a library gives you one. Lifespan dependencies are the recommended
+way, because routes receive the value through `Depends` with its type.
+
+The second style, `@app.on_event('startup')` and `@app.on_event('shutdown')`, is **deprecated**: it still exists but
+should not be used, and Python shows `on_event is deprecated`. If an app has both `lifespan=` and `on_event`, the
+event handlers are skipped.
+
+## Per process
+<StepMeta short="Per process" kind="case" />
+
+<Flow
+  label="Four worker processes each run their own startup and keep their own counter"
+  w={24}
+  h={12}
+  nodes={[
+    { id: 'c', label: 'requests', x: 0.5, y: 4.9, w: 4, h: 2, kind: 'client' },
+    { id: 'w1', label: 'worker 1', sub: 'own client', x: 15, y: 0.4, w: 6, h: 1.8, kind: 'worker' },
+    { id: 'w2', label: 'worker 2', sub: 'own client', x: 15, y: 3.4, w: 6, h: 1.8, kind: 'worker' },
+    { id: 'w3', label: 'worker 3', sub: 'own client', x: 15, y: 6.4, w: 6, h: 1.8, kind: 'worker' },
+    { id: 'w4', label: 'worker 4', sub: 'own client', x: 15, y: 9.4, w: 6, h: 1.8, kind: 'worker' },
+  ]}
+  hops={[
+    { from: 'c', to: 'w1', label: 'ask', note: 'Worker 1 takes the request and counts it.', tag: { w1: 'count 1' } },
+    { from: 'c', to: 'w2', label: 'ask', note: 'The next one lands elsewhere, where the count starts at zero.', tag: { w2: 'count 1' } },
+    { from: 'c', to: 'w1', label: 'ask', note: 'No worker knows the total.', tag: { w1: 'count 2' } },
+    { at: ['w3', 'w4'], note: 'Each worker ran startup by itself, so there are 4 clients and 4 separate memories.', tag: { w3: 'count 0', w4: 'count 0' } },
+  ]}
+/>
+
+"Once at startup" means once **per process**. In production you often run several **worker processes**, copies of the
+app that share the incoming requests. With `--workers 4` you get 4 startups, 4 clients and 4 caches of
+`get_settings`.
+
+Processes do not share memory. Say a module-level counter limits each customer to 20 questions a day. With 4
+workers, a customer can get up to 80, and a restart sets every counter back to zero. A count that must be correct
+lives in a shared store, such as Postgres.
+
+The same arithmetic applies to pools: 4 workers with `pool_size=5` can open 20 database connections.
+[Deployment](#/ai/fa-deployment) does those sums.
+
+## Recap
+<StepMeta short="Recap" kind="recap" />
+
+<Flow
+  label="Startup reads settings and opens the client, requests share them and shutdown closes them"
+  w={24}
+  h={10}
+  nodes={[
+    { id: 'e', label: 'env', x: 0.5, y: 0.6, w: 3.6, h: 2, kind: 'plain' },
+    { id: 's', label: 'Settings', x: 7, y: 0.6, w: 4, h: 2, kind: 'pattern' },
+    { id: 'c', label: 'client', sub: 'shared', x: 14, y: 3.9, w: 4, h: 2, kind: 'worker' },
+    { id: 'r', label: 'requests', x: 19.8, y: 7.2, w: 3.8, h: 2, kind: 'client' },
+  ]}
+  hops={[
+    { from: 'e', to: 's', label: 'read', kind: 'data', note: 'Startup validates the configuration, or the process exits.' },
+    { from: 's', to: 'c', label: 'open', kind: 'event', note: 'One client is opened.' },
+    { from: 'r', to: 'c', label: 'use', note: 'Every request shares it.' },
+    { at: 'c', note: 'At shutdown, the code after yield closes it.', set: { c: 'good' } },
+  ]}
+/>
+
+Read once, open once, close once. What to remember:
+
+- `BaseSettings` parses and checks environment variables. Keep secrets in `SecretStr`.
+- Build settings at startup so that a mistake stops the deploy.
+- `get_settings` with `lru_cache` reads once. `.env` is for your laptop.
+- `Depends(..., scope='lifespan')` opens a resource at startup and closes it at shutdown.
+- It cannot use anything that belongs to one request.
+- Every worker process has its own copy.
+
+The app is getting long for one file. Next, [Routers & Project Structure](#/ai/fa-routers-structure).
