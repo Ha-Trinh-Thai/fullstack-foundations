@@ -1,0 +1,364 @@
+---
+title: "KV Cache & Serving"
+order: 12
+group: "Inference"
+summary: "Why the first token is slow, the rest are steady, and memory decides how many people one GPU can serve."
+minutes: 11
+level: advanced
+status: ready
+learn:
+  - text: Why a model without a cache redoes the same work
+    step: 1
+  - text: What the KV cache stores and why it stays valid
+    step: 2
+  - text: Why the first token and the later ones have different speeds
+    step: 3
+  - text: Working out the cache size and how many users fit
+    step: 4
+  - text: How a server batches requests and shares memory
+    step: 6
+  - text: Drafting tokens with a small model to go faster
+    step: 8
+---
+
+[Attention](#/ai/llm-attention) lets each token look at all the earlier ones. A model writes one
+token at a time, so a naive program repeats that work for every new token. Serving a model well
+is mostly about not repeating it, and about fitting what you keep into memory.
+
+The numbers for this lesson are an example, not a particular product: a model with 8 billion
+weights, 32 layers, 8 key/value heads of 128 numbers each, numbers stored in *bfloat16*
+(2 bytes each), on a GPU with 24 GiB of memory.
+
+## The same work again
+<StepMeta short="Repeated work" kind="problem" />
+
+<Flow
+  label="Without a cache the whole text, which grows by one token each time, is fed through the model again at every step"
+  w={24}
+  h={11}
+  nodes={[
+    { id: 'text', label: 'text so far', x: 0.5, y: 0.8, w: 4.5, h: 2.4, kind: 'client' },
+    { id: 'model', label: 'model', sub: '32 layers', x: 19, y: 0.8, w: 4.5, h: 2.4, kind: 'server' },
+    { id: 'next', label: 'next token', x: 9.5, y: 7.8, w: 4.5, h: 2.4, kind: 'worker' },
+  ]}
+  hops={[
+    { from: 'text', to: 'model', label: '1,000 tokens', note: 'The prompt goes in. All of it is processed.', tag: { model: '1,000' } },
+    { from: 'model', to: 'next', label: 'token 1', kind: 'response', note: 'One new token comes out.' },
+    { from: 'next', to: 'text', label: 'append', kind: 'event', note: 'It joins the text, because the next token depends on it.' },
+    { from: 'text', to: 'model', label: '1,001 tokens', kind: 'error', note: 'The 1,000 old tokens are processed again, to the same result.', set: { model: 'hot' }, tag: { model: 'again' } },
+    { at: 'model', note: 'After 100 new tokens the model has processed 104,950 tokens to write 100.', tag: { model: '104,950' } },
+  ]}
+/>
+
+What does it cost to write 100 tokens after a 1,000-token prompt? Without any memory of past
+work, step 1 reads 1,000 tokens, step 2 reads 1,001, and step 100 reads 1,099.
+
+```python
+prompt, new = 1_000, 100
+recompute = sum(prompt + step for step in range(new))
+cached = prompt + new - 1
+print(recompute)  # 104950
+print(cached)     # 1099
+```
+
+The first line adds the lengths of all 100 inputs. The second is what you get if each token is
+processed only once: the prompt, then the first 99 new tokens. The 100th token is the last
+output, so it never has to go back in. The difference is about 95 times.
+
+## Keep keys and values
+<StepMeta short="KV cache" kind="solution" />
+
+<Flow
+  label="The new token computes its query, key and value, reads the stored keys and values, and appends its own to the cache"
+  w={24}
+  h={11}
+  nodes={[
+    { id: 'tok', label: 'new token', x: 0.5, y: 4.3, w: 4.5, h: 2.4, kind: 'client' },
+    { id: 'attn', label: 'attention', sub: 'one layer', x: 10, y: 4.3, w: 4.5, h: 2.4, kind: 'server' },
+    { id: 'cache', label: 'KV cache', sub: '1,000 entries', x: 19, y: 4.3, w: 4.5, h: 2.4, kind: 'cache' },
+  ]}
+  hops={[
+    { from: 'tok', to: 'attn', label: 'q, k, v', note: 'Only the new token is turned into a query, a key and a value.' },
+    { from: 'attn', to: 'cache', label: 'append k, v', kind: 'data', note: 'Its key and value are stored, because later tokens will need them.', tag: { cache: '1,001' } },
+    { from: 'cache', to: 'attn', label: 'all keys', kind: 'response', note: 'The query is compared with every stored key. That part still grows with the length.' },
+    { at: 'attn', note: 'Past keys never change: a token cannot see the future, so later tokens cannot alter it.', set: { cache: 'good' } },
+    { from: 'attn', to: 'tok', label: 'output', kind: 'response', note: 'One output row, and one query worth of work per layer.', set: { tok: 'good' } },
+  ]}
+/>
+
+Which part of the old work can be reused? In attention, each token makes a **key** (what it
+offers) and a **value** (what it hands over). The causal mask means a token never looks forward.
+So the key and value of token 5 are the same whether the text ends at token 6 or token 600.
+
+Store them, one set **per layer**, and you have the **KV cache**. It is used when the model
+generates, not when it is trained. Each new token computes only its own `q`, `k` and `v`,
+appends `k` and `v`, and compares `q` with all the stored keys.
+
+That last comparison still grows. With 1,000 cached tokens a new token makes about 1,000
+comparisons in each head, with 2,000 about 2,000. So the cost per new token is **linear** in the
+length, not constant. Without the cache it would grow with the square.
+
+## Two phases
+<StepMeta short="Two phases" kind="idea" />
+
+<Flow
+  label="Prefill reads the whole prompt in one parallel burst, then decode produces one token at a time"
+  w={24}
+  h={11}
+  nodes={[
+    { id: 'prompt', label: 'prompt', sub: '1,000 tokens', x: 0.5, y: 4.3, w: 4.5, h: 2.4, kind: 'client' },
+    { id: 'pre', label: 'prefill', sub: 'all at once', x: 10, y: 0.8, w: 5, h: 2.4, kind: 'server' },
+    { id: 'dec', label: 'decode', sub: 'one by one', x: 10, y: 7.8, w: 5, h: 2.4, kind: 'server' },
+    { id: 'user', label: 'reader', x: 19, y: 4.3, w: 4.5, h: 2.4, kind: 'client' },
+  ]}
+  hops={[
+    { from: 'prompt', to: 'pre', label: 'burst', kind: 'data', note: 'All prompt tokens are known, so the GPU can process them side by side.' },
+    { from: 'pre', to: 'user', label: 'token 1', kind: 'response', note: 'The reader waits for the whole prompt first. This is the time to first token.', tag: { user: '0.3 s' } },
+    { from: 'pre', to: 'dec', label: 'cache', kind: 'data', note: 'The keys and values of the prompt are handed to the next phase.' },
+    { from: 'dec', to: 'user', label: 'token 2', kind: 'response', note: 'Each later token needs the one before, so they cannot be made side by side.' },
+    { from: 'dec', to: 'user', label: 'token 100', kind: 'response', note: '99 decode steps of 0.02 s add 1.98 s to the first 0.3 s.', tag: { user: '2.28 s' }, set: { user: 'good' } },
+  ]}
+/>
+
+Why does a chat reply pause and then flow? Generation has two phases with different limits.
+
+**Prefill** processes the prompt. The tokens are all known, so they run in parallel. The work is
+mostly arithmetic, so it is called **compute-bound**: faster arithmetic helps.
+
+**Decode** produces the reply one token at a time. Each step reads all the weights and the cache
+from memory to do a small amount of arithmetic. It is **memory-bound**: how fast memory can be
+read sets the speed.
+
+Take example timings of 0.3 s to the first token and 0.02 s per further token. A 100-token reply
+takes 0.3 + 99 × 0.02 = 2.28 s, and 50 tokens per second once it flows. Measure both numbers
+separately, because different changes improve each. Streaming shows the reader the tokens as
+they arrive, see [Latency and throughput](#/system-design/latency-throughput).
+
+## Weigh the cache
+<StepMeta short="Cache size" kind="technique" />
+
+<Flow
+  label="Keys and values times layers, key value heads, head size and bytes give 128 KiB per token, and 8,192 tokens give 1 GiB"
+  w={24}
+  h={11}
+  nodes={[
+    { id: 'kv', label: 'keys + values', sub: '2', x: 0.5, y: 0.5, w: 5, h: 2.2, kind: 'pattern' },
+    { id: 'lay', label: 'layers', sub: '32', x: 0.5, y: 4.3, w: 5, h: 2.2, kind: 'pattern' },
+    { id: 'head', label: 'numbers each', sub: '8 heads × 128', x: 0.5, y: 8.1, w: 5, h: 2.2, kind: 'pattern' },
+    { id: 'tok', label: 'per token', sub: '2 bytes each', x: 10, y: 4.3, w: 5, h: 2.4, kind: 'worker' },
+    { id: 'all', label: 'one chat', sub: '8,192 tokens', x: 19, y: 4.3, w: 4.5, h: 2.4, kind: 'cache' },
+  ]}
+  hops={[
+    { from: 'kv', to: 'tok', label: '× 2', kind: 'data', note: 'Each token stores a key and a value.' },
+    { from: 'lay', to: 'tok', label: '× 32', kind: 'data', note: 'Every layer has its own cache, so the cost repeats per layer.' },
+    { from: 'head', to: 'tok', label: '× 1,024', kind: 'data', note: '8 heads of 128 numbers, at 2 bytes each.' },
+    { at: 'tok', note: '2 × 32 × 1,024 × 2 bytes = 131,072 bytes.', tag: { tok: '128 KiB' } },
+    { from: 'tok', to: 'all', label: '× 8,192', note: 'The size grows with every token kept.', tag: { all: '1 GiB' }, set: { all: 'active' } },
+  ]}
+/>
+
+How much memory does the cache take? Count the stored numbers for one token and multiply by the
+bytes per number. *GiB* and *KiB* count in 1,024s, the way GPU memory is sold and reported.
+
+```python
+layers, kv_heads, head_dim, bytes_per_number = 32, 8, 128, 2
+per_token = 2 * layers * kv_heads * head_dim * bytes_per_number
+print(per_token)  # 131072, which is 128 KiB
+print(per_token * 8_192 / 2**30)   # 1.0 GiB
+print(4 * per_token * 8_192 / 2**30)  # 4.0 GiB with 32 kv heads
+```
+
+The leading `2` is one key plus one value. The last line shows why
+[grouped-query attention](#/ai/llm-multi-head-positions) matters: many query heads share a few
+key/value heads. With 32 key/value heads instead of 8, the same chat needs 4 GiB.
+
+## How many users
+<StepMeta short="Fit users" kind="case" />
+
+<Flow
+  label="The weights take 14.9 GiB of a 24 GiB GPU, the rest holds nine 8K caches, and the tenth request waits"
+  w={24}
+  h={11}
+  zones={[{ x: 8.5, y: 0.3, w: 6.5, h: 10.4, title: '24 GiB GPU' }]}
+  nodes={[
+    { id: 'w', label: 'weights', sub: '14.9 GiB', x: 9.5, y: 1.2, w: 4.5, h: 2.4, kind: 'db' },
+    { id: 'c', label: 'caches', sub: '9.1 GiB free', x: 9.5, y: 7.5, w: 4.5, h: 2.4, kind: 'cache' },
+    { id: 'nine', label: '9 chats', sub: '8K each', x: 0.5, y: 7.5, w: 4.5, h: 2.4, kind: 'client' },
+    { id: 'ten', label: 'chat 10', x: 18.5, y: 7.5, w: 5, h: 2.4, kind: 'client' },
+  ]}
+  hops={[
+    { at: 'w', note: '8 billion weights × 2 bytes = 14.9 GiB. They are loaded once and shared by everyone.', set: { w: 'active' } },
+    { from: 'nine', to: 'c', label: '9 × 1 GiB', kind: 'data', note: 'Each conversation needs its own cache, so users cost memory one by one.', tag: { c: '9 of 9' } },
+    { from: 'ten', to: 'c', label: '1 GiB?', note: 'Only 0.1 GiB is left.' },
+    { from: 'c', to: 'ten', label: 'wait', kind: 'error', note: 'The tenth request queues until a conversation ends and frees its space.', set: { ten: 'hot', c: 'hot' } },
+    { at: ['w', 'c'], note: 'The real number is lower: the values computed along the way need room too.', tag: { c: 'at most 9' } },
+  ]}
+/>
+
+The GPU has 24 GiB. How many people can it serve at once? Start with what never changes: the
+weights, 8 × 10⁹ × 2 bytes = 16 GB, which is 14.9 GiB.
+
+That leaves 24 - 14.9 = 9.1 GiB. A full 8,192-token conversation takes 1 GiB of cache, so **at
+most 9** fit. This ignores working memory for the computation, so a real server fits fewer.
+
+Three levers raise the number:
+
+- Shorter conversations. At 4,096 tokens each, 18 fit.
+- Fewer bytes per weight, which [quantization](#/ai/llm-quantization-local) covers.
+- Sharing equal parts of caches, in step 7.
+
+## Batch without waiting
+<StepMeta short="Batching" kind="technique" />
+
+<Flow
+  label="With two slots, continuous batching gives C the slot A frees at step 2, so C ends at step 5 instead of 11"
+  w={24}
+  h={11}
+  nodes={[
+    { id: 'queue', label: 'queue', sub: 'A2 B8 C3', x: 0.5, y: 4.3, w: 4.5, h: 2.4, kind: 'queue' },
+    { id: 's1', label: 'slot 1', x: 10, y: 0.8, w: 4.5, h: 2.2, kind: 'server' },
+    { id: 's2', label: 'slot 2', x: 10, y: 8, w: 4.5, h: 2.2, kind: 'server' },
+    { id: 'done', label: 'finished', x: 19, y: 4.3, w: 4.5, h: 2.4, kind: 'client' },
+  ]}
+  hops={[
+    { from: 'queue', to: 's1', label: 'A, 2 steps', note: 'The GPU runs both slots in the same pass.' },
+    { from: 'queue', to: 's2', label: 'B, 8 steps', note: 'B needs four times as long as A.' },
+    { from: 's1', to: 'done', label: 'A at step 2', kind: 'response', note: 'A is finished. In a static batch this slot now sits idle until B ends.', tag: { s1: 'free' } },
+    { from: 'queue', to: 's1', label: 'C, 3 steps', note: 'Continuous batching fills the slot on the next step.', tag: { s1: 'C' }, set: { s1: 'active' } },
+    { from: 's1', to: 'done', label: 'C at step 5', kind: 'response', note: 'A static batch would have finished C at step 11.', tag: { done: '5, not 11' }, set: { done: 'good' } },
+  ]}
+/>
+
+A GPU does the same matrix work for 2 requests in one pass, so servers group them into a
+**batch**. Replies have different lengths. What happens to a short one?
+
+With **static batching** the group starts together and the next group waits for all of it.
+**Continuous batching** looks at every step, removes finished requests and admits new ones.
+
+```python
+def finish_steps(lengths: dict[str, int], slots: int, continuous: bool):
+    queue, running, step, done = list(lengths), {}, 0, {}
+    while queue or running:
+        if continuous or not running:
+            while queue and len(running) < slots:
+                name = queue.pop(0)
+                running[name] = lengths[name]
+        step += 1
+        for name in list(running):
+            running[name] -= 1
+            if running[name] == 0:
+                done[name] = step
+                del running[name]
+    return done
+
+jobs = {'A': 2, 'B': 8, 'C': 3}
+print(finish_steps(jobs, 2, False))  # {'A': 2, 'B': 8, 'C': 11}
+print(finish_steps(jobs, 2, True))   # {'A': 2, 'C': 5, 'B': 8}
+```
+
+The one line that differs in behaviour is `if continuous or not running`. Real servers also
+split a long prompt into chunks, so one big prefill does not stall everyone else.
+
+## Pages and shared prefixes
+<StepMeta short="Pages" kind="technique" />
+
+<Flow
+  label="Two requests with the same system prompt point to the same cache pages and keep separate pages for their own text"
+  w={24}
+  h={11}
+  nodes={[
+    { id: 'a', label: 'request A', x: 0.5, y: 0.8, w: 4.5, h: 2.2, kind: 'client' },
+    { id: 'b', label: 'request B', x: 0.5, y: 8, w: 4.5, h: 2.2, kind: 'client' },
+    { id: 'shared', label: 'prefix pages', sub: 'system prompt', x: 10, y: 4.3, w: 5.5, h: 2.4, kind: 'cache' },
+    { id: 'pa', label: 'A pages', x: 19, y: 0.8, w: 4.5, h: 2.2, kind: 'cache' },
+    { id: 'pb', label: 'B pages', x: 19, y: 8, w: 4.5, h: 2.2, kind: 'cache' },
+  ]}
+  hops={[
+    { from: 'a', to: 'shared', label: 'prefill', note: 'A arrives first. The cache of the common start is computed and stored in pages.' },
+    { from: 'a', to: 'pa', label: 'own text', kind: 'data', note: 'What is special to A goes into its own pages, taken one at a time.' },
+    { from: 'b', to: 'shared', label: 'same start', kind: 'response', note: 'B begins with the same tokens, so it reuses those pages and skips that prefill.', set: { shared: 'good' }, tag: { shared: '2 users' } },
+    { from: 'b', to: 'pb', label: 'own text', kind: 'data', note: 'From the first different token on, B has its own pages.' },
+    { at: 'shared', note: 'A shared page is freed only when nobody uses it any more.' },
+  ]}
+/>
+
+A server cannot know how long a reply will be. Reserve room for 2,048 tokens per request, use
+300, and about 85% of that reservation is wasted.
+
+So servers cut the cache into small fixed-size **pages** and hand them out as a request grows.
+With pages of 256 tokens, 300 tokens take 2 pages, or 512 places, and only 212 stand empty. The
+pages need not sit next to each other. This is the idea of virtual memory in an operating system.
+
+Pages also allow **prefix sharing**. Say every request starts with the same shop instructions and
+policy. The pages for that start can be computed once and used by all of them. It works only for
+an identical start, so put fixed text first. Hosted APIs sell the same idea as
+[prompt caching](#/ai/claude-prompt-caching).
+
+## Guess ahead
+<StepMeta short="Speculate" kind="technique" />
+
+<Flow
+  label="A small model drafts four tokens and the big model checks them in one pass, accepting three and replacing the fourth"
+  w={24}
+  h={11}
+  nodes={[
+    { id: 'draft', label: 'small model', sub: 'drafts', x: 0.5, y: 4.3, w: 5, h: 2.4, kind: 'worker' },
+    { id: 'big', label: 'big model', sub: 'checks', x: 10, y: 4.3, w: 5, h: 2.4, kind: 'server' },
+    { id: 'out', label: 'output', x: 19, y: 4.3, w: 4.5, h: 2.4, kind: 'client' },
+  ]}
+  hops={[
+    { from: 'draft', to: 'big', label: '4 guesses', note: 'The small model is cheap, so it writes several tokens ahead.' },
+    { at: 'big', note: 'The big model scores all 4 positions in one parallel pass, like a short prefill.', tag: { big: '1 pass' } },
+    { from: 'big', to: 'out', label: '3 accepted', kind: 'response', note: 'The first three pass the check.', tag: { out: '3' } },
+    { from: 'big', to: 'out', label: '1 replaced', kind: 'response', note: 'The fourth is rejected, and the big model supplies its own token there.', tag: { out: '4' }, set: { out: 'good' } },
+    { from: 'big', to: 'draft', label: 'roll back', kind: 'event', note: 'Guesses after a rejection are thrown away, and drafting restarts from the good text.' },
+  ]}
+/>
+
+Decode is slow because each token needs a full pass of the big model through memory. Can one pass
+produce more than one token?
+
+**Speculative decoding** uses a much smaller *draft* model to propose the next few tokens. The big
+model then checks them all in a single pass, which costs about as much as reading one token,
+because memory is the limit. In the stage, 3 guesses are accepted and 1 is corrected: 4 tokens
+for one big pass, where plain decoding needs 4 passes.
+
+The check is designed so the final text has the **same distribution** as the big model alone. It
+is faster, not different. The gain depends on how often the draft is right. If most guesses are
+rejected, you paid for drafting and got little. The draft model normally uses the same tokenizer.
+
+## Recap
+<StepMeta short="Recap" kind="recap" />
+
+<Flow
+  label="A request waits in the queue, is prefilled, decodes with the cache, and frees its pages"
+  w={24}
+  h={11}
+  nodes={[
+    { id: 'req', label: 'request', x: 0.5, y: 0.8, w: 4.5, h: 2.2, kind: 'client' },
+    { id: 'q', label: 'queue', x: 9.5, y: 0.8, w: 4.5, h: 2.2, kind: 'queue' },
+    { id: 'pre', label: 'prefill', x: 18.5, y: 0.8, w: 5, h: 2.2, kind: 'server' },
+    { id: 'dec', label: 'decode', sub: 'with cache', x: 18.5, y: 7.8, w: 5, h: 2.2, kind: 'server' },
+    { id: 'mem', label: 'pages', x: 9.5, y: 7.8, w: 4.5, h: 2.2, kind: 'cache' },
+  ]}
+  hops={[
+    { from: 'req', to: 'q', label: 'arrives', note: 'It waits until there is room for its cache.' },
+    { from: 'q', to: 'pre', label: 'admitted', note: 'Continuous batching admits it as soon as a slot is free.' },
+    { from: 'pre', to: 'dec', label: 'keys, values', kind: 'data', note: 'The prompt is processed once, and matching prefix pages are reused.' },
+    { from: 'dec', to: 'mem', label: 'append', kind: 'data', note: 'Each new token adds its own entry to the cache.' },
+    { from: 'mem', to: 'q', label: 'freed', kind: 'response', note: 'When the reply ends, the pages go back and the next request can start.', set: { mem: 'good' } },
+  ]}
+/>
+
+The path of one request: queue, prefill, decode with a cache, free the pages.
+
+- The **KV cache** trades memory for repeated work. Cost per new token is still linear in length.
+- **Prefill** is compute-bound and sets the wait for the first token. **Decode** is memory-bound.
+- Users cost memory: weights once, then a cache for each conversation.
+- **Continuous batching**, **pages** and **prefix sharing** keep the GPU busy and full.
+- **Speculative decoding** gets several tokens from one pass and keeps the same output
+  distribution.
+
+The weights took 14.9 of the 24 GiB. The next lesson,
+[Quantization & Local Models](#/ai/llm-quantization-local), makes them smaller. To put a model
+behind your own API, see [Serving LLMs](#/ai/fa-serving-llm).

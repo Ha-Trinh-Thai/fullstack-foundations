@@ -1,0 +1,388 @@
+---
+title: "Quantization & Local Models"
+order: 13
+group: "Inference"
+summary: "Store weights in fewer bits so a model fits your hardware, and know what you lose."
+minutes: 11
+level: intermediate
+status: ready
+learn:
+  - text: Working out whether a model fits your memory
+    step: 1
+  - text: Rounding weights to integers with a scale
+    step: 2
+  - text: Using a zero point for off-centre values
+    step: 4
+  - text: Why one outlier hurts, and how groups help
+    step: 5
+  - text: Running a model on your own machine
+    step: 7
+---
+
+A model is a very large pile of numbers, its *weights*. Each takes some bytes. **Quantization**
+stores them in fewer bits, so the same model needs less memory, at the price of small errors.
+
+Two examples run through the lesson. The first is four weights, small enough to check by hand:
+`[0.42, -1.20, 0.07, 0.95]` (hand-made numbers). The second is a model with 8 billion weights, the
+size used in [KV Cache & Serving](#/ai/llm-kv-cache-serving).
+
+## Will it fit?
+<StepMeta short="Will it fit" kind="problem" />
+
+<Flow
+  label="The same 8 billion weights take 32, 16, 8 or 4 GB, and only the last two fit on a 12 GB card"
+  w={24}
+  h={11}
+  nodes={[
+    { id: 'f32', label: 'float32', sub: '32 GB', x: 0.5, y: 0.3, w: 4.5, h: 2 },
+    { id: 'bf16', label: 'bfloat16', sub: '16 GB', x: 0.5, y: 3.1, w: 4.5, h: 2 },
+    { id: 'int8', label: 'int8', sub: '8 GB', x: 0.5, y: 5.9, w: 4.5, h: 2 },
+    { id: 'int4', label: 'int4', sub: '4 GB', x: 0.5, y: 8.7, w: 4.5, h: 2 },
+    { id: 'card', label: '12 GB card', x: 17, y: 4.3, w: 5, h: 2.4, kind: 'server' },
+  ]}
+  hops={[
+    { from: 'f32', to: 'card', label: '32 GB', kind: 'error', note: '4 bytes per weight. Far too big.', set: { f32: 'down' } },
+    { from: 'bf16', to: 'card', label: '16 GB', kind: 'error', note: '2 bytes per weight, the usual form of a downloaded model. Still too big.', set: { bf16: 'down' } },
+    { from: 'int8', to: 'card', label: '8 GB', note: '1 byte per weight fits, with 4 GB left for the cache.', set: { int8: 'good' } },
+    { from: 'int4', to: 'card', label: '4 GB', note: 'Half a byte per weight leaves 8 GB of room.', set: { int4: 'good' } },
+    { at: 'card', note: 'Weights are not everything: scales, the KV cache and working memory need space too.', tag: { card: '+ cache' } },
+  ]}
+/>
+
+You want to run the 8-billion-weight model on a card with 12 GB. Will it fit? Multiply the number
+of weights by the bytes each one takes. A *float32* is a 32-bit decimal number, a *bfloat16*
+a 16-bit one, and *int8* and *int4* are whole numbers of 8 and 4 bits.
+
+```python
+weights = 8_000_000_000
+for name, bits in [('float32', 32), ('bfloat16', 16), ('int8', 8), ('int4', 4)]:
+    print(name, weights * bits / 8 / 1e9, 'GB')
+```
+
+It prints 32.0, 16.0, 8.0 and 4.0 GB, where 1 GB is 10⁹ bytes. These are the weights only. The
+scales that quantization adds, the cache of each conversation and the working memory come on top.
+So int4 is comfortable here and int8 is tight.
+
+## Round to a grid
+<StepMeta short="Int4" kind="technique" />
+
+<Flow
+  label="A scale is taken from the largest weight, each weight becomes an integer, and multiplying back gives a close value"
+  w={24}
+  h={11}
+  nodes={[
+    { id: 'w', label: 'weights', sub: 'decimals', x: 0.5, y: 4.3, w: 4.5, h: 2.4, kind: 'db' },
+    { id: 'q', label: 'int4 codes', sub: '-7 to 7', x: 10, y: 4.3, w: 4.5, h: 2.4, kind: 'pattern' },
+    { id: 's', label: 'scale', sub: 'one number', x: 10, y: 0.3, w: 4.5, h: 1.8, kind: 'plain' },
+    { id: 'back', label: 'restored', x: 19, y: 4.3, w: 4.5, h: 2.4, kind: 'worker' },
+  ]}
+  hops={[
+    { from: 'w', to: 's', label: 'max |w| = 1.2', kind: 'data', note: 'The largest weight must land on the largest code, 7.', tag: { s: '0.1714' } },
+    { from: 'w', to: 'q', label: '÷ scale', note: 'Divide each weight by the scale and round to a whole number.', tag: { q: '2,-7,0,6' } },
+    { from: 'q', to: 'back', label: '× scale', kind: 'data', note: 'When the model runs, multiply back to decimals.', tag: { back: '.343 -1.2 0' } },
+    { from: 's', to: 'back', label: '0.1714', kind: 'data', note: 'Only the scale and the small codes are stored.' },
+    { at: 'back', note: '0.07 became 0 and 0.95 became 1.029. The largest error is 0.079.', set: { back: 'hot' }, tag: { back: 'error .079' } },
+  ]}
+/>
+
+int4 has only 16 possible values. How can it store `0.42`? By agreeing on a **scale**: the size of
+one integer step. Each weight is then stored as a number of steps.
+
+Here we use *symmetric* int4, with codes from -7 to 7 around zero. The largest weight by size is
+1.20, so the scale is 1.20 / 7 = 0.1714.
+
+```python
+weights = [0.42, -1.20, 0.07, 0.95]
+
+def quantize(values: list[float], top: int) -> tuple[list[int], float]:
+    scale = max(abs(v) for v in values) / top
+    return [round(v / scale) for v in values], scale
+
+codes, scale = quantize(weights, 7)
+back = [c * scale for c in codes]
+worst = max(abs(w - b) for w, b in zip(weights, back))
+print(codes)                        # [2, -7, 0, 6]
+print([round(b, 3) for b in back])  # [0.343, -1.2, 0.0, 1.029]
+print(round(worst, 3))              # 0.079
+```
+
+`top` is the largest code. The error is at most half a step, 0.086. Two int4 codes are packed
+into one byte.
+
+## More bits, less error
+<StepMeta short="Int8" kind="idea" />
+
+<Flow
+  label="With int8 the grid is 18 times finer and the worst error falls from 0.079 to about 0.004"
+  w={24}
+  h={11}
+  nodes={[
+    { id: 'w', label: 'weights', x: 0.5, y: 4.3, w: 4.5, h: 2.4, kind: 'db' },
+    { id: 'four', label: 'int4', sub: 'step .1714', x: 10, y: 0.8, w: 5, h: 2.2, kind: 'pattern' },
+    { id: 'eight', label: 'int8', sub: 'step .00945', x: 10, y: 8, w: 5, h: 2.2, kind: 'pattern' },
+    { id: 'err', label: 'worst error', x: 19, y: 4.3, w: 4.5, h: 2.4, kind: 'worker' },
+  ]}
+  hops={[
+    { from: 'w', to: 'four', label: 'top = 7', note: 'The same four weights, on the coarse grid.' },
+    { from: 'four', to: 'err', label: '0.079', kind: 'error', note: 'Big steps mean big rounding errors.' },
+    { from: 'w', to: 'eight', label: 'top = 127', note: 'The same rule, with 127 as the largest code.', tag: { eight: '44,-127,7,101' } },
+    { from: 'eight', to: 'err', label: '0.004', kind: 'response', note: 'Steps are about 18 times smaller, and so is the error bound.', set: { err: 'good' } },
+    { at: ['four', 'eight'], note: 'int8 takes twice the memory of int4. You buy accuracy with bytes.', tag: { four: '4 bits', eight: '8 bits' } },
+  ]}
+/>
+
+Would 8 bits have done better? Use the same function with a top code of 127, which gives a step of
+1.20 / 127 = 0.00945.
+
+```python
+codes8, scale8 = quantize(weights, 127)
+back8 = [c * scale8 for c in codes8]
+print(codes8)  # [44, -127, 7, 101]
+print(round(max(abs(w - b) for w, b in zip(weights, back8)), 4))  # 0.0043
+```
+
+The worst error drops from 0.079 to about 0.004. The weight 0.07, lost as 0 in int4, is now
+0.066.
+
+Small errors in single weights add up across many layers. Whether the output is still good enough
+is a question for a test on your own tasks, not for the arithmetic.
+
+## Off-centre values
+<StepMeta short="Zero point" kind="technique" />
+
+<Flow
+  label="Values from -1.8 to 2.4 are stretched over -128 to 127, and the integer -19 stands for zero"
+  w={24}
+  h={11}
+  nodes={[
+    { id: 'r', label: 'value range', sub: '-1.8 to 2.4', x: 0.5, y: 4.3, w: 5, h: 2.4, kind: 'db' },
+    { id: 'p', label: 'S and Z', x: 10, y: 4.3, w: 4.5, h: 2.4, kind: 'pattern' },
+    { id: 'x', label: 'x = 0.5', x: 10, y: 0.3, w: 4.5, h: 1.8 },
+    { id: 'i', label: 'int8', sub: '-128 to 127', x: 19, y: 4.3, w: 4.5, h: 2.4, kind: 'worker' },
+  ]}
+  hops={[
+    { from: 'r', to: 'p', label: 'min, max', kind: 'data', note: 'The range is not centred: it reaches further above zero than below.' },
+    { at: 'p', note: 'S = 4.2 / 255 = 0.0165. Z = -128 - round(-1.8 / S) = -19.', tag: { p: '.0165, -19' } },
+    { from: 'p', to: 'i', label: '-19 is 0.0', note: 'The zero point is the integer that means zero, so no codes are wasted.' },
+    { from: 'x', to: 'i', label: 'q = 11', kind: 'data', note: 'q = round(0.5 / S + Z) = 11.' },
+    { from: 'i', to: 'x', label: '0.494', kind: 'response', note: 'Back: S × (11 - Z) = 0.494, an error of about 0.006.', set: { x: 'good' } },
+  ]}
+/>
+
+The symmetric grid assumes the values sit evenly around zero. What if they run from -1.8 to 2.4?
+A symmetric grid would cover -2.4 to 2.4 and never use an eighth of its codes.
+
+**Affine** (or asymmetric) quantization maps the exact range instead. It needs a scale `S` and a
+**zero point** `Z`, the integer that stands for 0.0: `S = (max - min) / (q_max - q_min)`,
+`Z = q_min - round(min / S)`, `q = round(x / S + Z)` and `x ≈ S (q - Z)`.
+
+```python
+lo, hi, q_min, q_max = -1.8, 2.4, -128, 127
+s = (hi - lo) / (q_max - q_min)
+z = q_min - round(lo / s)
+q = round(0.5 / s + z)
+print(round(s, 4), z, q, round(s * (q - z), 3))  # 0.0165 -19 11 0.494
+```
+
+This handles lopsided ranges, at the cost of one more number to store and apply.
+
+## One outlier ruins the scale
+<StepMeta short="Outliers" kind="problem" />
+
+<Flow
+  label="Replacing one weight by -7 stretches the grid, and giving each small group its own scale limits the damage"
+  w={24}
+  h={11}
+  nodes={[
+    { id: 'all', label: 'one scale', sub: 'for all four', x: 0.5, y: 0.8, w: 5, h: 2.2, kind: 'pattern' },
+    { id: 'g1', label: 'group 1', sub: '0.42, -7', x: 0.5, y: 4.9, w: 5, h: 2.2, kind: 'plain' },
+    { id: 'g2', label: 'group 2', sub: '0.07, 0.95', x: 0.5, y: 8.4, w: 5, h: 2.2, kind: 'plain' },
+    { id: 'out', label: 'restored', x: 17, y: 4.9, w: 5, h: 2.2, kind: 'worker' },
+  ]}
+  hops={[
+    { from: 'all', to: 'out', label: 'step = 1.0', kind: 'error', note: 'The outlier -7 sets the step to 1, so 0.42 rounds to 0 and 0.95 to 1.', tag: { out: '0,-7,0,1' }, set: { out: 'hot' } },
+    { at: ['g1', 'g2'], note: 'Now cut the weights into groups and give each its own scale.', tag: { g1: 'step 1.0', g2: 'step .136' } },
+    { from: 'g1', to: 'out', label: '0 and -7', kind: 'error', note: 'The group holding the outlier still has a coarse grid.', tag: { out: '0,-7' }, set: { out: 'normal' } },
+    { from: 'g2', to: 'out', label: '.136, .95', kind: 'response', note: 'The other group keeps a fine grid: the outlier is isolated.', tag: { out: '0,-7,.136,.95' }, set: { out: 'good' } },
+    { at: 'out', note: 'Smaller groups isolate better but store more scales.', tag: { g2: 'own scale' } },
+  ]}
+/>
+
+What if one weight is much larger than the rest? Replace -1.20 with -7. With one scale for all,
+the step becomes 7 / 7 = 1. Now 0.42 rounds to 0 and 0.95 rounds to 1. Most of the information is
+gone, because of one value.
+
+The fix is one scale per small **group** of weights:
+
+```python
+spiky = [0.42, -7.0, 0.07, 0.95]
+
+def restore(values: list[float]) -> list[float]:
+    codes, scale = quantize(values, 7)
+    return [round(c * scale, 3) for c in codes]
+
+print(restore(spiky))                           # [0.0, -7.0, 0.0, 1.0]
+print(restore(spiky[:2]) + restore(spiky[2:]))  # [0.0, -7.0, 0.136, 0.95]
+```
+
+The second line uses groups of 2. Only the neighbour of the outlier still suffers. Real methods
+use bigger groups. Take groups of 32 with a 16-bit scale each: that is 16 / 32 = 0.5 extra bits
+per weight, so 4.5 bits in all, and 4.5 GB for the 8-billion-weight model.
+
+## Smarter rounding
+<StepMeta short="Calibration" kind="technique" />
+
+<Flow
+  label="Sample text runs through the model, and the activations decide the scales and which weights to protect"
+  w={24}
+  h={11}
+  nodes={[
+    { id: 'text', label: 'sample text', x: 0.5, y: 3.8, w: 4.5, h: 2.4, kind: 'client' },
+    { id: 'model', label: 'full model', x: 9.5, y: 3.8, w: 4.5, h: 2.4, kind: 'server' },
+    { id: 'act', label: 'activations', x: 18.5, y: 3.8, w: 5, h: 2.4, kind: 'plain' },
+    { id: 'small', label: 'int4 model', x: 9.5, y: 9, w: 4.5, h: 1.8, kind: 'db' },
+  ]}
+  hops={[
+    { from: 'text', to: 'model', label: 'calibration', kind: 'data', note: 'A small set of typical text is run through the original model.' },
+    { from: 'model', to: 'act', label: 'record', kind: 'data', note: 'Activations are the values flowing between layers. They show which weights matter most.' },
+    { from: 'act', to: 'model', label: 'protect these', kind: 'response', note: 'GPTQ compensates for rounding error column by column. AWQ scales up the important channels first.' },
+    { from: 'model', to: 'small', label: 'quantize', note: 'Then the weights are rounded, using what was learned.', set: { small: 'good' } },
+    { at: 'text', note: 'Text unlike your real traffic gives a weaker result, so pick it with care.', tag: { text: 'like yours' } },
+  ]}
+/>
+
+Rounding each weight to the nearest code treats all weights as equal. They are not: some have a
+large effect on the output. How do you find them?
+
+Run sample text through the model and record the **activations**, the numbers that pass between
+layers. This is **calibration**. Methods such as **GPTQ** and **AWQ** use it to choose what to
+round carefully. It takes minutes to hours, and it usually helps at 4 bits and below.
+
+**Quantization-aware training** goes further: the model rounds during training, so it learns to
+cope with the errors. It usually gives the best result at very few bits, but you have to train.
+
+Most of these methods quantize the weights only and do the arithmetic in bfloat16. They save
+memory, and speed up generation when reading memory is the limit. They are not always faster.
+
+## Run one locally
+<StepMeta short="Run locally" kind="solution" />
+
+<Flow
+  label="The app sends a chat request to a server on the same machine, which formats it with the chat template and runs the weights"
+  w={24}
+  h={11}
+  zones={[{ x: 0.3, y: 2.6, w: 23.4, h: 6, title: 'your machine' }]}
+  nodes={[
+    { id: 'app', label: 'app', x: 0.8, y: 4.3, w: 4, h: 2.4, kind: 'client' },
+    { id: 'srv', label: 'local server', sub: 'localhost:8000', x: 9.5, y: 4.3, w: 5.5, h: 2.4, kind: 'server' },
+    { id: 'file', label: 'weights file', sub: '+ template', x: 18.5, y: 4.3, w: 4.5, h: 2.4, kind: 'db' },
+  ]}
+  hops={[
+    { from: 'file', to: 'srv', label: 'load', kind: 'data', note: 'The server loads the quantized weights and the chat template once.' },
+    { from: 'app', to: 'srv', label: 'POST messages', note: 'Your code sends a normal HTTP request. Nothing leaves the machine.' },
+    { at: 'srv', note: 'The template turns the messages into the token layout the model was trained on.', tag: { srv: 'template' } },
+    { from: 'srv', to: 'file', label: 'read weights', kind: 'data', note: 'Every new token reads the weights again, so memory speed limits you.', tag: { file: 'each token' } },
+    { from: 'srv', to: 'app', label: 'reply', kind: 'response', note: 'At 100 GB/s and 4 GB of weights, at most 25 tokens per second.', set: { app: 'good' } },
+  ]}
+/>
+
+What do you need to run a model yourself? Three things:
+
+- A **weights file**. Check the licence and who published it. Prefer the `safetensors` format,
+  because some older formats can run code when loaded.
+- The matching **chat template**, the markers that separate system, user and assistant text.
+- A **local server** that speaks HTTP. `transformers serve` is one, on port 8000 by default.
+
+Many servers accept the widely used chat completions shape. This needs a running server:
+
+```python
+import json
+from urllib.request import Request, urlopen
+
+body = {
+    'model': 'Qwen/Qwen2.5-0.5B-Instruct',
+    'messages': [{'role': 'user', 'content': 'Can unused items be returned?'}],
+    'max_tokens': 100,
+}
+request = Request(
+    'http://localhost:8000/v1/chat/completions',
+    data=json.dumps(body).encode(),
+    headers={'Content-Type': 'application/json'},
+)
+with urlopen(request) as response:
+    reply = json.load(response)
+print(reply['choices'][0]['message']['content'])
+```
+
+Speed has a ceiling: each token reads all the weights, so tokens per second are at most memory
+bandwidth divided by size. On an assumed 100 GB/s machine, 4 GB gives 25 per second, and 16 GB
+about 6.
+
+## Local or hosted?
+<StepMeta short="Choose" kind="case" />
+
+<Flow
+  label="A requirement is weighed: privacy, offline use and steady load point to local, while quality, spikes and upkeep point to hosted"
+  w={24}
+  h={11}
+  nodes={[
+    { id: 'need', label: 'your need', x: 0.5, y: 4.3, w: 4.5, h: 2.4, kind: 'client' },
+    { id: 'local', label: 'local model', x: 10, y: 0.8, w: 5, h: 2.4, kind: 'server' },
+    { id: 'hosted', label: 'hosted API', x: 10, y: 7.8, w: 5, h: 2.4, kind: 'external' },
+    { id: 'test', label: 'your cases', x: 19, y: 4.3, w: 4.5, h: 2.4, kind: 'worker' },
+  ]}
+  hops={[
+    { from: 'need', to: 'local', label: 'data stays', note: 'Privacy rules, no network, or a steady load you can size for.' },
+    { from: 'need', to: 'hosted', label: 'spiky load', note: 'Best quality, traffic that jumps, and no hardware to look after.' },
+    { from: 'local', to: 'test', label: 'quantized file', note: 'Test the exact file you will ship, not the full-precision model.' },
+    { from: 'hosted', to: 'test', label: 'same cases', note: 'Run the same questions, so the two answers can be compared.' },
+    { at: 'test', note: 'Choose on results from your own cases, plus cost and upkeep.', set: { test: 'good' } },
+  ]}
+/>
+
+Should the shop run its own model? Weigh both sides:
+
+| Favours local | Favours hosted |
+|---|---|
+| Data must not leave your network | You want a stronger model than your hardware holds |
+| It must work offline | Traffic has sharp peaks |
+| Load is steady and predictable | Nobody has time for drivers and updates |
+
+Whatever you pick, test the **quantized** file on your own cases. A model that is good at full
+precision can lose something at 4 bits, for example on rare words or long sums. Ask it the shop's
+questions, such as "Can I return the cap from order 31?", and compare the answers with the
+policy. [Evaluating & Choosing a Model](#/ai/llm-evaluating-choosing) builds that test.
+
+## Recap
+<StepMeta short="Recap" kind="recap" />
+
+<Flow
+  label="Weights and a scale become integer codes, served by a local server and tested on your cases"
+  w={24}
+  h={11}
+  nodes={[
+    { id: 'w', label: 'weights', x: 0.5, y: 0.8, w: 4.5, h: 2.2, kind: 'db' },
+    { id: 's', label: 'scale', sub: 'per group', x: 9.5, y: 0.8, w: 4.5, h: 2.2, kind: 'pattern' },
+    { id: 'i', label: 'integers', x: 18.5, y: 0.8, w: 5, h: 2.2, kind: 'db' },
+    { id: 'srv', label: 'local server', x: 18.5, y: 7.8, w: 5, h: 2.2, kind: 'server' },
+    { id: 't', label: 'your tests', x: 9.5, y: 7.8, w: 4.5, h: 2.2, kind: 'worker' },
+  ]}
+  hops={[
+    { from: 'w', to: 's', label: 'find range', kind: 'data', note: 'The range of each group sets its step size.' },
+    { from: 's', to: 'i', label: 'round', kind: 'data', note: 'Each weight becomes a number of steps.' },
+    { from: 'i', to: 'srv', label: 'load', kind: 'data', note: 'Smaller files fit smaller machines and read faster.' },
+    { from: 'srv', to: 't', label: 'answers', kind: 'response', note: 'Rounding adds error, so measure what it does to real questions.' },
+    { at: 't', note: 'Keep the smallest version that still passes.', set: { t: 'good' } },
+  ]}
+/>
+
+The path: find the range, pick a scale, round to integers, serve, test.
+
+- Memory is weights times bytes: 8 billion weights take 16 GB in bfloat16 and 4 GB in int4.
+- A **scale** (and sometimes a **zero point**) turns integers back into approximate weights.
+- **Groups** stop one outlier from spoiling everything.
+- **Calibration** and quantization-aware training reduce the damage further.
+- Test the quantized file, not the original.
+
+Vector databases use the same idea on embeddings, in [Vector Quantization](#/ai/vdb-quantization).
+Next, [Long Context](#/ai/llm-long-context) looks at what happens when the prompt gets very long.

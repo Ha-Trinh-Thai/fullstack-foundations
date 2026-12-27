@@ -1,0 +1,332 @@
+---
+title: "Long Context"
+order: 14
+group: "Inference"
+summary: "What a very long window costs inside the model, how models are adapted to use it, and why text that fits is not always text that gets used."
+minutes: 9
+level: advanced
+status: ready
+learn:
+  - text: Why text a hundred times longer needs ten thousand times the scores
+    step: 1
+  - text: How computing attention in blocks saves memory but not work
+    step: 2
+  - text: What a sliding window trades for its speed
+    step: 3
+  - text: How positions are stretched past the training length
+    step: 4
+  - text: How to test what your own length can still find
+    step: 6
+  - text: When to send a whole document and when to search it
+    step: 7
+---
+
+The shop's help pages hold 28,000 tokens: 40 pages of 700 each. A question usually needs 4 short
+passages of 200. A window of a million tokens could take all the pages at once. Should it?
+
+This lesson looks at what a long prompt costs inside the model, and at whether the model uses
+what it reads. A *token* is a piece of text ([Tokenization](#/ai/llm-tokenization)), and the
+*context window* is how many of them the model can read at once. Each step has a flow on the
+stage.
+
+## Why was it short?
+<StepMeta short="Square growth" kind="problem" />
+
+<Flow
+  label="The table of attention scores grows with the square of the text length"
+  w={24}
+  h={10}
+  nodes={[
+    { id: 'short', label: '1,000 tokens', x: 0.5, y: 0.8, w: 5, h: 2.2, kind: 'plain' },
+    { id: 'sgrid', label: 'score table', sub: '10⁶ scores', x: 10, y: 0.8, w: 5, h: 2.2, kind: 'pattern' },
+    { id: 'long', label: '100,000 tokens', x: 0.5, y: 6.8, w: 5, h: 2.2, kind: 'plain' },
+    { id: 'lgrid', label: 'score table', sub: '10¹⁰ scores', x: 17.5, y: 6.8, w: 6, h: 2.4, kind: 'pattern' },
+  ]}
+  hops={[
+    { from: 'short', to: 'sgrid', label: 'n × n', kind: 'data', note: 'Every token is compared with the tokens it may read, so the table has about n rows and n columns.' },
+    { from: 'long', to: 'lgrid', label: 'n × n', kind: 'data', note: 'The text is 100 times longer. Both sides of the table grow by 100.', set: { lgrid: 'hot' } },
+    { at: 'lgrid', note: 'So the scores grow 10,000 times. This is why early models had short windows.', tag: { lgrid: '10,000×' } },
+  ]}
+/>
+
+Why did early models stop at a few thousand tokens? Because of [attention](#/ai/llm-attention).
+Each token scores the earlier tokens to decide what to read. With `n` tokens that is a table of
+about `n × n` scores, written `n²`.
+
+Put numbers on it. 1,000 tokens give `10⁶` scores, one million. 100,000 tokens give `10¹⁰`, ten
+billion. The text grew 100 times and the work grew 10,000 times. A causal model reads only
+backwards, so it fills half the table. Half of a square still grows with the square.
+
+This growth is called *quadratic* ([Big-O](#/generic-cs/big-o) has the general idea). The help
+pages, at 28,000 tokens, need about `7.8 × 10⁸` scores per head per layer before the causal half
+is taken off. The next steps attack the memory first, then the work.
+
+## Memory first
+<StepMeta short="Blocks" kind="technique" />
+
+<Flow
+  label="Scores are computed block by block with running totals, so the full table is never stored"
+  w={24}
+  h={10}
+  nodes={[
+    { id: 'keys', label: 'keys and values', sub: 'the cache', x: 0.5, y: 3.8, w: 5.5, h: 2.4, kind: 'cache' },
+    { id: 'block', label: 'one block', sub: 'of scores', x: 10, y: 3.8, w: 4.5, h: 2.4, kind: 'worker' },
+    { id: 'sum', label: 'running totals', x: 18, y: 3.8, w: 5.5, h: 2.4, kind: 'pattern' },
+  ]}
+  hops={[
+    { from: 'keys', to: 'block', label: 'next block', kind: 'data', note: 'Only a slice of the keys is loaded into the fast memory on the chip.' },
+    { from: 'block', to: 'sum', label: 'add', kind: 'data', note: 'The slice updates the totals, then its scores are thrown away. The table is never stored.' },
+    { from: 'keys', to: 'block', label: 'next block', kind: 'data', note: 'The loop repeats until every key was read. Every score is still computed.' },
+    { at: 'sum', note: 'The totals end as the same weighted mix, with memory that grows in a straight line.', set: { sum: 'good' } },
+  ]}
+/>
+
+Do you need the whole table in memory? No. At 100,000 tokens and 2 bytes per score, one table
+takes 18.6 GiB, and there is one for each head and layer. *FlashAttention* computes the table in
+blocks and keeps running totals. It gives the same result with memory that grows linearly. The
+work stays quadratic.
+
+The trick is that *softmax*, which turns scores into shares that add to 1, can be updated block by
+block. When a bigger score arrives, the earlier totals are scaled down:
+
+```python
+import math
+
+def attend(scores: list[float], values: list[float], block: int) -> float:
+    best, total, mix = -math.inf, 0.0, 0.0
+    for start in range(0, len(scores), block):
+        part = scores[start:start + block]
+        new_best = max(best, *part)
+        scale = math.exp(best - new_best)  # 0 for the first block
+        total, mix = total * scale, mix * scale
+        for score, value in zip(part, values[start:start + block]):
+            weight = math.exp(score - new_best)
+            total, mix = total + weight, mix + weight * value
+        best = new_best
+    return mix / total
+
+scores, values = [2.0, 1.0, 0.0, 3.0], [10.0, 20.0, 30.0, 40.0]
+print(round(attend(scores, values, 1), 4), round(attend(scores, values, 4), 4))
+```
+
+It prints `30.83 30.83`: one score at a time or all four, the mix is the same.
+
+The *KV cache*, the stored keys and values of past tokens
+([KV Cache & Serving](#/ai/llm-kv-cache-serving)), does not shrink. With that lesson's example of
+128 KiB per token, 100,000 tokens take `131,072 × 100,000` bytes, or 12.2 GiB.
+
+## Attend to fewer
+<StepMeta short="Sliding window" kind="technique" />
+
+<Flow
+  label="With a sliding window a token reads only its neighbours, and a second layer reaches further back"
+  w={24}
+  h={10}
+  nodes={[
+    { id: 'far', label: 'token 1', x: 0.5, y: 3.8, w: 4, h: 2.4, kind: 'plain' },
+    { id: 'mid', label: 'token 4,097', sub: 'layer 1', x: 9.5, y: 3.8, w: 5, h: 2.4, kind: 'worker' },
+    { id: 'near', label: 'token 8,193', sub: 'layer 2', x: 19, y: 3.8, w: 4.5, h: 2.4, kind: 'worker' },
+  ]}
+  hops={[
+    { from: 'far', to: 'mid', label: 'in the window', kind: 'data', note: 'In layer 1, token 4,097 can read back 4,096 tokens, so token 1 is just inside.' },
+    { from: 'mid', to: 'near', label: 'carries it on', kind: 'data', note: 'In layer 2, token 8,193 reads token 4,097, which already holds something about token 1.' },
+    { at: 'near', note: 'Information moves one window per layer. It arrives second-hand and can fade on the way.', tag: { near: '2 layers' } },
+  ]}
+/>
+
+What if a token reads only its neighbours? With a *sliding window* of 4,096, each token scores at
+most the 4,096 tokens before it. For 100,000 tokens that is `100,000 × 4,096`, about
+`4.1 × 10⁸` scores. The causal half of the full table is `5 × 10⁹`, so the window does about 12
+times less work. The work now grows in a straight line with the length.
+
+The price is reach. Token 8,193 cannot look at token 1 directly. It reads token 4,097, which read
+token 1 one layer earlier. Each layer extends the reach by one window, so 32 layers cover up to
+131,072 tokens in principle. A fact passed along that way can be weakened.
+
+Some models mix both kinds: most layers use a window and a few read everything. The cache of a
+window layer also stays small, because older keys can be dropped.
+
+## Positions beyond training
+<StepMeta short="Stretch positions" kind="technique" />
+
+<Flow
+  label="Positions from a long text are scaled down into the range the model saw during training"
+  w={24}
+  h={10}
+  nodes={[
+    { id: 'long', label: '20,000 apart', sub: 'never seen', x: 0.5, y: 3.8, w: 5.5, h: 2.4, kind: 'plain', tone: 'hot' },
+    { id: 'scale', label: 'scale by 1/4', x: 10, y: 3.8, w: 4.5, h: 2.4, kind: 'worker' },
+    { id: 'seen', label: '5,000 apart', sub: 'familiar range', x: 18, y: 3.8, w: 5.5, h: 2.4, kind: 'pattern' },
+  ]}
+  hops={[
+    { from: 'long', to: 'scale', label: '20,000', kind: 'data', note: 'The model was trained on texts of up to 8,192 tokens. Tokens further apart than that give angles it never saw.' },
+    { from: 'scale', to: 'seen', label: '5,000', kind: 'data', note: 'Multiplying by 8,192 / 32,768 shrinks every position, and so every distance, into the trained range.', set: { seen: 'good' } },
+    { at: 'seen', note: 'Neighbours are now closer together than before, so a short fine-tune on long text helps.' },
+  ]}
+/>
+
+Why not feed in a longer text and hope? A model learns how distances behave only for the lengths
+it saw. [Heads & Positions](#/ai/llm-multi-head-positions) shows that *RoPE* scores depend on the
+distance between two tokens. In a longer text, some pairs are further apart than any pair in
+training, so the angle between them is unfamiliar.
+
+*Position interpolation* scales every position down. A model trained to 8,192 and used to 32,768
+multiplies each position by `8,192 / 32,768 = 1/4`:
+
+```python
+TRAINED, WANTED = 8_192, 32_768
+
+def scaled(position: int) -> float:
+    return position * TRAINED / WANTED
+
+for position in (4, 20_000, 32_767):
+    print(position, '->', scaled(position))
+```
+
+It prints `1.0`, `5000.0` and `8191.75`: the last position of the long text lands just inside the
+trained range. Positions 4 and 5 are now only a quarter of a step apart. The model then gets a
+*fine-tune*, a short extra round of training, on long documents to get used to that.
+
+## Found is not used
+<StepMeta short="Middle gets lost" kind="problem" />
+
+<Flow
+  label="The same fact is placed at the start, the middle and the end of a long prompt"
+  w={24}
+  h={11}
+  nodes={[
+    { id: 'start', label: 'fact at start', x: 0.5, y: 0.5, w: 5, h: 2.2, kind: 'plain' },
+    { id: 'middle', label: 'fact in middle', x: 0.5, y: 4.4, w: 5, h: 2.2, kind: 'plain' },
+    { id: 'end', label: 'fact at end', x: 0.5, y: 8.3, w: 5, h: 2.2, kind: 'plain' },
+    { id: 'model', label: 'model', x: 10, y: 4.4, w: 4.5, h: 2.2, kind: 'external' },
+    { id: 'out', label: 'answers', x: 18.5, y: 4.4, w: 5, h: 2.2, kind: 'pattern' },
+  ]}
+  hops={[
+    { from: 'start', to: 'model', label: 'ask', note: 'A rule near the start is often found.' },
+    { from: 'end', to: 'model', label: 'ask', note: 'So is a rule just before the question.' },
+    { from: 'middle', to: 'model', label: 'ask', kind: 'error', note: 'In the middle, among pages that look alike, it is more often missed or mixed up.', set: { middle: 'hot' } },
+    { from: 'model', to: 'out', label: 'score each', kind: 'response', note: 'One average would hide this. Score every position separately.' },
+  ]}
+/>
+
+The text fits, so the model uses it, right? Not reliably. Studies of long prompts find that
+accuracy often drops for facts in the middle, and among passages that look alike. The effect
+differs between models and versions, so measure yours.
+
+Think of the return rule P2 buried on page 20 of 40, next to a page about returning a gift card
+under another rule. The model has to find the right one and ignore the look-alike.
+
+A test with one odd sentence planted in unrelated text is easy, often called *needle in a
+haystack*. Real questions are harder. "Can I return the tote from order 57?" needs the rule, the
+delivery date and today's date, possibly from three places. Test with questions that combine
+facts.
+
+## Test your own length
+<StepMeta short="Depth test" kind="solution" />
+
+<Flow
+  label="A small program puts the return rule at five depths, asks, and records which depths are answered"
+  w={24}
+  h={11}
+  nodes={[
+    { id: 'harness', label: 'harness', sub: '5 depths', x: 0.5, y: 4.2, w: 4.5, h: 2.4, kind: 'worker' },
+    { id: 'model', label: 'model', x: 10, y: 4.2, w: 4.5, h: 2.4, kind: 'external' },
+    { id: 'grid', label: 'hit table', sub: 'per depth', x: 18.5, y: 4.2, w: 5, h: 2.4, kind: 'pattern' },
+  ]}
+  hops={[
+    { from: 'harness', to: 'model', label: 'P2 at depth 0', note: 'The same pages and question each time. Only the place of the rule changes.' },
+    { from: 'model', to: 'grid', label: 'hit', kind: 'response', note: 'A check on the reply marks it right or wrong.' },
+    { from: 'harness', to: 'model', label: 'P2 at depth 0.5', note: 'One run per depth is noisy. Repeat with several facts before you trust a gap.' },
+    { from: 'model', to: 'grid', label: 'miss', kind: 'error', note: 'The table shows where the model fails at your length, with your text.', set: { grid: 'hot' } },
+  ]}
+/>
+
+How do you find out? Put a known fact at several depths, ask the same question, and record the
+hits. *Depth* here means how far into the text the fact sits, from 0 to 1.
+
+```python
+RULE = 'P2 Returns. Unused items can be returned within 30 days of delivery.'
+PAGES = [f'Help page {n}: wash the mug by hand.' for n in range(40)]
+
+def build(depth: float) -> str:
+    pages = list(PAGES)
+    pages.insert(round(depth * len(pages)), RULE)
+    return '\n'.join(pages) + '\nHow many days do I have to return an item?'
+
+def stub_model(prompt: str) -> str:
+    # stand-in: only "sees" the first and last 400 characters
+    seen = prompt[:400] + prompt[-400:]
+    return '30 days' if RULE in seen else 'I am not sure'
+
+for depth in (0, 0.25, 0.5, 0.75, 1):
+    print(depth, '30 days' in stub_model(build(depth)))
+```
+
+It prints `True` for 0 and 1, and `False` for the three middle depths. That result is built into
+the stub to show the harness working. It says nothing about a real model. Replace `stub_model`
+with your call, keep the loop, and run it at the length you plan to use.
+
+## Send all or search?
+<StepMeta short="All or search" kind="case" />
+
+<Flow
+  label="Either every page goes with each question, or a search picks four passages first"
+  w={24}
+  h={11}
+  nodes={[
+    { id: 'q', label: '1,000 questions', x: 0.5, y: 4.2, w: 5.5, h: 2.4, kind: 'client' },
+    { id: 'all', label: 'all 40 pages', sub: '28,000 tokens', x: 9.5, y: 0.8, w: 5, h: 2.4, kind: 'plain' },
+    { id: 'search', label: 'search', sub: '4 passages', x: 9.5, y: 7.8, w: 5, h: 2.4, kind: 'worker' },
+    { id: 'model', label: 'model', x: 18.5, y: 4.2, w: 5, h: 2.4, kind: 'external' },
+  ]}
+  hops={[
+    { from: 'q', to: 'all', label: 'send all', note: 'Simple: nothing to build, and nothing can be missed by a search.' },
+    { from: 'all', to: 'model', label: '28M tokens', kind: 'data', note: 'Over 1,000 questions the pages are read 1,000 times.', set: { all: 'hot' } },
+    { from: 'q', to: 'search', label: 'find first', note: 'Retrieval looks up the few passages that match the question.' },
+    { from: 'search', to: 'model', label: '0.8M tokens', kind: 'data', note: 'Far less to read. But a passage the search misses is never seen.', set: { search: 'good' } },
+  ]}
+/>
+
+Count the input for 1,000 questions. Sending all pages costs `1,000 × 28,000`, or 28 million
+tokens. Sending 4 passages of 200 costs `1,000 × 800`, or 0.8 million. That is 35 times less,
+not counting the question itself.
+
+The choice depends on the question, not only the bill. Send the whole document when the answer
+needs all of it: "summarise our returns policy" or "do any two pages disagree?". Use
+*retrieval*, a search that picks passages first, when the answer sits in one or two places.
+[What RAG is](#/ai/rag-overview) starts there.
+
+With a hosted model, a repeated prefix may be cheaper to resend
+([Prompt Caching](#/ai/claude-prompt-caching)). That changes the bill, not the problem of a fact
+lost in the middle.
+
+## Recap
+<StepMeta short="Recap" kind="recap" />
+
+<Flow
+  label="Square growth, then blocks and windows, then positions, then a test, then the choice"
+  w={24}
+  h={10}
+  nodes={[
+    { id: 'n2', label: 'n² scores', x: 0.5, y: 0.8, w: 4.5, h: 2.2, kind: 'plain' },
+    { id: 'cut', label: 'blocks, windows', x: 9.5, y: 0.8, w: 5.5, h: 2.2, kind: 'worker' },
+    { id: 'pos', label: 'positions', x: 19, y: 0.8, w: 4.5, h: 2.2, kind: 'worker' },
+    { id: 'test', label: 'depth test', x: 19, y: 7, w: 4.5, h: 2.2, kind: 'pattern' },
+    { id: 'pick', label: 'all or search', x: 9.5, y: 7, w: 5.5, h: 2.2, kind: 'plain' },
+  ]}
+  hops={[
+    { from: 'n2', to: 'cut', label: 'cut the cost', note: 'Blocks save memory. Windows also save work and lose direct reach.' },
+    { from: 'cut', to: 'pos', label: 'go longer', note: 'Positions are scaled to reach past the training length.' },
+    { from: 'pos', to: 'test', label: 'measure', note: 'Fitting is not finding, so test at your own length.' },
+    { from: 'test', to: 'pick', label: 'decide', kind: 'response', note: 'Then choose between sending everything and searching first.', set: { pick: 'good' } },
+  ]}
+/>
+
+- Attention scores grow with `n²`: 100 times the text is 10,000 times the scores.
+- Computing in blocks saves memory and keeps the work. The KV cache still grows with length.
+- A sliding window makes work linear and passes distant facts second-hand.
+- Scaling positions stretches a model past its training length, with some extra training.
+- A long prompt can fit and still be missed. Test at your own length.
+
+Next, [Hallucinations & Limits](#/ai/llm-hallucination-limits) asks what the model says when the
+fact is not there at all.
