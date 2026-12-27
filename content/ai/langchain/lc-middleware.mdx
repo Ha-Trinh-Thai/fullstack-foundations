@@ -1,0 +1,419 @@
+---
+title: "Middleware"
+order: 9
+group: "Agents"
+summary: "Change what happens around model and tool calls without rewriting the loop."
+minutes: 11
+level: advanced
+status: ready
+learn:
+  - text: The places in the loop where your code can run
+    step: 2
+  - text: Wrap a call to time it, retry it or replace it
+    step: 4
+  - text: How the order of middleware changes the behaviour
+    step: 5
+  - text: Pause a refund until a colleague approves it
+    step: 7
+  - text: Choose the prompt once per thread
+    step: 8
+---
+
+The `shop-ai` agent needs a log line for every tool call, a limit on model calls, and an approval step before
+`request_refund` for order 57. None of these is part of answering a question. **Middleware** is code that runs
+at fixed points of the agent loop, added with one argument to `create_agent`.
+
+The agent is the one from [agents with create_agent](#/ai/lc-agents). The idea of passing a call through a
+line of handlers is the [chain of responsibility](#/backend/dp-chain-middleware), which Express uses too. Log
+lines and replies here are examples.
+
+## The same code in every tool
+<StepMeta short="Copied code" kind="problem" />
+
+<Flow
+  label="Three tools each carry their own copy of logging and limit code"
+  w={24}
+  h={11.5}
+  nodes={[
+    { id: 'agent', label: 'agent', x: 0.5, y: 4.8, w: 5, h: 2.4, kind: 'pattern' },
+    { id: 'a', label: 'get_order', sub: 'log + limit', x: 16, y: 0.5, w: 7, h: 2.4, kind: 'server' },
+    { id: 'b', label: 'search_policy', sub: 'log + limit', x: 16, y: 4.8, w: 7, h: 2.4, kind: 'server' },
+    { id: 'c', label: 'request_refund', sub: 'log + approval', x: 16, y: 9, w: 7, h: 2.4, kind: 'server' },
+  ]}
+  hops={[
+    { from: 'agent', to: 'a', label: 'call', note: 'This tool logs and counts before it does its real work.' },
+    { from: 'agent', to: 'b', label: 'call', note: 'The second tool has the same lines, copied.' },
+    { from: 'agent', to: 'c', label: 'call', note: 'The third adds an approval check of its own.' },
+    { at: ['a', 'b', 'c'], note: 'Changing the log format now means three edits, and a fourth tool may forget them.', set: { a: 'hot', b: 'hot', c: 'hot' } },
+    { at: 'agent', note: 'These concerns belong to the loop, which every call passes through.', set: { agent: 'active' } },
+  ]}
+/>
+
+Why not put logging and limits inside each tool? You can for one tool. With three, the same lines appear three
+times, and model calls are not covered at all, because no tool runs for them.
+
+A concern that applies to many calls belongs in one place that all of them pass through. The loop is that
+place. Tools keep to their job, and the list of middleware shows what else happens:
+
+```python
+agent = create_agent(
+    model, [get_order, search_policy, request_refund],
+    system_prompt=SYSTEM_PROMPT, context_schema=ShopContext,
+    middleware=[log_tool, limit, approval], checkpointer=saver)
+```
+
+The next steps build those three names. `saver` is a checkpointer, as in
+[short-term memory](#/ai/lc-short-term-memory).
+
+## Six places to run code
+<StepMeta short="Hooks" kind="idea" />
+
+<Flow
+  label="The loop has hooks before and after the agent, before and after each model call, and around model and tool calls"
+  w={24}
+  h={8}
+  zones={[{ x: 6.8, y: 0.5, w: 10.4, h: 7, title: 'repeats' }]}
+  nodes={[
+    { id: 'in', label: 'start', x: 0.3, y: 3, w: 3.5, h: 2.4, kind: 'client' },
+    { id: 'model', label: 'model', sub: 'wrapped', x: 7.5, y: 3, w: 3.5, h: 2.4, kind: 'external' },
+    { id: 'tools', label: 'tools', sub: 'wrapped', x: 13.5, y: 3, w: 3.2, h: 2.4, kind: 'server' },
+    { id: 'out', label: 'end', x: 20.2, y: 3, w: 3.5, h: 2.4, kind: 'client' },
+  ]}
+  hops={[
+    { from: 'in', to: 'model', label: 'before', note: 'before_agent runs once, then before_model ahead of each model call.' },
+    { at: 'model', note: 'wrap_model_call surrounds the call itself. after_model runs when the reply is in.' },
+    { from: 'model', to: 'tools', label: 'request', note: 'The model asks for a tool.' },
+    { at: 'tools', note: 'wrap_tool_call surrounds each tool call.' },
+    { from: 'tools', to: 'model', label: 'result', kind: 'data', note: 'The loop goes round, so the model hooks run again.' },
+    { at: 'out', note: 'after_agent runs once, when the model stops asking for tools.', set: { out: 'good' } },
+  ]}
+/>
+
+Where can your code run? A **hook** is a named point where the library calls your function. There are two
+kinds.
+
+| Hook | Kind | Runs | Typical use |
+| --- | --- | --- | --- |
+| `before_agent` | node | once, at the start | load something for this run |
+| `before_model` | node | before each model call | check, count, stop |
+| `wrap_model_call` | wrap | around each model call | retry, change the request |
+| `after_model` | node | after each model reply | check the reply, ask approval |
+| `wrap_tool_call` | wrap | around each tool call | log, time, handle errors |
+| `after_agent` | node | once, at the end | record the outcome |
+
+A **node hook** receives the state and runs as a step of its own in the graph. It can return changes to the
+state. A **wrap hook** receives the call and a function that performs it, so it controls whether and how the
+call happens.
+
+## A node hook
+<StepMeta short="Node hook" kind="technique" />
+
+<Flow
+  label="A before_model hook runs ahead of each of the two model calls and logs the message count"
+  w={24}
+  h={8}
+  nodes={[
+    { id: 'hook', label: 'log_size', sub: 'before_model', x: 0.5, y: 3, w: 5.5, h: 2.4, kind: 'pattern' },
+    { id: 'model', label: 'model', x: 10.5, y: 3, w: 4.5, h: 2.4, kind: 'external' },
+    { id: 'tools', label: 'tools', x: 19, y: 3, w: 4.5, h: 2.4, kind: 'server' },
+  ]}
+  hops={[
+    { at: 'hook', note: 'Before the first call there is one message, the question.', tag: { hook: '1 message' } },
+    { from: 'hook', to: 'model', label: 'go on', note: 'The hook returns nothing, so the state is unchanged.' },
+    { from: 'model', to: 'tools', label: 'get_order', note: 'The reply asks for the order.' },
+    { at: 'tools', note: 'The result joins the messages.' },
+    { at: 'hook', note: 'The hook runs again, and now counts three messages.', tag: { hook: '3 messages' } },
+    { from: 'hook', to: 'model', label: 'go on', note: 'It runs before every model call, not once per question.', set: { hook: 'good' } },
+  ]}
+/>
+
+How much is each model call reading? A decorator turns a function into a node hook:
+
+```python
+from langchain.agents.middleware import before_model
+
+@before_model
+def log_size(state: AgentState, runtime) -> None:
+    print(f"model call with {len(state['messages'])} messages")
+```
+
+With `middleware=[log_size]`, the question about order 42 prints two lines:
+
+```text
+model call with 1 messages
+model call with 3 messages
+```
+
+The second call reads the question, the tool request and the tool result. Returning `None` changes nothing. A
+hook that returns a dict updates the state. A hook that may end the run early returns `'jump_to': 'end'` and
+declares it with `can_jump_to`. Do not edit or delete earlier messages here: on current Claude models that
+[can get the next request rejected](#/ai/lc-short-term-memory).
+
+## A wrap hook
+<StepMeta short="Wrap hook" kind="technique" />
+
+<Flow
+  label="The wrapper receives the tool call, runs it through handler, and sees the result on the way back"
+  w={24}
+  h={8}
+  nodes={[
+    { id: 'loop', label: 'loop', x: 0.5, y: 3, w: 4, h: 2.4, kind: 'server' },
+    { id: 'wrap', label: 'log_tool', sub: 'wrapper', x: 9.5, y: 3, w: 5, h: 2.4, kind: 'pattern' },
+    { id: 'tool', label: 'get_order', x: 19, y: 3, w: 4.5, h: 2.4, kind: 'server' },
+  ]}
+  hops={[
+    { from: 'loop', to: 'wrap', label: 'request', note: 'The wrapper gets the call before the tool does.' },
+    { at: 'wrap', note: 'It notes the start time.' },
+    { from: 'wrap', to: 'tool', label: 'handler(request)', note: 'Calling handler runs the tool. Not calling it would skip the tool.' },
+    { from: 'tool', to: 'wrap', label: 'ToolMessage', kind: 'response', note: 'The result comes back through the wrapper.' },
+    { at: 'wrap', note: 'It writes one log line with the name, the status and the time.', set: { wrap: 'good' } },
+    { from: 'wrap', to: 'loop', label: 'ToolMessage', kind: 'response', note: 'Whatever the wrapper returns is what the loop gets.' },
+  ]}
+/>
+
+How do you time a call? You need to stand before and after it. A wrap hook gets the `request` and a
+**handler**, the function that does the real call:
+
+```python
+from langchain.agents.middleware import wrap_tool_call
+
+@wrap_tool_call
+def log_tool(request, handler):
+    start = time.perf_counter()
+    result = handler(request)
+    ms = (time.perf_counter() - start) * 1000
+    log.info('%s %s %.0f ms',
+             request.tool_call['name'],
+             getattr(result, 'status', 'command'), ms)
+    return result
+```
+
+It logs a line such as `get_order success 12 ms`, for every tool, with no change to any tool.
+A tool that returns a `Command` has no status, so the line says `command`.
+
+The handler may run **zero times**, to block a call or answer from a cache; **once**, as here; or **many
+times**, to retry. `wrap_model_call` works the same way for model calls, and `request.override(...)` makes a
+changed copy of the request to pass on.
+
+## Order matters
+<StepMeta short="Order" kind="problem" />
+
+<Flow
+  label="With the log outside the retry one call is logged; with the log inside, all three attempts are"
+  w={24}
+  h={11}
+  zones={[
+    { x: 0.2, y: 0.3, w: 23.6, h: 4, title: 'log, then retry' },
+    { x: 0.2, y: 6.5, w: 23.6, h: 4, title: 'retry, then log' },
+  ]}
+  nodes={[
+    { id: 'l1', label: 'log', x: 1, y: 1.4, w: 4, h: 2, kind: 'pattern' },
+    { id: 'r1', label: 'retry', x: 10, y: 1.4, w: 4, h: 2, kind: 'server' },
+    { id: 't1', label: 'tool', x: 19, y: 1.4, w: 4, h: 2, kind: 'external' },
+    { id: 'r2', label: 'retry', x: 1, y: 7.6, w: 4, h: 2, kind: 'server' },
+    { id: 'l2', label: 'log', x: 10, y: 7.6, w: 4, h: 2, kind: 'pattern' },
+    { id: 't2', label: 'tool', x: 19, y: 7.6, w: 4, h: 2, kind: 'external' },
+  ]}
+  hops={[
+    { from: 'l1', to: 'r1', label: '1 call', note: 'The log is outside, so it sees one call.', tag: { l1: '1 line' } },
+    { from: 'r1', to: 't1', label: '3 tries', kind: 'error', note: 'Two attempts fail and the third works. The log never hears of the failures.' },
+    { from: 'r2', to: 'l2', label: 'try 1, 2, 3', note: 'Now retry is outside and calls the log each time.', tag: { l2: '3 lines' } },
+    { from: 'l2', to: 't2', label: '3 tries', kind: 'error', note: 'The same three attempts, each one logged.' },
+    { at: ['l1', 'l2'], note: 'Neither is wrong. Decide which question the log should answer.' },
+  ]}
+/>
+
+Does the order of the list matter? Yes. The **first** middleware is the **outermost**: it starts first,
+finishes last, and everything after it runs inside its `handler`.
+
+```python
+retry = ToolRetryMiddleware(max_retries=2, tools=['get_order'])
+
+middleware=[log_tool, retry]   # one log line per tool call
+middleware=[retry, log_tool]   # one log line per attempt
+```
+
+Suppose `get_order` fails twice with a network error and then works. The first list logs one line, `success`,
+with the time of all three attempts and the waits between them. The second calls `log_tool` three times. Its
+two failed attempts raise inside `handler`, so log them with `try` and `finally` if you want to see them.
+
+The same rule decides other pairs. A cache outside a retry never retries a hit. A blocking check belongs
+outside anything that costs money. `before_model` hooks run in list order, `after_model` hooks in reverse.
+
+## Ready-made middleware
+<StepMeta short="Ready-made" kind="solution" />
+
+<Flow
+  label="A limit sits before the model call, retry and error handling wrap the tools"
+  w={24}
+  h={11}
+  nodes={[
+    { id: 'limit', label: 'call limit', sub: 'before model', x: 0.5, y: 0.8, w: 5.5, h: 2.4, kind: 'pattern' },
+    { id: 'model', label: 'model', x: 11, y: 0.8, w: 5, h: 2.4, kind: 'external' },
+    { id: 'retry', label: 'retry, errors', sub: 'around tools', x: 0.5, y: 7.8, w: 5.5, h: 2.4, kind: 'pattern' },
+    { id: 'tool', label: 'tools', x: 11, y: 7.8, w: 5, h: 2.4, kind: 'server' },
+  ]}
+  hops={[
+    { from: 'limit', to: 'model', label: 'call 1 of 6', note: 'The limit counts model calls before each one.', tag: { limit: '1 / 6' } },
+    { from: 'model', to: 'retry', label: 'tool request', note: 'A request for a tool enters the wrappers.' },
+    { from: 'retry', to: 'tool', label: 'attempt', note: 'Retry is for reads. A second try must not do anything twice.' },
+    { from: 'tool', to: 'retry', label: 'timeout', kind: 'error', note: 'A failure is caught here and tried again.' },
+    { at: 'limit', note: 'At the limit, the run ends with a message instead of another call.', set: { limit: 'hot' }, tag: { limit: '6 / 6' } },
+  ]}
+/>
+
+Do you have to write these yourself? Common ones come with `langchain.agents.middleware`:
+
+| Middleware | Hook | What it does |
+| --- | --- | --- |
+| `ModelCallLimitMiddleware` | before and after model | stops after N model calls |
+| `ToolCallLimitMiddleware` | after model | blocks tool calls over a limit |
+| `ToolRetryMiddleware` | wrap tool | retries a failed tool |
+| `ToolErrorMiddleware` | wrap tool | turns an exception into a message |
+| `ModelFallbackMiddleware` | wrap model | tries another model on failure |
+| `PIIMiddleware` | model hooks and others | redacts or blocks personal data |
+
+```python
+limit = ModelCallLimitMiddleware(run_limit=6)
+retry = ToolRetryMiddleware(
+    max_retries=2, tools=['get_order', 'search_policy'])
+```
+
+With `run_limit=6`, a model that keeps asking for tools gets six calls, and the run ends with a message that
+says the limit was reached. Name the tools that retry may repeat: both here only read. `request_refund` writes,
+so it stays off the list, however safe its idempotency key makes it.
+
+After its last attempt, `ToolRetryMiddleware` hands the model an error message by default. A tool limit counts
+in `after_model`, so retries do not use it up, wherever you list it. `PIIMiddleware('email',
+strategy='redact')` replaces an address with `[REDACTED_EMAIL]`. Apply it to text before it is first sent.
+
+## Approval before a refund
+<StepMeta short="Approval" kind="case" />
+
+<Flow
+  label="The run pauses before request_refund, a colleague decides, and the run resumes"
+  w={24}
+  h={11}
+  nodes={[
+    { id: 'ana', label: 'Ana', x: 0.5, y: 4.3, w: 4, h: 2.4, kind: 'client' },
+    { id: 'agent', label: 'agent', sub: 'paused run', x: 10, y: 4.3, w: 5, h: 2.4, kind: 'pattern' },
+    { id: 'sam', label: 'Sam', sub: 'colleague', x: 19.5, y: 0.8, w: 4, h: 2.4, kind: 'client' },
+    { id: 'tool', label: 'refunds', x: 19.5, y: 7.8, w: 4, h: 2.4, kind: 'db' },
+  ]}
+  hops={[
+    { from: 'ana', to: 'agent', label: 'refund order 57', note: 'The model decides to call request_refund.' },
+    { at: 'agent', note: 'The middleware stops the run before the tool, and the state is saved.', tag: { agent: 'paused' }, set: { agent: 'hot' } },
+    { from: 'agent', to: 'sam', label: '2000 cents?', kind: 'event', note: 'Your app shows Sam the tool name and arguments.' },
+    { from: 'sam', to: 'agent', label: 'approve', note: 'Hours may pass. The thread waits in the checkpointer.', tag: { agent: '' }, set: { agent: 'normal' } },
+    { from: 'agent', to: 'tool', label: 'request_refund', kind: 'data', note: 'Only now does the tool run.', set: { tool: 'good' } },
+    { from: 'agent', to: 'ana', label: 'answer', kind: 'response', note: 'The model reads the result and tells Ana.', set: { ana: 'good' } },
+  ]}
+/>
+
+How do you stop money leaving without a person's yes? A prompt can ask the model to wait, but it cannot make
+it. This middleware holds the call in code:
+
+```python
+approval = HumanInTheLoopMiddleware(interrupt_on={
+    'request_refund': {'allowed_decisions': ['approve', 'reject']}})
+
+first = agent.invoke(
+    {'messages': [HumanMessage('Refund my tote, order 57')]},
+    config, context=ShopContext(1), version='v2')
+first.interrupts[0].value['action_requests'][0]['args']
+# {'order_id': 57, 'amount_cents': 2000, 'reason': ...}
+
+done = agent.invoke(
+    Command(resume={'decisions': [{'type': 'approve'}]}),
+    config, context=ShopContext(1), version='v2')
+done.value['messages'][-1].text
+```
+
+The first call returns with an **interrupt**, a saved pause, and no refund exists. The second resumes the same
+thread with one decision per paused call. To refuse, send `'type': 'reject'` with a `message`: the tool never
+runs and the model reads your reason. It needs a checkpointer.
+
+Only your server may send that second call, after checking that the person is allowed to approve. How pauses
+work underneath is in [interrupts](#/ai/lg-interrupts).
+
+## Choose once per thread
+<StepMeta short="Stable prompt" kind="problem" />
+
+<Flow
+  label="The prompt is chosen on the first turn, saved in the state and sent unchanged on later turns"
+  w={24}
+  h={8}
+  nodes={[
+    { id: 'pick', label: 'build_prompt', sub: 'runs once', x: 0.5, y: 3, w: 5.5, h: 2.4, kind: 'server' },
+    { id: 'state', label: 'thread state', x: 10, y: 3, w: 5, h: 2.4, kind: 'db' },
+    { id: 'model', label: 'model', x: 19, y: 3, w: 4.5, h: 2.4, kind: 'external' },
+  ]}
+  hops={[
+    { from: 'pick', to: 'state', label: 'prompt v1', kind: 'data', note: 'On the first turn there is no saved prompt, so one is built.', tag: { state: 'v1' } },
+    { from: 'state', to: 'model', label: 'turn 1: v1', note: 'The wrapper sends the saved text.' },
+    { at: 'pick', note: 'A deploy changes the wording. New threads will get it.', tag: { pick: 'now v2' } },
+    { from: 'state', to: 'model', label: 'turn 2: v1', note: 'This thread still sends what it started with, so its thinking stays valid.', set: { model: 'good' } },
+    { at: 'state', note: 'One thread, one prompt and one tool list.', set: { state: 'good' } },
+  ]}
+/>
+
+Can middleware change the prompt or the tools for each customer? It can, through `request.override` in
+`wrap_model_call`. The trap is changing them **during** a thread. On current Claude models, a new `system` or
+tool list can make the next request fail the
+[prefix check](#/ai/lc-short-term-memory). So decide on the first turn and keep the choice:
+
+```python
+class Pinned(AgentState):
+    system_text: NotRequired[str]
+
+class PinPrompt(AgentMiddleware):
+    state_schema = Pinned
+
+    def before_agent(self, state, runtime):
+        if 'system_text' not in state:
+            return {'system_text':
+                    build_prompt(runtime.context.customer_id)}
+
+    def wrap_model_call(self, request, handler):
+        prompt = SystemMessage(request.state['system_text'])
+        return handler(request.override(system_message=prompt))
+```
+
+`build_prompt` is your function. It runs on the first turn only; later turns read the saved string. Do the same
+for a tool list: save the chosen names, and pass the same tools on every call. LangChain's `dynamic_prompt`
+decorator recomputes on each model call, so use it only when its result cannot change within a thread.
+
+## Recap
+<StepMeta short="Recap" kind="recap" />
+
+<Flow
+  label="A concern for many calls becomes middleware, and a concern of one tool stays a function"
+  w={24}
+  h={11}
+  nodes={[
+    { id: 'need', label: 'a new need', x: 0.5, y: 4.3, w: 5, h: 2.4 },
+    { id: 'mw', label: 'middleware', sub: 'every call', x: 16, y: 0.8, w: 7, h: 2.4, kind: 'pattern' },
+    { id: 'fn', label: 'plain code', sub: 'one tool', x: 16, y: 7.8, w: 7, h: 2.4, kind: 'server' },
+  ]}
+  hops={[
+    { from: 'need', to: 'mw', label: 'logging', note: 'It applies to every call, so it belongs in the loop.' },
+    { from: 'need', to: 'mw', label: 'call limit', note: 'So does a brake on the loop itself.' },
+    { from: 'need', to: 'fn', label: 'amount check', note: 'A refund no larger than the order is a rule of one tool. Put it in that tool.' },
+    { at: 'fn', note: 'It then holds however the tool is called, with or without an agent.', set: { fn: 'good' } },
+    { at: 'mw', note: 'Keep the list short: each entry changes what every run does.', set: { mw: 'good' } },
+  ]}
+/>
+
+- Node hooks run as steps; wrap hooks surround a call and decide how often it runs.
+- The first middleware in the list is the outermost.
+- Use the ready-made limits, retry and approval before writing your own.
+- Keep prompt and tools fixed within a thread.
+- A rule that belongs to one tool is a line in that tool.
+
+Under `ainvoke` or `astream`, a hook needs an async version. A class defines `awrap_tool_call` next to
+`wrap_tool_call`, and a decorator goes on an `async def`. A sync-only wrap hook raises `NotImplementedError`
+there.
+
+For repeated input, `AnthropicPromptCachingMiddleware` from `langchain_anthropic.middleware` adds the markers
+that [prompt caching](#/ai/claude-prompt-caching) needs. More on limiting harm is in
+[safety and guardrails](#/ai/genai-safety-guardrails).
