@@ -140,6 +140,11 @@ test('unknown track shows Not found with link home', () => {
   );
 });
 
+test('the old Claude track page redirects to AI', () => {
+  const router = renderAt('/claude');
+  expect(router.state.location.pathname).toBe('/ai');
+});
+
 test('unknown lesson shows Not found', () => {
   renderAt('/generic-cs/nope');
   expect(screen.getByRole('heading', { name: 'Not found' })).toBeInTheDocument();

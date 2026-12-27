@@ -114,6 +114,21 @@ test('progress of a lesson that moved to Frameworks is kept under its new key', 
   });
 });
 
+test('progress of a Claude lesson is kept when Claude becomes a module of AI', () => {
+  localStorage.setItem(
+    PROGRESS_KEY,
+    JSON.stringify({
+      'claude/claude-evals': { done: true, lastStep: 8, at: 5 },
+      'claude/claude-rag': { done: false, lastStep: 1 },
+      'ai/claude-rag': { done: true, lastStep: 9 },
+    }),
+  );
+  expect(loadProgress()).toEqual({
+    'ai/claude-evals': { done: true, lastStep: 8, at: 5 },
+    'ai/claude-rag': { done: true, lastStep: 9 },
+  });
+});
+
 test('a newer entry under the new key wins over the moved one', () => {
   localStorage.setItem(
     PROGRESS_KEY,

@@ -22,11 +22,11 @@ export const TRACK_ICONS: Record<string, IconName> = {
   python: 'python',
   rust: 'rust',
   go: 'go',
-  claude: 'claude',
+  ai: 'sparkles',
   devops: 'infinity',
 };
 
-/** Modules that show their language, framework or tool logo instead of a folder in the sidebar. */
+/** Modules that show a logo or topic icon instead of a folder in the sidebar. */
 export const MODULE_ICONS: Record<string, IconName> = {
   react: 'react',
   nextjs: 'nextjs',
@@ -37,4 +37,12 @@ export const MODULE_ICONS: Record<string, IconName> = {
   nestjs: 'nestjs',
   docker: 'docker',
   kubernetes: 'kubernetes',
+  llm: 'brain',
+  genai: 'wand-sparkles',
+  'vector-databases': 'database',
+  rag: 'file-search',
+  langchain: 'langchain',
+  langgraph: 'langgraph',
+  fastapi: 'fastapi',
+  claude: 'claude',
 };

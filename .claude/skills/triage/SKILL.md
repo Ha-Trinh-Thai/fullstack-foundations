@@ -52,7 +52,7 @@ Score it and pick exactly one verdict:
 | Question | Weight |
 |---|---|
 | Is it real? (reproduced, or the lesson is verifiably wrong) | must be yes for accepted |
-| Is it in scope? (the eleven tracks, the site, the rules in `CLAUDE.md`) | must be yes for accepted |
+| Is it in scope? (the twelve tracks, the site, the rules in `CLAUDE.md`) | must be yes for accepted |
 | Impact: how many learners or lessons does it touch, does it teach something false? | high / med / low |
 | Effort: S (1-3 files), M, L | — |
 

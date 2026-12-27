@@ -1,0 +1,434 @@
+---
+title: "Building the Shop MCP Server"
+order: 32
+group: "MCP & Skills"
+summary: "Write shop-mcp in TypeScript: register get_order, serve it over stdio, keep stdout clean, inspect it, handle errors and test it."
+minutes: 10
+level: intermediate
+status: ready
+learn:
+  - text: How to set up a TypeScript MCP server project
+    step: 2
+  - text: How to register a tool with a checked input
+    step: 3
+  - text: How to serve the server over stdio
+    step: 4
+  - text: Why one stray `console.log` breaks a stdio server, and what to use
+    step: 5
+  - text: How to check the server with the MCP Inspector
+    step: 6
+---
+
+[Tools, Resources & Prompts](#/ai/claude-mcp-primitives) showed the messages. Now you write
+the program that answers them. `shop-mcp` is a small TypeScript project with one tool,
+`get_order`, which reads an order from the shop API.
+
+You use the official TypeScript SDK (software development kit), version 2, package
+`@modelcontextprotocol/server`. The SDK reads and writes the JSON-RPC messages, so your code only
+says what the tools are and what they do. Each step has a flow on the stage; **Pause**, **Step**
+and **Replay** sit next to the note.
+
+## One server, three hosts
+<StepMeta short="The plan" kind="idea" />
+
+<Flow
+  label="Three hosts call shop-mcp, and shop-mcp alone calls the shop API"
+  w={24}
+  h={11}
+  nodes={[
+    { id: 'a', label: 'team chat bot', x: 0.5, y: 0.5, w: 5, h: 2, kind: 'client' },
+    { id: 'c', label: 'Claude Code', x: 0.5, y: 4.5, w: 5, h: 2, kind: 'client' },
+    { id: 'd', label: 'desktop app', x: 0.5, y: 8.5, w: 5, h: 2, kind: 'client' },
+    { id: 'm', label: 'shop-mcp', sub: 'get_order', x: 10, y: 4.3, w: 5, h: 2.4, kind: 'pattern' },
+    { id: 'api', label: 'shop API', x: 19, y: 4.3, w: 4.5, h: 2.4, kind: 'server' },
+  ]}
+  hops={[
+    { from: 'a', to: 'm', label: 'get_order(42)', note: 'These are apps the staff use. Each talks MCP to the same program, with no lookup code of its own.' },
+    { from: 'c', to: 'm', label: 'get_order(42)', note: 'Claude Code calls it the same way.' },
+    { from: 'd', to: 'm', label: 'get_order(42)', note: 'So does the desktop app.' },
+    { from: 'm', to: 'api', label: 'GET /orders/42', note: 'The server calls the shop API. The database and the access rules stay where they are.' },
+    { from: 'api', to: 'm', label: 'order JSON', kind: 'response', note: 'The server passes the order back as text in a tool result.', set: { m: 'good' } },
+  ]}
+/>
+
+Where does the new program sit? Between the hosts and the shop API. Hosts call `shop-mcp`, and
+`shop-mcp` calls the shop. It has no database connection of its own.
+
+The hosts here are for **staff**: a colleague in Claude Code, a desktop app or a team chat bot.
+The customer assistant keeps its own four tools and is not a host of `shop-mcp`.
+
+That keeps one rule in one place. The shop API already decides what each token may read: a
+customer sees only her own orders, and a staff member may read any order. A server that queried
+Postgres directly would need a second copy of that rule, and a second copy is where leaks start.
+
+Over stdio, each host starts its own **subprocess** (a child program) of `shop-mcp` on the same
+machine. "One server" means one codebase, not one running process.
+
+## Set up
+<StepMeta short="Set up" kind="technique" />
+
+<Flow
+  label="The project installs the SDK and Zod, compiles TypeScript and produces one JavaScript file"
+  w={24}
+  h={9.5}
+  nodes={[
+    { id: 'n', label: 'npm', sub: 'packages', x: 0.5, y: 3.5, w: 4.5, h: 2.4, kind: 'external' },
+    { id: 's', label: 'src/', sub: 'TypeScript', x: 9.5, y: 3.5, w: 5, h: 2.4, kind: 'plain' },
+    { id: 'b', label: 'build/', sub: 'index.js', x: 19, y: 3.5, w: 4.5, h: 2.4, kind: 'server' },
+  ]}
+  hops={[
+    { from: 'n', to: 's', label: 'server + zod', kind: 'data', note: 'The SDK speaks the protocol. Zod describes and checks tool input.' },
+    { at: 's', note: 'The package type is module, so Node reads the output as ES modules.', tag: { s: 'ES modules' } },
+    { from: 's', to: 'b', label: 'npm run build', note: 'The TypeScript compiler writes JavaScript. Hosts run the built file.', set: { b: 'good' } },
+  ]}
+/>
+
+What does the project need? Node.js 20 or newer, two packages to run, and three to develop:
+
+```bash
+mkdir shop-mcp
+cd shop-mcp
+npm init -y
+npm install @modelcontextprotocol/server zod
+npm install -D @types/node typescript vitest
+mkdir src
+```
+
+Then make the package use **ES modules**, the `import` syntax, and add two scripts:
+
+```json
+{
+  "name": "shop-mcp",
+  "version": "1.0.0",
+  "type": "module",
+  "scripts": {
+    "build": "tsc",
+    "test": "vitest run src"
+  }
+}
+```
+
+Edit the generated `package.json` so that it has these fields, and keep the dependency lists npm
+wrote. Add a `tsconfig.json` with `module` and `moduleResolution` set to `Node16`, `strict` on,
+`rootDir` set to `./src` and `outDir` to `./build`.
+
+`@modelcontextprotocol/server` is the version 2 package. Older examples import
+`@modelcontextprotocol/sdk`, which is the previous one, so do not copy their imports.
+
+## Register `get_order`
+<StepMeta short="Register tool" kind="solution" />
+
+<Flow
+  label="The tool is registered with a name, a description and a Zod schema, and its handler returns text"
+  w={24}
+  h={11}
+  nodes={[
+    { id: 'h', label: 'host', x: 0.5, y: 4.8, w: 4.5, h: 2.4, kind: 'client' },
+    { id: 's', label: 'McpServer', sub: 'shop', x: 9.5, y: 4.8, w: 5, h: 2.4, kind: 'server' },
+    { id: 'z', label: 'schema', sub: 'order_id: int', x: 9.5, y: 0.3, w: 5, h: 2, kind: 'pattern' },
+    { id: 'f', label: 'handler', sub: 'getOrderText', x: 19, y: 4.8, w: 4.5, h: 2.4, kind: 'worker' },
+  ]}
+  hops={[
+    { from: 's', to: 'h', label: 'tool list', kind: 'response', note: 'The name, description and schema you register are what a host shows the model.' },
+    { from: 'h', to: 's', label: 'order_id: 42', note: 'A call arrives with arguments.' },
+    { from: 'z', to: 's', label: 'input shape', kind: 'data', note: 'The schema states the input. It also gives your handler a typed value.' },
+    { from: 's', to: 'f', label: '42', note: 'The handler receives the number and does the work.' },
+    { from: 'f', to: 's', label: 'text block', kind: 'response', note: 'It returns content, a list of blocks, here a single text block.', set: { s: 'good' } },
+  ]}
+/>
+
+How does the server learn about a tool? You **register** it: a name, a configuration and a
+handler function. This goes in `src/index.ts`:
+
+```ts
+import { McpServer } from '@modelcontextprotocol/server';
+import { serveStdio } from '@modelcontextprotocol/server/stdio';
+import { z } from 'zod';
+import { getOrderText } from './get-order.js';
+
+function createServer() {
+  const server = new McpServer({ name: 'shop', version: '1.0.0' });
+
+  server.registerTool(
+    'get_order',
+    {
+      description:
+        'Get one order by its number: status, total in cents and dates. ' +
+        'Use it for any question about where an order is.',
+      inputSchema: z.object({
+        order_id: z.number().int().describe('The order number, e.g. 42'),
+      }),
+    },
+    async ({ order_id }) => getOrderText(order_id),
+  );
+
+  return server;
+}
+```
+
+The **handler** is the last argument. `getOrderText` lives in its own file, shown in the errors
+step: it fetches the order and returns `{ content: [{ type: 'text', text }] }`. The import path
+ends in `.js` because Node runs the compiled files.
+
+The description is written for the model. It says what comes back and when to use the tool
+([Defining Good Tools](#/ai/claude-defining-tools)).
+
+## Serve it
+<StepMeta short="Serve it" kind="technique" />
+
+<Flow
+  label="The host starts the process, serveStdio builds a server with the factory and answers on stdout"
+  w={24}
+  h={10.5}
+  nodes={[
+    { id: 'h', label: 'host', x: 0.5, y: 3.8, w: 4.5, h: 2.4, kind: 'client' },
+    { id: 's', label: 'serveStdio', x: 10, y: 3.8, w: 5, h: 2.4, kind: 'worker' },
+    { id: 'f', label: 'createServer', sub: 'factory', x: 19, y: 3.8, w: 4.5, h: 2.4, kind: 'pattern' },
+  ]}
+  hops={[
+    { from: 'h', to: 's', label: 'start process', note: 'The host runs node build/index.js and writes to its standard input.' },
+    { from: 'h', to: 's', label: 'server/discover', note: 'A request arrives as one line.' },
+    { from: 's', to: 'f', label: 'new server', note: 'serveStdio asks the factory for a server whenever it needs one.' },
+    { from: 'f', to: 's', label: 'McpServer', kind: 'response', note: 'A fresh object each time: the SDK may build one for a discovery probe and then throw it away.' },
+    { from: 's', to: 'h', label: 'result', kind: 'response', note: 'The answer goes back as one line on standard output.', set: { h: 'good' } },
+  ]}
+/>
+
+How does the program start listening? Add these lines at the end of `src/index.ts`:
+
+```ts
+serveStdio(createServer, {
+  onerror: (error) => console.error('shop-mcp error:', error),
+});
+console.error('shop-mcp running on stdio');
+```
+
+You pass `serveStdio` the **factory**, the function itself, not `createServer()`. It calls the
+function whenever it needs an instance, so every call must return a new `McpServer`.
+
+`serveStdio` also handles the protocol versions. It answers clients of revision 2026-07-28 and
+clients that still open with the older `initialize` handshake. Connecting a server by hand with a
+`StdioServerTransport` compiles, but serves only the older clients.
+
+Run `npm run build`, then `node build/index.js`. You see the "running" line and then nothing: the
+process waits for messages. Press Ctrl+C to stop it.
+
+A host stops a stdio server by closing its input. If it does not exit, the host can send it
+signals ([Processes, Signals & Exit Codes](#/devops/ops-linux-processes)).
+
+## stdout is the wire
+<StepMeta short="Logging" kind="case" />
+
+<Flow
+  label="A console.log puts plain text among the JSON messages, and console.error keeps logs apart"
+  w={24}
+  h={11.5}
+  nodes={[
+    { id: 'h', label: 'host', sub: 'parses lines', x: 0.5, y: 3.8, w: 5, h: 2.4, kind: 'client' },
+    { id: 's', label: 'shop-mcp', x: 17, y: 3.8, w: 5, h: 2.4, kind: 'server' },
+    { id: 'l', label: 'log', sub: 'stderr', x: 17, y: 9, w: 5, h: 2, kind: 'plain' },
+  ]}
+  hops={[
+    { from: 's', to: 'h', label: 'JSON result', kind: 'response', note: 'Every line on stdout must be a valid MCP message.' },
+    { from: 's', to: 'h', label: 'fetching 42', kind: 'error', note: 'A console.log writes to stdout too. This line is not JSON.', set: { h: 'hot' }, tag: { h: 'bad line' } },
+    { from: 's', to: 'l', label: 'console.error', kind: 'data', note: 'Standard error is a separate channel. The host may collect it or ignore it.', set: { h: 'normal' }, tag: { h: '' } },
+    { from: 's', to: 'h', label: 'JSON result', kind: 'response', note: 'The wire now carries only protocol messages.', set: { h: 'good' } },
+  ]}
+/>
+
+Why `console.error` for an ordinary startup message? Because over stdio, **standard output is the
+wire**. The host reads it line by line and expects each line to be a JSON-RPC message.
+
+```ts
+console.log(`fetching order ${order_id}`); // breaks the stream
+console.error(`fetching order ${order_id}`); // safe: goes to stderr
+```
+
+Here `order_id` is the order number that the `get_order` handler received, such as 42.
+`console.log` writes to stdout, so its text lands between your messages. `console.error` writes
+to **stderr**, a second output channel meant for diagnostics. A line on stderr does not mean an
+error occurred.
+
+The same applies to anything that prints for you, such as a library with a startup banner. Point
+its logger at stderr or at a file.
+
+Never log the shop token. Hosts can keep stderr in log files that other people read.
+
+## Inspect
+<StepMeta short="Inspect" kind="technique" />
+
+<Flow
+  label="The Inspector starts the built server and lists its tools once in each protocol era"
+  w={24}
+  h={10}
+  nodes={[
+    { id: 'i', label: 'Inspector', sub: 'CLI client', x: 0.5, y: 3.8, w: 5, h: 2.4, kind: 'client' },
+    { id: 's', label: 'shop-mcp', sub: 'build/index.js', x: 17, y: 3.8, w: 5.5, h: 2.4, kind: 'server' },
+  ]}
+  hops={[
+    { from: 'i', to: 's', label: 'modern list', note: 'The modern era sends requests the 2026-07-28 way.' },
+    { from: 's', to: 'i', label: 'get_order', kind: 'response', note: 'The list proves the server starts, speaks the protocol and registered the tool.', tag: { i: 'modern ok' } },
+    { from: 'i', to: 's', label: 'legacy list', note: 'The legacy era uses the older handshake, which some hosts still send.' },
+    { from: 's', to: 'i', label: 'get_order', kind: 'response', note: 'The same tool appears, so both kinds of host can use the server.', tag: { i: 'both ok' }, set: { i: 'good' } },
+  ]}
+/>
+
+How do you test a server with no host set up? Use the **MCP Inspector**, the reference tool for
+testing MCP servers. Its command-line client starts your server, sends one request and prints the
+reply:
+
+```bash
+npm run build
+
+npx @modelcontextprotocol/inspector --cli node build/index.js \
+  --protocol-era modern --method tools/list
+
+npx @modelcontextprotocol/inspector --cli node build/index.js \
+  --protocol-era legacy --method tools/list
+```
+
+Both runs should list `get_order` with its schema. Give `--protocol-era` each time: the
+documentation says the Inspector uses `legacy` by default, so a plain run does not test the
+2026-07-28 path.
+
+As of December 2026 the Inspector needs a newer Node than the server does: 22.23.4 or later on
+the 22 line. Without `--cli`, the same command opens a web page where you can call tools from a
+form.
+
+## Errors and credentials
+<StepMeta short="Errors, secrets" kind="technique" />
+
+<Flow
+  label="The server reads its token from the environment, and turns a 404 into an error result"
+  w={24}
+  h={10.5}
+  nodes={[
+    { id: 'env', label: 'environment', sub: 'URL, token', x: 0.5, y: 0.5, w: 5, h: 2.2, kind: 'plain' },
+    { id: 'h', label: 'host', x: 0.5, y: 6, w: 5, h: 2.4, kind: 'client' },
+    { id: 's', label: 'shop-mcp', x: 10, y: 6, w: 5, h: 2.4, kind: 'server' },
+    { id: 'api', label: 'shop API', x: 19, y: 6, w: 4.5, h: 2.4, kind: 'server' },
+  ]}
+  hops={[
+    { from: 'env', to: 's', label: 'SHOP_API_TOKEN', kind: 'data', note: 'The token is given to the process at start. It is never a tool argument, so the model never sees it.' },
+    { from: 'h', to: 's', label: 'get_order(99)', note: 'The shop has no order 99.' },
+    { from: 's', to: 'api', label: 'GET /orders/99', note: 'The server presents its token. The shop API decides what that token may see.' },
+    { from: 'api', to: 's', label: '404', kind: 'error', note: 'The API has no order with that number.' },
+    { from: 's', to: 'h', label: 'isError: true', kind: 'error', note: 'An error the model can read and pass on in plain words.', set: { h: 'good' } },
+  ]}
+/>
+
+What should happen when the order cannot be read? Return a normal result with `isError: true` and
+a sentence the model can use. This is `src/get-order.ts`:
+
+```ts
+function fail(text: string) {
+  return { content: [{ type: 'text' as const, text }], isError: true };
+}
+
+export async function getOrderText(
+  orderId: number,
+  baseUrl = process.env.SHOP_API_URL,
+  token = process.env.SHOP_API_TOKEN,
+) {
+  if (!baseUrl || !token) return fail('The shop server is not configured.');
+  const res = await fetch(`${baseUrl}/orders/${orderId}`, {
+    headers: { authorization: `Bearer ${token}` },
+  });
+  if (res.status === 404) {
+    return fail(`Order ${orderId} was not found.`);
+  }
+  if (!res.ok) return fail(`The shop API answered ${res.status}.`);
+  return { content: [{ type: 'text' as const, text: await res.text() }] };
+}
+```
+
+`as const` tells TypeScript that the block type is exactly `'text'`, not any string.
+
+The credentials come from **environment variables**, values given to a process when it starts.
+This is what the specification advises for stdio: the login flow it defines is for HTTP servers.
+Here `SHOP_API_TOKEN` is the colleague's own staff token, so the API lets them read any order
+and its logs show who asked. The host's configuration sets the two variables; [Connecting MCP Servers](#/ai/claude-mcp-connect) shows where.
+
+The messages name no internal detail, such as a stack trace or a database error.
+
+## A test
+<StepMeta short="A test" kind="technique" />
+
+<Flow
+  label="The test calls getOrderText directly with a fake fetch, with no MCP involved"
+  w={24}
+  h={9.5}
+  nodes={[
+    { id: 't', label: 'Vitest', x: 0.5, y: 3.4, w: 4.5, h: 2.4, kind: 'worker' },
+    { id: 'f', label: 'getOrderText', x: 9.5, y: 3.4, w: 5.5, h: 2.4, kind: 'pattern' },
+    { id: 'api', label: 'fake fetch', sub: 'answers 404', x: 19, y: 3.4, w: 4.5, h: 2.4, kind: 'external' },
+  ]}
+  hops={[
+    { from: 't', to: 'f', label: 'order 99', note: 'The test calls the function as the handler would, with a test URL and token.' },
+    { from: 'f', to: 'api', label: 'fetch', note: 'The test has replaced fetch, so no shop API needs to run.' },
+    { from: 'api', to: 'f', label: '404', kind: 'error', note: 'The fake decides the answer, which makes a rare case easy to reach.' },
+    { from: 'f', to: 't', label: 'isError: true', kind: 'response', note: 'The test checks the flag and the exact sentence the model will read.', set: { t: 'good' } },
+  ]}
+/>
+
+Do you need an MCP client to test a tool? Not for its logic. `getOrderText` is a plain function
+with no SDK in it, so a unit test calls it directly. That is why it has its own file: importing
+`index.ts` would start the server.
+
+```ts
+import { afterEach, expect, it, vi } from 'vitest';
+import { getOrderText } from './get-order.js';
+
+afterEach(() => vi.unstubAllGlobals());
+
+it('reports an unknown order as not found', async () => {
+  vi.stubGlobal('fetch', async () => new Response(null, { status: 404 }));
+
+  const result = await getOrderText(99, 'http://shop.test', 'token');
+
+  expect(result).toEqual({
+    content: [
+      { type: 'text', text: 'Order 99 was not found.' },
+    ],
+    isError: true,
+  });
+});
+```
+
+Save it as `src/get-order.test.ts` and run `npm test`. `vi.stubGlobal` swaps the global `fetch`
+for a function you control, a **test double**
+([Test Doubles](#/testing/test-doubles)).
+
+This test does not show that the tool is registered or that the messages are right. The Inspector
+run does that. Keep both.
+
+## Recap
+<StepMeta short="Recap" kind="recap" />
+
+<Flow
+  label="A host calls shop-mcp over stdio, and shop-mcp calls the shop API with its own token"
+  w={24}
+  h={9.5}
+  nodes={[
+    { id: 'h', label: 'host', x: 0.5, y: 3.4, w: 4.5, h: 2.4, kind: 'client' },
+    { id: 's', label: 'shop-mcp', sub: 'stdio', x: 10, y: 3.4, w: 5, h: 2.4, kind: 'pattern' },
+    { id: 'api', label: 'shop API', x: 19, y: 3.4, w: 4.5, h: 2.4, kind: 'server' },
+  ]}
+  hops={[
+    { from: 'h', to: 's', label: 'tools/call', note: 'One line in on standard input.' },
+    { from: 's', to: 'api', label: 'GET /orders/42', note: 'The server uses the colleague\'s token from the environment.' },
+    { from: 'api', to: 's', label: 'order JSON', kind: 'response', note: 'The shop keeps the rules about who sees what.' },
+    { from: 's', to: 'h', label: 'text result', kind: 'response', note: 'One line out, and nothing else on standard output.', set: { h: 'good' } },
+  ]}
+/>
+
+- The server is a thin layer: it calls the **shop API**, not the database.
+- Use the version 2 package, `@modelcontextprotocol/server`.
+- `registerTool` takes a name, a description with a Zod `inputSchema`, and a handler.
+- `serveStdio(createServer)` needs a factory that returns a **new** server each call.
+- Log with `console.error`. Standard output carries only protocol messages.
+- Check both protocol eras with the Inspector.
+- Return `isError: true` for failures, and read secrets from the environment.
+
+Next, [Remote Servers, Authorization & Security](#/ai/claude-mcp-remote-auth) puts the
+server on the network, where each caller has to sign in.

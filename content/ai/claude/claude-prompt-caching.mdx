@@ -1,0 +1,429 @@
+---
+title: "Prompt Caching"
+order: 17
+group: "Prompting & Context"
+summary: "Stop paying full price for the same 4,000 tokens: mark the end of the stable part of a request, check the usage fields, avoid what breaks the cache and work out when it pays."
+minutes: 12
+level: intermediate
+status: ready
+learn:
+  - text: Why the API can reuse the start of a prompt
+    step: 2
+  - text: Turning caching on with a cache_control marker
+    step: 3
+  - text: Reading the usage fields to see whether it worked
+    step: 4
+  - text: What silently breaks the cache
+    step: 5
+  - text: Working out when caching pays
+    step: 6
+---
+
+Every question to the shop's assistant carries the same tools, system prompt and policy. That is
+4,000 of 4,100 input tokens in our example, as
+[Counting Tokens, Cost & Batches](#/ai/claude-cost-batches) showed. **Prompt caching** lets
+the API keep the processed start of a request and reuse it, at a much lower price.
+
+This is the same idea as any [cache](#/system-design/caching): do the work once, then reuse the
+result while it is still fresh. All prices are **as of December 2026**, for Claude Opus 5.6, in
+US dollars per million tokens (MTok). Each step has a flow on the stage; **Pause**, **Step** and
+**Replay** sit next to the note.
+
+## The same 4,000 tokens
+<StepMeta short="The repeat" kind="problem" />
+
+<Flow
+  label="Three customers ask different questions, and each request carries the same 4,000 tokens of tools, system prompt and policy"
+  w={24}
+  h={11}
+  nodes={[
+    { id: 'q1', label: 'question 1', sub: '100 tokens', x: 0.5, y: 0.5, w: 4.5, h: 2.2, kind: 'client' },
+    { id: 'q2', label: 'question 2', sub: '100 tokens', x: 0.5, y: 4.3, w: 4.5, h: 2.2, kind: 'client' },
+    { id: 'q3', label: 'question 3', sub: '100 tokens', x: 0.5, y: 8.1, w: 4.5, h: 2.2, kind: 'client' },
+    { id: 'api', label: 'shop API', sub: 'adds 4,000', x: 10, y: 4.2, w: 4.5, h: 2.4, kind: 'server' },
+    { id: 'claude', label: 'Claude', x: 19, y: 4.2, w: 4.5, h: 2.4, kind: 'external' },
+  ]}
+  hops={[
+    { from: 'q1', to: 'api', label: 'Where is it?', note: 'Ana asks about order 42. The API adds the tools, the system prompt and the policy.' },
+    { from: 'api', to: 'claude', label: '4,100 tokens', note: 'The model processes all 4,100 input tokens to answer a 100-token question.', tag: { claude: '$0.0164 in' } },
+    { from: 'q2', to: 'api', label: 'Can I return?', note: 'A different question arrives. The other 4,000 tokens are exactly the same.' },
+    { from: 'q3', to: 'api', label: 'Norway?', note: 'And again. None of the repeated text depends on who is asking.' },
+    { from: 'api', to: 'claude', label: 'same 4,000', kind: 'error', note: 'Without caching you pay the full input price for that text every time.', set: { claude: 'hot' }, tag: { claude: 'again' } },
+  ]}
+/>
+
+Why pay again for text the model read a second ago? Without caching, you do. One request on
+`claude-opus-5-6` costs $0.0224, and $0.0164 of that is input.
+
+| Part of the request | Tokens | Input cost at $4 per MTok |
+|---|---|---|
+| Tools, system prompt and policy | 4,000 | $0.0160 |
+| The customer's question | 100 | $0.0004 |
+
+So about $0.016 of each $0.0224 pays for text that never changes. At 1,000 requests that is $16.
+
+## The prefix
+<StepMeta short="The prefix" kind="idea" />
+
+<Flow
+  label="The API reads tools, then system, then messages, and reuses a stored start only while everything up to the marker is identical"
+  w={24}
+  h={11}
+  nodes={[
+    { id: 'tools', label: '1. tools', sub: '900', x: 0.5, y: 0.5, w: 4.5, h: 2.2, kind: 'pattern' },
+    { id: 'system', label: '2. system', sub: '400 + 2,700', x: 0.5, y: 4.3, w: 4.5, h: 2.2, kind: 'pattern' },
+    { id: 'msgs', label: '3. messages', sub: '100', x: 0.5, y: 8.1, w: 4.5, h: 2.2, kind: 'client' },
+    { id: 'api', label: 'Claude API', x: 10, y: 4.3, w: 4.5, h: 2.2, kind: 'external' },
+    { id: 'cache', label: 'cache', sub: 'by prefix', x: 19, y: 4.3, w: 4.5, h: 2.2, kind: 'cache' },
+  ]}
+  hops={[
+    { from: 'tools', to: 'api', label: 'first', kind: 'data', note: 'The API puts the tool definitions at the very start of the prompt.' },
+    { from: 'system', to: 'api', label: 'then', kind: 'data', note: 'The system prompt comes next. In this request it also holds the policy.' },
+    { from: 'msgs', to: 'api', label: 'last', note: 'The conversation comes last, so the changing question sits at the end.' },
+    { from: 'api', to: 'cache', label: 'seen this start?', note: 'The lookup covers everything from the first token up to a marker you place.' },
+    { from: 'cache', to: 'api', label: 'yes, 4,000', kind: 'response', note: 'A match means the stored work is reused. Only what follows is processed fresh.', set: { cache: 'good', api: 'good' } },
+  ]}
+/>
+
+What exactly is reused? The **prefix**: the start of the prompt, up to a point. The API builds a
+prompt in a fixed order, `tools`, then `system`, then `messages`.
+
+A **cache breakpoint** is a marker that says "the reusable part ends here". The API stores the
+processed prefix up to that block. A later request gets it back only if its text up to that point
+is **100 percent identical**.
+
+"From the start" is the important part. A change in the system prompt leaves the tools part
+alone, but spoils everything after the change. So stable text goes first and changing text goes
+last, which is the layout from
+[Examples & XML Structure](#/ai/claude-examples-xml).
+
+Two more rules. A prefix must be long enough: at least **512 tokens** on Claude Opus 5.6 (other
+models differ). And caches are private to your organization, and on the Claude API to one
+workspace.
+
+## Turn it on
+<StepMeta short="Turn it on" kind="solution" />
+
+<Flow
+  label="The shop API marks the policy block with cache_control, so the tools, system prompt and policy are cached and the question is not"
+  w={24}
+  h={11}
+  zones={[{ x: 8.5, y: 0.3, w: 6.5, h: 10.4, title: 'cached prefix' }]}
+  nodes={[
+    { id: 'api', label: 'chat.ts', x: 0.5, y: 4.3, w: 4.5, h: 2.2, kind: 'server' },
+    { id: 'tools', label: 'tools', x: 9.5, y: 1.2, w: 4.5, h: 1.8, kind: 'pattern' },
+    { id: 'sys', label: 'system prompt', x: 9.5, y: 4.5, w: 4.5, h: 1.8, kind: 'pattern' },
+    { id: 'pol', label: 'policy', sub: 'cache_control', x: 9.5, y: 7.8, w: 4.5, h: 2.2, kind: 'pattern' },
+    { id: 'claude', label: 'Claude', x: 19, y: 4.3, w: 4.5, h: 2.2, kind: 'external' },
+  ]}
+  hops={[
+    { from: 'api', to: 'pol', label: 'mark the end', note: 'One field on the last block that stays the same. The policy is that block.', set: { pol: 'active' } },
+    { from: 'tools', to: 'claude', label: 'cached', kind: 'data', note: 'Tools come before the marker, so they are included without a marker of their own.' },
+    { from: 'sys', to: 'claude', label: 'cached', kind: 'data', note: 'The same is true of the system prompt block.' },
+    { from: 'pol', to: 'claude', label: 'cached', kind: 'data', note: 'The stored prefix ends here: 4,000 tokens.', set: { claude: 'good' } },
+    { at: 'claude', note: 'The question is sent after the marker. It is new each time, so it stays outside.', tag: { claude: '+ question' } },
+  ]}
+/>
+
+How do you ask for it? Add `cache_control` to a block. Its only type is `ephemeral`, meaning the
+entry is short-lived. In `chat.ts`, the marker goes on the policy (`POLICY`, the policy text from
+`src/assistant/policy.ts`):
+
+```ts
+const response = await client.messages.create({
+  model: MODEL,
+  max_tokens: MAX_TOKENS,
+  tools,
+  system: [
+    { type: 'text', text: SYSTEM_PROMPT },
+    { type: 'text', text: POLICY, cache_control: { type: 'ephemeral' } },
+  ],
+  messages,
+});
+```
+
+`messages` is the conversation so far. You may place up to 4 breakpoints; one is enough here.
+
+There is also a shorter form: `cache_control` at the **top level** of the request. The API then
+puts the breakpoint on the last block and moves it forward as a conversation grows. That suits
+long chats, where earlier turns are worth reusing.
+
+For first questions from different customers it does not help. The last block is the question
+itself, so the stored prefix ends in text that the next customer will not send. Put the marker on
+the last block that stays identical. You can use both forms together: one marker on the policy,
+and the top-level field for the conversation.
+
+## Did it work?
+<StepMeta short="Check usage" kind="technique" />
+
+<Flow
+  label="The first request writes 4,000 tokens to the cache and the next one reads them back"
+  w={24}
+  h={11}
+  nodes={[
+    { id: 'api', label: 'shop API', x: 0.5, y: 4.3, w: 4.5, h: 2.4, kind: 'server' },
+    { id: 'claude', label: 'Claude', x: 10, y: 4.3, w: 4.5, h: 2.4, kind: 'external' },
+    { id: 'cache', label: 'cache', x: 19, y: 4.3, w: 4.5, h: 2.4, kind: 'cache' },
+  ]}
+  hops={[
+    { from: 'api', to: 'claude', label: 'request 1', note: 'Nothing is stored yet for this prefix.' },
+    { from: 'claude', to: 'cache', label: 'write 4,000', kind: 'data', note: 'The prefix is processed in full and saved. Writing costs a little more than normal input.', set: { cache: 'active' }, tag: { cache: '4,000' } },
+    { from: 'claude', to: 'api', label: 'creation: 4000', kind: 'response', note: 'The usage object reports the write. Only the 100 question tokens count as plain input.' },
+    { from: 'api', to: 'claude', label: 'request 2', note: 'A different question, with the same first 4,000 tokens.' },
+    { from: 'cache', to: 'claude', label: 'read 4,000', kind: 'response', note: 'The stored prefix is found.', set: { cache: 'good' } },
+    { from: 'claude', to: 'api', label: 'read: 4000', kind: 'response', note: 'If this stays at zero on later requests, you are paying for caching and getting nothing.', set: { api: 'good' } },
+  ]}
+/>
+
+A missed cache raises no error. The only way to know is the `usage` object on the response. The
+first request and the second, with another question, report this in our example:
+
+```json
+{
+  "request_1": {
+    "input_tokens": 100,
+    "cache_creation_input_tokens": 4000,
+    "cache_read_input_tokens": 0,
+    "output_tokens": 300
+  },
+  "request_2": {
+    "input_tokens": 100,
+    "cache_creation_input_tokens": 0,
+    "cache_read_input_tokens": 4000,
+    "output_tokens": 300
+  }
+}
+```
+
+Read `input_tokens` with care. It counts only the tokens **after the last breakpoint**, not
+everything you sent. The total input is the three input fields added up: 100 + 0 + 4,000 = 4,100.
+
+To watch this over time, turn the fields into one number, the share of input read from the cache:
+
+```ts
+function cacheReport(usage: Anthropic.Usage) {
+  const read = usage.cache_read_input_tokens ?? 0;
+  const written = usage.cache_creation_input_tokens ?? 0;
+  const total = usage.input_tokens + written + read;
+  return { total, hitRate: read / total };
+}
+
+console.log(cacheReport(response.usage));
+```
+
+For request 1 it gives `total` 4100 and `hitRate` 0. For request 2 the total is the same and
+`hitRate` is 4,000 / 4,100, about 0.98.
+
+If both cache fields are 0, nothing was cached. A common cause is a prefix below the minimum
+length, which the API accepts without complaint.
+
+## What breaks it
+<StepMeta short="What breaks it" kind="case" />
+
+<Flow
+  label="A timestamp in the system prompt makes every request differ, so each one writes the cache and none reads it"
+  w={24}
+  h={11}
+  nodes={[
+    { id: 'clock', label: 'current time', sub: 'in system', x: 0.5, y: 4.7, w: 4.5, h: 2.4, kind: 'plain' },
+    { id: 'api', label: 'shop API', x: 8.5, y: 4.7, w: 4.5, h: 2.4, kind: 'server' },
+    { id: 'claude', label: 'Claude', x: 17, y: 4.7, w: 4.5, h: 2.4, kind: 'external' },
+    { id: 'bill', label: 'cache', x: 17, y: 0.2, w: 4.5, h: 1.8, kind: 'cache' },
+  ]}
+  hops={[
+    { from: 'clock', to: 'api', label: '10:15:02', kind: 'data', note: 'Someone adds the time to the system prompt, to help with dates.' },
+    { from: 'api', to: 'claude', label: 'request 1', note: 'The prefix now includes this second.' },
+    { from: 'claude', to: 'bill', label: 'write', kind: 'data', note: 'It is written to the cache, at the write price.', tag: { bill: 'entry A' } },
+    { from: 'clock', to: 'api', label: '10:15:09', kind: 'data', note: 'Seven seconds later, the clock text has changed.' },
+    { from: 'api', to: 'claude', label: 'request 2', kind: 'error', note: 'The text before the marker differs, so entry A does not match.', set: { claude: 'hot' } },
+    { from: 'claude', to: 'bill', label: 'write again', kind: 'error', note: 'Every request writes and none reads: dearer than not caching at all.', set: { bill: 'hot' }, tag: { bill: '0 reads' } },
+  ]}
+/>
+
+Why can caching make the bill **go up**? A write costs more than plain input. If each request
+writes and none reads, you pay $0.0264 instead of $0.0224.
+
+The usual causes:
+
+| Change between two requests | What is lost |
+|---|---|
+| A timestamp or customer name before the marker | The whole prefix up to the marker |
+| A tool's name, description or parameters | Everything: tools, system and messages |
+| Keys in another order in an earlier `tool_use` block | The prefix from that block on |
+| Another `tool_choice` or effort level | At least the cached messages |
+
+The first row is easy to write by accident. Here the current time sits before the marker:
+
+```ts
+const now = new Date().toISOString(); // '2026-12-26T10:15:02.000Z'
+
+const response = await client.messages.create({
+  model: MODEL,
+  max_tokens: MAX_TOKENS,
+  tools,
+  system: [
+    { type: 'text', text: `${SYSTEM_PROMPT}\nNow: ${now}` },
+    { type: 'text', text: POLICY, cache_control: { type: 'ephemeral' } },
+  ],
+  messages: [{ role: 'user', content: question }],
+});
+```
+
+Each new value of `now` makes a new prefix. The fixed version keeps `system` as it was and sends
+the time after the marker, with the question:
+
+```ts
+const now = new Date().toISOString();
+
+const response = await client.messages.create({
+  model: MODEL,
+  max_tokens: MAX_TOKENS,
+  tools,
+  system: [
+    { type: 'text', text: SYSTEM_PROMPT },
+    { type: 'text', text: POLICY, cache_control: { type: 'ephemeral' } },
+  ],
+  messages: [{ role: 'user', content: `Now: ${now}\n${question}` }],
+});
+```
+
+`question` is what the customer typed. The assistant still gets the time it needs for return
+dates, and the 4,000 tokens stay identical. In a longer chat, keep that message in the history
+exactly as you sent it.
+
+The second row follows from the order: tools come first, so nothing after them can survive. The
+third row is about serialisation: some languages do not keep the key order when they write JSON.
+
+The rule behind the fix: changing data goes **after** the last breakpoint. On Claude
+Opus 5.6, editing tools or the system prompt in the middle of a conversation can even cause a `400` error, when the request sends earlier thinking blocks back.
+Keep them as you first sent them.
+
+## When it pays
+<StepMeta short="When it pays" kind="technique" />
+
+<Flow
+  label="One cache write costs 0.0264 dollars, each read costs 0.0072, so 1,000 requests cost 7.22 dollars instead of 22.40"
+  w={24}
+  h={11}
+  nodes={[
+    { id: 'none', label: 'no cache', sub: '$0.0224 each', x: 0.5, y: 0.5, w: 5, h: 2.2, kind: 'plain' },
+    { id: 'write', label: 'write', sub: '$0.0264', x: 0.5, y: 7.8, w: 5, h: 2.2, kind: 'cache' },
+    { id: 'read', label: 'read', sub: '$0.0072', x: 10, y: 7.8, w: 5, h: 2.2, kind: 'cache' },
+    { id: 'sum', label: '1,000 requests', x: 18.5, y: 3.8, w: 5, h: 2.4, kind: 'worker' },
+  ]}
+  hops={[
+    { from: 'write', to: 'read', label: 'then reuse', note: 'The first request pays $0.0040 more than without caching.' },
+    { from: 'write', to: 'sum', label: '1 × $0.0264', kind: 'data', note: 'One write at the start.' },
+    { from: 'read', to: 'sum', label: '999 × $0.0072', kind: 'data', note: 'Each later request saves $0.0152, so the first read already repays the write.', tag: { sum: '$7.22' }, set: { sum: 'good' } },
+    { from: 'none', to: 'sum', label: '$22.40', kind: 'error', note: 'The same traffic without caching costs about three times as much.' },
+  ]}
+/>
+
+What are the prices? A 5-minute cache **write** costs 1.25 times the input price, so $5 per MTok.
+A **read** costs $0.20 per MTok on Opus 5.6, which is 0.05 times the input price. Output is $20
+either way.
+
+| One request | Input | Output | Total |
+|---|---|---|---|
+| No cache | 4,100 × $4/M = $0.0164 | $0.0060 | $0.0224 |
+| Write | 4,000 × $5/M + 100 × $4/M = $0.0204 | $0.0060 | $0.0264 |
+| Read | 4,000 × $0.20/M + 100 × $4/M = $0.0012 | $0.0060 | $0.0072 |
+
+Two requests cost $0.0264 + $0.0072 = $0.0336, against $0.0448 without caching. You are ahead
+after one read.
+
+For 1,000 requests: $0.0264 + 999 × $0.0072 = **$7.22**, down from $22.40. This assumes the entry
+never expires in between. Output, $6.00 of the total, is not affected by caching.
+
+The read multiplier differs by model. The table on
+[Choosing a Model](#/ai/claude-models) has base prices; the caching documentation lists each
+model's write and read prices.
+
+## Five minutes or an hour
+<StepMeta short="Lifetime" kind="technique" />
+
+<Flow
+  label="With a question every ten minutes, a five-minute entry has expired each time, while a one-hour entry is still there"
+  w={24}
+  h={11}
+  nodes={[
+    { id: 'traffic', label: 'a question', sub: 'every 10 min', x: 0.5, y: 4.3, w: 5, h: 2.4, kind: 'client' },
+    { id: 'short', label: '5-minute entry', x: 10, y: 0.8, w: 5.5, h: 2.2, kind: 'cache' },
+    { id: 'long', label: '1-hour entry', x: 10, y: 8, w: 5.5, h: 2.2, kind: 'cache' },
+    { id: 'cost', label: 'per hour', sub: '6 questions', x: 19, y: 4.3, w: 4.5, h: 2.4, kind: 'worker' },
+  ]}
+  hops={[
+    { from: 'traffic', to: 'short', label: 'minute 10', note: 'The entry from minute 0 expired at minute 5.', set: { short: 'down' }, tag: { short: 'expired' } },
+    { from: 'short', to: 'cost', label: '6 writes', kind: 'error', note: 'Every question writes again: 6 × $0.0264 = $0.1584.', tag: { cost: '$0.1584' } },
+    { from: 'traffic', to: 'long', label: 'minute 10', note: 'The one-hour entry is still alive, and each use restarts its clock.', set: { long: 'good' } },
+    { from: 'long', to: 'cost', label: '1 write, 5 reads', kind: 'response', note: '$0.0384 + 5 × $0.0072 = $0.0744.', tag: { cost: '$0.0744' }, set: { cost: 'good' } },
+  ]}
+/>
+
+How long does an entry last? **Five minutes** by default, and every use renews it for free. The
+clock starts when the request that writes or reads it starts, not when the reply ends.
+
+If your requests come further apart than that, you can ask for **one hour**:
+
+```json
+{ "cache_control": { "type": "ephemeral", "ttl": "1h" } }
+```
+
+`ttl` means *time to live*. A one-hour write costs twice the input price, $8 per MTok, so
+$0.0384 for our request. Reads cost the same as before.
+
+Take one question every 10 minutes, so 6 in an hour:
+
+| Choice | Sum | Cost per hour |
+|---|---|---|
+| No cache | 6 × $0.0224 | $0.1344 |
+| 5 minutes | 6 × $0.0264 | $0.1584 |
+| 1 hour | $0.0384 + 5 × $0.0072 | $0.0744 |
+
+The short entry is the worst here: it pays for writes that nothing reads. With a question every
+minute it is the right choice, because traffic keeps it alive. Look at your real gaps between
+requests before you choose.
+
+## Two at once
+<StepMeta short="Two at once" kind="case" />
+
+<Flow
+  label="Two requests sent together both miss the cache, while sending one first lets the second one read it"
+  w={24}
+  h={11}
+  nodes={[
+    { id: 'a', label: 'request A', x: 0.5, y: 0.8, w: 4.5, h: 2.2, kind: 'server' },
+    { id: 'b', label: 'request B', x: 0.5, y: 8, w: 4.5, h: 2.2, kind: 'server' },
+    { id: 'claude', label: 'Claude', x: 11, y: 4.3, w: 4.5, h: 2.4, kind: 'external' },
+    { id: 'cache', label: 'cache', x: 19, y: 4.3, w: 4.5, h: 2.4, kind: 'cache' },
+  ]}
+  hops={[
+    { at: ['a', 'b'], note: 'Two requests with the same prefix leave at the same moment.', tag: { a: 'now', b: 'now' } },
+    { from: 'a', to: 'claude', label: 'A', note: 'A arrives and starts processing the prefix.' },
+    { from: 'b', to: 'claude', label: 'B', note: 'B arrives before the response to A has started.' },
+    { from: 'claude', to: 'cache', label: 'two writes', kind: 'error', note: 'Neither finds an entry, because an entry exists only once a response has started.', set: { cache: 'hot' }, tag: { cache: '2 misses' } },
+    { from: 'a', to: 'claude', label: 'A alone', note: 'Instead, send one request and wait for its response to begin.', tag: { a: 'first', b: 'waits', cache: '' }, set: { cache: 'normal' } },
+    { from: 'claude', to: 'cache', label: 'write', kind: 'data', note: 'Now the entry exists.', set: { cache: 'good' } },
+    { from: 'b', to: 'claude', label: 'then B', note: 'B reads what A wrote, and pays the read price.', set: { claude: 'good' } },
+  ]}
+/>
+
+You run the test set: ten questions, started together. How many cache reads do you get? Possibly
+none. A cache entry **becomes available only after the first response starts**.
+
+So ten parallel requests can mean ten writes: 10 × $0.0264 = $0.2640. Send one first, wait for
+its response to begin, then send the other nine: $0.0264 + 9 × $0.0072 = $0.0912. With
+[streaming](#/ai/claude-streaming), "begins" is the first event, so you need not wait for
+the full reply.
+
+The same caution applies to [batches](#/ai/claude-cost-batches): their requests run in any
+order, so cache hits there are best effort.
+
+In short:
+
+- Put stable text first, and the marker on the **last block that does not change**.
+- Check `cache_read_input_tokens` in production, not only once.
+- Pick the lifetime from the gaps in your traffic.
+
+Next, [Long Conversations & Compaction](#/ai/claude-long-conversations) handles the part of
+the request that keeps growing.

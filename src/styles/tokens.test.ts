@@ -151,12 +151,12 @@ describe('devops track colour', () => {
   });
 });
 
-describe('claude track colour', () => {
+describe('ai track colour', () => {
   it('is slate, so the orange belongs to Rust', () => {
-    expect(light['--track-claude']).toBe('#5b7083');
-    expect(light['--track-text-claude']).toBe('#435666');
-    expect(dark['--track-claude']).toBe('#a9bfd1');
-    expect(dark['--track-text-claude']).toBe('#a9bfd1');
+    expect(light['--track-ai']).toBe('#5b7083');
+    expect(light['--track-text-ai']).toBe('#435666');
+    expect(dark['--track-ai']).toBe('#a9bfd1');
+    expect(dark['--track-text-ai']).toBe('#a9bfd1');
   });
 });
 
@@ -179,7 +179,7 @@ describe('frontend track colour', () => {
 });
 
 describe('track title colours', () => {
-  const tracks = ['generic-cs', 'frontend', 'backend', 'system-design', 'frameworks', 'testing', 'typescript', 'python', 'rust', 'go', 'claude', 'devops'];
+  const tracks = ['generic-cs', 'frontend', 'backend', 'system-design', 'frameworks', 'testing', 'typescript', 'python', 'rust', 'go', 'ai', 'devops'];
   it('reach 4.5:1 on the card in both themes', () => {
     for (const t of tracks) {
       for (const [theme, vars] of [['light', light], ['dark', dark]] as const) {
@@ -192,7 +192,7 @@ describe('track title colours', () => {
 });
 
 describe('brand logo colours', () => {
-  const brands = ['rust', 'go', 'claude', 'python', 'react', 'nextjs', 'vue', 'nuxt', 'angular', 'express', 'nestjs', 'docker', 'kubernetes'];
+  const brands = ['rust', 'go', 'claude', 'python', 'react', 'nextjs', 'vue', 'nuxt', 'angular', 'express', 'nestjs', 'docker', 'kubernetes', 'langchain', 'langgraph', 'fastapi'];
   /** Official colours that stay as published, below 3:1 on the light paper. */
   const officialLowContrast = new Set(['go light']);
   /** Black marks that sit on a light tile in dark mode instead of on the paper. */

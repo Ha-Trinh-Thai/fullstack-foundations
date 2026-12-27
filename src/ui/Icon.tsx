@@ -1,12 +1,12 @@
 import {
-  Activity, AlertTriangle, AppWindow, Archive, ArrowLeft, ArrowRight, BookOpen, Braces, Check, ChevronDown,
+  Activity, AlertTriangle, AppWindow, Archive, ArrowLeft, ArrowRight, BookOpen, Braces, Brain, Check, ChevronDown,
   ChevronRight, Circle, CircleCheck,
-  Clock, Code, Cog, Cpu, Database, DoorOpen, Folder, FolderOpen, Gauge, Globe, HardDrive, Info, Infinity as InfinityIcon,
+  Clock, Code, Cog, Cpu, Database, DoorOpen, FileSearch, Folder, FolderOpen, Gauge, Globe, HardDrive, Info, Infinity as InfinityIcon,
   Laptop, Layers, Lightbulb, List, ListOrdered, Lock, FlaskConical, Network, PanelLeftClose, PanelLeftOpen, Pause, Play, RotateCcw, Server,
-  SkipForward, Smartphone, Sparkles, Terminal, Timer, User, Zap,
+  SkipForward, Smartphone, Sparkles, Terminal, Timer, User, WandSparkles, Zap,
   type LucideIcon,
 } from 'lucide-react';
-import { siAngular, siClaude, siDocker, siExpress, siGo, siKubernetes, siNestjs, siNextdotjs, siNuxt, siPython, siReact, siRust, siVuedotjs } from 'simple-icons';
+import { siAngular, siClaude, siDocker, siExpress, siFastapi, siGo, siKubernetes, siLangchain, siLanggraph, siNestjs, siNextdotjs, siNuxt, siPython, siReact, siRust, siVuedotjs } from 'simple-icons';
 
 /**
  * Curated icon set (imported individually to keep the bundle small).
@@ -57,6 +57,9 @@ const icons = {
   info: Info,
   sparkles: Sparkles,
   timer: Timer,
+  brain: Brain,
+  'wand-sparkles': WandSparkles,
+  'file-search': FileSearch,
   'hard-drive': HardDrive,
   activity: Activity,
   'panel-left-close': PanelLeftClose,
@@ -78,6 +81,9 @@ const brands = {
   nestjs: siNestjs,
   nextjs: siNextdotjs,
   nuxt: siNuxt,
+  langchain: siLangchain,
+  langgraph: siLanggraph,
+  fastapi: siFastapi,
 } satisfies Record<string, { path: string }>;
 
 export type IconName = keyof typeof icons | keyof typeof brands;

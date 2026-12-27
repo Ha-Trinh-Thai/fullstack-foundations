@@ -24,9 +24,8 @@ describe('brand icons', () => {
     expect(TRACK_ICONS.python).toBe('python');
     expect(TRACK_ICONS.rust).toBe('rust');
     expect(TRACK_ICONS.go).toBe('go');
-    expect(TRACK_ICONS.claude).toBe('claude');
   });
-  it('framework modules use their logo', () => {
-    expect(MODULE_ICONS).toEqual({ react: 'react', nextjs: 'nextjs', vue: 'vue', nuxt: 'nuxt', angular: 'angular', express: 'express', nestjs: 'nestjs', docker: 'docker', kubernetes: 'kubernetes' });
+  it('modules use their logo or topic icon', () => {
+    expect(MODULE_ICONS).toEqual({ react: 'react', nextjs: 'nextjs', vue: 'vue', nuxt: 'nuxt', angular: 'angular', express: 'express', nestjs: 'nestjs', docker: 'docker', kubernetes: 'kubernetes', llm: 'brain', genai: 'wand-sparkles', 'vector-databases': 'database', rag: 'file-search', langchain: 'langchain', langgraph: 'langgraph', fastapi: 'fastapi', claude: 'claude' });
   });
 });

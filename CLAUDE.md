@@ -1,7 +1,7 @@
 # Foundations
 
 A course site for full-stack fundamentals: Vite + React 18 + TypeScript, lessons in MDX, tests with vitest.
-Twelve tracks (Generic CS, Frontend, Backend, Testing, DevOps, System Design, TypeScript, Frameworks & Libraries, Python, Rust, Go, Claude). See `README.md` for the architecture and
+Twelve tracks (Generic CS, Frontend, Backend, Testing, DevOps, System Design, TypeScript, Frameworks & Libraries, Python, Rust, Go, AI). See `README.md` for the architecture and
 `docs/authoring.md` for every lesson rule.
 
 ## Commands
@@ -31,10 +31,10 @@ Node 22.12+ (`.nvmrc`). Parallel agents must not run `npm run build` (it writes 
 
 - Lessons: 7-10 `##` steps, one `<StepMeta>` and one stage element (`Flow`, `Scene` or `Demo stage`) per step,
   learn list of 4-6 items; every track at most 2 code blocks per step (25 lines each, lines ≤ 80 characters) and 2 in-text demos per lesson. Design
-  Patterns modules (both tracks), System Design, Frameworks & Libraries, Testing, TypeScript, Python, Rust, Go, Claude and DevOps use a `<Flow>` on every step.
+  Patterns modules (both tracks), System Design, Frameworks & Libraries, Testing, TypeScript, Python, Rust, Go, AI and DevOps use a `<Flow>` on every step.
 - Components: CSS modules + design tokens, accessible names on every control, respect reduced motion, a test
   next to the code (`*.test.tsx`).
-- Content is original writing; the running examples are a shop (Frontend, Frameworks) and the Express + `pg` shop API (Backend; the Frameworks Express module builds it and the NestJS module rebuilds it); DevOps ships, runs and observes the shop API; Testing tests both; TypeScript types both; Python, Rust and Go use a small, self-contained example per lesson; Claude uses a support assistant for the shop API, with facts from the official docs, not from memory.
+- Content is original writing; the running examples are a shop (Frontend, Frameworks) and the Express + `pg` shop API (Backend; the Frameworks Express module builds it and the NestJS module rebuilds it); DevOps ships, runs and observes the shop API; Testing tests both; TypeScript types both; Python, Rust and Go use a small, self-contained example per lesson; AI uses `shop-ai`, a Python service answering from the shop's help pages, and its Claude module a TypeScript support assistant for the shop API, both with facts from the official docs, not from memory.
 - Git: work on a branch, conventional messages (`feat(…)`, `content(…)`, `fix(…)`, `style(…)`), commit or push only
   when asked.
 

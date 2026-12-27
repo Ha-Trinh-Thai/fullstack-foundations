@@ -50,6 +50,15 @@ export const MOVED_LESSONS: Record<string, string> = Object.fromEntries(
   MOVED_TO_FRAMEWORKS.map((slug) => [`frontend/${slug}`, `frameworks/${slug}`]),
 );
 
+/** Tracks that became a module of another track: old track id → new track id. Their lesson slugs did not change. */
+export const MOVED_TRACKS: Record<string, string> = { claude: 'ai' };
+
+function movedKey(key: string): string | undefined {
+  if (MOVED_LESSONS[key]) return MOVED_LESSONS[key];
+  const [track, slug] = key.split('/');
+  return slug && Object.hasOwn(MOVED_TRACKS, track) ? `${MOVED_TRACKS[track]}/${slug}` : undefined;
+}
+
 export function loadProgress(): Progress {
   try {
     const raw = localStorage.getItem(PROGRESS_KEY);
@@ -59,7 +68,7 @@ export function loadProgress(): Progress {
     const out: Progress = {};
     for (const [old, v] of Object.entries(parsed as Record<string, unknown>)) {
       // A lesson that moved track keeps its progress under its new key; an entry already there wins.
-      const moved = MOVED_LESSONS[old];
+      const moved = movedKey(old);
       if (moved && moved in parsed) continue;
       const k = moved ?? old;
       const e = v as Partial<LessonProgress> | null;

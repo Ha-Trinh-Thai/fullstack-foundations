@@ -1,8 +1,8 @@
 import { useState } from 'react';
-import { Link, useParams } from 'react-router-dom';
+import { Link, Navigate, useParams } from 'react-router-dom';
 import index from 'virtual:content-index';
 import { findTrack, lessonGroups, progressKey } from '../content-index/lookup';
-import { useProgress } from '../lesson/progress';
+import { MOVED_TRACKS, useProgress } from '../lesson/progress';
 import { Icon } from '../ui/Icon';
 import { accent, moduleNum } from './accent';
 import { NotFound } from './NotFound';
@@ -14,6 +14,7 @@ export function TrackPage() {
   const { progress } = useProgress();
   // Groups start collapsed; this holds the ones expanded by a click, keyed `track/module/group`.
   const [expanded, setExpanded] = useState<Record<string, boolean>>({});
+  if (!track && Object.hasOwn(MOVED_TRACKS, trackId)) return <Navigate to={`/${MOVED_TRACKS[trackId]}`} replace />;
   if (!track) return <NotFound what="track" />;
 
   return (
