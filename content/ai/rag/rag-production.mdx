@@ -1,0 +1,457 @@
+---
+title: "RAG in Production"
+order: 14
+group: "Quality & Production"
+summary: "Where the time goes, what is safe to cache, what to watch, and how to keep answering when a part is down."
+minutes: 9
+level: advanced
+status: ready
+learn:
+  - text: Adding up the latency of one answer
+    step: 1
+  - text: What is safe to cache and what is not
+    step: 4
+  - text: Tracing and watching answers
+    step: 5
+  - text: Falling back when a part fails
+    step: 8
+  - text: Releasing a change with a way back
+    step: 9
+---
+
+The assistant works on your laptop. Real customers bring waiting, failures, costs and questions
+you never tried.
+
+This lesson takes `shop-ai` to production. All latencies and thresholds are the **shop team's own
+made-up numbers**: measure yours. The vectors have 3 numbers and are invented.
+
+It builds on [Evaluating RAG](#/ai/rag-evaluation) and
+[Security & Permissions](#/ai/rag-security-permissions).
+
+## Where the time goes
+<StepMeta short="Latency" kind="problem" />
+
+<Flow
+  label="One answer passes through embedding, two parallel searches, reranking and the first token"
+  w={24}
+  h={11.5}
+  nodes={[
+    { id: 'e', label: 'embed', sub: '40 ms', x: 0.5, y: 4.3, w: 4, h: 2.4, kind: 'external' },
+    { id: 'v', label: 'vectors', sub: '10 ms', x: 8, y: 0.8, w: 4, h: 2.4, kind: 'db' },
+    { id: 'k', label: 'keywords', sub: '15 ms', x: 8, y: 7.8, w: 4, h: 2.4, kind: 'db' },
+    { id: 'r', label: 'rerank', sub: '120 ms', x: 15, y: 4.3, w: 4, h: 2.4, kind: 'external' },
+    { id: 'm', label: 'model', sub: '600 ms', x: 19.5, y: 0.2, w: 4, h: 2.4, kind: 'external' },
+  ]}
+  hops={[
+    { at: 'e', note: 'The question is embedded first, because the vector search needs it. 40 ms so far.', tag: { e: '40' } },
+    { from: 'e', to: ['v', 'k'], label: 'both', kind: 'data', note: 'The two searches run at the same time.' },
+    { from: 'v', to: 'r', label: '10 ms', kind: 'response', note: 'The faster one waits for the slower.' },
+    { from: 'k', to: 'r', label: '15 ms', kind: 'response', note: 'Only the 15 counts. Total 55 ms.', tag: { r: '55' } },
+    { from: 'r', to: 'm', label: '4 chunks', note: 'Reranking adds 120, reaching 175 ms.', tag: { m: '175' } },
+    { at: 'm', note: 'The first words arrive 600 ms later, at 775 ms.', set: { m: 'good' }, tag: { m: '775' } },
+  ]}
+/>
+
+A customer is waiting. Which part is slow? Add up the **latency**, the time each step takes.
+Steps in a row add. Steps **in parallel** count only once, at the slowest:
+
+`40 + max(10, 15) + 120 + 600 = 775 ms`
+
+```python
+import asyncio
+import time
+
+async def step(ms: int) -> None:
+    await asyncio.sleep(ms / 1000)  # stands for a real call
+
+async def answer() -> float:
+    start = time.perf_counter()
+    await step(40)                              # embed
+    await asyncio.gather(step(10), step(15))    # both searches
+    await step(120)                             # rerank
+    await step(600)                             # first token
+    return (time.perf_counter() - start) * 1000
+
+print(round(asyncio.run(answer())))
+```
+
+It prints a number a little above `775`. `gather` starts both searches together. A *token* is the
+unit a model writes, often part of a word. The model's first token is by far the largest share,
+so speeding up the 10 ms search would change almost nothing.
+[asyncio](#/python/py-asyncio) explains `await`.
+
+## Stream the answer
+<StepMeta short="Stream" kind="technique" />
+
+<Flow
+  label="The sources are shown as soon as they are chosen, and the answer text follows as it is written"
+  w={24}
+  h={11}
+  nodes={[
+    { id: 'ana', label: 'Ana', x: 0.5, y: 4.3, w: 4.5, h: 2.4, kind: 'client' },
+    { id: 'api', label: 'shop-ai', x: 10, y: 4.3, w: 4.5, h: 2.4, kind: 'server' },
+    { id: 'm', label: 'model', x: 19, y: 4.3, w: 4.5, h: 2.4, kind: 'external' },
+  ]}
+  hops={[
+    { from: 'ana', to: 'api', label: 'question', note: 'The clock starts.' },
+    { from: 'api', to: 'ana', label: 'sources: P2', kind: 'response', note: 'After 175 ms the chunks are known. Show their titles at once.', tag: { ana: '175 ms' } },
+    { from: 'api', to: 'm', label: 'prompt', note: 'The model starts writing.' },
+    { from: 'm', to: 'api', label: 'first words', kind: 'response', note: 'These arrive at 775 ms.' },
+    { from: 'api', to: 'ana', label: 'stream', kind: 'response', note: 'Send each piece as it comes. Ana reads while the rest is written.', set: { ana: 'good' } },
+  ]}
+/>
+
+The whole answer may take several seconds. Must Ana look at a spinner that long? No. **Stream**
+it: send text in pieces as the model produces it.
+
+Total time does not change. **Time to first word** does, and that is what waiting feels like.
+Show the sources first, at 175 ms, then the text from 775 ms.
+
+Streaming has one catch. A check that needs the whole answer, such as verifying quoted words and
+numbers from [Grounded Answers](#/ai/rag-grounded-answers), cannot run before the first word
+leaves. Choose per risk: stream ordinary answers, and hold back answers that promise money or
+dates until they pass. Sending a stream over HTTP is covered in
+[Streaming with FastAPI](#/ai/fa-streaming).
+
+## Cache what is exact
+<StepMeta short="Exact cache" kind="technique" />
+
+<Flow
+  label="The second identical question finds its vector in the cache and skips the embedding call"
+  w={24}
+  h={11}
+  nodes={[
+    { id: 'q', label: 'question', x: 0.5, y: 4.3, w: 4.5, h: 2.4, kind: 'client' },
+    { id: 'c', label: 'cache', sub: 'model, type, text', x: 10, y: 4.3, w: 4.5, h: 2.4, kind: 'cache' },
+    { id: 'e', label: 'embedder', x: 19, y: 4.3, w: 4.5, h: 2.4, kind: 'external' },
+  ]}
+  hops={[
+    { from: 'q', to: 'c', label: 'first time', note: 'The key is the model name, the input type and the exact text.' },
+    { from: 'c', to: 'e', label: 'miss', note: 'Nothing stored, so call the embedder.' },
+    { from: 'e', to: 'c', label: 'vector', kind: 'response', note: 'Keep the result.', set: { c: 'good' } },
+    { from: 'q', to: 'c', label: 'same again', note: 'An identical question, with the same model and input type.' },
+    { from: 'c', to: 'q', label: 'hit', kind: 'response', note: 'The vector is the same one, so nothing can be wrong. 40 ms saved.', tag: { c: 'hit' } },
+  ]}
+/>
+
+Which work repeats? The same text, model and input type give the same vector. So a **cache**
+(stored results you reuse) is safe when the key holds everything the result depends on.
+
+```python
+calls = 0
+cache: dict[tuple[str, str, str], list[float]] = {}
+
+def embed_cached(text: str, kind: str = 'query',
+                 model: str = 'voyage-4') -> list[float]:
+    global calls
+    key = (model, kind, text)
+    if key not in cache:
+        calls += 1
+        cache[key] = [0.6, 0.0, 0.8]  # stands for the real call
+    return cache[key]
+
+embed_cached('I want to send it back')
+embed_cached('I want to send it back')
+print(calls)
+```
+
+It prints `1`. For chunks, use a hash of the content, as the indexing job already does: an
+unchanged chunk is never embedded twice.
+
+The model name and input type (`query` or `document`) are in the key because either one changes
+the numbers. A long, fixed system prompt can also be reused by the API itself:
+[Prompt Caching](#/ai/claude-prompt-caching).
+
+## The risky cache
+<StepMeta short="Semantic cache" kind="problem" />
+
+<Flow
+  label="Two questions are 0.96 similar, so a similarity cache gives the general answer to a question about one order"
+  w={24}
+  h={11}
+  nodes={[
+    { id: 'a', label: 'send it back', sub: 'asked first', x: 0.5, y: 0.8, w: 5, h: 2.4, kind: 'client' },
+    { id: 'c', label: 'answer cache', sub: 'if >= 0.95', x: 10, y: 4.3, w: 5, h: 2.4, kind: 'cache' },
+    { id: 'b', label: 'tote, order 57', sub: 'asked next', x: 0.5, y: 7.8, w: 5, h: 2.4, kind: 'client' },
+  ]}
+  hops={[
+    { from: 'a', to: 'c', label: 'save answer', kind: 'data', note: 'The answer explains the general 30-day rule.' },
+    { from: 'b', to: 'c', label: '0.96 similar', note: 'The vectors are close: both are about returns.' },
+    { from: 'c', to: 'b', label: 'general rule', kind: 'error', note: 'The customer asked about order 57, delivered 16 days ago. The reply ignores that.', set: { c: 'down', b: 'down' } },
+    { at: 'c', note: 'Close meaning is not the same question. Do not reuse answers about people or orders.', tag: { c: 'wrong hit' } },
+  ]}
+/>
+
+Why not cache whole answers, matching **similar** questions? This is a **semantic cache**: reuse
+an answer when a new question is close enough to an old one.
+
+```python
+import numpy as np
+
+back = np.array([0.6, 0.0, 0.8])   # 'I want to send it back'
+tote = np.array([0.8, 0.0, 0.6])   # 'Can I return the tote from order 57?'
+stored = (back, 'Unused items can be returned within 30 days of delivery.')
+
+def lookup(q: np.ndarray, threshold: float = 0.95) -> str | None:
+    vector, reply = stored
+    return reply if float(q @ vector) >= threshold else None
+
+print(round(float(back @ tote), 2), lookup(tote) is not None)
+```
+
+It prints `0.96 True`: a hit, and the wrong one. The tote question needs the date of order 57.
+The same happens with "order 57" and "order 31", or "can" and "cannot".
+
+If you use one, limit it to general questions with no order, name or date, key it by audience,
+clear it when the index changes, and test it with pairs that must **not** match.
+
+## One trace per answer
+<StepMeta short="Tracing" kind="technique" />
+
+<Flow
+  label="Every step of one answer writes a span under the same trace id"
+  w={24}
+  h={11}
+  nodes={[
+    { id: 'api', label: 'shop-ai', x: 0.5, y: 4.3, w: 4.5, h: 2.4, kind: 'server' },
+    { id: 't', label: 'trace store', x: 10, y: 4.3, w: 4.5, h: 2.4, kind: 'db' },
+    { id: 'team', label: 'shop team', x: 19, y: 4.3, w: 4.5, h: 2.4, kind: 'client' },
+  ]}
+  hops={[
+    { from: 'api', to: 't', label: 'search span', kind: 'data', note: 'The query, chunk ids, scores and index version.' },
+    { from: 'api', to: 't', label: 'model span', kind: 'data', note: 'The model, prompt version, tokens and time.' },
+    { from: 'team', to: 't', label: 'trace a91f', note: 'A complaint quotes one answer.' },
+    { from: 't', to: 'team', label: 'full story', kind: 'response', note: 'One id shows what was searched, sent and said.', set: { team: 'good' } },
+  ]}
+/>
+
+A customer says yesterday's answer was wrong. What happened? A **trace** is the record of one
+request. It is made of **spans**, one per step, each with its own time.
+
+```json
+{
+  "trace_id": "a91f",
+  "question": "Can I return the tote from order 57?",
+  "spans": [
+    { "name": "embed", "ms": 40, "model": "voyage-4" },
+    { "name": "search", "ms": 15, "index": "chunks-v1",
+      "ids": [2, 1, 3, 4], "scores": [0.768, 0.64, 0.48, 0.48] },
+    { "name": "rerank", "ms": 120, "kept": [2, 1, 3, 4] },
+    { "name": "model", "ms": 600, "prompt_version": "p7",
+      "input_tokens": 2100, "output_tokens": 120 }
+  ]
+}
+```
+
+The **versions** matter most: without the index and prompt version you cannot reproduce an
+answer. Traces hold customer text, so restrict who reads them and expire them.
+[Observability](#/ai/claude-observability) and
+[Metrics & Tracing](#/backend/metrics-tracing) go deeper.
+
+## Signals to watch
+<StepMeta short="Signals" kind="technique" />
+
+<Flow
+  label="A rising share of not-covered answers leads to the discovery of a missing page"
+  w={24}
+  h={11}
+  nodes={[
+    { id: 'logs', label: 'traces', x: 0.5, y: 4.3, w: 4.5, h: 2.4, kind: 'db' },
+    { id: 'd', label: 'dashboard', x: 10, y: 4.3, w: 4.5, h: 2.4, kind: 'worker' },
+    { id: 'team', label: 'shop team', x: 19, y: 4.3, w: 4.5, h: 2.4, kind: 'client' },
+  ]}
+  hops={[
+    { from: 'logs', to: 'd', label: 'daily counts', kind: 'data', note: 'Aggregate across all answers, not one at a time.' },
+    { at: 'd', note: 'Not covered rose from 4% to 15% this week.', set: { d: 'hot' }, tag: { d: '15%' } },
+    { from: 'd', to: 'team', label: 'alert', kind: 'event', note: 'A person reads a sample of those questions.' },
+    { at: 'team', note: 'Most ask about shipping abroad. No page covers it, so they write one.', set: { team: 'good' } },
+  ]}
+/>
+
+Errors and latency show that the service is **up**. How do you know the answers are still
+**good**? Watch signals that move when quality moves:
+
+| Signal | A change may mean |
+|---|---|
+| Share of "not covered" | a missing page, or a new topic |
+| Top score of searches | questions drifting from the content |
+| Thumbs down, handovers | wrong or unhelpful answers |
+| Age of the oldest unindexed change | the indexing job stopped |
+| Faithfulness on a daily sample | the model is leaving the sources |
+
+In the shop team's example, "not covered" rises from 4% to 15%: of 200 questions a day, that is
+8 before and 30 after. Set an alert on the change, then **read the questions**. A number tells
+you to look; it does not tell you why.
+
+Count tokens per answer too. A sudden rise is often a chunking or history bug.
+
+## From complaint to test
+<StepMeta short="Feedback loop" kind="case" />
+
+<Flow
+  label="A complaint is traced, labelled by stage, added to the test set, fixed and run again"
+  w={24}
+  h={11}
+  nodes={[
+    { id: 'c', label: 'complaint', x: 0.5, y: 0.8, w: 4.5, h: 2.4, kind: 'client' },
+    { id: 's', label: 'find stage', x: 9.5, y: 0.8, w: 5, h: 2.4, kind: 'worker' },
+    { id: 't', label: 'test set', x: 19, y: 0.8, w: 4.5, h: 2.4, kind: 'db' },
+    { id: 'f', label: 'fix', x: 9.5, y: 7.8, w: 5, h: 2.4, kind: 'pattern' },
+  ]}
+  hops={[
+    { from: 'c', to: 's', label: 'trace a91f', note: 'Open the trace and see what was retrieved and sent.' },
+    { from: 's', to: 't', label: 'add case', kind: 'data', note: 'Write it as a test first. It must fail now.', set: { t: 'hot' } },
+    { from: 's', to: 'f', label: 'stage: search', note: 'The label says where to work.' },
+    { from: 'f', to: 't', label: 'rerun all', kind: 'response', note: 'The new case passes and the old ones still do.', set: { t: 'good', f: 'good' } },
+  ]}
+/>
+
+A complaint is a free test case. Do not only fix the answer: make sure it **stays** fixed.
+
+1. Open the trace for the reply.
+2. Find the failing stage, as in [Evaluating RAG](#/ai/rag-evaluation): not indexed, not found,
+   not sent, or ignored.
+3. Add the question, with its right section, to the test set. Remove names first.
+4. Watch it fail, fix that stage, and run the whole set again.
+
+Example: "Who pays to send back my broken mug?" got "the customer pays". The log showed
+`k = 1` and only P2 sent. The stage is "not in the sent chunks", the fix is `k = 4`, and the case
+stays in the set for good.
+
+Users who do not complain also count. Read a few random traces each week.
+
+## When a part fails
+<StepMeta short="Fallbacks" kind="solution" />
+
+<Flow
+  label="With the embedder, reranker or model down, the assistant takes a simpler route instead of failing"
+  w={24}
+  h={11.5}
+  nodes={[
+    { id: 'e', label: 'embedder', sub: 'down', x: 0.5, y: 0.8, w: 4.5, h: 2.4, kind: 'external', tone: 'down' },
+    { id: 'kw', label: 'keywords', x: 10, y: 0.8, w: 4.5, h: 2.4, kind: 'db' },
+    { id: 'r', label: 'rerank', sub: 'down', x: 0.5, y: 4.6, w: 4.5, h: 2.4, kind: 'external', tone: 'down' },
+    { id: 'fu', label: 'fused order', x: 10, y: 4.6, w: 4.5, h: 2.4, kind: 'plain' },
+    { id: 'm', label: 'model', sub: 'down', x: 0.5, y: 8.4, w: 4.5, h: 2.4, kind: 'external', tone: 'down' },
+    { id: 'sec', label: 'show sections', x: 10, y: 8.4, w: 5, h: 2.4, kind: 'client' },
+  ]}
+  hops={[
+    { from: 'e', to: 'kw', label: 'instead', kind: 'event', note: 'No vector, so search by words only. Worse, but still useful.', set: { kw: 'good' } },
+    { from: 'r', to: 'fu', label: 'instead', kind: 'event', note: 'Keep the order the first search produced.', set: { fu: 'good' } },
+    { from: 'm', to: 'sec', label: 'instead', kind: 'event', note: 'Show the matching help sections and offer a person.', set: { sec: 'good' } },
+  ]}
+/>
+
+Each call to another service will fail sometimes. What should Ana see then? Something useful
+and honest, not an error page. A **fallback** is a simpler route taken when the usual one fails.
+
+```python
+def down(*_: object) -> list[str]:
+    raise TimeoutError('service down')
+
+def keyword_search(q: str) -> list[str]:
+    return ['P4', 'P2']
+
+def answer(q: str, vector_search, rerank, model) -> str:
+    try:
+        found = vector_search(q)
+    except TimeoutError:
+        found = keyword_search(q)          # no embedder
+    try:
+        found = rerank(q, found)
+    except TimeoutError:
+        pass                               # keep the order we have
+    try:
+        return model(q, found)
+    except TimeoutError:
+        return f'See help sections {", ".join(found)}, or ask a person.'
+
+print(answer('My mug arrived broken', down, down, down))
+```
+
+It prints `See help sections P4, P2, or ask a person.` Every real call needs a **timeout**, or
+"down" means "hanging". Retry only a little, with growing pauses:
+[Timeouts & Retries](#/system-design/timeouts-retries). The fallback must apply the same
+`audience` filter as the main route. Count each fallback, so you notice it.
+
+## Change safely
+<StepMeta short="Rollout" kind="technique" />
+
+<Flow
+  label="A new index is built beside the old one, tested, given 5 percent of traffic and then all of it"
+  w={24}
+  h={11}
+  nodes={[
+    { id: 'u', label: 'traffic', x: 0.5, y: 4.3, w: 4.5, h: 2.4, kind: 'client' },
+    { id: 'v1', label: 'index v1', x: 10, y: 0.6, w: 4.5, h: 2.4, kind: 'db' },
+    { id: 'v2', label: 'index v2', x: 10, y: 7.8, w: 4.5, h: 2.4, kind: 'db' },
+  ]}
+  hops={[
+    { from: 'u', to: 'v1', label: '100%', note: 'Customers stay on the current index while v2 is built.' },
+    { at: 'v2', note: 'Run the test set on v2 before any customer sees it.', set: { v2: 'good' }, tag: { v2: 'tests pass' } },
+    { from: 'u', to: 'v2', label: '5%', note: 'A small share shows problems the tests missed, with few people affected.', tag: { v1: '95%' } },
+    { from: 'u', to: 'v2', label: '100%', kind: 'response', note: 'Signals look normal, so move everyone.', tag: { v1: 'standby' } },
+    { at: 'v1', note: 'Keep v1 for a while. Going back is one setting.' },
+  ]}
+/>
+
+You have a new chunker, model or prompt. Release it to everyone at once, and every mistake
+reaches everyone. Do it in stages:
+
+1. Build the **new index beside the old one**. Never rewrite the live one in place.
+2. Run the same test set on both.
+3. Send a small share of traffic, such as 5%, to the new one.
+4. Compare signals and latency, then move the rest.
+5. Keep the old index and the old setting until you are sure.
+
+With 200 questions a day, 5% is 10 questions. That is enough to catch crashes and obvious
+nonsense, but too few to compare quality, so leave it running for several days or rely on the
+test set for that. The share is chosen by a hash of the user id, so one person keeps one
+version. Rows carry the recipe, as in
+[The Indexing Pipeline](#/ai/rag-indexing-pipeline).
+
+## Launch list
+<StepMeta short="Launch list" kind="recap" />
+
+<Flow
+  label="Each item on the launch list turns green before customers are let in"
+  w={24}
+  h={11}
+  nodes={[
+    { id: 'o', label: 'owner', x: 0.5, y: 0.8, w: 4.5, h: 2.4, kind: 'client' },
+    { id: 'r', label: 'rights', x: 9.5, y: 0.8, w: 4.5, h: 2.4, kind: 'plain' },
+    { id: 't', label: 'tests', x: 19, y: 0.8, w: 4.5, h: 2.4, kind: 'worker' },
+    { id: 'f', label: 'freshness', x: 9.5, y: 7.8, w: 4.5, h: 2.4, kind: 'db' },
+    { id: 'l', label: 'limits', x: 0.5, y: 7.8, w: 4.5, h: 2.4, kind: 'plain' },
+    { id: 'p', label: 'a person', x: 19, y: 7.8, w: 4.5, h: 2.4, kind: 'client' },
+  ]}
+  hops={[
+    { from: 'o', to: 'r', label: 'sources', note: 'Somebody owns every source page and fixes it.', set: { o: 'good' } },
+    { from: 'r', to: 't', label: 'leak tests', note: 'Access rules are enforced and tested.', set: { r: 'good' } },
+    { from: 't', to: 'l', label: 'score bar', note: 'The test set passes its bar.', set: { t: 'good' } },
+    { from: 'l', to: 'f', label: 'caps', note: 'Rate and token limits stop one user from running up the bill.', set: { l: 'good' } },
+    { from: 'f', to: 'p', label: 'and if not', note: 'Stale pages raise an alert, and there is always a way to a human.', set: { f: 'good', p: 'good' } },
+  ]}
+/>
+
+Is it ready? Answer each line with yes before customers arrive:
+
+- **Source owner**: each help page has a person who keeps it right.
+- **Rights**: the audience filter and row-level security are tested.
+- **Tests**: the search and answer sets pass their bars.
+- **Freshness**: a stale page raises an alert.
+- **Limits**: timeouts, rate limits and a token budget per request.
+- **Traces**: every answer can be replayed, and old traces expire.
+- **A person**: the customer can always reach one.
+
+Serving the model call itself, with limits and retries, is in
+[Serving LLM Calls](#/ai/fa-serving-llm).
+
+In short:
+
+- Add up latency, then stream. Cache only what is exact.
+- Trace every answer, watch quality signals, turn complaints into tests.
+- Give every dependency a fallback, and every change a way back.
+
+That closes the RAG module. Next, [LangChain: Overview](#/ai/lc-overview) builds similar parts
+with a framework.

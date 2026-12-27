@@ -1,0 +1,424 @@
+---
+title: "Graph RAG"
+order: 11
+group: "Advanced"
+summary: "Store who relates to what, follow links from one passage to the next, and judge whether a graph is worth building."
+minutes: 9
+level: advanced
+status: ready
+learn:
+  - text: Why search can miss a passage the answer needs
+    step: 1
+  - text: Storing relations as nodes and edges in Postgres
+    step: 3
+  - text: Having a model extract relations in a fixed shape
+    step: 4
+  - text: Walking the graph from the search hits
+    step: 6
+  - text: Deciding whether a graph is worth its cost
+    step: 9
+---
+
+A customer writes: "My mug arrived broken, and when do I get my money?" The answer needs two
+rules that sit in different places and use different words.
+
+**Graph RAG** stores how things relate, next to the chunks, and follows those links to collect
+more text. This lesson builds a tiny graph for `shop-ai`, walks it in Postgres and asks whether
+it pays off. The vectors have 3 numbers and are **invented**. Model replies are **examples**.
+
+It builds on [Retrieval](#/ai/rag-retrieval) and [Agentic RAG](#/ai/rag-agentic).
+
+## The missing third
+<StepMeta short="The gap" kind="problem" />
+
+<Flow
+  label="Search returns the damaged-items rule and the returns rule, and leaves out the refunds rule"
+  w={24}
+  h={11.5}
+  nodes={[
+    { id: 'q', label: 'broken + money', x: 0.5, y: 4.3, w: 5, h: 2.4, kind: 'client' },
+    { id: 's', label: 'search', sub: 'k = 2', x: 10, y: 4.3, w: 4.5, h: 2.4, kind: 'server' },
+    { id: 'p4', label: 'P4 damage', sub: '0.96', x: 19, y: 0.4, w: 4.5, h: 2.2, kind: 'db' },
+    { id: 'p2', label: 'P2 returns', sub: '0.864', x: 19, y: 4.4, w: 4.5, h: 2.2, kind: 'db' },
+    { id: 'p3', label: 'P3 refunds', sub: '0.64', x: 19, y: 8.4, w: 4.5, h: 2.2, kind: 'db' },
+  ]}
+  hops={[
+    { from: 'q', to: 's', label: 'one vector', note: 'Two questions are squeezed into one vector, and the breakage dominates.' },
+    { from: 'p4', to: 's', label: 'rank 1', kind: 'response', note: 'The damage rule matches best.', set: { p4: 'good' } },
+    { from: 'p2', to: 's', label: 'rank 2', kind: 'response', note: 'The general returns rule sounds similar, so it takes the second place.', set: { p2: 'good' } },
+    { at: 'p3', note: 'The rule about money is third. It does not sound like a broken mug.', set: { p3: 'down' }, tag: { p3: 'left out' } },
+  ]}
+/>
+
+Why is the refund rule missing when the customer asked about money? Search ranks each chunk by
+how **similar** it is to the question. It does not ask which chunks are **needed** to answer.
+
+```python
+import numpy as np
+
+docs = {'P1': [0.8, 0.6, 0], 'P2': [0.36, 0.48, 0.8],
+        'P3': [0.6, 0.8, 0], 'P4': [0, 0.6, 0.8]}
+q = np.array([0, 0.8, 0.6])  # the whole two-part question
+
+scores = {name: round(float(q @ v), 3) for name, v in docs.items()}
+print(sorted(scores.items(), key=lambda pair: -pair[1]))
+```
+
+It prints `[('P4', 0.96), ('P2', 0.864), ('P3', 0.64), ('P1', 0.48)]`. With `k = 2` the model
+gets P4 and P2. It can explain how to report the damage, but P3, "within 5 working days of
+approval", never arrives.
+
+On this tiny help centre `k = 3` would be enough. With hundreds of chunks, a needed rule can
+rank far below any `k` you can afford. What you know is that damage **leads to** a refund, and
+no similarity score holds that fact.
+
+## Nodes and edges
+<StepMeta short="The graph" kind="idea" />
+
+<Flow
+  label="A graph links the damaged item to P4, P4 to refund, and refund to P3 and to Sam"
+  w={24}
+  h={11.5}
+  nodes={[
+    { id: 'd', label: 'damaged item', x: 0.5, y: 0.8, w: 5, h: 2.4, kind: 'plain' },
+    { id: 'p4', label: 'P4', x: 9.5, y: 0.8, w: 4.5, h: 2.4, kind: 'db' },
+    { id: 'r', label: 'refund', x: 18.5, y: 0.8, w: 5, h: 2.4, kind: 'plain' },
+    { id: 'p3', label: 'P3', x: 18.5, y: 8, w: 5, h: 2.4, kind: 'db' },
+    { id: 'sam', label: 'Sam', x: 9.5, y: 8, w: 4.5, h: 2.4, kind: 'client' },
+  ]}
+  hops={[
+    { from: 'd', to: 'p4', label: 'covered_by', kind: 'data', note: 'The text of P4 is about damaged items, so P4 itself proves this link.' },
+    { from: 'p4', to: 'r', label: 'leads_to', kind: 'data', note: 'P4 never says refund. The shop team adds this link, because that is how they handle damage.' },
+    { from: 'r', to: 'p3', label: 'covered_by', kind: 'data', note: 'P3 is the refund rule.', set: { p3: 'good' } },
+    { from: 'r', to: 'sam', label: 'approved_by', kind: 'data', note: 'Sam approves refunds. A graph can point at people and systems, not only at text.' },
+    { at: 'p4', note: 'From P4 you can now reach P3 in two hops, even though their words differ.', set: { p4: 'good' } },
+  ]}
+/>
+
+How do you write down "damage leads to a refund"? As a **graph**: a set of **nodes** (things) and
+**edges** (named links from one node to another). An edge reads like a short sentence:
+subject, relation, object. That is why it is often called a **triple**.
+
+| Subject | Relation | Object | Proved by |
+|---|---|---|---|
+| damaged item | `covered_by` | P4 | chunk P4 |
+| P4 | `leads_to` | refund | the shop team |
+| refund | `covered_by` | P3 | chunk P3 |
+| refund | `approved_by` | Sam | the shop team |
+
+Keep **where each edge came from**. When an edge points at a chunk, you can show the sentence
+behind it and remove the edge when the sentence goes. An edge with no chunk is a claim somebody
+must own.
+
+A node can also be a chunk, as P3 and P4 are here. That is the bridge: search finds a chunk, the
+graph leads from it to another chunk.
+
+## In Postgres
+<StepMeta short="In Postgres" kind="technique" />
+
+<Flow
+  label="Each arrow of the graph is one row of a table, with the chunk that proves it"
+  w={24}
+  h={10}
+  nodes={[
+    { id: 'g', label: 'arrows', sub: '4 links', x: 0.5, y: 3.8, w: 4.5, h: 2.4, kind: 'plain' },
+    { id: 'e', label: 'help_edges', sub: '4 rows', x: 10, y: 3.8, w: 5, h: 2.4, kind: 'db' },
+    { id: 'c', label: 'help_chunks', x: 19, y: 3.8, w: 4.5, h: 2.4, kind: 'db' },
+  ]}
+  hops={[
+    { from: 'g', to: 'e', label: 'one row each', kind: 'data', note: 'No graph database is needed for this size. A table holds the arrows.' },
+    { from: 'e', to: 'c', label: 'chunk_id', note: 'Two rows point at the chunk that proves them.', set: { c: 'good' } },
+    { at: 'e', note: 'Two rows have no chunk_id. They were added by the team.', tag: { e: '2 by hand' } },
+  ]}
+/>
+
+Do you need a special database for this? Not to start. An edge is a row with a subject, a
+relation and an object.
+
+```sql
+CREATE TABLE help_edges (
+  src      text NOT NULL,
+  relation text NOT NULL,
+  dst      text NOT NULL,
+  chunk_id bigint REFERENCES help_chunks (id) ON DELETE CASCADE
+);
+
+INSERT INTO help_edges VALUES
+  ('damaged item', 'covered_by', 'P4',
+   (SELECT id FROM help_chunks WHERE section = 'P4')),
+  ('P4', 'leads_to', 'refund', NULL),
+  ('refund', 'covered_by', 'P3',
+   (SELECT id FROM help_chunks WHERE section = 'P3')),
+  ('refund', 'approved_by', 'Sam', NULL);
+
+SELECT src, relation, dst, chunk_id IS NOT NULL AS proved FROM help_edges;
+```
+
+It returns the 4 edges, with `proved` true for the two `covered_by` rows. `ON DELETE CASCADE`
+removes an edge when its chunk is deleted. Index `src` once the table grows, because the walk
+looks edges up by it.
+
+## Extract the edges
+<StepMeta short="Extraction" kind="technique" />
+
+<Flow
+  label="The model reads P4 and returns triples in a fixed schema, which code validates before storing"
+  w={24}
+  h={11}
+  nodes={[
+    { id: 'c', label: 'P4 text', x: 0.5, y: 4.3, w: 4.5, h: 2.4, kind: 'db' },
+    { id: 'm', label: 'model', x: 10, y: 0.6, w: 4.5, h: 2.4, kind: 'external' },
+    { id: 'v', label: 'validate', sub: 'schema', x: 10, y: 7.8, w: 4.5, h: 2.4, kind: 'worker' },
+    { id: 'e', label: 'help_edges', x: 19, y: 4.3, w: 4.5, h: 2.4, kind: 'db' },
+  ]}
+  hops={[
+    { from: 'c', to: 'm', label: 'text + rules', kind: 'data', note: 'One call per chunk, with the list of relations the model may use.' },
+    { from: 'm', to: 'v', label: '2 triples', kind: 'response', note: 'The reply is JSON. It is a proposal, not yet a fact.' },
+    { at: 'v', note: 'A relation outside the list is rejected, so the graph does not fill with near-synonyms.', set: { v: 'good' } },
+    { from: 'v', to: 'e', label: 'with chunk_id', kind: 'data', note: 'Each stored edge remembers which chunk it was read from.', set: { e: 'good' } },
+  ]}
+/>
+
+Four edges are easy to type. For 250 chunks you ask a model to read each one and return triples
+in a **schema**, a fixed shape that code can check.
+[Structured Output](#/ai/genai-structured-output) explains the idea.
+
+```python
+from typing import Literal
+from pydantic import BaseModel
+
+class Triple(BaseModel):
+    subject: str
+    relation: Literal['covered_by', 'reported_within', 'postage_paid_by']
+    object: str
+
+class Triples(BaseModel):
+    triples: list[Triple]
+
+def fake_model(chunk: str) -> str:  # an example reply, no model is called
+    return '''{"triples": [
+      {"subject": "damaged item", "relation": "reported_within",
+       "object": "7 days"},
+      {"subject": "damaged item", "relation": "postage_paid_by",
+       "object": "shop"}]}'''
+
+p4 = ('P4 Damaged items. Report damage within 7 days of delivery, with a photo.'
+      ' The shop pays the return postage.')
+for t in Triples.model_validate_json(fake_model(p4)).triples:
+    print(t.subject, '|', t.relation, '|', t.object)
+```
+
+It prints `damaged item | reported_within | 7 days` and
+`damaged item | postage_paid_by | shop`. The `Literal` type lists the allowed relations: any
+other value raises a validation error.
+
+Look at what is **not** there. The text of P4 never mentions a refund, so a careful extraction
+cannot produce `leads_to refund`. A model that invents it is guessing. Review extracted edges
+on a sample of chunks before you trust them.
+
+## Same thing, two names
+<StepMeta short="Merge names" kind="problem" />
+
+<Flow
+  label="Two names for a refund make two nodes, so the walk stops until they are merged"
+  w={24}
+  h={11}
+  nodes={[
+    { id: 'p4', label: 'P4', x: 0.5, y: 4.3, w: 4, h: 2.4, kind: 'db' },
+    { id: 'm', label: 'money back', x: 9.5, y: 0.8, w: 5, h: 2.4, kind: 'plain' },
+    { id: 'r', label: 'refund', x: 9.5, y: 7.8, w: 5, h: 2.4, kind: 'plain' },
+    { id: 'p3', label: 'P3', x: 19, y: 7.8, w: 4.5, h: 2.4, kind: 'db' },
+  ]}
+  hops={[
+    { from: 'p4', to: 'm', label: 'leads_to', kind: 'data', note: 'One extraction wrote money back.' },
+    { from: 'r', to: 'p3', label: 'covered_by', kind: 'data', note: 'Another wrote refund. They are different strings, so different nodes.' },
+    { at: 'm', note: 'The walk from P4 reaches money back and finds no way on.', set: { m: 'down' }, tag: { m: 'dead end' } },
+    { from: 'm', to: 'r', label: 'merge', kind: 'event', note: 'An alias table maps both names to one node.', set: { m: 'normal', r: 'good' }, tag: { m: 'alias' } },
+    { from: 'r', to: 'p3', label: 'reachable', kind: 'response', note: 'Now P4 leads all the way to P3.', set: { p3: 'good' } },
+  ]}
+/>
+
+What if one chunk says "refund" and another says "money back"? To a database these are two
+nodes. The path breaks silently: no error, only a missing passage.
+
+Pick one **canonical name** (the official spelling) per thing and map the others to it before
+you store an edge.
+
+```python
+ALIASES = {'money back': 'refund', 'reimbursement': 'refund'}
+
+def canonical(name: str) -> str:
+    key = ' '.join(name.lower().split())
+    return ALIASES.get(key, key)
+
+print(canonical('Money  back'), canonical('refund'), canonical('return'))
+```
+
+It prints `refund refund return`. Note the last one: a **return** (you send the item) and a
+**refund** (money comes back) are different things, and merging them would be worse than not
+merging. A short list that a person reviews works well. Embedding similarity can suggest pairs,
+but it should not merge them on its own.
+Do not apply it to section labels such as `P4`: the walk joins on their exact spelling.
+
+## Walk the graph
+<StepMeta short="The walk" kind="solution" />
+
+<Flow
+  label="The walk starts at P4 and P2, goes to refund and then to P3, and stops at depth two"
+  w={24}
+  h={11}
+  nodes={[
+    { id: 'hits', label: 'search hits', sub: 'P4, P2', x: 0.5, y: 4.3, w: 4.5, h: 2.4, kind: 'server' },
+    { id: 'r', label: 'refund', sub: 'depth 1', x: 9.5, y: 0.8, w: 4.5, h: 2.4, kind: 'plain' },
+    { id: 'p3', label: 'P3', sub: 'depth 2', x: 19, y: 0.8, w: 4.5, h: 2.4, kind: 'db' },
+    { id: 'm', label: 'model', x: 19, y: 7.8, w: 4.5, h: 2.4, kind: 'external' },
+  ]}
+  hops={[
+    { from: 'hits', to: 'r', label: 'hop 1', note: 'Vector search picks where to start. P4 has an edge to refund.' },
+    { from: 'r', to: 'p3', label: 'hop 2', note: 'Refund has an edge to the chunk that explains it.', set: { p3: 'good' } },
+    { at: 'r', note: 'The depth limit stops here. Without it a loop in the graph could go on and on.', tag: { r: 'limit 2' } },
+    { from: 'hits', to: 'm', label: 'P4, P2', kind: 'data', note: 'The hits go in as before.' },
+    { from: 'p3', to: 'm', label: '+ P3', kind: 'response', note: 'The walk adds the refund rule, so the whole question can be answered.', set: { m: 'good' } },
+  ]}
+/>
+
+Now join the two searches. Vector search picks the **starting nodes**, P4 and P2. Then the walk
+follows edges for at most two hops. In SQL that is a **recursive CTE**: a named query that keeps
+adding rows based on the rows it already has.
+
+```sql
+WITH RECURSIVE walk(node, depth) AS (
+    SELECT section, 0 FROM (
+        SELECT section FROM help_chunks WHERE audience = 'customer'
+        ORDER BY embedding <=> '[0,0.8,0.6]' LIMIT 2
+    ) AS hits
+  UNION
+    SELECT e.dst, w.depth + 1
+    FROM walk AS w JOIN help_edges AS e ON e.src = w.node
+    WHERE w.depth < 2
+)
+SELECT c.section, min(w.depth) AS depth
+FROM walk AS w
+JOIN help_chunks AS c ON c.section = w.node AND c.audience = 'customer'
+GROUP BY c.section
+ORDER BY depth, c.section;
+```
+
+It returns `P2 0`, `P4 0` and `P3 2`. The nodes `refund` and `Sam` are not chunks, so the last
+join drops them.
+
+The audience filter appears **twice**: a walk must never reach a staff note that search would
+have hidden. This is a [breadth-first search](#/generic-cs/bfs) with a depth limit. In a large
+graph also limit how many rows you keep, or one popular node pulls in everything.
+
+## Questions about everything
+<StepMeta short="Global view" kind="case" />
+
+<Flow
+  label="Related nodes are grouped, each group is summarised ahead of time, and the answer is written from the summaries"
+  w={24}
+  h={11}
+  nodes={[
+    { id: 'g', label: 'graph', sub: 'complaints', x: 0.5, y: 4.3, w: 4.5, h: 2.4, kind: 'db' },
+    { id: 'a', label: 'delivery group', x: 9, y: 0.8, w: 5.5, h: 2.4, kind: 'plain' },
+    { id: 'b', label: 'damage group', x: 9, y: 7.8, w: 5.5, h: 2.4, kind: 'plain' },
+    { id: 'm', label: 'model', x: 19, y: 4.3, w: 4.5, h: 2.4, kind: 'external' },
+  ]}
+  hops={[
+    { from: 'g', to: ['a', 'b'], label: 'group', kind: 'data', note: 'Nodes with many links between them form a group, found before anyone asks.' },
+    { at: ['a', 'b'], note: 'A model writes a short summary of each group. This is done once, offline.', tag: { a: 'summary', b: 'summary' } },
+    { from: 'a', to: 'm', label: 'summary', kind: 'data', note: 'A question about the whole collection reads the summaries.' },
+    { from: 'b', to: 'm', label: 'summary', kind: 'data', note: 'Every theme is represented, not only the few chunks nearest to the question.', set: { m: 'good' } },
+  ]}
+/>
+
+"What do customers complain about?" Which four chunks answer that? None. The answer is spread
+over **every** message, and top-k search sees only a few.
+
+A graph helps here in another way:
+
+1. Extract nodes and edges from all the messages (invented complaints in this example).
+2. Find **groups** of closely linked nodes, often called *communities*.
+3. Have a model summarise each group, ahead of time.
+4. Answer the broad question from the summaries, then merge.
+
+This approach is widely known as *GraphRAG*. The price is that summaries are only as fresh as
+the last run, and a count such as "how many parcels were late?" is still a job for SQL on the
+orders table, not for summaries.
+
+## The bill
+<StepMeta short="The cost" kind="problem" />
+
+<Flow
+  label="When a page changes, its edges are deleted and the chunk is read by the model again"
+  w={24}
+  h={11}
+  nodes={[
+    { id: 'p', label: 'page change', sub: 'P3', x: 0.5, y: 4.3, w: 4.5, h: 2.4, kind: 'client' },
+    { id: 'e', label: 'help_edges', x: 10, y: 0.6, w: 4.5, h: 2.4, kind: 'db' },
+    { id: 'm', label: 'model', x: 10, y: 7.8, w: 4.5, h: 2.4, kind: 'external' },
+  ]}
+  hops={[
+    { from: 'p', to: 'e', label: 'delete old', kind: 'data', note: 'Edges read from the old text may no longer be true.' },
+    { from: 'p', to: 'm', label: 'read again', note: 'Every changed chunk costs another model call, on top of its embedding.' },
+    { from: 'm', to: 'e', label: 'new triples', kind: 'response', note: 'The same text can yield slightly different triples on another run.', set: { e: 'hot' } },
+    { at: 'e', note: 'A wrong edge looks exactly like a right one, and every walk trusts it.', tag: { e: 'review' } },
+  ]}
+/>
+
+What do you pay for a graph? Building it takes **one model call per chunk**: 4 calls for the
+policy, 250 for a help centre of 250 chunks. Embeddings are a separate, cheaper step.
+
+Then you keep it up to date. An upsert keeps the row's `id`, so `ON DELETE CASCADE` does not
+fire. The indexing job must delete that chunk's edges itself, in the same transaction:
+
+```sql
+DELETE FROM help_edges
+WHERE chunk_id = (SELECT id FROM help_chunks WHERE section = 'P3');
+```
+
+It removes 1 edge, `refund covered_by P3`. If the new extraction fails, the walk quietly stops
+finding P3, so test for that.
+
+The quieter cost is trust. A wrong extraction produces no error. It produces a confident path to
+the wrong passage. Hand-added edges also go stale when the shop changes how it works.
+
+## Worth it?
+<StepMeta short="Worth it?" kind="recap" />
+
+<Flow
+  label="Try a larger k, then section links, then repeated search, and build a full graph only if tests still fail"
+  w={24}
+  h={11}
+  nodes={[
+    { id: 'k', label: 'larger k', x: 0.5, y: 0.8, w: 4.5, h: 2.4, kind: 'plain' },
+    { id: 'l', label: 'section links', x: 9.5, y: 0.8, w: 5, h: 2.4, kind: 'plain' },
+    { id: 's', label: 'search again', x: 19, y: 0.8, w: 4.5, h: 2.4, kind: 'plain' },
+    { id: 'g', label: 'full graph', x: 9.5, y: 7.8, w: 5, h: 2.4, kind: 'pattern' },
+  ]}
+  hops={[
+    { from: 'k', to: 'l', label: 'still fails', note: 'A larger k costs tokens but no new code.' },
+    { from: 'l', to: 's', label: 'still fails', note: 'A table saying P4 relates to P3 is a graph of one kind of edge, made by hand.' },
+    { from: 's', to: 'g', label: 'still fails', note: 'Agentic search can ask a second question about refunds by itself.' },
+    { at: 'g', note: 'Build it when your test set shows questions the cheaper steps cannot answer.', tag: { g: 'measured' } },
+  ]}
+/>
+
+Should `shop-ai` have a graph? With 4 policy sections, no: `k = 3` fixes the example. Climb this
+ladder and stop at the first rung that passes your tests:
+
+1. A larger `k`, within the token budget.
+2. A small table of links between sections, maintained by hand.
+3. A second search by the model, as in [Agentic RAG](#/ai/rag-agentic).
+4. An extracted graph with a walk, and summaries for broad questions.
+
+A graph tends to pay off when questions cross many documents that name the same things: parts,
+people, orders, contracts. It rarely pays off for a small set of self-contained help pages.
+
+In short:
+
+- Similar to the question is not the same as needed for the answer.
+- Edges are rows, and each one should say where it came from.
+- Merge names, limit the depth, filter the audience during the walk.
+
+Next, [Evaluating RAG](#/ai/rag-evaluation) shows how to tell whether a change helped.

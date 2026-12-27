@@ -1,0 +1,408 @@
+---
+title: "The Indexing Pipeline"
+order: 4
+group: "Foundations"
+summary: "A repeatable job from page to searchable chunk: what starts it, how it survives failures, how rules get dates, and how you know the index is fresh."
+minutes: 11
+level: intermediate
+status: ready
+learn:
+  - text: The five stages from a page to a stored vector
+    step: 1
+  - text: Starting the job from an event and a schedule
+    step: 2
+  - text: Replacing a page all at once, and running a job twice safely
+    step: 4
+  - text: Storing a rule with the dates it applies
+    step: 7
+  - text: Checking that the index is up to date
+    step: 9
+---
+
+The shop's help pages change. An index built once by hand goes stale, and the assistant quotes
+yesterday's rule.
+
+An **indexing pipeline** is the job that turns a page into searchable chunks, the same way every
+time. This lesson follows one change in `shop-ai`: the page `policy` is published on 2026-12-26,
+and its returns rule `P2` now says 14 days instead of 30. The change and its dates exist only for
+this lesson. The rest of the module keeps 30 days.
+
+It builds on [Loading & Parsing](#/ai/rag-loading-parsing) and [Chunking](#/ai/rag-chunking).
+
+## Five stages
+<StepMeta short="Five stages" kind="idea" />
+
+<Flow
+  label="One policy page passes through load, parse, chunk, embed and store, and only the changed chunk is written"
+  w={24}
+  h={11}
+  nodes={[
+    { id: 'load', label: 'load', x: 0.5, y: 2, w: 4, h: 2.2, kind: 'worker' },
+    { id: 'parse', label: 'parse', x: 9, y: 2, w: 4, h: 2.2, kind: 'worker' },
+    { id: 'chunk', label: 'chunk', x: 17.5, y: 2, w: 4, h: 2.2, kind: 'worker' },
+    { id: 'embed', label: 'embed', x: 17.5, y: 7.5, w: 4, h: 2.2, kind: 'external' },
+    { id: 'store', label: 'store', sub: 'help_chunks', x: 9, y: 7.5, w: 4, h: 2.2, kind: 'db' },
+  ]}
+  hops={[
+    { at: 'load', note: 'Load fetches the published page. Nothing is interpreted yet.', tag: { load: '1 page' } },
+    { from: 'load', to: 'parse', label: 'raw text', kind: 'data', note: 'Parse removes layout and blank lines, so later stages see only content.' },
+    { from: 'parse', to: 'chunk', label: 'clean lines', kind: 'data', note: 'Each policy section becomes one chunk.', tag: { chunk: '4 chunks' } },
+    { from: 'chunk', to: 'embed', label: '1 changed', kind: 'data', note: 'Only P2 differs from what is stored, so only P2 costs an embedding call.' },
+    { from: 'embed', to: 'store', label: 'text + vector', kind: 'data', note: 'The store writes one row. P1, P3 and P4 are untouched.', set: { store: 'good' }, tag: { store: '1 written' } },
+  ]}
+/>
+
+What happens between "the editor pressed publish" and "search finds the new text"? Five stages,
+in order. **Load** fetches the page. **Parse** turns it into clean text. **Chunk** cuts it into
+pieces. **Embed** turns each piece into a vector. **Store** saves text and vector together.
+
+Pass one record along, and let each stage fill in its part. A failure then tells you which stage
+broke, and you can print the record.
+
+```python
+def run(job: Job, pages: dict[str, str], index: Index) -> None:
+    job.raw = pages[job.doc]                                        # load
+    job.lines = [s.strip() for s in job.raw.splitlines() if s.strip()]
+    job.chunks = {line.split()[0]: line for line in job.lines}      # chunk
+    job.changed = {
+        section: text
+        for section, text in job.chunks.items()
+        if index.get((job.doc, section), ('', []))[0] != digest(text)
+    }
+    job.vectors = {s: embed(t) for s, t in job.changed.items()}     # embed
+    for section, text in job.changed.items():                       # store
+        index[(job.doc, section)] = (digest(text), job.vectors[section])
+    print(f'load 1, chunk {len(job.chunks)}, '
+          f'changed {len(job.changed)}, written {len(job.vectors)}')
+```
+
+`Job` is a dataclass with `doc`, `raw`, `lines`, `chunks`, `changed` and `vectors`. `Index` maps
+`(doc, section)` to a hash and a vector. A **hash** is a short fingerprint of a text:
+`digest` is SHA-256 here. `embed` is a stub that returns a made-up 3-number vector.
+
+With the old 30-day page already in `index`, the run prints
+`load 1, chunk 4, changed 1, written 1`.
+
+## What starts the job
+<StepMeta short="Triggers" kind="technique" />
+
+<Flow
+  label="A publish event starts the job at once, and a nightly schedule catches the event that was lost"
+  w={24}
+  h={11}
+  nodes={[
+    { id: 'cms', label: 'help editor', x: 0.5, y: 1, w: 4.5, h: 2.4, kind: 'client' },
+    { id: 'job', label: 'index job', x: 10, y: 4.3, w: 4.5, h: 2.4, kind: 'worker' },
+    { id: 'timer', label: 'schedule', sub: '02:00 daily', x: 0.5, y: 7.6, w: 4.5, h: 2.4, kind: 'worker' },
+    { id: 'idx', label: 'help_chunks', x: 19, y: 4.3, w: 4.5, h: 2.4, kind: 'db' },
+  ]}
+  hops={[
+    { from: 'cms', to: 'job', label: 'published', kind: 'event', note: 'A publish event starts the job within seconds of the change.' },
+    { from: 'job', to: 'idx', label: 'write P2', kind: 'data', note: 'The new text is searchable soon after publishing.', set: { idx: 'good' } },
+    { at: 'cms', note: 'Another day the event is lost: the job was restarting, or the message never arrived.', tag: { cms: 'event lost' }, set: { idx: 'hot' } },
+    { from: 'timer', to: 'job', label: 'every page', kind: 'event', note: 'At night the schedule walks all pages. It does not depend on anyone telling it.' },
+    { from: 'job', to: 'idx', label: 'catch up', kind: 'data', note: 'Unchanged pages cost a hash comparison. The missed one is written.', set: { idx: 'good' } },
+  ]}
+/>
+
+Who tells the job that a page changed? An **event** is a message sent when something happens,
+such as "page `policy` was published". It is fast, but it can be lost.
+
+A **schedule** runs the job at fixed times. It is slow, up to a day behind, but it misses
+nothing. Use both:
+
+| Trigger | Delay | What it can miss |
+|---|---|---|
+| Publish event | seconds | A lost or failed message |
+| Nightly run | up to 24 hours | Nothing that still exists |
+
+The nightly run visits every page, and also removes chunks of pages that were deleted. Because it
+compares hashes, a quiet night embeds nothing. The times here are the shop team's own choice.
+
+## Not inside the request
+<StepMeta short="Use a queue" kind="technique" />
+
+<Flow
+  label="Publishing puts a message on a queue and answers the editor at once, while a worker indexes and retries"
+  w={24}
+  h={11}
+  nodes={[
+    { id: 'ed', label: 'editor', x: 0.5, y: 1, w: 4, h: 2.4, kind: 'client' },
+    { id: 'api', label: 'publish', sub: 'request', x: 9, y: 1, w: 4.5, h: 2.4, kind: 'server' },
+    { id: 'q', label: 'queue', x: 18, y: 1, w: 4.5, h: 2.4, kind: 'queue' },
+    { id: 'w', label: 'worker', x: 18, y: 7.6, w: 4.5, h: 2.4, kind: 'worker' },
+    { id: 'ai', label: 'embedder', x: 9, y: 7.6, w: 4.5, h: 2.4, kind: 'external' },
+  ]}
+  hops={[
+    { from: 'ed', to: 'api', label: 'publish', note: 'The editor saves the new returns rule.' },
+    { from: 'api', to: 'q', label: 'index policy', kind: 'event', note: 'The request only records that work is waiting.' },
+    { from: 'api', to: 'ed', label: 'saved', kind: 'response', note: 'The editor gets an answer at once, even if the embedder is down.', set: { ed: 'good' } },
+    { from: 'q', to: 'w', label: 'policy', kind: 'event', note: 'A worker, a separate process, takes the message.' },
+    { from: 'w', to: 'ai', label: 'embed P2', note: 'The call to another service is slow and can fail.' },
+    { from: 'ai', to: 'w', label: 'timeout', kind: 'error', note: 'The message stays on the queue and is retried later, with a longer wait each time.', set: { ai: 'down' }, tag: { w: 'retry' } },
+  ]}
+/>
+
+Why not index while the editor waits for the publish button? Embedding is a call to another
+service. If it takes 20 seconds or fails, publishing takes 20 seconds or fails.
+
+Put the work on a **queue**, a list of tasks waiting to be done. The request adds a message and
+returns. A **worker**, a process that only handles tasks, picks it up. When a task fails, the
+queue offers it again. After a few failures, move it aside so it does not block the others.
+
+A retry means the same message can be handled twice. Step 5 makes that harmless.
+[Background Jobs](#/backend/background-jobs) covers queues, and
+[the outbox pattern](#/system-design/outbox-in-practice) stops a saved page from losing its
+message.
+
+## All or nothing per page
+<StepMeta short="One transaction" kind="solution" />
+
+<Flow
+  label="Vectors are computed first with no database locks, then the page is replaced in one short transaction"
+  w={24}
+  h={11}
+  nodes={[
+    { id: 'w', label: 'worker', x: 0.5, y: 4.3, w: 4.5, h: 2.4, kind: 'worker' },
+    { id: 'ai', label: 'embedder', x: 10, y: 0.6, w: 4.5, h: 2.4, kind: 'external' },
+    { id: 'tx', label: 'transaction', x: 10, y: 7.8, w: 4.5, h: 2.4, kind: 'server' },
+    { id: 'idx', label: 'help_chunks', sub: 'old page', x: 19, y: 4.3, w: 4.5, h: 2.4, kind: 'db' },
+  ]}
+  hops={[
+    { from: 'w', to: 'ai', label: 'changed text', note: 'All slow work happens before the database is touched.' },
+    { from: 'ai', to: 'w', label: 'vectors', kind: 'response', note: 'If this call fails, nothing was written and search still sees the old page.' },
+    { from: 'w', to: 'tx', label: 'BEGIN', note: 'Only now does a short transaction start. It holds locks for moments.' },
+    { from: 'tx', to: 'idx', label: 'upsert rows', kind: 'data', note: 'Other sessions still see the old rows until the commit.' },
+    { from: 'tx', to: 'idx', label: 'COMMIT', kind: 'response', note: 'All new rows appear at the same moment.', set: { idx: 'good' } },
+  ]}
+/>
+
+What if the job crashes halfway through a page? Search could return the new delivery rule next
+to the old returns rule. A **transaction** prevents that: its writes become visible all
+together at `COMMIT`, or not at all.
+
+Embed first, then write. A transaction that waits for a network call holds its locks for as long
+as the call takes.
+
+```python
+UPSERT = '''
+INSERT INTO help_chunks (doc, section, content, content_hash, embedding)
+VALUES (%s, %s, %s, %s, %s)
+ON CONFLICT (doc, section) DO UPDATE SET content = EXCLUDED.content,
+  content_hash = EXCLUDED.content_hash, embedding = EXCLUDED.embedding
+'''
+
+def store_page(conn: Connection, doc: str, changed: dict[str, str]) -> int:
+    vectors = embed_documents(list(changed.values()))  # slow, no locks yet
+    with conn.transaction():                           # short
+        for (section, text), vector in zip(changed.items(), vectors):
+            conn.execute(UPSERT, (doc, section, text, digest(text),
+                                  np.array(vector)))
+    return len(changed)
+```
+
+`ON CONFLICT` means: if a row for this `doc` and `section` exists, update it. This needs a
+`content_hash` column and a `UNIQUE (doc, section)` constraint named `help_chunks_key`, both added
+with `ALTER TABLE`.
+This key fits one chunk per section. If you split sections, add a `position` column and use
+`UNIQUE (doc, section, position)`, also in `ON CONFLICT`.
+`Connection` comes from `psycopg`, with pgvector's types registered. Sections that vanished from
+the page must be deleted in the same transaction:
+[Loading, Updating & Re-embedding](#/ai/vdb-ingestion-updates).
+
+## Run it twice
+<StepMeta short="Idempotent" kind="technique" />
+
+<Flow
+  label="The first run finds one changed section and writes it, and the second run finds no difference and writes nothing"
+  w={24}
+  h={11}
+  nodes={[
+    { id: 'q', label: 'queue', x: 0.5, y: 4.3, w: 4, h: 2.4, kind: 'queue' },
+    { id: 'w', label: 'worker', x: 9, y: 4.3, w: 4.5, h: 2.4, kind: 'worker' },
+    { id: 'idx', label: 'help_chunks', x: 19, y: 4.3, w: 4.5, h: 2.4, kind: 'db' },
+  ]}
+  hops={[
+    { from: 'q', to: 'w', label: 'policy', kind: 'event', note: 'First delivery of the message.' },
+    { from: 'w', to: 'idx', label: 'compare 4', kind: 'data', note: 'The stored hashes say P2 differs.', tag: { w: '1 changed' } },
+    { from: 'w', to: 'idx', label: 'write P2', kind: 'data', note: 'One row is updated.', set: { idx: 'good' } },
+    { from: 'q', to: 'w', label: 'policy again', kind: 'event', note: 'A retry or the nightly run delivers the same page.' },
+    { from: 'w', to: 'idx', label: 'compare 4', kind: 'data', note: 'All four hashes match now.', tag: { w: '0 changed' } },
+    { at: 'w', note: 'No embedding call, no write. Running the job again costs almost nothing.', set: { w: 'good' } },
+  ]}
+/>
+
+The queue can deliver a message twice, and the nightly run repeats work already done. Is that
+safe? It is if the job is **idempotent**: running it again leaves the same result.
+
+Two things give you that. The **key** `(doc, section)` says which row a chunk belongs to, so a
+second run updates that row and never adds a copy. The **hash** of the text says whether
+anything changed, so an unchanged section is skipped.
+
+Here is the pipeline from step 1, run twice on the new page:
+
+```text
+load 1, chunk 4, changed 1, written 1
+load 1, chunk 4, changed 0, written 0
+```
+
+The second line is the test to keep in your suite. If it ever says `written 4`, something in the
+text changes on every load, such as a timestamp in the page footer. The SQL for keys, hashes and
+upserts is in [Loading, Updating & Re-embedding](#/ai/vdb-ingestion-updates).
+
+## One bad file
+<StepMeta short="Bad files" kind="problem" />
+
+<Flow
+  label="One of 200 pages fails to parse, is recorded and set aside, and the other 199 are indexed"
+  w={24}
+  h={11}
+  nodes={[
+    { id: 'pages', label: '200 pages', x: 0.5, y: 4.3, w: 4.5, h: 2.4, kind: 'db' },
+    { id: 'job', label: 'index job', x: 9.5, y: 4.3, w: 4.5, h: 2.4, kind: 'worker' },
+    { id: 'ok', label: 'help_chunks', x: 19, y: 0.6, w: 4.5, h: 2.4, kind: 'db' },
+    { id: 'failed', label: 'failed list', x: 19, y: 7.8, w: 4.5, h: 2.4, kind: 'queue' },
+    { id: 'team', label: 'shop team', x: 9.5, y: 8.6, w: 4.5, h: 2, kind: 'client' },
+  ]}
+  hops={[
+    { from: 'pages', to: 'job', label: 'all pages', kind: 'data', note: 'The nightly run reads every page.' },
+    { at: 'job', note: 'One page is broken, so parsing it raises an error.', set: { job: 'hot' } },
+    { from: 'job', to: 'failed', label: '1 + reason', kind: 'error', note: 'Record the page and the error, then move on. Its old chunks stay.', tag: { failed: '1 page' } },
+    { from: 'job', to: 'ok', label: '199 pages', kind: 'response', note: 'The good pages are not held back by the bad one.', set: { ok: 'good', job: 'normal' } },
+    { from: 'failed', to: 'team', label: 'report', kind: 'event', note: 'Someone must read the list. A silent failure is a stale answer later.' },
+  ]}
+/>
+
+A scanned page or a broken upload will arrive one day. Should the whole run stop? No. Catch the
+error **per page**, record it, and continue.
+
+A **failed list**, often called a dead-letter queue, holds the page name, the stage and the error
+message. With 200 pages and 1 failure, 199 are indexed tonight.
+
+One failure is a file to fix. Many at once point to a broken parser or a service that is down.
+So set a limit, for example: stop and alert when more than 10 of 200 pages fail. A page that
+suddenly yields 0 chunks counts as a failure too, or the job would delete its good rows.
+
+## Rules with dates
+<StepMeta short="Dated rules" kind="solution" />
+
+<Flow
+  label="Both versions of the returns rule are stored, and the date in the query chooses which one search sees"
+  w={24}
+  h={11}
+  nodes={[
+    { id: 'old', label: 'P2: 30 days', sub: 'to 12-27', x: 0.5, y: 0.8, w: 5, h: 2.4, kind: 'db' },
+    { id: 'new', label: 'P2: 14 days', sub: 'from 12-27', x: 0.5, y: 7.8, w: 5, h: 2.4, kind: 'db' },
+    { id: 'f', label: 'date filter', x: 10, y: 4.3, w: 4.5, h: 2.4, kind: 'worker' },
+    { id: 's', label: 'search', x: 19, y: 4.3, w: 4.5, h: 2.4, kind: 'server' },
+  ]}
+  hops={[
+    { at: 'new', note: 'Published on the 26th, but it applies from the 27th. Both rows exist.', tag: { new: 'waiting' } },
+    { from: 'old', to: 'f', label: 'in force', kind: 'data', note: 'On 2026-12-26 the old rule passes the filter.', set: { old: 'good' } },
+    { from: 'f', to: 's', label: '30 days', kind: 'response', note: 'Search never sees the rule that has not started.' },
+    { from: 'new', to: 'f', label: 'in force', kind: 'data', note: 'At midnight the date changes. No job has to run.', set: { new: 'good', old: 'normal' }, tag: { new: '' } },
+    { from: 'f', to: 's', label: '14 days', kind: 'response', note: 'The same query now returns the new rule only.', set: { s: 'good' } },
+  ]}
+/>
+
+The editor publishes today a rule that applies from tomorrow. Overwrite `P2` now and today's
+customers hear the wrong number. So store **both versions**, each with its dates.
+
+`valid_from` is the first day a row applies. `valid_to` is the first day it no longer does.
+
+```sql
+ALTER TABLE help_chunks
+  ADD COLUMN valid_from date NOT NULL DEFAULT '2000-01-01',
+  ADD COLUMN valid_to   date,
+  DROP CONSTRAINT help_chunks_key,
+  ADD UNIQUE (doc, section, valid_from);
+-- after the old row gets valid_to and the new row is inserted:
+SELECT valid_from, content FROM help_chunks
+WHERE section = 'P2'
+  AND valid_from <= :today
+  AND (valid_to IS NULL OR :today < valid_to);
+```
+
+With `:today` as `2026-12-26` it returns the 30-day row. With `2026-12-27` it returns the 14-day
+row. `:today` stands for a parameter your code passes. The unique key now includes `valid_from`,
+so the upsert's `ON CONFLICT` must name all three columns. Every search needs the same filter.
+
+## Version the recipe
+<StepMeta short="Recipe" kind="technique" />
+
+<Flow
+  label="A new chunker or embedding model fills a second table while search keeps using the first, then search switches"
+  w={24}
+  h={11}
+  nodes={[
+    { id: 'src', label: 'help pages', x: 0.5, y: 4.3, w: 4.5, h: 2.4, kind: 'db' },
+    { id: 'v1', label: 'chunks v1', sub: 'old recipe', x: 10, y: 0.6, w: 4.5, h: 2.4, kind: 'db' },
+    { id: 'v2', label: 'chunks v2', sub: 'new recipe', x: 10, y: 7.8, w: 4.5, h: 2.4, kind: 'db' },
+    { id: 's', label: 'search', x: 19, y: 4.3, w: 4.5, h: 2.4, kind: 'server' },
+  ]}
+  hops={[
+    { from: 's', to: 'v1', label: 'query', note: 'Customers are served from the current index.' },
+    { from: 'src', to: 'v2', label: 'rebuild all', kind: 'data', note: 'The new recipe fills its own table. Mixing both in one would compare unlike vectors.', tag: { v2: 'filling' } },
+    { at: 'v2', note: 'Run the test questions against v2 before anyone depends on it.', set: { v2: 'good' }, tag: { v2: 'tested' } },
+    { from: 's', to: 'v2', label: 'switch', kind: 'event', note: 'One setting changes. Questions are now embedded with the new model too.' },
+    { at: 'v1', note: 'Keep v1 for a while, so you can switch back. New page changes go to both.', tag: { v1: 'way back' } },
+  ]}
+/>
+
+You change the chunk size. Which rows were made the old way? Store the **recipe** in every row:
+the parser version, the chunker version and the embedding model, for example
+`parser 2, chunker 3, voyage-4`.
+
+The hash from step 5 cannot help here. The page text did not change, only what you do with it.
+Compare the recipe too, or a new chunker never reaches unchanged pages.
+
+A new model makes vectors that cannot be compared with old ones. Build the second index beside
+the first and switch when it passes your tests. The database side is in
+[Loading, Updating & Re-embedding](#/ai/vdb-ingestion-updates).
+
+## How fresh is it?
+<StepMeta short="Freshness" kind="recap" />
+
+<Flow
+  label="The publish time of each page is compared with the time it was indexed, and a stale page is reported"
+  w={24}
+  h={11}
+  nodes={[
+    { id: 'pages', label: 'help_pages', sub: 'updated, indexed', x: 0.5, y: 3.6, w: 5.5, h: 2.4, kind: 'db' },
+    { id: 'check', label: 'check', sub: 'every hour', x: 10, y: 3.6, w: 4.5, h: 2.4, kind: 'worker' },
+    { id: 'team', label: 'shop team', x: 19, y: 3.6, w: 4.5, h: 2.4, kind: 'client' },
+    { id: 'q', label: 'queue', x: 10, y: 8.6, w: 4.5, h: 2, kind: 'queue' },
+  ]}
+  hops={[
+    { from: 'pages', to: 'check', label: 'two times', kind: 'data', note: 'For each page: when it changed, and when the job last finished it.' },
+    { at: 'check', note: 'mug-care changed after it was indexed, so its chunks are old.', set: { check: 'hot' }, tag: { check: '1 stale' } },
+    { from: 'check', to: 'team', label: 'mug-care', kind: 'error', note: 'A dashboard or an alert names the page, long before a customer finds it.' },
+    { from: 'check', to: 'q', label: 'index again', kind: 'event', note: 'The fix is safe to run, because the job is idempotent.', set: { check: 'good' } },
+  ]}
+/>
+
+How would you know the job stopped working a week ago? Search still answers, from old text. So
+measure **freshness**: whether each page was indexed after its last change.
+
+Keep a small table, `help_pages`, with `updated_at` from the editor and `indexed_at`, set by the
+job when it finishes a page.
+
+```sql
+SELECT p.doc, count(c.id) AS chunks, p.updated_at, p.indexed_at
+FROM help_pages AS p
+LEFT JOIN help_chunks AS c ON c.doc = p.doc
+GROUP BY p.doc
+HAVING p.indexed_at IS NULL OR p.indexed_at < p.updated_at;
+```
+
+`help_pages.doc` is its primary key. With `policy` indexed one minute after its change and
+`mug-care` changed after its last run, only `mug-care` comes back. The chunk count helps too: a
+page that drops from 4 chunks to 0 is a parser fault, even when the times look fine.
+
+In short:
+
+- Five stages, one record, start from events and a schedule.
+- Run it in a worker, replace a page in one transaction, make it idempotent.
+- Date your rules, version your recipe, watch freshness.
+
+Next, [Retrieval: Which Chunks to Send](#/ai/rag-retrieval) reads what this job wrote.

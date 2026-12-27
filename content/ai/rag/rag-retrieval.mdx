@@ -1,0 +1,418 @@
+---
+title: "Retrieval: Which Chunks to Send"
+order: 5
+group: "Foundations"
+summary: "How many chunks to send, why a score cut-off misleads, what to do with duplicates and with nothing useful, and what to log."
+minutes: 11
+level: intermediate
+status: ready
+learn:
+  - text: What `retrieve()` promises to its callers
+    step: 1
+  - text: Choosing how many chunks to send
+    step: 2
+  - text: Why one score threshold cannot decide what is relevant
+    step: 3
+  - text: Removing duplicates and picking varied chunks
+    step: 5
+  - text: Fitting a token budget and tracing a wrong answer
+    step: 7
+---
+
+The index is built. A customer asks a question. Which chunks do you hand to the model?
+
+Too few and the answer is missing. Too many and it is buried. This lesson writes `retrieve()` for
+`shop-ai` and settles the choices inside it. The vectors have only 3 numbers and are **invented**,
+so you can check every score by hand. Real embeddings have 1,024.
+
+It builds on [The Indexing Pipeline](#/ai/rag-indexing-pipeline) and
+[pgvector in Practice](#/ai/vdb-pgvector).
+
+## The contract
+<StepMeta short="Contract" kind="idea" />
+
+<Flow
+  label="A question goes to retrieve, which searches only customer chunks and returns a list of scored chunks"
+  w={24}
+  h={11}
+  nodes={[
+    { id: 'c', label: 'caller', x: 0.5, y: 5.2, w: 4, h: 2.4, kind: 'server' },
+    { id: 'r', label: 'retrieve', sub: 'k = 4', x: 9, y: 5.2, w: 4.5, h: 2.4, kind: 'pattern' },
+    { id: 'e', label: 'embed_query', x: 9, y: 0.4, w: 4.5, h: 2.2, kind: 'external' },
+    { id: 'db', label: 'help_chunks', x: 19, y: 5.2, w: 4.5, h: 2.4, kind: 'db' },
+  ]}
+  hops={[
+    { from: 'c', to: 'r', label: 'tote question', note: 'The caller passes plain text. It knows nothing about vectors.' },
+    { from: 'r', to: 'e', label: 'question', note: 'The question is embedded as a query, not as a document.' },
+    { from: 'e', to: 'r', label: 'vector', kind: 'response', note: 'This lesson uses a made-up vector of 3 numbers.' },
+    { from: 'r', to: 'db', label: 'customer only', kind: 'data', note: 'The filter is part of the query, so staff text is never read into the program.' },
+    { from: 'db', to: 'r', label: '4 rows', kind: 'response', note: 'Nearest first, each with a score.' },
+    { from: 'r', to: 'c', label: 'list of Chunk', kind: 'response', note: 'The same shape for every caller, whatever happens inside.', set: { c: 'good' } },
+  ]}
+/>
+
+What should the rest of the program see? One function: text in, chunks out. A **chunk** here has
+an `id`, a `section`, its `content` and a `score`. The score is **cosine similarity**, where 1
+means the same direction and higher is closer.
+
+The contract has one more promise: the result is **already filtered**. Callers cannot forget to
+hide staff text.
+
+```python
+@dataclass
+class Chunk:
+    id: int
+    section: str
+    content: str
+    score: float
+
+SQL = '''
+SELECT id, section, content, 1 - (embedding <=> %(q)s) AS score
+FROM help_chunks
+WHERE audience = 'customer'
+ORDER BY embedding <=> %(q)s
+LIMIT %(k)s
+'''
+
+def retrieve(question: str, k: int = 4) -> list[Chunk]:
+    q = np.array(embed_query(question))
+    with connect() as conn:
+        rows = conn.execute(SQL, {'q': q, 'k': k}).fetchall()
+    return [Chunk(*row) for row in rows]
+```
+
+`connect()` returns a `psycopg` connection with pgvector's types registered. `<=>` is cosine
+distance, so `1 -` turns it into similarity. For "Can I return the tote from order 57?" it
+returns P2 0.768, P1 0.64, then P3 and P4 at 0.48 each. A staff note would have scored 0.864, and
+the `WHERE` kept it out.
+
+## How many chunks
+<StepMeta short="Choosing k" kind="technique" />
+
+<Flow
+  label="With one chunk the model sees the wrong postage rule, with three it sees both, and more adds noise"
+  w={24}
+  h={11.5}
+  nodes={[
+    { id: 'q', label: 'who pays?', sub: 'broken mug', x: 0.5, y: 4.3, w: 4.5, h: 2.4, kind: 'client' },
+    { id: 'k1', label: 'k = 1', sub: 'P2', x: 10, y: 0.4, w: 5, h: 2.4, kind: 'plain' },
+    { id: 'k3', label: 'k = 3', sub: 'P2 P4 P1', x: 10, y: 4.3, w: 5, h: 2.4, kind: 'plain' },
+    { id: 'k4', label: 'k = 4', sub: 'P2 P4 P1 P3', x: 10, y: 8.4, w: 5, h: 2.4, kind: 'plain' },
+    { id: 'm', label: 'model', x: 19, y: 4.3, w: 4.5, h: 2.4, kind: 'external' },
+  ]}
+  hops={[
+    { from: 'q', to: 'k1', label: 'top 1', note: 'The nearest chunk is P2, the general returns rule.' },
+    { from: 'k1', to: 'm', label: 'customer pays', kind: 'error', note: 'The model states the opposite of the damaged-items rule.', set: { k1: 'down' } },
+    { from: 'q', to: 'k3', label: 'top 3', note: 'P4 sits in second place and now gets in.' },
+    { from: 'k3', to: 'm', label: 'shop pays', kind: 'response', note: 'Both rules are present, and the model can pick the one for damage.', set: { k3: 'good' } },
+    { from: 'q', to: 'k4', label: 'top 4', note: 'The fourth chunk, P3, is about refunds.' },
+    { from: 'k4', to: 'm', label: 'more tokens', kind: 'data', note: 'No new help here. Each extra chunk costs tokens and competes for attention.' },
+  ]}
+/>
+
+**k** is the number of chunks you ask for. Why not take just the best one? Because the best score
+is not always the right text.
+
+Take "Who pays to send back my broken mug?", with the invented vector `[0.28, 0, 0.96]`:
+
+| Rank | Chunk | Score |
+|---|---|---|
+| 1 | P2 Returns: the customer pays | 0.869 |
+| 2 | P4 Damaged items: the shop pays | 0.768 |
+| 3 | P1 Delivery | 0.224 |
+| 4 | P3 Refunds | 0.168 |
+
+With `k = 1` the model reads only P2 and answers wrongly. With `k = 3` it has P4 too. Going
+higher rarely helps and always costs: 4 chunks of 400 tokens are 1,600 tokens, 10 are 4,000.
+Start with 4, then measure how often the right section is in the top k, as
+[Evaluating RAG](#/ai/rag-evaluation) shows.
+
+## No magic threshold
+<StepMeta short="No threshold" kind="problem" />
+
+<Flow
+  label="A cut-off of 0.8 keeps a useless chunk for Norway and drops the correct chunk for the tote"
+  w={24}
+  h={11}
+  nodes={[
+    { id: 'n', label: 'Norway', sub: 'P1 0.80', x: 0.5, y: 0.8, w: 5, h: 2.4, kind: 'client' },
+    { id: 't', label: 'tote', sub: 'P2 0.768', x: 0.5, y: 7.8, w: 5, h: 2.4, kind: 'client' },
+    { id: 'cut', label: 'keep >= 0.8', x: 10, y: 4.3, w: 5, h: 2.4, kind: 'worker' },
+    { id: 'm', label: 'model', x: 19, y: 4.3, w: 4.5, h: 2.4, kind: 'external' },
+  ]}
+  hops={[
+    { from: 'n', to: 'cut', label: 'P1 0.80', kind: 'data', note: 'No section mentions Norway. P1 is about delivery times, so it sits close.' },
+    { from: 'cut', to: 'm', label: 'P1 passes', kind: 'error', note: 'A chunk with no answer in it gets through.', set: { n: 'hot' } },
+    { from: 't', to: 'cut', label: 'P2 0.768', kind: 'data', note: 'P2 holds exactly the rule the customer needs.' },
+    { at: 'cut', note: 'P2 is below the line, so it is thrown away. The model gets nothing.', set: { t: 'down' }, tag: { cut: 'P2 dropped' } },
+    { at: 'cut', note: 'Raise the line and more right chunks go. Lower it and Norway still passes.', set: { cut: 'hot' } },
+  ]}
+/>
+
+Can you drop every chunk under some score, and keep only the good ones? Try 0.8 on two real
+questions from the shop:
+
+```python
+scores = {
+    'norway': {'P1': 0.8, 'P3': 0.6, 'P2': 0.36, 'P4': 0.0},
+    'tote': {'P2': 0.768, 'P1': 0.64, 'P3': 0.48, 'P4': 0.48},
+}
+
+for name, found in scores.items():
+    print(name, [section for section, s in found.items() if s >= 0.8])
+```
+
+It prints `norway ['P1']` and `tote []`. Both are wrong: Norway has no answer anywhere, and the
+tote question has a good one.
+
+A score says how close two vectors point. It does not say that the text **answers** the
+question. The scale also differs between embedding models and between short and long questions,
+so a number copied from another project means nothing on yours.
+
+## What to do instead
+<StepMeta short="Not covered" kind="solution" />
+
+<Flow
+  label="A loose floor removes junk, the model is told to admit what the sources do not say, and a person is offered"
+  w={24}
+  h={11}
+  nodes={[
+    { id: 'q', label: 'Norway?', x: 0.5, y: 4.3, w: 4.5, h: 2.4, kind: 'client' },
+    { id: 'f', label: 'floor', sub: '0.5', x: 9, y: 8, w: 4, h: 2.4, kind: 'worker' },
+    { id: 'm', label: 'model', x: 17, y: 4.3, w: 4.5, h: 2.4, kind: 'external' },
+    { id: 'p', label: 'person', x: 9, y: 0.4, w: 4.5, h: 1.8, kind: 'client' },
+  ]}
+  hops={[
+    { from: 'q', to: 'f', label: '4 chunks', kind: 'data', note: 'Search returns P1 0.80, P3 0.60, P2 0.36 and P4 0.' },
+    { from: 'f', to: 'm', label: 'P1 and P3', kind: 'data', note: 'The low floor removes only clear junk. It does not decide what answers.', tag: { f: '2 dropped' } },
+    { at: 'm', note: 'The model reads both and finds no rule about countries. It was told to say so.', tag: { m: 'not covered' } },
+    { from: 'm', to: 'q', label: 'not stated', kind: 'response', note: 'An honest answer: the help pages do not say whether we ship to Norway.' },
+    { from: 'q', to: 'p', label: 'offer help', note: 'A person can answer, and the question tells the team what page is missing.', set: { p: 'good' } },
+  ]}
+/>
+
+If a cut-off cannot decide, what does? Three layers, each with its own job.
+
+1. **A loose floor** taken from your own data. A floor is the lowest score you still accept. In
+   the shop's tests the right chunk scores 0.768, 0.856, 0.936 and 0.96, so a floor of 0.5 is
+   safely below all of them. It drops junk and nothing else.
+2. **A better judge**, when you have one. A *reranker* reads question and chunk together and
+   scores the pair: [Hybrid Retrieval & Reranking](#/ai/rag-hybrid-reranking). Its cut-off
+   also needs testing on your questions.
+3. **"Not covered"** as a normal answer. The prompt allows it and offers a person, as the next
+   lesson shows.
+
+If nothing passes the floor, skip the model call and offer the person at once. Add a few
+unanswerable questions, like Norway, to your test set, so you notice when the assistant starts
+inventing.
+
+## Twins
+<StepMeta short="Duplicates" kind="problem" />
+
+<Flow
+  label="The same returns rule from two documents takes two places, and comparing a hash of the text removes one"
+  w={24}
+  h={11.5}
+  nodes={[
+    { id: 'a', label: 'P2', sub: 'policy', x: 0.5, y: 0.8, w: 5, h: 2.4, kind: 'plain' },
+    { id: 'b', label: 'P2 copy', sub: 'shipping-guide', x: 0.5, y: 7.8, w: 5, h: 2.4, kind: 'plain' },
+    { id: 'h', label: 'hash check', x: 10, y: 4.3, w: 5, h: 2.4, kind: 'worker' },
+    { id: 'm', label: 'model', x: 19, y: 4.3, w: 4.5, h: 2.4, kind: 'external' },
+  ]}
+  hops={[
+    { from: 'a', to: 'h', label: '0.856', kind: 'data', note: 'For "I want to send it back", the policy chunk comes first.' },
+    { at: 'h', note: 'Its hash is new, so it is kept.', tag: { h: '1 seen' } },
+    { from: 'b', to: 'h', label: '0.856', kind: 'data', note: 'The guide pasted the same line, so it has the same vector and score.' },
+    { at: 'h', note: 'The hash was seen already. The copy would add tokens and no facts.', set: { b: 'down' } },
+    { from: 'h', to: 'm', label: 'one P2', kind: 'response', note: 'The freed place goes to the next chunk.', set: { m: 'good' } },
+  ]}
+/>
+
+What if two documents say the same thing? A shipping guide copies the returns rule. Both chunks
+have similarity 1 to each other, both score 0.856, and they fill two of your four places.
+
+```python
+def drop_twins(found: list[Chunk]) -> list[Chunk]:
+    seen: set[str] = set()
+    kept = []
+    for chunk in found:
+        words = ' '.join(chunk.content.lower().split())
+        key = hashlib.sha256(words.encode()).hexdigest()
+        if key not in seen:
+            seen.add(key)
+            kept.append(chunk)
+    return kept
+```
+
+Lowercasing and collapsing spaces means a copy with a double space still matches. Given P2, its
+copy and P4, the result is P2 and P4. Ask the search for more than k, say 8, then drop twins and
+keep 4, or you end up short.
+
+This catches only the same words. A rewritten copy needs the next step, or a fix at the source.
+
+## Varied chunks (MMR)
+<StepMeta short="MMR" kind="technique" />
+
+<Flow
+  label="After P2 is chosen, each other chunk is scored for relevance minus similarity to P2, and λ decides who is second"
+  w={24}
+  h={11}
+  nodes={[
+    { id: 'first', label: 'P2 chosen', x: 0.5, y: 4.3, w: 4.5, h: 2.4, kind: 'pattern' },
+    { id: 'half', label: 'λ = 0.5', sub: 'second pick', x: 10, y: 0.6, w: 5, h: 2.4, kind: 'worker' },
+    { id: 'most', label: 'λ = 0.7', sub: 'second pick', x: 10, y: 7.8, w: 5, h: 2.4, kind: 'worker' },
+    { id: 'm', label: 'model', x: 19, y: 4.3, w: 4.5, h: 2.4, kind: 'external' },
+  ]}
+  hops={[
+    { from: 'first', to: 'half', label: 'compare', kind: 'data', note: 'With λ 0.5, being like P2 weighs as much as matching the question.' },
+    { at: 'half', note: 'P1 scores −0.048, the twin −0.072, P3 −0.12, P4 −0.144.', tag: { half: 'P1 wins' } },
+    { from: 'half', to: 'm', label: 'P2, P1', kind: 'response', note: 'The second chunk adds something different.' },
+    { from: 'first', to: 'most', label: 'compare', kind: 'data', note: 'With λ 0.7, relevance counts for more.' },
+    { at: 'most', note: 'Twin 0.299, P4 0.170, P1 0.163, P3 0.072. The copy still wins.', tag: { most: 'twin wins' }, set: { most: 'hot' } },
+  ]}
+/>
+
+**Maximal marginal relevance (MMR)** picks chunks one at a time. Each pick should match the
+question and differ from what you already have. `λ` (lambda), from 0 to 1, sets the balance:
+
+`next = argmax λ·sim(q, d) − (1 − λ)·max sim(d, chosen)`
+
+`argmax` means the candidate with the highest value. For P1: it scores 0.48 against the
+question and 0.576 against P2, so `0.5·0.48 − 0.5·0.576 = −0.048`.
+
+```python
+def mmr(q: np.ndarray, docs: dict[str, np.ndarray], k: int, lam: float):
+    chosen: list[str] = []
+    while docs.keys() - set(chosen) and len(chosen) < k:
+        def value(name: str) -> float:
+            d = docs[name]
+            like = max((d @ docs[c] for c in chosen), default=0.0)
+            return lam * (q @ d) - (1 - lam) * like
+        left = [name for name in docs if name not in chosen]
+        chosen.append(max(left, key=value))
+    return chosen
+```
+
+The vectors have length 1, so `@`, the dot product, is the cosine. With `docs` holding P1 to P4
+and `twin`, `mmr(back, docs, 2, 0.5)` gives `['P2', 'P1']`. With `0.7` it gives
+`['P2', 'twin']`. MMR does not remove exact copies on its own, so drop twins first.
+
+## Fit the budget
+<StepMeta short="Budget" kind="technique" />
+
+<Flow
+  label="Chunks are added in rank order until the next one would exceed 1,600 tokens"
+  w={24}
+  h={10}
+  nodes={[
+    { id: 'list', label: 'ranked list', sub: '5 chunks', x: 0.5, y: 3.8, w: 5, h: 2.4, kind: 'db' },
+    { id: 'box', label: 'budget', sub: '1,600 tokens', x: 10, y: 3.8, w: 5, h: 2.4, kind: 'pattern' },
+    { id: 'm', label: 'model', x: 19, y: 3.8, w: 4.5, h: 2.4, kind: 'external' },
+  ]}
+  hops={[
+    { from: 'list', to: 'box', label: '400 + 380', kind: 'data', note: 'The best chunks go in first.', tag: { box: '780' } },
+    { from: 'list', to: 'box', label: '420 + 390', kind: 'data', note: 'Four chunks fit, with 10 tokens to spare.', tag: { box: '1,590' } },
+    { from: 'list', to: 'box', label: 'fifth: 400', kind: 'error', note: 'It would reach 1,990. It stays out, whole, rather than being cut.', set: { box: 'hot' } },
+    { from: 'box', to: 'm', label: '4 whole', kind: 'response', note: 'Half a rule can mislead more than a missing one.', set: { box: 'good', m: 'good' } },
+  ]}
+/>
+
+Chunks differ in size, so "4 chunks" does not tell you the cost. Set a **token budget**, a
+maximum for all sources together. A *token* is the unit a model reads, often part of a word.
+
+```python
+def fit(found: list[Chunk], sizes: dict[int, int], budget: int = 1600):
+    kept, used = [], 0
+    for chunk in found:
+        if used + sizes[chunk.id] > budget:
+            break
+        kept.append(chunk)
+        used += sizes[chunk.id]
+    return kept, used
+```
+
+`sizes` holds the token count of each chunk, counted once when it is indexed. With sizes 400,
+380, 420, 390 and 400, `fit` keeps the first four and `used` is 1590.
+
+It stops at the first chunk that does not fit, so a weaker, shorter chunk never jumps the queue.
+It never cuts one in the middle.
+
+## Neighbours
+<StepMeta short="Neighbours" kind="technique" />
+
+<Flow
+  label="A rule spans two chunks, so the chunks before and after the hit are fetched by position"
+  w={24}
+  h={11}
+  nodes={[
+    { id: 's', label: 'search hit', sub: 'position 2', x: 0.5, y: 4.3, w: 4.5, h: 2.4, kind: 'pattern' },
+    { id: 'db', label: 'same page', x: 10, y: 0.6, w: 4.5, h: 2.4, kind: 'db' },
+    { id: 'm', label: 'model', x: 19, y: 4.3, w: 4.5, h: 2.4, kind: 'external' },
+  ]}
+  hops={[
+    { at: 's', note: 'A long section was split. The hit holds the condition but not the exception.' },
+    { from: 's', to: 'db', label: 'positions 1, 3', note: 'Ask for the rows just before and after it, in the same document.' },
+    { from: 'db', to: 's', label: 'two chunks', kind: 'response', note: 'These are found by position, not by score.', set: { s: 'good' } },
+    { from: 's', to: 'm', label: '1, 2, 3', kind: 'data', note: 'Send them in page order, so the text reads as written.', set: { m: 'good' } },
+  ]}
+/>
+
+What if the answer starts in one chunk and ends in the next? Search finds one half. Add its
+**neighbours**: the chunk before and the chunk after.
+
+This needs each chunk's place in its page, so add a column with `ALTER TABLE`, such as
+`position int`, filled by the indexing job. Then fetch rows with the same `doc` and
+`position` from 1 below to 1 above. Apply the same `audience` filter, because a neighbour can
+be a staff note.
+
+Three chunks cost up to three times the tokens of one, so count them against the budget. The
+shop's four policy sections stand alone and do not need this. Long manuals do.
+[Chunking](#/ai/rag-chunking) offers another way: search small pieces, send their parent
+section.
+
+## Log it
+<StepMeta short="Log it" kind="recap" />
+
+<Flow
+  label="Each retrieval is logged, so a wrong answer can be traced to the chunks that were sent"
+  w={24}
+  h={11}
+  nodes={[
+    { id: 'r', label: 'retrieve', x: 0.5, y: 4.3, w: 4.5, h: 2.4, kind: 'server' },
+    { id: 'log', label: 'log', x: 10, y: 4.3, w: 4.5, h: 2.4, kind: 'db' },
+    { id: 'team', label: 'shop team', x: 19, y: 4.3, w: 4.5, h: 2.4, kind: 'client' },
+  ]}
+  hops={[
+    { from: 'r', to: 'log', label: 'ids + scores', kind: 'data', note: 'Written for every question, before anyone knows which will go wrong.' },
+    { from: 'team', to: 'log', label: 'why wrong?', note: 'A customer complains about an answer from last week.' },
+    { from: 'log', to: 'team', label: 'sent: P2 only', kind: 'response', note: 'The record shows P4 was never sent. The fault is in search, not the model.', set: { team: 'good' } },
+    { at: 'team', note: 'The question joins the test set, so the fault cannot return unnoticed.', tag: { team: 'new test' } },
+  ]}
+/>
+
+An answer was wrong on Tuesday. What did the model see? Without a log you can only guess, and
+the index may have changed since.
+
+Record one line per retrieval: the question, the chunk ids and scores, `k`, and the **index
+version**, the name of the recipe and table that served it.
+
+```json
+{
+  "question": "Who pays to send back my broken mug?",
+  "k": 1,
+  "index": "chunks-v1",
+  "found": [{ "id": 2, "section": "P2", "score": 0.869 }]
+}
+```
+
+The `k` of 1 explains it: P4 was second and never sent. Questions can hold names and addresses,
+so limit who reads the log and how long you keep it.
+
+In short:
+
+- `retrieve()` returns filtered, scored chunks.
+- Start at 4, drop twins, fit a token budget.
+- A score ranks chunks. It does not prove they answer.
+
+Next, [Grounded Answers](#/ai/rag-grounded-answers) turns these chunks into an answer you can
+check.

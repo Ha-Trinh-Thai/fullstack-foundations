@@ -1,0 +1,447 @@
+---
+title: "Evaluating RAG"
+order: 12
+group: "Quality & Production"
+summary: "Score the search with recall, MRR and nDCG, score the answer with faithfulness, and block changes that make either worse."
+minutes: 10
+level: intermediate
+status: ready
+learn:
+  - text: Testing the search on its own, without a language model
+    step: 1
+  - text: Building a labelled set of questions
+    step: 2
+  - text: Computing recall, precision, MRR and nDCG
+    step: 3
+  - text: Checking that an answer rests on its sources
+    step: 7
+  - text: Knowing how much a score from few cases can move
+    step: 8
+  - text: Blocking a change that lowers the scores
+    step: 10
+---
+
+You change the chunk size. The tote question still works. Did the change help or hurt the other
+questions? Trying a few by hand cannot tell you.
+
+This lesson measures `shop-ai`: first the search, then the answer. The two search setups, **A**
+and **B**, their ranks and all the scores are **invented** so you can check every number by hand.
+General evaluation, with graders and model judges, is in [Evals](#/ai/genai-evals). The new part
+here is scoring **retrieval**.
+
+It builds on [Retrieval](#/ai/rag-retrieval) and [Grounded Answers](#/ai/rag-grounded-answers).
+
+## Two halves, two tests
+<StepMeta short="Two halves" kind="idea" />
+
+<Flow
+  label="A question is searched and the chunks are checked, and only then is the answer checked"
+  w={24}
+  h={11}
+  nodes={[
+    { id: 'q', label: 'question', x: 0.5, y: 4.3, w: 4.5, h: 2.4, kind: 'client' },
+    { id: 's', label: 'search', x: 8, y: 4.3, w: 4, h: 2.4, kind: 'server' },
+    { id: 'c', label: 'chunks', x: 15, y: 4.3, w: 4, h: 2.4, kind: 'db' },
+    { id: 't1', label: 'search test', x: 15, y: 0.1, w: 4.5, h: 2, kind: 'worker' },
+    { id: 'm', label: 'model', x: 15, y: 9, w: 4, h: 2, kind: 'external' },
+  ]}
+  hops={[
+    { from: 'q', to: 's', label: 'search', note: 'The first half is search.' },
+    { from: 's', to: 'c', label: 'top 4', kind: 'response', note: 'It produces a ranked list of chunks.' },
+    { from: 'c', to: 't1', label: 'ids only', kind: 'data', note: 'Stop here to score it: did the right section arrive? No language model is needed.', set: { t1: 'good' } },
+    { from: 'c', to: 'm', label: 'chunks', kind: 'data', note: 'The second half is the model writing from those chunks. It gets its own test.' },
+  ]}
+/>
+
+A wrong answer has two possible sources. Search may not have sent the right chunk. Or the model
+had it and used it badly. One score for the final answer mixes the two.
+
+So test them apart. A **search test** compares the returned section labels with the labels a
+person marked as right. It calls no language model, so it is fast and cheap, and it gives the
+same result while the index stays the same. An **answer test** reads what the model wrote, which needs more care.
+
+Start with search. If the right text does not arrive, no prompt can fix the answer.
+
+## A labelled set
+<StepMeta short="Labelled set" kind="technique" />
+
+<Flow
+  label="A real question becomes a test case with the right sections and whether it can be answered"
+  w={24}
+  h={11}
+  nodes={[
+    { id: 't', label: 'support tickets', x: 0.5, y: 4.3, w: 5, h: 2.4, kind: 'db' },
+    { id: 'p', label: 'person', sub: 'labels it', x: 10, y: 4.3, w: 4.5, h: 2.4, kind: 'client' },
+    { id: 'set', label: 'cases', x: 19, y: 4.3, w: 4.5, h: 2.4, kind: 'pattern' },
+  ]}
+  hops={[
+    { from: 't', to: 'p', label: 'tote?', kind: 'data', note: 'Real questions use the words customers use, not the words of the policy.' },
+    { from: 'p', to: 'set', label: 'P2, yes', kind: 'data', note: 'The label says which section holds the answer.' },
+    { from: 't', to: 'p', label: 'Norway?', kind: 'data', note: 'Some questions have no answer in the help pages.' },
+    { from: 'p', to: 'set', label: 'none, no', kind: 'data', note: 'Keep them: the right behaviour is to say so and offer a person.', set: { set: 'good' } },
+  ]}
+/>
+
+What do you score against? A **labelled set**: questions for which a person has written down the
+right sections, and whether the pages can answer at all.
+
+```python
+from dataclasses import dataclass
+
+@dataclass
+class Case:
+    question: str
+    relevant: set[str]  # sections that hold the answer
+    answerable: bool = True
+
+CASES = [
+    Case('Can I return the tote from order 57?', {'P2'}),
+    Case('My mug arrived broken', {'P4'}),
+    Case('When will my money return?', {'P3'}),
+    Case('Can I return the cap from order 31?', {'P2'}),
+    Case('Do you ship to Norway?', set(), answerable=False),
+]
+print(sum(c.answerable for c in CASES), 'answerable of', len(CASES))
+```
+
+It prints `4 answerable of 5`. Label **sections**, not chunk ids: ids change each time you
+re-chunk, and `P2` does not.
+
+The search scores below use the four answerable questions. Norway has no right section, so it
+is judged on what the assistant says. Real sets need far more than five.
+
+## Recall and precision at k
+<StepMeta short="Recall@k" kind="technique" />
+
+<Flow
+  label="The four returned chunks are compared with the one right section"
+  w={24}
+  h={11}
+  nodes={[
+    { id: 'got', label: 'top 4', sub: 'P4 P2 P3 P1', x: 0.5, y: 4.3, w: 5, h: 2.4, kind: 'server' },
+    { id: 'want', label: 'right', sub: 'P4', x: 0.5, y: 8.6, w: 5, h: 2.2, kind: 'db' },
+    { id: 'm', label: 'count hits', x: 10, y: 4.3, w: 4.5, h: 2.4, kind: 'worker' },
+    { id: 'r', label: 'recall 1.0', x: 19, y: 1, w: 4.5, h: 2.4, kind: 'pattern' },
+    { id: 'p', label: 'precision 0.25', x: 18.5, y: 7.6, w: 5, h: 2.4, kind: 'pattern' },
+  ]}
+  hops={[
+    { from: 'got', to: 'm', label: '4 labels', kind: 'data', note: 'What search returned, in order.' },
+    { from: 'want', to: 'm', label: '1 label', kind: 'data', note: 'What a person said holds the answer.' },
+    { from: 'm', to: 'r', label: '1 of 1', kind: 'response', note: 'Recall asks how much of the needed text arrived.', set: { r: 'good' } },
+    { from: 'm', to: 'p', label: '1 of 4', kind: 'response', note: 'Precision asks how much of what arrived was needed.' },
+  ]}
+/>
+
+How do you turn "did it find it?" into a number? Fix **k**, the number of chunks you keep, then
+count the right ones among them.
+
+- **recall@k** = right sections in the top k / all right sections.
+- **precision@k** = right sections in the top k / k.
+
+```python
+def recall_at(got: list[str], relevant: set[str], k: int) -> float:
+    return len(relevant & set(got[:k])) / len(relevant)
+
+def precision_at(got: list[str], relevant: set[str], k: int) -> float:
+    return len(relevant & set(got[:k])) / k
+
+got = ['P4', 'P2', 'P3', 'P1']
+print(recall_at(got, {'P4'}, 4), precision_at(got, {'P4'}, 4))
+```
+
+It prints `1.0 0.25`. With one right section and `k = 4`, precision can never beat 0.25, so a low
+value is not a fault. Watch recall first: a missing chunk ruins the answer, while an extra one
+mostly costs tokens.
+
+This is a different question from the recall in
+[Approximate Search](#/ai/vdb-ann-recall). There, recall means "the same rows as exact search".
+Here it means "relevant to the question".
+
+## Mean reciprocal rank
+<StepMeta short="MRR" kind="technique" />
+
+<Flow
+  label="For each question the rank of the first right chunk becomes one over the rank, and the four values are averaged"
+  w={24}
+  h={11}
+  nodes={[
+    { id: 'r', label: 'ranks of A', sub: '1, 3, 1, none', x: 0.5, y: 4.3, w: 5.5, h: 2.4, kind: 'db' },
+    { id: 'i', label: '1 / rank', sub: '1, 0.33, 1, 0', x: 10, y: 4.3, w: 5, h: 2.4, kind: 'worker' },
+    { id: 'm', label: 'mean', sub: '0.583', x: 19, y: 4.3, w: 4.5, h: 2.4, kind: 'pattern' },
+  ]}
+  hops={[
+    { from: 'r', to: 'i', label: 'invert', kind: 'data', note: 'Rank 1 is worth 1, rank 2 a half, rank 3 a third.' },
+    { at: 'i', note: 'A right chunk that never showed up is worth 0.', tag: { i: 'none = 0' } },
+    { from: 'i', to: 'm', label: 'average', kind: 'response', note: '(1 + 0.33 + 1 + 0) divided by 4.', set: { m: 'good' } },
+  ]}
+/>
+
+Recall says whether the right chunk is in the list. It does not say **where**. The
+**reciprocal rank** of one question is 1 divided by the rank of the first right chunk.
+**MRR**, mean reciprocal rank, is the average over all questions.
+
+```python
+def mrr(ranks: list[int | None]) -> float:
+    return sum(1 / r for r in ranks if r) / len(ranks)
+
+a = [1, 3, 1, None]  # rank of the right chunk for 4 questions
+b = [1, 2, 2, 4]
+
+print(f'A {mrr(a):.4f}  B {mrr(b):.4f}')
+```
+
+It prints `A 0.5833  B 0.5625`. For A that is `(1 + 1/3 + 1 + 0) / 4`, and for B
+`(1 + 1/2 + 1/2 + 1/4) / 4`. `None` means the right chunk was not found at all. It adds nothing
+to the sum but still counts in the average.
+
+MRR rewards putting the right chunk **first**. It ignores any second right chunk.
+
+## When metrics disagree
+<StepMeta short="A vs B" kind="case" />
+
+<Flow
+  label="A has the higher MRR but B finds the right chunk for every question, so B wins when four chunks are sent"
+  w={24}
+  h={11}
+  nodes={[
+    { id: 'a', label: 'setup A', sub: 'MRR 0.583', x: 0.5, y: 0.8, w: 5, h: 2.4, kind: 'plain' },
+    { id: 'b', label: 'setup B', sub: 'MRR 0.5625', x: 0.5, y: 7.8, w: 5, h: 2.4, kind: 'plain' },
+    { id: 'k', label: 'send 4 chunks', x: 10, y: 4.3, w: 5, h: 2.4, kind: 'worker' },
+    { id: 'm', label: 'model', x: 19, y: 4.3, w: 4.5, h: 2.4, kind: 'external' },
+  ]}
+  hops={[
+    { from: 'a', to: 'k', label: 'recall 0.75', kind: 'data', note: 'A ranks high when it finds the chunk, but misses one question of four.' },
+    { from: 'b', to: 'k', label: 'recall 1.0', kind: 'data', note: 'B ranks a little lower and misses none.' },
+    { from: 'k', to: 'm', label: 'use B', kind: 'response', note: 'The model reads all four, so rank 2 or 4 is good enough. A missed chunk is not.', set: { b: 'good', m: 'good' } },
+    { at: 'a', note: 'If only one chunk were sent, A would win: recall at 1 is 0.5 against 0.25.', tag: { a: 'k = 1' } },
+  ]}
+/>
+
+Which setup is better? It depends on what you do with the list.
+
+| Setup | recall@1 | recall@4 | MRR |
+|---|---|---|---|
+| A | 0.50 | **0.75** | **0.583** |
+| B | 0.25 | **1.00** | **0.5625** |
+
+A has the higher MRR. B has the higher recall@4. `shop-ai` sends 4 chunks, so B is the better
+choice: every question gets its rule. If you showed the reader only the top result, A would win.
+
+Pick the metric that matches **how the list is used**, and decide before you compare. Choosing it
+afterwards, to favour the setup you like, proves nothing. Also read the cases that changed: an
+average hides which question got worse.
+
+## Graded relevance: nDCG
+<StepMeta short="nDCG" kind="technique" />
+
+<Flow
+  label="Each chunk's gain is divided by a discount for its position, summed, and compared with the ideal order"
+  w={24}
+  h={11.5}
+  nodes={[
+    { id: 'o', label: 'returned', sub: 'P4 P2 P3', x: 0.5, y: 0.8, w: 5, h: 2.4, kind: 'server' },
+    { id: 'i', label: 'ideal', sub: 'P4 P3 P2', x: 0.5, y: 7.8, w: 5, h: 2.4, kind: 'db' },
+    { id: 'd', label: 'discount', sub: 'by position', x: 10, y: 4.3, w: 5, h: 2.4, kind: 'worker' },
+    { id: 'n', label: 'nDCG', sub: '0.972', x: 19, y: 4.3, w: 4.5, h: 2.4, kind: 'pattern' },
+  ]}
+  hops={[
+    { from: 'o', to: 'd', label: '3, 1, 2', kind: 'data', note: 'The grades in the order search returned them.' },
+    { from: 'd', to: 'n', label: 'DCG 9.131', kind: 'data', note: 'Each gain is worth less the lower it sits.' },
+    { from: 'i', to: 'd', label: '3, 2, 1', kind: 'data', note: 'The same grades, best first.' },
+    { from: 'd', to: 'n', label: 'IDCG 9.393', kind: 'data', note: 'This is the most any ordering could score.' },
+    { at: 'n', note: 'Dividing gives a value from 0 to 1. Only the order of P2 and P3 cost something.', set: { n: 'good' } },
+  ]}
+/>
+
+What if some chunks matter more than others? Give each a **grade**. For the broken mug that also
+asks about money: P4 is 3, P3 is 2, P2 is 1, P1 is 0.
+
+**DCG** (discounted cumulative gain) adds `(2^grade − 1) / log2(position + 1)` over the list.
+**nDCG** divides it by the DCG of the ideal order.
+
+```python
+from math import log2
+
+def dcg(grades: list[int]) -> float:
+    return sum((2**g - 1) / log2(i + 2) for i, g in enumerate(grades))
+
+got, ideal = [3, 1, 2], [3, 2, 1]  # P4, P2, P3 against P4, P3, P2
+print(f'{dcg(got):.3f} {dcg(ideal):.3f} {dcg(got) / dcg(ideal):.3f}')
+```
+
+It prints `9.131 9.393 0.972`. The three terms of `got` are 7, 0.631 and 1.5. The code uses
+`i + 2` because `enumerate` starts at 0 while positions start at 1.
+
+Use nDCG when you have grades. With one right section per question, recall and MRR say enough.
+
+## Judging the answer
+<StepMeta short="Faithfulness" kind="technique" />
+
+<Flow
+  label="The reply is split into four claims, each is checked against the chunks and facts, and one is not supported"
+  w={24}
+  h={11}
+  nodes={[
+    { id: 'a', label: 'reply', sub: '4 claims', x: 0.5, y: 4.3, w: 4.5, h: 2.4, kind: 'external' },
+    { id: 'j', label: 'judge', x: 10, y: 4.3, w: 4.5, h: 2.4, kind: 'worker' },
+    { id: 'c', label: 'chunks sent', sub: 'P2 + facts', x: 10, y: 0.1, w: 4.5, h: 2, kind: 'db' },
+    { id: 's', label: 'score 0.75', x: 19, y: 4.3, w: 4.5, h: 2.4, kind: 'pattern' },
+  ]}
+  hops={[
+    { from: 'a', to: 'j', label: 'claims', kind: 'data', note: 'Split the reply into single statements that can each be true or false.' },
+    { from: 'c', to: 'j', label: 'evidence', kind: 'data', note: 'The judge sees the chunks and facts that were sent, not the whole help centre.' },
+    { at: 'j', note: 'Three claims are in P2 or the facts. A claim of free return postage is not: P2 says the customer pays.', set: { j: 'hot' }, tag: { j: '1 unsupported' } },
+    { from: 'j', to: 's', label: '3 of 4', kind: 'response', note: 'The score is the share of claims the chunks and facts support.' },
+  ]}
+/>
+
+The right chunk arrived. Is the answer built on it? **Faithfulness** is the share of claims in
+the reply that the sent chunks and facts support:
+supported claims / all claims.
+
+Take the tote reply, an example written for this lesson:
+
+| Claim | In P2 or the given facts? |
+|---|---|
+| Returns are allowed for 30 days after delivery | yes |
+| The tote is on day 16 | yes, computed by code |
+| The item must be unused | yes |
+| Return postage is free | **no** |
+
+The score is 3 / 4 = **0.75**. Faithfulness is not the only check. Also ask:
+
+- **Does it answer the question?** A faithful reply about delivery times does not help Ana.
+- **Does it decline when it should?** For Norway it must say the pages do not cover it.
+
+A person or a second model can judge the claims. Check a model judge against a person first, as
+[Evals](#/ai/genai-evals) describes. [Claude evals](#/ai/claude-evals) shows graders in code.
+
+## Few cases, wide error
+<StepMeta short="Error bars" kind="problem" />
+
+<Flow
+  label="Two scores from 50 cases have ranges that overlap, so the difference may be chance"
+  w={24}
+  h={11}
+  nodes={[
+    { id: 'a', label: 'old: 40 / 50', sub: '0.69 to 0.91', x: 0.5, y: 1, w: 6, h: 2.4, kind: 'plain' },
+    { id: 'b', label: 'new: 42 / 50', sub: '0.74 to 0.94', x: 0.5, y: 7.6, w: 6, h: 2.4, kind: 'plain' },
+    { id: 'c', label: 'compare', x: 13, y: 4.3, w: 5, h: 2.4, kind: 'worker' },
+  ]}
+  hops={[
+    { from: 'a', to: 'c', label: '0.80', kind: 'data', note: 'With 50 cases the true rate could easily be 0.11 higher or lower.' },
+    { from: 'b', to: 'c', label: '0.84', kind: 'data', note: 'Two more cases passed.' },
+    { at: 'c', note: 'The ranges overlap almost entirely. This is not evidence of an improvement.', set: { c: 'hot' }, tag: { c: 'overlap' } },
+    { at: 'c', note: 'Look at which cases changed, and add more of the weak kind.' },
+  ]}
+/>
+
+The score went from 0.80 to 0.84. Is that progress? A score from a sample has a **margin of
+error**: how far it could move with a different sample of questions.
+
+A common estimate for a share `p` of `n` cases, with 95% confidence, is
+`1.96 × sqrt(p(1 − p) / n)`. It is rough when `n` is small or `p` is near 0 or 1.
+
+```python
+from math import sqrt
+
+def margin(passed: int, n: int) -> float:
+    p = passed / n
+    return 1.96 * sqrt(p * (1 - p) / n)
+
+for passed in (40, 42):
+    p, m = passed / 50, margin(passed, 50)
+    print(f'{p:.2f} +/- {m:.2f}  ({p - m:.2f} to {p + m:.2f})')
+```
+
+It prints `0.80 +/- 0.11  (0.69 to 0.91)` and `0.84 +/- 0.10  (0.74 to 0.94)`.
+
+To halve the margin you need **four times** the cases. Comparing the two setups case by case
+helps more: "3 fixed, 1 broken" tells you what changed. Model output also varies between runs,
+so run answer tests more than once.
+
+## Find the stage
+<StepMeta short="Find stage" kind="technique" />
+
+<Flow
+  label="A failing case is checked at the index, then the first 50, then the top 4, then the answer"
+  w={24}
+  h={11}
+  nodes={[
+    { id: 'i', label: 'indexed?', x: 0.5, y: 0.8, w: 4.5, h: 2.4, kind: 'db' },
+    { id: 'f', label: 'in first 50?', x: 9.5, y: 0.8, w: 5, h: 2.4, kind: 'worker' },
+    { id: 't', label: 'in top 4?', x: 19, y: 0.8, w: 4.5, h: 2.4, kind: 'worker' },
+    { id: 'u', label: 'used?', x: 19, y: 7.8, w: 4.5, h: 2.4, kind: 'external' },
+  ]}
+  hops={[
+    { from: 'i', to: 'f', label: 'yes', note: 'If no chunk holds the rule, fix loading, parsing or chunking.' },
+    { from: 'f', to: 't', label: 'yes', note: 'If search cannot find it in 50, fix the embedding, the query or add keywords.' },
+    { from: 't', to: 'u', label: 'yes', note: 'If it is in 50 but not in 4, rerank or send more chunks.' },
+    { at: 'u', note: 'It reached the model and was ignored or misread, so fix the prompt or the model.', set: { u: 'hot' } },
+  ]}
+/>
+
+A case fails. Where do you start? Walk the pipeline and stop at the **first** "no".
+
+| Check | If no, look at |
+|---|---|
+| Is the rule in any stored chunk? | loading, parsing, chunking |
+| Is that chunk in the first 50 results? | embedding, query rewriting, keywords |
+| Is it in the 4 sent? | reranking, `k`, duplicates |
+| Does the answer use it correctly? | prompt, model, checks |
+
+The order matters. Changing the prompt cannot help when the chunk never arrived, and reranking
+cannot find what the first 50 did not contain.
+
+This needs the log from [Retrieval](#/ai/rag-retrieval): the question, ids and scores for that
+answer. [Hybrid Retrieval & Reranking](#/ai/rag-hybrid-reranking) covers the middle two rows.
+
+## Gate the changes
+<StepMeta short="Gate" kind="solution" />
+
+<Flow
+  label="A new chunk size runs the same test set, recall falls below the bar and the pull request is blocked"
+  w={24}
+  h={11}
+  nodes={[
+    { id: 'pr', label: 'pull request', sub: 'chunk size', x: 0.5, y: 4.3, w: 5, h: 2.4, kind: 'client' },
+    { id: 'ci', label: 'run the set', x: 10, y: 4.3, w: 4.5, h: 2.4, kind: 'worker' },
+    { id: 'main', label: 'main branch', x: 19, y: 4.3, w: 4.5, h: 2.4, kind: 'server' },
+  ]}
+  hops={[
+    { from: 'pr', to: 'ci', label: 'push', note: 'Run the same cases for every change to chunking, the model or the prompt.' },
+    { at: 'ci', note: 'recall@4 is 0.75 and the bar is 0.9, so the test fails.', set: { ci: 'down' }, tag: { ci: 'recall 0.75' } },
+    { from: 'ci', to: 'pr', label: 'blocked', kind: 'error', note: 'The change does not merge until the case is fixed.', set: { pr: 'hot' } },
+    { from: 'pr', to: 'ci', label: 'fix', note: 'The new attempt finds all four.', set: { ci: 'good' }, tag: { ci: 'recall 1.0' } },
+    { from: 'ci', to: 'main', label: 'merge', kind: 'response', note: 'Now the change can ship.', set: { main: 'good', pr: 'normal' } },
+  ]}
+/>
+
+How do you keep the gains? Make the search test a normal test that blocks a merge. A **gate** is
+a check that must pass before a change goes out.
+
+```python
+RANKS = {'tote': 1, 'broken': 2, 'money': 2, 'cap 31': 4}  # from a search run
+
+def recall_at_4() -> float:
+    return sum(r is not None and r <= 4 for r in RANKS.values()) / len(RANKS)
+
+def test_recall_at_4() -> None:
+    assert recall_at_4() >= 0.9, f'recall@4 is {recall_at_4():.2f}'
+```
+
+Running `pytest` on it prints `1 passed`. Replace one rank with `None` and it fails with
+`recall@4 is 0.75`. In the real test, `RANKS` comes from calling `retrieve()` on each case.
+[pytest](#/python/py-pytest) covers the tool.
+
+Set the bar from today's score, not from a wish. Raise it as the system improves. Add every
+real failure to the set, and keep the answer tests, which cost model calls, for a nightly or
+pre-release run.
+
+In short:
+
+- Test search without a language model, then test the answer.
+- recall@k, MRR and nDCG answer different questions. Choose by how you use the list.
+- Few cases mean a wide margin, so read the cases, not only the average.
+
+Next, [Security & Permissions](#/ai/rag-security-permissions) covers who may see what.
