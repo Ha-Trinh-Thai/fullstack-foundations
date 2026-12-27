@@ -1,0 +1,405 @@
+---
+title: "Filtering by Metadata"
+order: 9
+group: "Working with Data"
+summary: "Combine WHERE with nearest neighbours without losing results or leaking rows: iterative scans, B-trees, partial indexes and server-side filters."
+minutes: 10
+level: intermediate
+status: ready
+learn:
+  - text: Why filtering after the search returns too few rows
+    step: 2
+  - text: How an HNSW index meets a WHERE clause, and what iterative scans change
+    step: 4
+  - text: When a B-tree on the filter column beats the graph
+    step: 6
+  - text: Partial indexes and partitions for filters with few values
+    step: 7
+  - text: Why the server, not the model or browser, sets access filters
+    step: 9
+---
+
+The shop now keeps staff notes in the same table as the help pages. Ana, a customer, must never
+see them. **Metadata** is the set of ordinary columns next to a vector, such as `audience` or
+`language`. This lesson combines them with nearest-neighbour search.
+
+It builds on [pgvector in Practice](#/ai/vdb-pgvector). The vectors are invented, 3 numbers long.
+All SQL ran on pgvector 1.0.
+
+## The wrong first hit
+<StepMeta short="Staff note" kind="problem" />
+
+<Flow
+  label="Ana asks to send something back and the search ranks a staff note above the returns policy"
+  w={24}
+  h={10}
+  nodes={[
+    { id: 'ana', label: 'Ana', x: 0.5, y: 3.8, w: 4, h: 2.4, kind: 'client' },
+    { id: 'search', label: 'search', x: 8.5, y: 3.8, w: 4.5, h: 2.4, kind: 'worker' },
+    { id: 's1', label: 'S1 staff note', sub: '0.928', x: 17.5, y: 0.6, w: 6, h: 2.4, kind: 'plain' },
+    { id: 'p2', label: 'P2 Returns', sub: '0.856', x: 17.5, y: 7, w: 6, h: 2.4, kind: 'plain' },
+  ]}
+  hops={[
+    { from: 'ana', to: 'search', label: 'send it back', note: 'The question is embedded and searched over every row.' },
+    { from: 'search', to: 's1', label: 'rank 1', kind: 'error', note: 'The staff note is about postage, so it sits closest to the question.', set: { s1: 'hot' } },
+    { from: 'search', to: 'p2', label: 'rank 2', kind: 'data', note: 'The rule Ana needs comes second.' },
+    { at: 's1', note: 'Nothing in the distance says who may read a row. That is a column.', tag: { s1: 'staff only' } },
+  ]}
+/>
+
+Add one staff note with its own audience:
+
+```sql
+INSERT INTO help_chunks (doc, section, content, audience, embedding)
+VALUES ('staff-notes', 'S1', 'S1 Goodwill. Staff may refund the postage on '
+  'a late order without approval.', 'staff', '[0.48,0.36,0.8]');
+
+SELECT section, audience, 1 - (embedding <=> '[0.6,0,0.8]') AS score
+FROM help_chunks
+ORDER BY embedding <=> '[0.6,0,0.8]'
+LIMIT 3;
+-- S1  staff     0.928
+-- P2  customer  0.856
+-- P4  customer  0.640
+```
+
+Scores are rounded. The vector is Ana's "I want to send it back". The staff note wins, and it says
+staff may refund postage without approval. Sent to the model, that becomes a promise to Ana.
+
+## Filter after
+<StepMeta short="Filter after" kind="problem" />
+
+<Flow
+  label="Taking the top three and then dropping the staff row leaves only two chunks"
+  w={24}
+  h={10}
+  nodes={[
+    { id: 'all', label: 'help_chunks', sub: '5 rows', x: 0.5, y: 3.8, w: 5, h: 2.4, kind: 'db' },
+    { id: 'top', label: 'top 3', sub: 'S1 P2 P4', x: 10, y: 3.8, w: 4.5, h: 2.4, kind: 'plain' },
+    { id: 'out', label: 'filtered', sub: 'P2 P4', x: 19, y: 3.8, w: 4.5, h: 2.4, kind: 'client' },
+  ]}
+  hops={[
+    { from: 'all', to: 'top', label: 'LIMIT 3', kind: 'data', note: 'The database picks the three nearest rows, staff or not.' },
+    { from: 'top', to: 'out', label: 'drop staff', note: 'Your code removes S1 afterwards.', set: { top: 'hot' } },
+    { at: 'out', note: 'You asked for 3 and got 2. P1 was never fetched.', tag: { out: 'one short' } },
+  ]}
+/>
+
+The first idea is to search, then throw away what the user may not see:
+
+```python
+sql = '''SELECT section, audience FROM help_chunks
+ORDER BY embedding <=> %(q)s LIMIT 3'''
+rows = conn.execute(sql, {'q': back}).fetchall()
+print([s for s, audience in rows if audience == 'customer'])
+# ['P2', 'P4']
+```
+
+`back` is the array `[0.6, 0, 0.8]`. You wanted 3 chunks and got 2, because S1 used up a slot.
+With a stricter filter, all 3 slots can go to rows you must drop, and the answer is empty
+although good chunks exist.
+
+Fetching `LIMIT 30` and keeping 3 only moves the problem. You still cannot say how many are
+enough.
+
+## Filter first
+<StepMeta short="Filter first" kind="solution" />
+
+<Flow
+  label="The WHERE clause removes staff rows first and the three nearest of the remaining four are returned"
+  w={24}
+  h={10}
+  nodes={[
+    { id: 'all', label: 'help_chunks', sub: '5 rows', x: 0.5, y: 3.8, w: 5, h: 2.4, kind: 'db' },
+    { id: 'where', label: 'WHERE', sub: '4 rows', x: 10, y: 3.8, w: 4.5, h: 2.4, kind: 'worker' },
+    { id: 'out', label: 'top 3', sub: 'P2 P4 P1', x: 19, y: 3.8, w: 4.5, h: 2.4, kind: 'client' },
+  ]}
+  hops={[
+    { from: 'all', to: 'where', label: 'every row', kind: 'data', note: 'The filter runs inside the query, before the limit.' },
+    { from: 'where', to: 'out', label: 'rank 4 rows', kind: 'response', note: 'Distances are computed only for allowed rows.', set: { out: 'good' } },
+    { at: 'out', note: 'Three asked, three returned, and S1 never left the database.', tag: { out: '3 of 3' } },
+  ]}
+/>
+
+Put the condition into the query itself:
+
+```sql
+SELECT section, 1 - (embedding <=> '[0.6,0,0.8]') AS score
+FROM help_chunks
+WHERE audience = 'customer'
+ORDER BY embedding <=> '[0.6,0,0.8]'
+LIMIT 3;
+-- P2  0.856
+-- P4  0.640
+-- P1  0.480
+```
+
+Three rows, all allowed. On a table this small Postgres reads every row, filters, and sorts what
+is left. This is **exact** search: it cannot miss a neighbour.
+
+It stays exact as long as Postgres does not use a vector index. With one, the order of work
+changes, as the next step shows.
+
+## Inside an index
+<StepMeta short="Inside HNSW" kind="problem" />
+
+<Flow
+  label="The graph walk returns forty candidates, the filter removes most of them, and fewer than five rows remain"
+  w={24}
+  h={10}
+  nodes={[
+    { id: 'graph', label: 'HNSW walk', sub: '40 candidates', x: 0.5, y: 3.8, w: 5.5, h: 2.4, kind: 'db' },
+    { id: 'filter', label: 'filter', sub: '10% pass', x: 10, y: 3.8, w: 4.5, h: 2.4, kind: 'worker' },
+    { id: 'out', label: 'LIMIT 5', sub: '3 rows', x: 19, y: 3.8, w: 4.5, h: 2.4, kind: 'client' },
+  ]}
+  hops={[
+    { from: 'graph', to: 'filter', label: '40 rows', kind: 'data', note: 'The graph knows distances only. It cannot see the audience column.' },
+    { at: 'filter', note: 'The filter runs on what the walk hands over. 37 of 40 fail it here.', set: { filter: 'hot' }, tag: { filter: '37 removed' } },
+    { from: 'filter', to: 'out', label: '3 rows', kind: 'error', note: 'No error, only a short result.', set: { out: 'down' } },
+  ]}
+/>
+
+An HNSW search collects `hnsw.ef_search` candidates, 40 by default. The `WHERE` clause is applied
+to them **afterwards**. If 10% of rows match, expect about 40 × 10% = 4 rows, for a `LIMIT 5`.
+
+To see it, take a test table `many` with 100,000 random vectors, of which every tenth has
+`audience = 'staff'`, and an HNSW index. **Iterative index scans** are on by default since
+pgvector 1.0. Switch them off to get the older behaviour:
+
+```sql
+BEGIN;
+SET LOCAL hnsw.iterative_scan = off;
+SELECT id FROM many WHERE audience = 'staff'
+ORDER BY embedding <=> '[0.6,0,0.8]' LIMIT 5;
+COMMIT;
+```
+
+`EXPLAIN ANALYZE` of that query showed:
+
+```text
+Limit (actual rows=3 loops=1)
+  ->  Index Scan using many_hnsw on many (actual rows=3 loops=1)
+        Order By: (embedding <=> '[0.6,0,0.8]'::vector)
+        Filter: (audience = 'staff'::text)
+        Rows Removed by Filter: 37
+```
+
+3 kept plus 37 removed makes the 40 candidates. Over 100 random questions, the same query returned
+3.6 rows on average, and often fewer than 5.
+
+## Iterative scans
+<StepMeta short="Iterative" kind="technique" />
+
+<Flow
+  label="The scan keeps asking the graph for more rows until five match or it reaches the scan limit"
+  w={24}
+  h={11}
+  nodes={[
+    { id: 'graph', label: 'HNSW index', x: 0.5, y: 4.3, w: 5, h: 2.4, kind: 'db' },
+    { id: 'filter', label: 'filter', x: 10, y: 4.3, w: 4.5, h: 2.4, kind: 'worker' },
+    { id: 'full', label: '5 found', sub: 'audience', x: 19, y: 0.6, w: 4.5, h: 2.4, kind: 'client' },
+    { id: 'cap', label: '1 found', sub: 'rare doc', x: 19, y: 8, w: 4.5, h: 2.4, kind: 'client' },
+  ]}
+  hops={[
+    { from: 'graph', to: 'filter', label: 'first batch', kind: 'data', note: 'The same first candidates as before.' },
+    { from: 'filter', to: 'graph', label: 'more, please', note: 'Too few passed, so the scan continues where it stopped.' },
+    { from: 'filter', to: 'full', label: '10% match', kind: 'response', note: 'A common value fills the limit after a few more rows.', set: { full: 'good' } },
+    { from: 'filter', to: 'cap', label: '0.01% match', kind: 'error', note: 'A rare value is not found before the scan gives up at about 20,000 tuples.', set: { cap: 'hot' } },
+  ]}
+/>
+
+What if the scan could continue? That is what an **iterative scan** does: when too few rows pass
+the filter, it asks the graph for the next ones. `SHOW hnsw.iterative_scan` returns
+`strict_order`: results stay in exact distance order.
+
+The same query as before now returns all 5 rows, removing 40 on the way. There is still a brake:
+`hnsw.max_scan_tuples`, 20,000 by default (a **tuple** is one stored row version), and a memory limit.
+
+Give 10 of the 100,000 rows `doc = 'rare'`, and ask for 5 of them:
+
+```sql
+SELECT id FROM many WHERE doc = 'rare'
+ORDER BY embedding <=> '[0.6,0,0.8]' LIMIT 5;
+-- with the HNSW index: 1 row, after 20,033 rows removed
+```
+
+By estimate, 20,000 visited tuples out of 100,000 meet about 2 of the 10 matches. Here it found 1,
+and over 30 random questions the average was 1.7.
+
+To force this plan on the test table, the run set `enable_seqscan = off`. The next step
+is a better fix than raising the limit.
+
+## Few matches
+<StepMeta short="B-tree" kind="technique" />
+
+<Flow
+  label="A B-tree finds the ten matching rows and their distances are sorted exactly"
+  w={24}
+  h={10}
+  nodes={[
+    { id: 'query', label: 'doc = rare', x: 0.5, y: 3.8, w: 4.5, h: 2.4, kind: 'plain' },
+    { id: 'btree', label: 'B-tree', sub: 'on doc', x: 9, y: 3.8, w: 4.5, h: 2.4, kind: 'db' },
+    { id: 'sort', label: 'exact sort', sub: '10 rows', x: 18.5, y: 3.8, w: 5, h: 2.4, kind: 'worker' },
+  ]}
+  hops={[
+    { from: 'query', to: 'btree', label: 'filter first', note: 'A B-tree jumps to the matching rows without reading the rest.' },
+    { from: 'btree', to: 'sort', label: '10 rows', kind: 'data', note: 'Ten distances are cheap to compute and sort.' },
+    { at: 'sort', note: 'All 5 rows, and the true nearest ones. No graph was needed.', set: { sort: 'good' }, tag: { sort: '5 of 5' } },
+  ]}
+/>
+
+When a filter leaves only a few rows, you do not need an approximate index at all. Give Postgres an
+ordinary index on the filter column:
+
+```sql
+CREATE INDEX many_doc_idx ON many (doc);
+ANALYZE many;
+
+EXPLAIN (COSTS OFF) SELECT id FROM many WHERE doc = 'rare'
+ORDER BY embedding <=> '[0.6,0,0.8]' LIMIT 5;
+-- Limit
+--   ->  Sort
+--         Sort Key: ((embedding <=> '[0.6,0,0.8]'::vector))
+--         ->  Index Scan using many_doc_idx on many
+--               Index Cond: (doc = 'rare'::text)
+```
+
+The planner now takes the B-tree, then sorts 10 distances exactly. The query returns 5 rows. It
+chose this itself, because the planner estimates how many rows each condition keeps.
+
+[Database indexes](#/backend/indexes) explains how a B-tree works.
+
+## Few values, many values
+<StepMeta short="Per value" kind="technique" />
+
+<Flow
+  label="One partial graph per audience holds only matching rows, so the filter cannot empty the result"
+  w={24}
+  h={11}
+  nodes={[
+    { id: 'q', label: 'staff search', x: 0.5, y: 4.3, w: 5, h: 2.4, kind: 'client' },
+    { id: 'plan', label: 'planner', x: 9.5, y: 4.3, w: 4.5, h: 2.4, kind: 'worker' },
+    { id: 'staff', label: 'staff graph', x: 18.5, y: 0.6, w: 5, h: 2.4, kind: 'pattern' },
+    { id: 'cust', label: 'customer graph', x: 18.5, y: 8, w: 5, h: 2.4, kind: 'db' },
+  ]}
+  hops={[
+    { from: 'q', to: 'plan', label: 'WHERE staff', note: 'The condition in the query matches the condition of one index.' },
+    { from: 'plan', to: 'staff', label: 'only this', kind: 'data', note: 'Every node in this graph passes the filter.', set: { staff: 'good' } },
+    { from: 'plan', to: 'q', label: '5 rows', kind: 'response', note: 'Nothing is thrown away, so the limit is filled.' },
+  ]}
+/>
+
+For a column with **few distinct values**, build one graph per value. A **partial index** covers
+only the rows that match its `WHERE`:
+
+```sql
+CREATE INDEX many_staff_hnsw ON many
+USING hnsw (embedding vector_cosine_ops)
+WHERE audience = 'staff';
+```
+
+`EXPLAIN` then shows `Index Scan using many_staff_hnsw`, with no `Filter` line. For **many
+values**, such as one per shop, use a partitioned table instead: one table part per value, each
+with its own index.
+
+```sql
+CREATE TABLE parts (audience text NOT NULL, embedding vector(3) NOT NULL)
+PARTITION BY LIST (audience);
+CREATE TABLE parts_staff PARTITION OF parts FOR VALUES IN ('staff');
+CREATE INDEX ON parts USING hnsw (embedding vector_cosine_ops);
+-- WHERE audience = 'staff' scans only parts_staff_embedding_idx
+```
+
+The index on the parent is created on every part.
+
+<Callout kind="watch-out">The planner must know the value to pick a partial index. In a prepared
+statement, Postgres may reuse one **generic plan** made without the value, and then `audience = $1` cannot
+use it. Write such a condition as fixed text that your code chooses.</Callout>
+
+## Useful columns
+<StepMeta short="Columns" kind="idea" />
+
+<Flow
+  label="A question splits into exact conditions for WHERE and a meaning for the vector search"
+  w={24}
+  h={11}
+  nodes={[
+    { id: 'q', label: 'question', x: 0.5, y: 4.3, w: 4.5, h: 2.4, kind: 'client' },
+    { id: 'where', label: 'WHERE', sub: 'en, today', x: 9.5, y: 0.6, w: 5, h: 2.4, kind: 'worker' },
+    { id: 'vec', label: 'vector', sub: 'the meaning', x: 9.5, y: 8, w: 5, h: 2.4, kind: 'worker' },
+    { id: 'rows', label: 'ranked rows', x: 18.5, y: 4.3, w: 5, h: 2.4, kind: 'db' },
+  ]}
+  hops={[
+    { from: 'q', to: 'where', label: 'who, when', note: 'Facts with a yes or no answer go to a typed column.' },
+    { from: 'q', to: 'vec', label: 'what about', note: 'Only the meaning goes into the vector.' },
+    { from: 'where', to: 'rows', label: 'allowed', kind: 'data', note: 'The filter decides which rows may appear.' },
+    { from: 'vec', to: 'rows', label: 'closest', kind: 'data', note: 'Distance orders the rows that remain.', set: { rows: 'good' } },
+  ]}
+/>
+
+Which columns are worth adding? The ones with an **exact** answer: `audience`, `doc`, `language`,
+and the dates a rule is valid. Give each a real type. Add these with `ALTER TABLE`:
+
+```sql
+ALTER TABLE help_chunks
+  ADD COLUMN language text NOT NULL DEFAULT 'en',
+  ADD COLUMN valid_from date NOT NULL DEFAULT '2026-01-01',
+  ADD COLUMN valid_to date;  -- first day the rule no longer applies
+
+SELECT section FROM help_chunks
+WHERE audience = 'customer' AND language = 'en'
+  AND valid_from <= DATE '2026-12-26'
+  AND (valid_to IS NULL OR valid_to > DATE '2026-12-26')
+ORDER BY embedding <=> '[0.6,0,0.8]' LIMIT 3;
+-- P2, P4, P1
+```
+
+**A date rule is a filter, never similarity.** An embedding does not know that a rule expired
+yesterday. Two returns rules, old and new, can have almost the same vector.
+
+## Filters are not optional
+<StepMeta short="Server side" kind="solution" />
+
+<Flow
+  label="The server takes the audience from the session and ignores the value the browser sends"
+  w={24}
+  h={10}
+  nodes={[
+    { id: 'browser', label: 'browser', x: 0.5, y: 3.8, w: 4.5, h: 2.4, kind: 'client' },
+    { id: 'server', label: 'shop-ai', sub: 'session: Ana', x: 9.5, y: 3.8, w: 5, h: 2.4, kind: 'server' },
+    { id: 'pg', label: 'help_chunks', x: 19, y: 3.8, w: 4.5, h: 2.4, kind: 'db' },
+  ]}
+  hops={[
+    { from: 'browser', to: 'server', label: 'audience=staff', kind: 'error', note: 'Anyone can edit a request. This value proves nothing.' },
+    { at: 'server', note: 'The server ignores it and reads the role from the logged-in session.', tag: { server: 'customer' } },
+    { from: 'server', to: 'pg', label: 'fixed WHERE', kind: 'data', note: 'The condition is chosen from a short list in the code.' },
+    { from: 'pg', to: 'server', label: 'P2 P4 P1', kind: 'response', note: 'No staff row is ever read into the prompt.', set: { server: 'good' } },
+  ]}
+/>
+
+Who decides the filter? **The server**, from the logged-in user. Never the model, and never a
+field in the request body. A model can be talked into anything, and a browser can send anything.
+
+```python
+ALLOWED = {
+    'customer': "audience = 'customer'",
+    'staff': "audience IN ('customer', 'staff')",
+}
+
+
+def search(conn, q, role: str, k: int = 3) -> list[str]:
+    where = ALLOWED.get(role, ALLOWED['customer'])
+    sql = f'''SELECT section FROM help_chunks WHERE {where}
+              ORDER BY embedding <=> %(q)s LIMIT %(k)s'''
+    return [s for (s,) in conn.execute(sql, {'q': q, 'k': k})]
+```
+
+`role` comes from the session. It only selects one of two fixed strings, so user text never
+enters the SQL. For `back`, `'customer'` gives `['P2', 'P4', 'P1']`, `'staff'` gives
+`['S1', 'P2', 'P4']`, and an unknown role gets the customer view.
+
+From here on, the customer-facing `retrieve()` adds `WHERE audience = 'customer'`. A database can
+also enforce this with row-level security, covered in
+[RAG security](#/ai/rag-security-permissions).
+
+Next, [Hybrid Search](#/ai/vdb-hybrid-search) finds exact words that vectors miss.

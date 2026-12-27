@@ -1,0 +1,415 @@
+---
+title: "Quantization: Smaller Vectors"
+order: 7
+group: "Indexes"
+summary: "Store fewer bits per number, search the small copy, then rescore with the original."
+minutes: 12
+level: advanced
+status: ready
+learn:
+  - text: How much memory a million vectors need in each format
+    step: 1
+  - text: How eight-bit, one-bit and product codes shrink a vector
+    step: 4
+  - text: How to search with codes and then rescore with full vectors
+    step: 7
+  - text: Why cutting dimensions is different from cutting bits
+    step: 8
+  - text: Which format to pick, and why to measure recall again
+    step: 9
+---
+
+A `shop-ai` vector is 1,024 numbers of 4 bytes each. Four help chunks are nothing. A million chunks are
+about 4 GB of vectors before any index. An [HNSW](#/ai/vdb-hnsw) or [IVF](#/ai/vdb-ivf) search is fast
+only while the data it reads stays in memory.
+
+**Quantization** means storing each number with fewer bits. The copy is smaller and a little less exact.
+This lesson works out what you save and what you lose.
+
+## The bill
+<StepMeta short="The bill" kind="problem" />
+
+<Flow
+  label="A million vectors in three formats against a 4 GB memory budget"
+  w={24}
+  h={11}
+  nodes={[
+    { id: 'v', label: 'vector', sub: '4.10 GB', x: 0.5, y: 0.8, w: 6, h: 2, kind: 'db' },
+    { id: 'h', label: 'halfvec', sub: '2.06 GB', x: 0.5, y: 4.5, w: 6, h: 2, kind: 'db' },
+    { id: 'b', label: 'bit', sub: '0.14 GB', x: 0.5, y: 8.2, w: 6, h: 2, kind: 'db' },
+    { id: 'ram', label: 'memory', sub: '4 GB free', x: 17, y: 4.5, w: 6, h: 2, kind: 'cache' },
+  ]}
+  hops={[
+    { from: 'v', to: 'ram', label: '4.10 GB', kind: 'error', note: 'Full vectors alone do not fit, before links or rows.', set: { ram: 'down' }, tag: { ram: 'too big' } },
+    { from: 'h', to: 'ram', label: '2.06 GB', kind: 'data', note: 'Half precision halves the bill.', set: { ram: 'normal' }, tag: { ram: 'fits' } },
+    { from: 'b', to: 'ram', label: '0.14 GB', kind: 'data', note: 'One bit per number is about 30 times smaller.', set: { ram: 'good' }, tag: { ram: 'fits easily' } },
+    { at: ['v', 'h', 'b'], note: 'Smaller means less exact. The rest of the lesson is about that price.' },
+  ]}
+/>
+
+How big is one vector? pgvector uses these formulas, where `d` is the number of dimensions:
+
+| Type | Bytes per vector | `d = 1,024` | 1,000,000 vectors |
+|---|---|---|---|
+| `vector` | `4·d + 8` | 4,104 | 4.10 GB |
+| `halfvec` | `2·d + 8` | 2,056 | 2.06 GB |
+| `bit` | `d/8 + 8` | 136 | 0.14 GB |
+
+```python
+d, rows = 1024, 1_000_000
+sizes = {'vector': 4 * d + 8, 'halfvec': 2 * d + 8, 'bit': d // 8 + 8}
+
+for name, size in sizes.items():
+    print(name, size, f'{size * rows / 1e9:.2f} GB')
+```
+
+It prints `vector 4104 4.10 GB`, `halfvec 2056 2.06 GB` and `bit 136 0.14 GB`. A search jumps around the
+data, so a page that is not in memory becomes a slow disk read. Aim to keep the part you search, the
+**working set**, in memory.
+
+## Half precision
+<StepMeta short="Half floats" kind="technique" />
+
+<Flow
+  label="A number is rounded when stored as a 16-bit float"
+  w={24}
+  h={9}
+  nodes={[
+    { id: 'in', label: '0.36', sub: '32-bit float', x: 0.5, y: 3.5, w: 5, h: 2, kind: 'client' },
+    { id: 'cast', label: '::halfvec', x: 9.5, y: 3.5, w: 5, h: 2, kind: 'worker' },
+    { id: 'out', label: '0.36010742', sub: '16-bit float', x: 18, y: 3.5, w: 5.5, h: 2, kind: 'db' },
+  ]}
+  hops={[
+    { from: 'in', to: 'cast', label: '4 bytes', note: 'A normal vector keeps about 7 digits per number.' },
+    { from: 'cast', to: 'out', label: '2 bytes', kind: 'data', note: 'A half float keeps about 3 digits.' },
+    { at: 'out', note: 'The error is in the fourth digit. That rarely changes a ranking.', set: { out: 'good' } },
+    { at: 'cast', note: 'The column can stay vector: only the index holds the half copy.', tag: { cast: 'index only' } },
+  ]}
+/>
+
+A **float** is how a computer stores a number with a decimal point. A normal one uses 32 bits. A **half
+float** uses 16, so it has room for about 3 digits. In pgvector 1.0:
+
+```sql
+SELECT '[0.123456789,0.36,1000.3]'::halfvec(3);
+-- [0.12347412,0.36010742,1000.5]
+```
+
+Large numbers lose more: `1000.3` became `1000.5`. Embeddings of length 1 hold only small numbers, so the
+loss is tiny.
+
+You can keep the full column and index only the half copy. The index then stores 2 bytes per number.
+
+```sql
+CREATE INDEX help_chunks_half ON help_chunks
+  USING hnsw ((embedding::halfvec(3)) halfvec_cosine_ops);
+
+SELECT section FROM help_chunks
+ORDER BY embedding::halfvec(3) <=> '[0.6,0,0.8]'
+LIMIT 2;                                     -- P2, then P4
+```
+
+The `ORDER BY` must use the same expression as the index, `embedding::halfvec(3)`. Write the column alone and
+Postgres ignores this index. The sample uses 3 dimensions; the real one is `halfvec(1024)`.
+
+## Eight bits
+<StepMeta short="int8" kind="technique" />
+
+<Flow
+  label="0.36 is encoded as the code 185 and decoded back to 0.3608"
+  w={24}
+  h={9}
+  nodes={[
+    { id: 'x', label: '0.36', x: 0.5, y: 3.5, w: 4, h: 2, kind: 'client' },
+    { id: 'code', label: '185', sub: '1 byte', x: 10, y: 3.5, w: 4, h: 2, kind: 'pattern' },
+    { id: 'back', label: '0.3608', x: 19, y: 3.5, w: 4, h: 2, kind: 'db' },
+  ]}
+  hops={[
+    { from: 'x', to: 'code', label: 'encode', note: 'Map the range -0.8 to 0.8 onto the whole numbers 0 to 255.' },
+    { at: 'code', note: 'Only 256 values exist, so neighbours share a code.' },
+    { from: 'code', to: 'back', label: 'decode', kind: 'data', note: 'Turn the code back into a number: close, not equal.', set: { back: 'good' } },
+    { at: 'back', note: 'One strange value far outside the range would stretch the steps for everything.', tag: { back: 'error 0.0008' } },
+  ]}
+/>
+
+What if a number had only one byte? One byte holds 256 values, 0 to 255. **Scalar quantization** picks a
+range, cuts it into 255 equal steps, and stores the step number. The 8-bit form is often called `int8`.
+
+Say the values run from −0.8 to 0.8. One step is `1.6 / 255 = 0.00627`. The value 0.36 sits
+`(0.36 + 0.8) / 0.00627 = 184.9` steps above the bottom, so it is stored as 185.
+
+```python
+low, high = -0.8, 0.8
+step = (high - low) / 255
+
+code = round((0.36 - low) / step)
+print(round(step, 5), code, round(low + code * step, 4))
+
+wide = (8.0 - low) / 255      # one outlier stretches the range to 8.0
+print(round(wide, 4), round(low + round((0.36 - low) / wide) * wide, 4))
+```
+
+It prints `0.00627 185 0.3608`, then `0.0345 0.3733`. One outlier made each step 5.5 times wider, and the
+error grew from 0.0008 to 0.0133.
+
+pgvector has no 8-bit type. Some engines and embedding APIs offer one, such as
+[Qdrant](#/ai/vdb-dedicated-engine) or Voyage's `int8` output.
+
+## One bit
+<StepMeta short="One bit" kind="technique" />
+
+<Flow
+  label="Eight numbers become eight bits, and two codes are compared bit by bit"
+  w={24}
+  h={11}
+  nodes={[
+    { id: 'v', label: '8 numbers', x: 0.5, y: 1, w: 5, h: 2, kind: 'client' },
+    { id: 'code', label: '01001101', sub: 'the number 77', x: 10, y: 1, w: 6, h: 2, kind: 'pattern' },
+    { id: 'q', label: '01001011', sub: 'a query code', x: 10, y: 8, w: 6, h: 2, kind: 'pattern' },
+    { id: 'd', label: 'Hamming 2', x: 19, y: 4.5, w: 4, h: 2, kind: 'db' },
+  ]}
+  hops={[
+    { from: 'v', to: 'code', label: '> 0 gives 1', note: 'Keep only the sign of each number: positive is 1, the rest is 0.' },
+    { from: 'code', to: 'd', label: 'compare', kind: 'data', note: 'Hamming distance counts the positions where two codes differ.' },
+    { from: 'q', to: 'd', label: 'compare', kind: 'data', note: 'Here two positions differ.' },
+    { at: 'd', note: 'Counting bits is very cheap for a processor.', set: { d: 'good' } },
+  ]}
+/>
+
+The smallest code is one bit: is the number above zero? This is **binary quantization**. The Voyage
+documentation gives eight example values, rounded here:
+`-0.040, 0.006, -0.074, -0.039, 0.005, 0.0003, -0.085, 0.040`.
+The signs give `01001101`, which is 77 as a number.
+
+Two codes are compared with **Hamming distance**: the number of positions that differ.
+
+```python
+values = [-0.040, 0.006, -0.074, -0.039, 0.005, 0.0003, -0.085, 0.040]
+code = ''.join('1' if v > 0 else '0' for v in values)
+query = '01001011'
+
+print(code, int(code, 2))
+print(bin(int(code, 2) ^ int(query, 2)).count('1'))
+```
+
+It prints `01001101 77`, then `2`. `^` is XOR: it gives a 1 wherever the two codes differ.
+
+On the shop's four chunks, the question "I want to send it back", `[0.6, 0, 0.8]`, becomes `101`.
+P2 `[0.36, 0.48, 0.8]` is `111`, distance 1. P1, P3 and P4 are all at distance 2, a three-way tie that
+bits cannot break.
+
+## Product quantization
+<StepMeta short="PQ" kind="technique" />
+
+<Flow
+  label="A vector is cut into 128 pieces and each piece is replaced by the number of its nearest centre"
+  w={24}
+  h={12}
+  nodes={[
+    { id: 'v', label: '1,024 numbers', sub: '4,096 bytes', x: 0.5, y: 2, w: 6, h: 2, kind: 'client' },
+    { id: 'cut', label: '128 pieces', sub: '8 numbers each', x: 9.5, y: 2, w: 5, h: 2, kind: 'worker' },
+    { id: 'book', label: 'codebooks', sub: '256 centres each', x: 9, y: 8.5, w: 6, h: 2, kind: 'pattern' },
+    { id: 'code', label: '128 bytes', x: 18.5, y: 2, w: 5, h: 2, kind: 'db' },
+  ]}
+  hops={[
+    { from: 'v', to: 'cut', label: 'split', note: 'Cut the vector into short pieces.' },
+    { from: 'book', to: 'cut', label: 'nearest?', kind: 'data', note: 'Each position has its own 256 centres, found with k-means.' },
+    { from: 'cut', to: 'code', label: '128 codes', kind: 'data', note: 'Store only the number of the nearest centre: one byte per piece.' },
+    { at: 'code', note: '4,096 bytes became 128: 32 times smaller.', set: { code: 'good' } },
+  ]}
+/>
+
+Can you keep more than the sign and still be small? **Product quantization** (PQ) encodes several numbers at
+once.
+
+1. Cut each vector into pieces, here 128 pieces of 8 numbers.
+2. For each position, run [k-means](#/ai/vdb-ivf) on that piece of many vectors and keep 256 centres. The set
+   of centres is a **codebook**.
+3. Replace each piece with the number of its nearest centre. A number up to 255 fits in one byte.
+
+The result is 128 bytes instead of 4,096, which is 32 times smaller. Unlike bits, a centre can describe
+where the 8 numbers lie together, not only their signs.
+
+**pgvector has no product quantization.** It offers `halfvec` and binary quantization. Some dedicated
+engines, Qdrant among them, support PQ.
+
+## Distance from a table
+<StepMeta short="Lookup table" kind="case" />
+
+<Flow
+  label="The query builds a small table of distances to centres, and each stored code looks up two entries"
+  w={24}
+  h={12}
+  nodes={[
+    { id: 'q', label: 'query', sub: '0.8, 0.2, 0, 1', x: 0.5, y: 2, w: 5, h: 2, kind: 'client' },
+    { id: 't', label: 'table', sub: '2 x 2 values', x: 10, y: 2, w: 5, h: 2, kind: 'pattern' },
+    { id: 'code', label: 'stored code', sub: '(1, 0)', x: 10, y: 8.5, w: 5, h: 2, kind: 'db' },
+    { id: 'd', label: '0.08', sub: 'true 0.10', x: 19, y: 2, w: 4, h: 2, kind: 'server' },
+  ]}
+  hops={[
+    { from: 'q', to: 't', label: 'fill once', note: 'Measure each query piece against each centre, once per query.' },
+    { from: 'code', to: 't', label: 'entries 1, 0', kind: 'data', note: 'A stored code is only a pair of positions in the table.' },
+    { from: 't', to: 'd', label: 'add 2', kind: 'data', note: 'Add one entry per piece. No multiplication per stored vector.' },
+    { at: 'd', note: 'The estimate is close to the true squared distance.', set: { d: 'good' } },
+  ]}
+/>
+
+How do you compare a query with codes, without decoding them? Build a table first. Here is a tiny case: a
+stored vector `[0.9, 0.1, 0.2, 0.8]`, cut into two pieces, with centres number 0 `(0,1)` and number 1
+`(1,0)`.
+
+The piece `(0.9, 0.1)` is nearest centre 1. The piece `(0.2, 0.8)` is nearest centre 0. So the code is
+`(1, 0)`.
+
+```python
+import numpy as np
+
+centres = np.array([[0, 1], [1, 0]])
+query = np.array([0.8, 0.2, 0, 1]).reshape(2, 2)       # two pieces
+table = ((query[:, None] - centres) ** 2).sum(axis=2)  # piece x centre
+code = [1, 0]
+
+estimate = sum(table[piece, c] for piece, c in enumerate(code))
+stored = np.array([0.9, 0.1, 0.2, 0.8])
+true = ((query.ravel() - stored) ** 2).sum()
+print(round(float(estimate), 2), round(float(true), 2))  # 0.08 0.1
+```
+
+The two lookups give `0.08 + 0 = 0.08`, and the true squared distance is 0.10. With 128 pieces, each stored
+vector costs 128 lookups and additions.
+
+## Rescore the winners
+<StepMeta short="Rescore" kind="solution" />
+
+<Flow
+  label="Bits pick 20 candidates, and the full vectors order them down to 5"
+  w={24}
+  h={12}
+  nodes={[
+    { id: 'all', label: 'bit index', sub: '20,000 codes', x: 0.5, y: 2, w: 5, h: 2, kind: 'db' },
+    { id: 'c', label: '20 candidates', x: 10, y: 2, w: 5, h: 2, kind: 'worker' },
+    { id: 'full', label: 'full vectors', x: 10, y: 8.5, w: 5, h: 2, kind: 'db' },
+    { id: 'top', label: 'top 5', x: 19, y: 2, w: 4, h: 2, kind: 'server' },
+  ]}
+  hops={[
+    { from: 'all', to: 'c', label: 'Hamming', note: 'A cheap, rough first pass keeps more than you need.' },
+    { from: 'full', to: 'c', label: '20 vectors', kind: 'data', note: 'Read the full vector of those 20 rows only.' },
+    { from: 'c', to: 'top', label: 'cosine', kind: 'response', note: 'Sort them by the exact distance and keep 5.', set: { top: 'good' } },
+    { at: 'all', note: 'A neighbour the first pass dropped can never come back.', tag: { all: 'take enough' } },
+  ]}
+/>
+
+Bits are too rough to give the final order. So use them only to **shortlist**, then compare the shortlist with
+the full vectors. This second pass is called **rescoring**.
+
+```sql
+CREATE INDEX items_bits ON items
+  USING hnsw ((binary_quantize(embedding)::bit(64)) bit_hamming_ops);
+
+SELECT id FROM (
+  SELECT id, embedding FROM items
+  ORDER BY binary_quantize(embedding)::bit(64)
+           <~> binary_quantize($1::vector(64))
+  LIMIT 20
+) AS c
+ORDER BY embedding <=> $1::vector(64)
+LIMIT 5;
+```
+
+The inner query walks the bit index with `<~>`, Hamming distance. The outer query sorts those 20 rows by
+cosine distance. `$1` is the question vector.
+
+A run over 20,000 random `vector(64)` rows and 50 queries gave these recall@5 values against exact search:
+
+| Candidates taken | 5 | 20 | 40 | 100 | 200 |
+|---|---|---|---|---|---|
+| Recall@5 | 0.12 | 0.28 | 0.36 | 0.55 | 0.76 |
+
+Random data in 64 dimensions is a hard case, since it has no groups. The lesson is the trend: **more
+candidates, more recall**. Measure the right number on your own data.
+
+## Fewer dimensions
+<StepMeta short="Fewer dims" kind="problem" />
+
+<Flow
+  label="Cutting each vector to two numbers changes which section ranks first"
+  w={24}
+  h={11}
+  nodes={[
+    { id: 'full', label: '3 numbers', x: 0.5, y: 0.8, w: 5, h: 2, kind: 'db' },
+    { id: 'cut', label: 'keep 2', sub: 'renormalise', x: 0.5, y: 8.2, w: 5, h: 2, kind: 'worker' },
+    { id: 'p2', label: 'P2 first', sub: '0.856', x: 17, y: 0.8, w: 5, h: 2, kind: 'server' },
+    { id: 'p1', label: 'P1 first', sub: '0.800', x: 17, y: 8.2, w: 5, h: 2, kind: 'server' },
+  ]}
+  hops={[
+    { from: 'full', to: 'p2', label: 'all 3', note: 'With the full vectors, P2 Returns wins for "I want to send it back".' },
+    { from: 'full', to: 'cut', label: 'drop one', note: 'Keep the first 2 numbers and scale back to length 1.' },
+    { from: 'cut', to: 'p1', label: 'cosine', kind: 'error', note: 'Now P1 Delivery wins. The dropped number carried the meaning.', set: { p1: 'down' } },
+    { at: 'cut', note: 'Cut only when the model was trained for it.', tag: { cut: 'Matryoshka' } },
+  ]}
+/>
+
+Quantization keeps all the dimensions and shrinks each. You could instead keep **fewer dimensions**: store the
+first 512 of 1,024 numbers. To use a shortened vector, scale it back to length 1 (**normalise** it).
+
+```python
+import numpy as np
+
+chunks = {'P1': [0.8, 0.6, 0], 'P2': [0.36, 0.48, 0.8],
+          'P3': [0.6, 0.8, 0], 'P4': [0, 0.6, 0.8]}
+back = np.array([0.6, 0, 0.8])          # "I want to send it back"
+
+def cut(v: np.ndarray, d: int) -> np.ndarray:
+    head = v[:d]
+    return head / np.linalg.norm(head)
+
+for d in (3, 2):
+    scores = {s: float(cut(np.array(v), d) @ cut(back, d))
+              for s, v in chunks.items()}
+    print(d, {s: round(x, 3) for s, x in scores.items()})
+```
+
+With 3 numbers it prints P1 0.48, P2 0.856, P3 0.36 and P4 0.64. With 2 numbers it prints P1 0.8, P2 0.6,
+P3 0.6 and P4 0.0. These invented vectors are not built for cutting, so the ranking flips.
+
+A **Matryoshka** model is trained so that the first numbers already carry most of the meaning. Cut only the
+output of such a model, or ask the API for a shorter size (Voyage's `output_dimension`).
+
+## What to pick
+<StepMeta short="Choose" kind="recap" />
+
+<Flow
+  label="Start with full vectors, move to half precision, then to bits with rescoring"
+  w={24}
+  h={12}
+  nodes={[
+    { id: 'start', label: 'full vector', x: 0.5, y: 2, w: 5, h: 2, kind: 'client' },
+    { id: 'half', label: 'halfvec', sub: 'index 3x smaller', x: 9.5, y: 2, w: 5, h: 2, kind: 'pattern' },
+    { id: 'bit', label: 'bit + rescore', sub: 'index 18x smaller', x: 18, y: 2, w: 5.5, h: 2, kind: 'pattern' },
+    { id: 'check', label: 'measure recall', x: 13.5, y: 8.5, w: 5, h: 2, kind: 'worker' },
+  ]}
+  hops={[
+    { from: 'start', to: 'half', label: 'tight', note: 'Half precision is the first step when memory is tight: cheap, with a small loss.' },
+    { from: 'half', to: 'check', label: 'test', kind: 'data', note: 'Compare with exact search on your own questions.' },
+    { from: 'half', to: 'bit', label: 'scale', note: 'With millions of rows, try bits for the shortlist and full vectors to rescore.' },
+    { from: 'bit', to: 'check', label: 'test', kind: 'data', note: 'Every change of format needs a new recall measurement.', set: { check: 'good' } },
+  ]}
+/>
+
+Start with the plain `vector` type. Change when memory or build time hurts:
+
+| Choice | Index bytes per row | Cost |
+|---|---|---|
+| `vector` | 8,196 | none |
+| `halfvec` index | 2,736 | slight rounding |
+| `bit` index with rescoring | 442 | rough first pass, needs tuning |
+
+Those are HNSW index sizes for 2,000 random `vector(1024)` rows in pgvector 1.0, from
+`pg_relation_size`. The table still holds the full vectors, which rescoring reads.
+
+Two related ideas live elsewhere. Shrinking a language model's weights is
+[model quantization](#/ai/llm-quantization-local), and planning a large deployment is
+[choosing and scaling](#/ai/vdb-choosing-scaling).
+
+<Callout kind="rule">Search the small copy, rescore with the original, and measure recall again after every
+change.</Callout>

@@ -1,0 +1,406 @@
+---
+title: "A Dedicated Engine: Qdrant"
+order: 12
+group: "Production"
+summary: "The same shop index in a separate vector engine, and what a second database costs."
+minutes: 11
+level: intermediate
+status: ready
+learn:
+  - text: How collections, points and payloads map to tables, rows and columns
+    step: 2
+  - text: Why payload indexes are created before the data is loaded
+    step: 3
+  - text: Running a filtered search and a hybrid search in one call
+    step: 6
+  - text: Searching a compressed copy and rescoring with the originals
+    step: 7
+  - text: Keeping a second database in step with the source of truth
+    step: 9
+---
+
+So far `shop-ai` keeps its vectors in Postgres. **Qdrant** is a database built only for vector search, run as
+its own service. This lesson puts the shop index into it: the four policy sections P1 to P4 and the staff note
+S1.
+
+The Python calls follow Qdrant's documentation as of December 2026. They were **not run** for this lesson, and
+some features need a recent server version. The vectors are hand-made 3-number ones.
+
+## Why leave Postgres
+<StepMeta short="Why leave" kind="problem" />
+
+<Flow
+  label="Vector search moves to its own service while orders and help text stay in Postgres"
+  w={24}
+  h={11}
+  nodes={[
+    { id: 'api', label: 'shop-ai', x: 0.5, y: 4.3, w: 4.5, h: 2.4, kind: 'server' },
+    { id: 'pg', label: 'Postgres', sub: 'orders, text', x: 17, y: 0.6, w: 6, h: 2.4, kind: 'db' },
+    { id: 'qd', label: 'Qdrant', sub: 'vectors', x: 17, y: 8, w: 6, h: 2.4, kind: 'db' },
+  ]}
+  hops={[
+    { from: 'api', to: 'pg', label: 'one database', note: 'Today vector search shares memory and CPU with orders.' },
+    { at: 'pg', note: 'A large vector index can push the pages of other tables out of memory.', set: { pg: 'hot' }, tag: { pg: 'crowded' } },
+    { from: 'api', to: 'qd', label: 'search', kind: 'data', note: 'Move the search out, and each side can grow on its own machine.', set: { pg: 'good', qd: 'good' }, tag: { pg: '' } },
+    { at: 'qd', note: 'The price: a second system to run, secure, back up and keep in step.', tag: { qd: '+1 service' } },
+  ]}
+/>
+
+When is a second database worth it? Not by default: [pgvector](#/ai/vdb-pgvector) gives you transactions, joins
+and one backup. A separate engine earns its place when you need one of these:
+
+- Vector search that **scales separately** from the rest of the data.
+- A graph that stays connected under **strict filters** (step 5).
+- More kinds of **compression** built in (step 7).
+
+The cost is real. You operate one more service, and the data now lives in two places that can disagree. The
+source of truth stays in Postgres. Qdrant holds a copy that you can rebuild.
+
+## Collection, point, payload
+<StepMeta short="Points" kind="idea" />
+
+<Flow
+  label="A row of help_chunks becomes a point with an id, a vector and a payload in a collection"
+  w={24}
+  h={11}
+  nodes={[
+    { id: 'row', label: 'row P2', sub: 'help_chunks', x: 0.5, y: 4.3, w: 5, h: 2.4, kind: 'db' },
+    { id: 'point', label: 'point 2', sub: 'vector + payload', x: 9.5, y: 4.3, w: 5.5, h: 2.4, kind: 'pattern' },
+    { id: 'col', label: 'collection', sub: 'help_chunks', x: 18.5, y: 4.3, w: 5, h: 2.4, kind: 'db' },
+  ]}
+  hops={[
+    { from: 'row', to: 'point', label: 'columns', kind: 'data', note: 'The text columns become the payload, a JSON object.' },
+    { from: 'row', to: 'point', label: 'embedding', kind: 'data', note: 'The vector column becomes the vector of the point.' },
+    { from: 'point', to: 'col', label: 'upsert', note: 'A point is inserted, or replaced when its id already exists.', set: { col: 'good' } },
+  ]}
+/>
+
+The words are new, the ideas are not:
+
+| Postgres | Qdrant |
+|---|---|
+| table | **collection** |
+| row | **point** |
+| the `vector` column | the point's **vector** |
+| the other columns | the **payload**, a JSON object |
+
+A point id must be an unsigned integer or a UUID. So `'P2'` cannot be an id: it goes into the payload.
+Use the row's `id` from Postgres, so that a later change finds its point.
+
+```python
+from qdrant_client import QdrantClient, models
+
+client = QdrantClient(url='http://localhost:6333')
+
+client.create_collection(
+    collection_name='help_chunks',
+    vectors_config=models.VectorParams(size=3, distance=models.Distance.COSINE),
+)
+```
+
+`size` is the vector length, 1024 in production. `COSINE` picks the distance for the whole collection. Qdrant
+reports cosine **similarity**, so a higher score is better. pgvector's `<=>` is a distance, where lower is
+better.
+
+## Index the fields first
+<StepMeta short="Index first" kind="technique" />
+
+<Flow
+  label="Payload indexes are created on the empty collection, then points are uploaded"
+  w={24}
+  h={11}
+  nodes={[
+    { id: 'app', label: 'loader', x: 0.5, y: 4.3, w: 4.5, h: 2.4, kind: 'worker' },
+    { id: 'idx', label: 'payload index', sub: 'audience', x: 17, y: 0.6, w: 6, h: 2.4, kind: 'pattern' },
+    { id: 'graph', label: 'HNSW graph', x: 17, y: 8, w: 6, h: 2.4, kind: 'db' },
+  ]}
+  hops={[
+    { from: 'app', to: 'idx', label: '1. create', note: 'First say which fields you will filter on.' },
+    { from: 'app', to: 'graph', label: '2. upsert', kind: 'data', note: 'Then load the points.' },
+    { from: 'idx', to: 'graph', label: 'extra links', note: 'While the graph is built, Qdrant adds links for the values of indexed fields.', set: { graph: 'good' } },
+    { at: 'graph', note: 'An index added later gives these links only after the graph is rebuilt.', tag: { graph: 'filter-aware' } },
+  ]}
+/>
+
+A **payload index** is an ordinary index on a payload field, like a B-tree in Postgres. Qdrant uses it to find
+matching points, and also to add links to its vector graph. Those extra links exist only if the index was there
+**when the graph was built**. So create it first.
+
+```python
+client.create_payload_index(
+    collection_name='help_chunks',
+    field_name='audience',
+    field_schema=models.PayloadSchemaType.KEYWORD,
+)
+client.create_payload_index(
+    collection_name='help_chunks',
+    field_name='content',
+    field_schema=models.TextIndexParams(
+        type=models.TextIndexType.TEXT, scoring=True),
+)
+```
+
+```python
+client.upsert(collection_name='help_chunks', wait=True, points=[
+    models.PointStruct(id=i, vector=vector, payload={
+        'section': section, 'audience': audience, 'content': text})
+    for i, section, audience, text, vector in chunks
+])
+```
+
+`KEYWORD` matches a whole string such as `'customer'`. The text index with `scoring=True` ranks by words, for
+step 6. `chunks` lists `(id, section, audience, text, vector)` for P1, P2, P3, P4 and S1. `wait=True` returns
+only when the points are searchable.
+
+## Search with a filter
+<StepMeta short="Filtered query" kind="solution" />
+
+<Flow
+  label="The query carries a filter, so the staff note is never a candidate"
+  w={24}
+  h={11}
+  nodes={[
+    { id: 'api', label: 'shop-ai', x: 0.5, y: 4.3, w: 4.5, h: 2.4, kind: 'server' },
+    { id: 'qd', label: 'collection', sub: '5 points', x: 9.5, y: 4.3, w: 5, h: 2.4, kind: 'db' },
+    { id: 's1', label: 'S1 staff', x: 18.5, y: 0.6, w: 5, h: 2.4, kind: 'plain' },
+    { id: 'hits', label: 'P2, P4, P1', x: 18.5, y: 8, w: 5, h: 2.4, kind: 'plain' },
+  ]}
+  hops={[
+    { from: 'api', to: 'qd', label: 'vector + filter', note: 'The server code sets the audience, never the customer.' },
+    { at: 's1', note: 'S1 is staff text. The filter shuts it out during the search, not after it.', set: { s1: 'down' }, tag: { s1: 'excluded' } },
+    { from: 'qd', to: 'hits', label: 'top 3', kind: 'response', note: 'Three allowed points come back, because the filter was applied first.', set: { hits: 'good' } },
+  ]}
+/>
+
+How do you keep the staff note away from a customer? Send the filter **with** the query. Filtering a top list
+afterwards would leave holes, as [Filtering by Metadata](#/ai/vdb-metadata-filtering) shows.
+
+```python
+CUSTOMER = models.Filter(must=[models.FieldCondition(
+    key='audience', match=models.MatchValue(value='customer'))])
+
+result = client.query_points(
+    collection_name='help_chunks',
+    query=[0.6, 0, 0.8],                 # 'I want to send it back'
+    query_filter=CUSTOMER,
+    limit=3,
+)
+for point in result.points:
+    print(point.payload['section'], round(point.score, 3))
+```
+
+`must` lists conditions that all have to hold. With these vectors, the cosine similarities worked out by hand
+are P2 `0.856`, P4 `0.64` and P1 `0.48`, so that is the order to expect. S1 would score `0.928` and rank first,
+which is why the filter matters.
+
+## Who plans the search
+<StepMeta short="Planner" kind="idea" />
+
+<Flow
+  label="With few matching points Qdrant scores them directly, with many it walks the graph"
+  w={24}
+  h={11}
+  nodes={[
+    { id: 'f', label: 'filter', sub: 'how many match?', x: 0.5, y: 4.3, w: 6, h: 2.4, kind: 'worker' },
+    { id: 'few', label: 'payload index', sub: 'score them all', x: 16, y: 0.6, w: 7, h: 2.4, kind: 'pattern' },
+    { id: 'many', label: 'graph walk', sub: 'with filter', x: 16, y: 8, w: 7, h: 2.4, kind: 'pattern' },
+  ]}
+  hops={[
+    { at: 'f', note: 'The payload index gives an estimate of how many points pass the filter.', tag: { f: 'estimate' } },
+    { from: 'f', to: 'few', label: 'few', kind: 'data', note: 'A small set is cheapest to score one by one, and nothing is missed.', set: { few: 'good' } },
+    { from: 'f', to: 'many', label: 'many', note: 'A large set is searched through the graph, skipping what fails the filter.', set: { many: 'good' } },
+    { at: 'many', note: 'The extra links of step 3 keep the allowed points reachable.' },
+  ]}
+/>
+
+Do you choose between an index and the graph? No. A **query planner** does, for every query, from the estimated
+number of matches:
+
+| Matching points | What runs |
+|---|---|
+| below a threshold | the payload index finds them, and each one is scored |
+| above it | the graph is walked, filtering on the way |
+
+The number of matching points is called the **cardinality**. The threshold is a setting, and Qdrant's
+documentation says the strategy can change between releases.
+
+This is why the payload index matters twice: without it, the planner cannot estimate the cardinality well. In a
+five-point collection every query is a full scan, and the answer is exact.
+
+## Hybrid search in one call
+<StepMeta short="Hybrid" kind="technique" />
+
+<Flow
+  label="A dense search and a word search run as prefetches and are merged by rank"
+  w={24}
+  h={11}
+  nodes={[
+    { id: 'q', label: 'question', x: 0.5, y: 4.3, w: 4.5, h: 2.4, kind: 'client' },
+    { id: 'dense', label: 'by meaning', sub: 'vector', x: 9.5, y: 0.6, w: 5, h: 2.4, kind: 'worker' },
+    { id: 'words', label: 'by words', sub: 'BM25', x: 9.5, y: 8, w: 5, h: 2.4, kind: 'worker' },
+    { id: 'fuse', label: 'RRF', sub: 'by rank', x: 18.5, y: 4.3, w: 5, h: 2.4, kind: 'pattern' },
+  ]}
+  hops={[
+    { from: 'q', to: ['dense', 'words'], label: 'prefetch', note: 'Both searches run, each with the audience filter.' },
+    { from: 'dense', to: 'fuse', label: 'P3, P1, P4', kind: 'data', note: 'The meaning search returns a ranked list.' },
+    { from: 'words', to: 'fuse', label: 'P3', kind: 'data', note: 'Only P3 contains the word refund in the text a customer may see.' },
+    { at: 'fuse', note: 'P3 is first in both lists, so it wins clearly.', tag: { fuse: 'P3 first' }, set: { fuse: 'good' } },
+  ]}
+/>
+
+A customer types `refund`. Meaning and exact words each catch things the other misses, as in
+[Hybrid Search](#/ai/vdb-hybrid-search). In Qdrant, each search is a **prefetch**, a step whose results feed
+the main query. Here the main query merges them with **reciprocal rank fusion** (RRF).
+
+```python
+client.query_points(
+    collection_name='help_chunks',
+    prefetch=[
+        models.Prefetch(
+            query=[0.28, 0.96, 0], filter=CUSTOMER, limit=10),
+        models.Prefetch(
+            query=models.TextQuery(text='refund'), using='content',
+            filter=CUSTOMER, limit=10),
+    ],
+    query=models.RrfQuery(rrf=models.Rrf(k=60)),
+    limit=3,
+)
+```
+
+Each prefetch asks for at least as many points as the final `limit`. RRF adds `1/(k + rank)` over the lists.
+Qdrant counts ranks **from 0** and uses `k = 2` unless you set it. With `k = 60`, P3 scores `1/60 + 1/60 =
+0.0333`, P1 `1/61 = 0.0164` and P4 `1/62 = 0.0161`.
+
+`TextQuery` needs the text index of step 3 with scoring turned on, which needs Qdrant 1.20 or later.
+
+## A compressed copy
+<StepMeta short="Quantize" kind="technique" />
+
+<Flow
+  label="The search runs on a small eight-bit copy and the best candidates are rescored with the original vectors"
+  w={24}
+  h={11}
+  nodes={[
+    { id: 'q', label: 'query', x: 0.5, y: 8, w: 4, h: 2.4, kind: 'client' },
+    { id: 'small', label: 'int8 copy', sub: 'in memory', x: 9.5, y: 0.6, w: 5, h: 2.4, kind: 'cache' },
+    { id: 'full', label: 'originals', sub: 'float32', x: 18.5, y: 8, w: 5, h: 2.4, kind: 'db' },
+  ]}
+  hops={[
+    { from: 'q', to: 'small', label: 'search', note: 'The small copy is a quarter of the size, so more of it fits in memory.' },
+    { from: 'small', to: 'full', label: '10 best', kind: 'data', note: 'With oversampling 2 and limit 5, ten candidates go on.' },
+    { from: 'full', to: 'q', label: 'top 5', kind: 'response', note: 'The originals put the ten in the right order.', set: { full: 'good' } },
+  ]}
+/>
+
+The vectors are the biggest part of the index. **Quantization** stores a smaller copy, here one byte per number
+instead of four. [Quantization](#/ai/vdb-quantization) explains the encoding and why you **rescore**: re-order
+the best candidates with the original vectors.
+
+```python
+client.update_collection(
+    collection_name='help_chunks',
+    quantization_config=models.ScalarQuantization(
+        scalar=models.ScalarQuantizationConfig(
+            type=models.ScalarType.INT8, quantile=0.99)),
+)
+client.query_points(
+    collection_name='help_chunks',
+    query=[0.6, 0, 0.8],
+    search_params=models.SearchParams(
+        quantization=models.QuantizationSearchParams(
+            rescore=True, oversampling=2.0)),
+    limit=5,
+)
+```
+
+`quantile=0.99` leaves the most extreme 1% of values out of the range. `oversampling=2.0` with `limit=5` gives
+`2 × 5 = 10` candidates. Rescoring is off by default for this method, so ask for it.
+
+Qdrant also offers binary, product and TurboQuant compression. Its guide calls 4-bit TurboQuant, 8 times
+smaller, a good default for many cases. Measure recall before and after.
+
+## Many tenants
+<StepMeta short="Tenants" kind="case" />
+
+<Flow
+  label="With strict mode, a read without the tenant filter is rejected"
+  w={24}
+  h={11}
+  nodes={[
+    { id: 'a', label: 'tenant code', x: 0.5, y: 4.3, w: 5, h: 2.4, kind: 'client' },
+    { id: 'gate', label: 'strict mode', x: 9.5, y: 4.3, w: 5.5, h: 2.4, kind: 'worker' },
+    { id: 'data', label: 'collection', sub: 'all shops', x: 18.5, y: 4.3, w: 5, h: 2.4, kind: 'db' },
+  ]}
+  hops={[
+    { from: 'a', to: 'gate', label: 'with shop_id', note: 'Each query names the shop it belongs to.' },
+    { from: 'gate', to: 'data', label: 'allowed', kind: 'response', note: 'Only that shop\'s points are searched.' },
+    { from: 'a', to: 'gate', label: 'no filter', note: 'A bug forgets the filter.' },
+    { from: 'gate', to: 'a', label: 'rejected', kind: 'error', note: 'The request fails instead of leaking another shop\'s text.', set: { gate: 'good' } },
+  ]}
+/>
+
+Say your team runs help search for many shops. Each shop is a **tenant**: a customer whose data must stay apart.
+Qdrant's advice is one collection with a tenant field in the payload, not one collection per tenant.
+
+```python
+client.create_collection(
+    collection_name='shops_help',
+    vectors_config=models.VectorParams(size=3, distance=models.Distance.COSINE),
+    strict_mode_config=models.StrictModeConfig(
+        enabled=True, require_tenant_filter=True),
+)
+client.create_payload_index(
+    collection_name='shops_help',
+    field_name='shop_id',
+    field_schema=models.KeywordIndexParams(
+        type=models.KeywordIndexType.KEYWORD, is_tenant=True),
+)
+```
+
+`is_tenant=True` stores each tenant's points close together. `require_tenant_filter`, available from version
+1.21, rejects reads that have no tenant filter. Your server code must still choose the right tenant.
+
+## Keep it in step
+<StepMeta short="Sync" kind="recap" />
+
+<Flow
+  label="A change is committed with an outbox row, a worker upserts it into Qdrant, and a nightly job compares counts"
+  w={24}
+  h={11}
+  nodes={[
+    { id: 'pg', label: 'Postgres', sub: 'row + outbox', x: 0.5, y: 4.3, w: 5.5, h: 2.4, kind: 'db' },
+    { id: 'w', label: 'sync worker', x: 9.5, y: 4.3, w: 5, h: 2.4, kind: 'worker' },
+    { id: 'qd', label: 'Qdrant', x: 18.5, y: 4.3, w: 5, h: 2.4, kind: 'db' },
+  ]}
+  hops={[
+    { at: 'pg', note: 'The row change and an event row are committed in one transaction.', tag: { pg: 'commit' } },
+    { from: 'pg', to: 'w', label: 'event', kind: 'event', note: 'The worker reads the event. A crash before this point loses nothing.' },
+    { from: 'w', to: 'qd', label: 'upsert', kind: 'data', note: 'The same id is written again after a retry, with the same result.', set: { qd: 'good' } },
+    { from: 'w', to: 'qd', label: 'nightly count', note: 'Compare the counts, and repair any gap.', tag: { qd: 'checked' } },
+  ]}
+/>
+
+One write to Postgres and one to Qdrant are not one transaction. A crash between them leaves them different.
+The [transactional outbox](#/backend/dp-outbox) fixes this: save an event row with the change, and let a worker
+apply it.
+
+Qdrant makes the worker's job easy. Writing the same point twice has the same effect as writing it once
+(**idempotent**). Use `wait=True` so that the worker marks an event done only after the change is applied.
+Without it, the server only acknowledges the write, which may not be searchable yet.
+
+```python
+client.upsert(collection_name='help_chunks', wait=True, points=[
+    models.PointStruct(id=2, vector=vector, payload=payload)])
+
+in_qdrant = client.count(collection_name='help_chunks', exact=True).count
+in_postgres = conn.execute('SELECT count(*) FROM help_chunks').fetchone()[0]
+if in_qdrant != in_postgres:
+    print('out of step', in_qdrant, in_postgres)
+```
+
+A deleted row needs a delete event too. Equal counts do not prove equal content, so a stored content hash in
+the payload is worth comparing now and then.
+
+<Callout kind="rule">Postgres holds the truth. Qdrant holds a copy that you can rebuild.</Callout>
+
+Next: [choosing and scaling](#/ai/vdb-choosing-scaling).

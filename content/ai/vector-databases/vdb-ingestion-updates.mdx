@@ -1,0 +1,445 @@
+---
+title: "Loading, Updating & Re-embedding"
+order: 11
+group: "Working with Data"
+summary: "Bulk loads, upserts by content hash, deletes, and changing the embedding model without downtime."
+minutes: 12
+level: intermediate
+status: ready
+learn:
+  - text: Embedding texts in batches and retrying a failed call
+    step: 1
+  - text: Why a bulk load comes before the index
+    step: 2
+  - text: Using a natural key and a content hash to embed only what changed
+    step: 4
+  - text: Upserting and deleting so the table matches the source
+    step: 5
+  - text: Switching to a new embedding model while search keeps working
+    step: 8
+---
+
+`shop-ai` answers from four policy sections, P1 to P4. Help pages change: a rule is edited, a section is
+removed, one day you pick a new embedding model. This lesson is about the **database side** of those writes.
+The job that reads the pages and runs on a schedule is
+[the RAG indexing pipeline](#/ai/rag-indexing-pipeline).
+
+The samples use hand-made 3-number vectors. The real column is `vector(1024)`.
+
+## Embed in batches
+<StepMeta short="Batches" kind="technique" />
+
+<Flow
+  label="Texts go to the embedding model in batches of 128, and a failed batch is sent again"
+  w={24}
+  h={11}
+  nodes={[
+    { id: 'src', label: '100,000 chunks', x: 0.5, y: 4.3, w: 5.5, h: 2.4, kind: 'db' },
+    { id: 'job', label: 'loader', sub: '128 per call', x: 9.5, y: 4.3, w: 5, h: 2.4, kind: 'worker' },
+    { id: 'model', label: 'embedding model', x: 18, y: 4.3, w: 5.5, h: 2.4, kind: 'external' },
+  ]}
+  hops={[
+    { from: 'src', to: 'job', label: 'texts', kind: 'data', note: 'The loader takes the next 128 texts.' },
+    { from: 'job', to: 'model', label: 'batch 3', note: 'One call carries many texts, so 100,000 texts need 782 calls, not 100,000.' },
+    { from: 'model', to: 'job', label: 'error', kind: 'error', note: 'With hundreds of calls, one will fail sooner or later.', set: { model: 'down' }, tag: { job: 'wait' } },
+    { from: 'job', to: 'model', label: 'batch 3 again', note: 'Wait, then send the same batch. Finished batches are not repeated.', set: { model: 'normal' }, tag: { job: '' } },
+    { from: 'model', to: 'job', label: '128 vectors', kind: 'response', note: 'Vectors come back in the order of the texts, so each one finds its row.', set: { job: 'good' } },
+  ]}
+/>
+
+Why not embed one text per call? Every call pays for a network round trip, and 100,000 of them take far
+longer than the work itself. Embedding APIs take a **batch**, a list of texts, and return one vector for
+each, in the same order.
+
+A call can fail. **Retry with backoff** means: wait a little, try again, and wait twice as long each time.
+Retry the one batch, not the whole load.
+
+```python
+import time
+
+calls = 0
+
+def embed(batch: list[str]) -> list[list[float]]:
+    global calls                        # a stub in place of the real model
+    calls += 1
+    if calls == 3:                      # one call fails, to show the retry
+        raise ConnectionError('try later')
+    return [[0.0, 0.0, 1.0] for _ in batch]
+```
+
+```python
+def embed_all(texts: list[str], size: int = 128) -> list[list[float]]:
+    out: list[list[float]] = []
+    for start in range(0, len(texts), size):
+        for attempt in range(5):
+            try:
+                out += embed(texts[start:start + size])
+                break
+            except ConnectionError:
+                time.sleep(0.1 * 2 ** attempt)     # 0.1 s, 0.2 s, 0.4 s...
+        else:
+            raise RuntimeError(f'batch at {start} failed')
+    return out
+
+vectors = embed_all([f'chunk {i}' for i in range(100_000)])
+print(len(vectors), calls)                         # 100000 783
+```
+
+`100,000 / 128` is 781.25, so there are **782** batches. The stub fails once, which makes 783 calls. The
+`else` of the inner loop runs only when all five tries failed, so a batch is never dropped in silence.
+Real APIs also limit the tokens in one call, so long texts need smaller batches.
+
+## Load first, then index
+<StepMeta short="Load order" kind="technique" />
+
+<Flow
+  label="Copying the rows first and building the index afterwards, instead of updating the graph on every insert"
+  w={24}
+  h={11}
+  nodes={[
+    { id: 'rows', label: 'rows', sub: 'with vectors', x: 0.5, y: 4.3, w: 4.5, h: 2.4, kind: 'client' },
+    { id: 'table', label: 'help_chunks', x: 9.5, y: 4.3, w: 5, h: 2.4, kind: 'db' },
+    { id: 'index', label: 'HNSW index', x: 18.5, y: 4.3, w: 5, h: 2.4, kind: 'pattern' },
+  ]}
+  hops={[
+    { from: 'rows', to: 'table', label: 'COPY', kind: 'data', note: 'COPY streams all rows in one command, without one statement per row.' },
+    { at: 'table', note: 'No vector index exists yet, so no row pays for a graph update.', tag: { table: 'no index' } },
+    { from: 'table', to: 'index', label: 'build once', note: 'Then the index is built from everything in the table.', set: { index: 'good' }, tag: { table: '' } },
+    { at: 'index', note: 'From now on, each new row is added to the graph as it arrives.' },
+  ]}
+/>
+
+In what order should you fill an empty table? An [HNSW](#/ai/vdb-hnsw) insert searches the graph and links
+the new point. Doing that for every row of a big load is slow. The pgvector README advises: **add indexes
+after loading** the initial data.
+
+`COPY` is the Postgres command for bulk loading. From Python, `psycopg` writes one row at a time into one
+open `COPY`. Here `conn` has had `register_vector` called, and `rows` holds `(section, text, vector)`.
+
+```python
+cols = 'doc, section, content, embedding'
+with conn.cursor() as cur:
+    with cur.copy(f'COPY help_chunks ({cols}) FROM STDIN') as copy:
+        for section, text, vector in rows:
+            copy.write_row(('policy', section, text, vector))
+
+conn.execute('CREATE INDEX help_chunks_hnsw ON help_chunks '
+             'USING hnsw (embedding vector_cosine_ops)')
+```
+
+With the four sections, `SELECT count(*) FROM help_chunks` returns `4`. For a large build, the README also
+suggests raising `maintenance_work_mem`, so that the graph fits in memory while it is built.
+
+An IVFFlat index has a stronger reason to wait: it learns its lists from the rows that are already there, as
+[IVF](#/ai/vdb-ivf) shows.
+
+## A name for every chunk
+<StepMeta short="Natural key" kind="idea" />
+
+<Flow
+  label="Loading the same page twice leaves four rows because each chunk has a unique document and section"
+  w={24}
+  h={11}
+  nodes={[
+    { id: 'page', label: 'policy page', sub: 'P1 to P4', x: 0.5, y: 4.3, w: 5, h: 2.4, kind: 'plain' },
+    { id: 'key', label: 'key check', sub: 'doc + section', x: 9.5, y: 4.3, w: 5, h: 2.4, kind: 'worker' },
+    { id: 'table', label: 'help_chunks', sub: '4 rows', x: 18.5, y: 4.3, w: 5, h: 2.4, kind: 'db' },
+  ]}
+  hops={[
+    { from: 'page', to: 'key', label: 'run 1', note: 'The first load has nothing to clash with.' },
+    { from: 'key', to: 'table', label: '4 inserts', kind: 'data', note: 'Four sections become four rows.' },
+    { from: 'page', to: 'key', label: 'run 2', note: 'The same page is loaded again, after a crash or by a timer.' },
+    { from: 'key', to: 'table', label: '0 inserts', kind: 'response', note: 'Each pair of document and section already exists, so nothing is added.', set: { table: 'good' }, tag: { table: 'still 4' } },
+  ]}
+/>
+
+What happens when the load runs twice? With only the generated `id`, you get eight rows, and every search
+returns each rule twice.
+
+Each chunk needs a **natural key**: a name that comes from the source and stays the same between runs. Here it
+is `(doc, section)`, for example `('policy', 'P2')`. A second column, `content_hash`, holds a
+**hash** of the text: a short fingerprint that changes when any character changes. Step 4 uses it.
+
+```sql
+ALTER TABLE help_chunks ADD COLUMN content_hash text;
+
+UPDATE help_chunks
+SET content_hash = encode(sha256(convert_to(content, 'UTF8')), 'hex');
+
+ALTER TABLE help_chunks
+  ADD CONSTRAINT help_chunks_key UNIQUE (doc, section);
+
+INSERT INTO help_chunks (doc, section, content, content_hash, embedding)
+VALUES ($1, $2, $3, $4, $5)
+ON CONFLICT (doc, section) DO NOTHING;
+```
+
+`help_chunks` has no `content_hash` column so far, so the first statement adds it and the second fills it for
+the existing rows. The `UNIQUE` constraint rejects a second row with the same key. `ON CONFLICT ... DO NOTHING`
+turns that error into a skip. Running the insert for all four sections again adds **0** rows, and the count
+stays `4`.
+
+## Embed only what changed
+<StepMeta short="Changed only" kind="solution" />
+
+<Flow
+  label="Comparing hashes shows that only P2 changed, so one text is sent to the model instead of four"
+  w={24}
+  h={11}
+  nodes={[
+    { id: 'page', label: 'new page', x: 0.5, y: 4.8, w: 4.5, h: 2.4, kind: 'plain' },
+    { id: 'diff', label: 'compare hashes', x: 8.5, y: 4.8, w: 5.5, h: 2.4, kind: 'worker' },
+    { id: 'db', label: 'stored hashes', x: 8.5, y: 0, w: 5.5, h: 2, kind: 'db' },
+    { id: 'model', label: 'model', x: 18.5, y: 4.8, w: 5, h: 2.4, kind: 'external' },
+  ]}
+  hops={[
+    { from: 'page', to: 'diff', label: '4 sections', note: 'P2 now says 14 days instead of 30.' },
+    { from: 'db', to: 'diff', label: '4 hashes', kind: 'data', note: 'Reading four short strings costs almost nothing.' },
+    { at: 'diff', note: 'P1, P3 and P4 have the same hash, so their vectors are still right.', tag: { diff: '3 skipped' } },
+    { from: 'diff', to: 'model', label: 'P2 only', note: 'One text is embedded instead of four.', set: { model: 'good' }, tag: { diff: '1 changed' } },
+  ]}
+/>
+
+The page is loaded again after an edit. Must every section be embedded again? No. The same text and the same
+model give the same vector, so an unchanged section keeps its vector. Embedding calls cost money and time.
+
+Hash the new text, and compare it with the stored hash. Say the Returns rule changes from 30 to 14 days.
+
+```python
+from hashlib import sha256
+
+def digest(text: str) -> str:
+    return sha256(text.encode()).hexdigest()
+
+def changed_sections(page: dict[str, str], stored: dict[str, str]) -> list[str]:
+    return [s for s, text in page.items() if stored.get(s) != digest(text)]
+
+stored = dict(conn.execute(
+    "SELECT section, content_hash FROM help_chunks WHERE doc = 'policy'"))
+todo = changed_sections(new_page, stored)
+print(todo)                             # ['P2']
+```
+
+`new_page` maps each section to its new text. `stored.get(s)` returns `None` for a section that is not in the
+table, so a new section is on the list too. Python's digest is the same string as the SQL expression of step 3.
+
+Hash **exactly what you embed**. If you embed the title together with the text, hash them together.
+
+## Upsert the row
+<StepMeta short="Upsert" kind="solution" />
+
+<Flow
+  label="The upsert replaces the text, hash and vector of P2 in one statement, keeping its id"
+  w={24}
+  h={11}
+  nodes={[
+    { id: 'job', label: 'loader', x: 0.5, y: 4.3, w: 4.5, h: 2.4, kind: 'worker' },
+    { id: 'row', label: 'row P2', sub: 'id 2', x: 17, y: 4.3, w: 5.5, h: 2.4, kind: 'db' },
+  ]}
+  hops={[
+    { from: 'job', to: 'row', label: 'upsert P2', kind: 'data', note: 'The key already exists, so the row is updated instead of inserted.' },
+    { at: 'row', note: 'Text, hash and vector change together. A reader sees the old row or the new one, never a mix.', tag: { row: '14 days' }, set: { row: 'good' } },
+    { from: 'row', to: 'job', label: 'id 2', kind: 'response', note: 'The id stays the same, so links to the row still work.' },
+    { from: 'job', to: 'row', label: 'same again', note: 'A repeat has the same hash, so no row is written.' },
+    { from: 'row', to: 'job', label: 'no rows', kind: 'response', note: 'Running the job twice is harmless.' },
+  ]}
+/>
+
+How do you write a chunk that may or may not exist? An **upsert** (update or insert) does both in one
+statement.
+
+```sql
+INSERT INTO help_chunks (doc, section, content, content_hash, embedding)
+VALUES ($1, $2, $3, $4, $5)
+ON CONFLICT (doc, section) DO UPDATE
+SET content = EXCLUDED.content,
+    content_hash = EXCLUDED.content_hash,
+    embedding = EXCLUDED.embedding
+WHERE help_chunks.content_hash IS DISTINCT FROM EXCLUDED.content_hash
+RETURNING id, section;
+```
+
+`EXCLUDED` is the row that could not be inserted. The `WHERE` line skips a write when the text is the same. For
+the new P2 the statement returns `2, P2`. Run it a second time and it returns no rows.
+
+<Callout kind="watch-out">Never update `content` without its vector. The search would still match the old
+meaning and then show the new text.</Callout>
+
+## Delete what is gone
+<StepMeta short="Deletes" kind="case" />
+
+<Flow
+  label="A section that no longer exists on the page is deleted in the same transaction as the upserts"
+  w={24}
+  h={11}
+  nodes={[
+    { id: 'page', label: 'new page', sub: 'P1, P2, P4', x: 0.5, y: 4.3, w: 5, h: 2.4, kind: 'plain' },
+    { id: 'txn', label: 'transaction', x: 9.5, y: 4.3, w: 5, h: 2.4, kind: 'worker' },
+    { id: 'table', label: 'help_chunks', sub: '4 rows', x: 18.5, y: 4.3, w: 5, h: 2.4, kind: 'db' },
+  ]}
+  hops={[
+    { from: 'page', to: 'txn', label: 'sections', note: 'The new page has no P3 section.' },
+    { from: 'txn', to: 'table', label: 'upsert 3', kind: 'data', note: 'The sections that exist are written.' },
+    { from: 'txn', to: 'table', label: 'delete P3', note: 'P3 is in the table but not on the page: an orphan.', set: { table: 'hot' } },
+    { from: 'txn', to: 'table', label: 'COMMIT', note: 'Readers see the whole new page at once.', set: { table: 'good' }, tag: { table: '3 rows' } },
+  ]}
+/>
+
+An upsert never removes anything. If the shop drops a section, its row stays, and `shop-ai` keeps quoting a
+rule that no longer exists. Such a row is an **orphan**.
+
+The loader knows every section the document has now, so it deletes the others of **that document**.
+
+```sql
+BEGIN;
+-- upsert the changed sections here
+DELETE FROM help_chunks
+WHERE doc = $1 AND section <> ALL($2::text[])
+RETURNING section;
+COMMIT;
+```
+
+With `$1 = 'policy'` and `$2` holding P1, P2 and P4, the delete returns `P3`. The [transaction](#/backend/transactions)
+makes the upserts and the delete visible together.
+
+Check the list before you delete. A page that failed to load looks like a page with no sections, and this
+statement would then remove the whole document. Embed **before** `BEGIN`, so that no transaction stays open
+while you wait for the model.
+
+## Vectors do not mix
+<StepMeta short="Two spaces" kind="problem" />
+
+<Flow
+  label="A question embedded by a new model is compared with rows embedded by the old model and ranks them wrongly"
+  w={24}
+  h={11}
+  nodes={[
+    { id: 'q', label: 'question', sub: 'new model', x: 0.5, y: 4.3, w: 5, h: 2.4, kind: 'client' },
+    { id: 'old', label: 'stored rows', sub: 'old model', x: 9.5, y: 4.3, w: 5.5, h: 2.4, kind: 'db' },
+    { id: 'p1', label: 'P1 first', sub: 'wrong', x: 18.5, y: 4.3, w: 5, h: 2.4, kind: 'server' },
+  ]}
+  hops={[
+    { from: 'q', to: 'old', label: 'compare', note: 'The numbers have the same length, so Postgres accepts them.' },
+    { from: 'old', to: 'p1', label: 'top row', kind: 'error', note: 'P1 Delivery now beats P2 Returns for "I want to send it back".', set: { p1: 'down' } },
+    { at: 'old', note: 'No error is raised. Only the answers get worse.', tag: { old: 'no error' }, set: { old: 'hot' } },
+    { at: 'q', note: 'All rows and all questions must come from the same model.' },
+  ]}
+/>
+
+A better embedding model comes out. Can you use it for new rows only, and keep the old vectors? No. Each model
+builds its own **vector space**: what the first number or the second number means is particular to that model.
+A distance between two models' vectors means nothing.
+
+A made-up example shows it. Suppose the new model puts the same information in a different order, so it embeds
+"I want to send it back" as `[0.8, 0.6, 0]` where the old one gave `[0.6, 0, 0.8]`. Compared with the old rows:
+
+| Question vector | P1 | P2 | P3 | P4 |
+|---|---|---|---|---|
+| old model | 0.48 | **0.856** | 0.36 | 0.64 |
+| new model, old rows | **1.0** | 0.576 | 0.96 | 0.36 |
+
+The query runs and returns rows. P1 is at the top with a score of 1.0, and it is about delivery. So a model
+change means embedding **every** row again.
+
+## Switch models without downtime
+<StepMeta short="Switch model" kind="solution" />
+
+<Flow
+  label="A second column is filled and indexed while the old one serves reads, then reads move over and the old column is dropped"
+  w={24}
+  h={11.5}
+  nodes={[
+    { id: 'app', label: 'shop-ai', x: 0.5, y: 4.8, w: 4.5, h: 2.4, kind: 'server' },
+    { id: 'old', label: 'embedding', sub: 'old model', x: 17, y: 0.5, w: 6, h: 2.2, kind: 'db' },
+    { id: 'new', label: 'embedding_v2', sub: 'new model', x: 17, y: 8.8, w: 6, h: 2.2, kind: 'db' },
+    { id: 'job', label: 'backfill', x: 8.5, y: 8.8, w: 4.5, h: 2.2, kind: 'worker' },
+  ]}
+  hops={[
+    { from: 'app', to: 'old', label: 'reads', note: 'Search goes on as before.' },
+    { from: 'job', to: 'new', label: 'backfill', kind: 'data', note: 'The job embeds every row with the new model, in batches. New writes fill both columns.' },
+    { at: 'new', note: 'The second index is built while reads and writes continue.', tag: { new: 'indexed' } },
+    { from: 'app', to: 'new', label: 'compare', note: 'Run your test questions on both and read the difference.' },
+    { from: 'app', to: 'new', label: 'reads', kind: 'response', note: 'Switch queries and question embedding together, in one release.', set: { new: 'good' } },
+    { at: 'old', note: 'Keep it until you are sure, then drop it.', set: { old: 'down' }, tag: { old: 'drop' } },
+  ]}
+/>
+
+How do you re-embed while customers are asking questions? Keep both sets of vectors side by side, in a second
+column. Filling it for the old rows is called a **backfill**. A [background job](#/backend/background-jobs) does it.
+
+```sql
+ALTER TABLE help_chunks ADD COLUMN embedding_v2 vector(3);
+
+-- the job: repeat until no row is left, 128 at a time
+SELECT id, content FROM help_chunks
+WHERE embedding_v2 IS NULL ORDER BY id LIMIT 128;
+UPDATE help_chunks SET embedding_v2 = $1
+WHERE id = $2 AND embedding_v2 IS NULL;  -- keep a newer write
+
+CREATE INDEX CONCURRENTLY help_chunks_v2_hnsw ON help_chunks
+  USING hnsw (embedding_v2 vector_cosine_ops);
+
+-- same question, embedded by each model
+SELECT
+  (SELECT array_agg(section) FROM (SELECT section FROM help_chunks
+     ORDER BY embedding <=> $1 LIMIT 2) a) AS old,
+  (SELECT array_agg(section) FROM (SELECT section FROM help_chunks
+     ORDER BY embedding_v2 <=> $2 LIMIT 2) b) AS new;
+
+-- after the switch
+ALTER TABLE help_chunks ALTER COLUMN embedding DROP NOT NULL;
+ALTER TABLE help_chunks DROP COLUMN embedding;
+```
+
+The `IS NULL` check in the `UPDATE` matters: a row can change while the job waits for the model, and the old
+text's vector must not replace the newer one. That holds only if every writer, including the upsert of step 5,
+fills both columns **before** the backfill starts. Otherwise a change can leave an old v2 vector behind.
+
+`CONCURRENTLY` builds without blocking writes, and cannot run inside a transaction. In a test with the
+made-up model, both columns ranked P2 then P4. `DROP NOT NULL` lets writers stop filling the old column, and
+dropping the column drops its index too. The new column has the new model's length, such as `vector(1024)`.
+
+Switch the question's model and the column in the **same** release, or you get the mix of step 7.
+
+## Upkeep after many writes
+<StepMeta short="Upkeep" kind="recap" />
+
+<Flow
+  label="Updates and deletes leave dead row versions, which reindexing and vacuum clean up"
+  w={24}
+  h={11}
+  nodes={[
+    { id: 'writes', label: 'updates', sub: 'and deletes', x: 0.5, y: 4.3, w: 5, h: 2.4, kind: 'client' },
+    { id: 'table', label: 'help_chunks', sub: 'table + index', x: 9.5, y: 4.3, w: 5.5, h: 2.4, kind: 'db' },
+    { id: 'clean', label: 'reindex, vacuum', x: 18, y: 4.3, w: 5.5, h: 2.4, kind: 'worker' },
+  ]}
+  hops={[
+    { from: 'writes', to: 'table', label: 'new versions', note: 'An update writes a new version of the row and leaves the old one behind.' },
+    { at: 'table', note: 'Dead versions take space, and the graph still holds their points.', tag: { table: '3 dead' }, set: { table: 'hot' } },
+    { from: 'clean', to: 'table', label: 'REINDEX', note: 'A fresh graph is built without the dead points.' },
+    { from: 'clean', to: 'table', label: 'VACUUM', kind: 'data', note: 'Vacuum frees the dead versions. It has little left to do in the index.', tag: { table: '0 dead' }, set: { table: 'good' } },
+  ]}
+/>
+
+What do all these writes leave behind? Postgres does not overwrite a row. An update writes a new version, and a
+delete marks the old one. These **dead tuples** stay until **vacuum** removes them. Autovacuum does this on its
+own, but HNSW makes it slow, as [HNSW](#/ai/vdb-hnsw) explains.
+
+```sql
+SELECT n_live_tup, n_dead_tup FROM pg_stat_user_tables
+WHERE relname = 'help_chunks';
+
+REINDEX INDEX CONCURRENTLY help_chunks_v2_hnsw;
+VACUUM help_chunks;
+```
+
+In a test with autovacuum off for the table, four rows showed `4, 0`. After updating two and deleting one, the
+same query showed `3, 3`. After the last two statements it showed `3, 0`. These statistics are updated with a
+short delay, so read them as a trend.
+
+After a large re-embedding, every row has a dead version. Plan a `VACUUM` as part of the switch. The new index
+was built after the backfill, so it needs no reindex.
+
+<Callout kind="rule">One key per chunk, a hash per text, and one model per column.</Callout>
+
+Next: [a dedicated engine](#/ai/vdb-dedicated-engine), for when the vectors outgrow the database.

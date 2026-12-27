@@ -1,0 +1,329 @@
+---
+title: "Approximate Search & Recall"
+order: 4
+group: "Indexes"
+summary: "Skip most rows to answer faster, then measure how many true neighbours you missed with recall@k."
+minutes: 11
+level: intermediate
+status: ready
+learn:
+  - text: What approximate nearest neighbour search gives up and gains
+    step: 1
+  - text: Why tree indexes fail when vectors have many dimensions
+    step: 2
+  - text: Compute recall@k, on average and for the worst query
+    step: 3
+  - text: Measure recall in Postgres against an exact scan
+    step: 6
+  - text: Why recall is not relevance, and how to set a target
+    step: 8
+---
+
+[Exact search](#/ai/vdb-distance-exact-search) reads every row. With a million rows of 1,024 numbers, one question
+costs about a billion multiplications. This lesson is about doing far less, and about knowing what you lost.
+
+Our running numbers: the exact top 5 for a question are the rows `12, 7, 31, 4, 19`. A faster search returns
+`12, 31, 4, 22, 8`. These ids are invented for the lesson.
+
+## Skip most rows
+<StepMeta short="Skip rows" kind="idea" />
+
+<Flow
+  label="An approximate index visits a small promising part of the rows and leaves the rest unread"
+  w={24}
+  h={11}
+  nodes={[
+    { id: 'q', label: 'question', x: 0.5, y: 4.3, w: 4.5, h: 2.4, kind: 'client' },
+    { id: 'idx', label: 'ANN index', x: 9.5, y: 4.9, w: 5, h: 2.4, kind: 'pattern' },
+    { id: 'near', label: 'likely rows', sub: 'compared', x: 18.5, y: 0.8, w: 5, h: 2.4, kind: 'db' },
+    { id: 'rest', label: 'the rest', sub: 'never read', x: 18.5, y: 7.8, w: 5, h: 2.4, kind: 'db' },
+  ]}
+  hops={[
+    { from: 'q', to: 'idx', label: 'nearest 5', note: 'The query goes to the index, not to the table.' },
+    { from: 'idx', to: 'near', label: 'visit', note: 'The index leads to a part of the 100,000 rows that looks promising.', set: { near: 'good' } },
+    { at: 'rest', note: 'Most rows are never compared, which is where the speed comes from.', set: { rest: 'down' }, tag: { rest: 'skipped' } },
+    { from: 'near', to: 'q', label: 'top 5', kind: 'response', note: 'The best of the visited rows come back.' },
+    { at: 'rest', note: 'A true neighbour sitting among the skipped rows is simply missed.', set: { rest: 'hot' }, tag: { rest: 'may hide one' } },
+  ]}
+/>
+
+How can a search be faster than reading everything? By not reading everything. **Approximate nearest neighbour** (ANN)
+search compares the query with only a part of the rows, guided by an index that was built in advance.
+
+The trade is plain. You may get a result that is *almost* the nearest, and you will not be told. Say the table holds
+100,000 rows and the index looks at a few thousand. The other rows are out, right answer or not.
+
+"Approximate" describes which rows are found. The distances of the returned rows are still computed correctly.
+
+## Why not a tree
+<StepMeta short="Not a tree" kind="problem" />
+
+<Flow
+  label="Random vectors in few dimensions have very different scores, but in many dimensions the scores bunch together"
+  w={24}
+  h={11}
+  nodes={[
+    { id: 'few', label: '3 dimensions', sub: 'spread 0.577', x: 0.5, y: 0.8, w: 6, h: 2.4, kind: 'plain' },
+    { id: 'many', label: '1,024 dims', sub: 'spread 0.031', x: 0.5, y: 7.8, w: 6, h: 2.4, kind: 'plain' },
+    { id: 'tree', label: 'tree index', sub: 'split, then prune', x: 11, y: 4.3, w: 5.5, h: 2.4, kind: 'db' },
+    { id: 'all', label: 'reads most', sub: 'no saving', x: 19, y: 4.3, w: 4.5, h: 2.4, kind: 'worker' },
+  ]}
+  hops={[
+    { from: 'few', to: 'tree', label: 'works', kind: 'data', note: 'Near and far points differ a lot, so whole branches can be ruled out.' },
+    { from: 'many', to: 'tree', label: 'struggles', kind: 'data', note: 'Almost everything is about equally far from the query.', set: { tree: 'hot' } },
+    { at: 'many', note: 'Cosine between random unit vectors: mean 0, standard deviation 1 over the square root of d.', tag: { many: 'all near 0' } },
+    { from: 'tree', to: 'all', label: 'cannot prune', kind: 'error', note: 'Few branches can safely be skipped, so the tree visits most of them.', set: { all: 'down' } },
+    { at: 'all', note: 'ANN indexes accept approximation to get their speed back.' },
+  ]}
+/>
+
+Trees such as a k-d tree split space into regions and skip the regions that cannot contain the answer. Why does that
+stop working? In many dimensions, distances **bunch together**.
+
+For random vectors of length 1 in `d` dimensions, the cosine averages 0 and its **standard deviation** (the typical
+distance from the average) is `1/√d`. That is 0.577 for 3 dimensions and 0.031 for 1,024.
+
+```python
+import numpy as np
+
+rng = np.random.default_rng(0)
+
+for d in (3, 1024):
+    v = rng.standard_normal((10_000, d))
+    v /= np.linalg.norm(v, axis=1, keepdims=True)
+    cosines = v[1:] @ v[0]
+    print(d, round(float(cosines.std()), 3), round(1 / d ** 0.5, 3))
+```
+
+It prints two lines, each with the dimension, the measured spread and `1/√d`. The measured values are close to 0.577
+and 0.031. Text vectors are not random, so they spread more than this. The pressure is the same, though: the near
+points stand out less, and a tree has little to prune.
+
+## Recall@k
+<StepMeta short="Recall@k" kind="technique" />
+
+<Flow
+  label="The index result is compared with the exact result and three of five rows are shared"
+  w={24}
+  h={11}
+  nodes={[
+    { id: 'ex', label: 'exact top 5', sub: '12 7 31 4 19', x: 0.5, y: 0.8, w: 6, h: 2.4, kind: 'db' },
+    { id: 'ann', label: 'index top 5', sub: '12 31 4 22 8', x: 0.5, y: 7.8, w: 6, h: 2.4, kind: 'pattern' },
+    { id: 'cmp', label: 'overlap', x: 11, y: 4.3, w: 4.5, h: 2.4, kind: 'worker' },
+    { id: 'r', label: 'recall@5', sub: '3 / 5', x: 19, y: 4.3, w: 4.5, h: 2.4, kind: 'client' },
+  ]}
+  hops={[
+    { from: 'ex', to: 'cmp', label: 'truth', kind: 'data', note: 'Exact search gives the list that is right by definition.' },
+    { from: 'ann', to: 'cmp', label: 'found', kind: 'data', note: 'The index gives its own five.' },
+    { at: 'cmp', note: 'Rows 12, 31 and 4 are in both lists.', tag: { cmp: '12 31 4' } },
+    { from: 'cmp', to: 'r', label: '3 of 5', kind: 'response', note: 'Recall@5 is 0.6.', set: { r: 'hot' }, tag: { r: '0.6' } },
+    { at: 'r', note: 'Rows 7 and 19 were missed. Rows 22 and 8 took their places.' },
+  ]}
+/>
+
+How do you measure what was lost? **Recall@k** is the share of the true top k that the search returned. Here "true"
+means **the same as exact search**.
+
+```python
+def recall(exact: list[int], found: list[int]) -> float:
+    return len(set(exact) & set(found)) / len(exact)
+
+exact = [12, 7, 31, 4, 19]
+found = [12, 31, 4, 22, 8]
+print(sorted(set(exact) & set(found)), recall(exact, found))
+```
+
+It prints `[4, 12, 31] 0.6`. `&` keeps the ids in both sets. The order inside the lists is ignored: recall only asks
+whether a row made it in.
+
+In plain words: of the five rows you should have got, you got three.
+
+## Average and worst
+<StepMeta short="Worst case" kind="case" />
+
+<Flow
+  label="Four queries have recalls of 1.0, 0.8, 0.6 and 1.0, and the average hides the weakest one"
+  w={24}
+  h={12}
+  nodes={[
+    { id: 'a', label: 'query A', x: 0.5, y: 0.4, w: 5, h: 2, kind: 'client' },
+    { id: 'b', label: 'query B', x: 0.5, y: 3.4, w: 5, h: 2, kind: 'client' },
+    { id: 'c', label: 'query C', x: 0.5, y: 6.4, w: 5, h: 2, kind: 'client' },
+    { id: 'd', label: 'query D', x: 0.5, y: 9.4, w: 5, h: 2, kind: 'client' },
+    { id: 'rep', label: 'report', sub: 'mean and min', x: 17, y: 4.7, w: 6, h: 2.6, kind: 'worker' },
+  ]}
+  hops={[
+    { from: 'a', to: 'rep', label: '1.0', kind: 'data', note: 'All five found.' },
+    { from: 'b', to: 'rep', label: '0.8', kind: 'data', note: 'One missed.' },
+    { from: 'c', to: 'rep', label: '0.6', kind: 'data', note: 'Two missed. This customer gets a poorer answer.', set: { c: 'down' } },
+    { from: 'd', to: 'rep', label: '1.0', kind: 'data', note: 'All five again.' },
+    { at: 'rep', note: 'The mean is 3.4 / 4 = 0.85. The minimum is 0.6.', tag: { rep: '0.85, 0.6' }, set: { rep: 'good' } },
+  ]}
+/>
+
+Is one number enough? Measure recall over many queries, then **report both the average and the worst**.
+
+| Query | A | B | C | D |
+|---|---|---|---|---|
+| recall@5 | 1.0 | 0.8 | 0.6 | 1.0 |
+
+The average is `(1.0 + 0.8 + 0.6 + 1.0) / 4 = 0.85`. That sounds fine, and query C is still missing 2 of its 5 rows.
+Averages hide the unlucky questions, and those are the ones customers complain about.
+
+Use real questions as the queries. Random vectors behave unlike your customers.
+
+## The dial
+<StepMeta short="The dial" kind="technique" />
+
+<Flow
+  label="A small candidate list does little work and misses rows, a large one does more work and misses fewer"
+  w={24}
+  h={11}
+  nodes={[
+    { id: 'q', label: 'question', x: 0.5, y: 4.3, w: 4.5, h: 2.4, kind: 'client' },
+    { id: 'small', label: 'short list', sub: 'little work', x: 10, y: 0.8, w: 5, h: 2.4, kind: 'worker' },
+    { id: 'big', label: 'long list', sub: 'more work', x: 10, y: 7.8, w: 5, h: 2.4, kind: 'worker' },
+    { id: 'out', label: 'recall', x: 19, y: 4.3, w: 4.5, h: 2.4, kind: 'pattern' },
+  ]}
+  hops={[
+    { from: 'q', to: 'small', label: 'search', note: 'The index keeps only a few candidates while it looks.' },
+    { from: 'small', to: 'out', label: 'fast, lower', kind: 'response', note: 'Quick, but it may give up too early.', set: { out: 'hot' } },
+    { from: 'q', to: 'big', label: 'search', note: 'Keep more candidates and follow more of them.' },
+    { from: 'big', to: 'out', label: 'slower, higher', kind: 'response', note: 'More rows are compared, so fewer neighbours are missed.', set: { out: 'good' } },
+    { at: 'out', note: 'Even a long list promises nothing. Only a measurement tells you the recall you have.' },
+  ]}
+/>
+
+Can you choose how much you lose? Partly. ANN indexes have a setting that controls how much they look at: more work,
+more recall. You can usually change it **per query**, without rebuilding the index.
+
+The turn of the dial has costs. A longer candidate list means more distance calculations and more time. And the gain
+tends to shrink: the last few points of recall are the most expensive.
+
+There is **no guarantee**. A setting that gave 0.95 on last month's data can give less after the table grows or the
+topics change. In [HNSW](#/ai/vdb-hnsw), the next lesson, this setting is called `ef_search`.
+
+## Measure in Postgres
+<StepMeta short="In Postgres" kind="solution" />
+
+<Flow
+  label="Inside one transaction the same query runs through the index and then as an exact scan"
+  w={24}
+  h={11}
+  nodes={[
+    { id: 'tx', label: 'transaction', sub: 'BEGIN', x: 0.5, y: 4.3, w: 5, h: 2.4, kind: 'client' },
+    { id: 'idx', label: 'index scan', sub: 'approximate', x: 10, y: 0.8, w: 5, h: 2.4, kind: 'pattern' },
+    { id: 'seq', label: 'seq scan', sub: 'exact', x: 10, y: 7.8, w: 5, h: 2.4, kind: 'db' },
+    { id: 'cmp', label: 'compare ids', x: 19, y: 4.3, w: 4.5, h: 2.4, kind: 'worker' },
+  ]}
+  hops={[
+    { from: 'tx', to: 'idx', label: 'query', note: 'First the query runs as your service runs it.' },
+    { from: 'idx', to: 'cmp', label: '5 ids', kind: 'response', note: 'These are the rows the index found.' },
+    { at: 'tx', note: 'SET LOCAL turns index scans off, only until the transaction ends.', tag: { tx: 'index off' } },
+    { from: 'tx', to: 'seq', label: 'same query', note: 'Postgres now reads every row, so the answer is exact.' },
+    { from: 'seq', to: 'cmp', label: '5 ids', kind: 'response', note: 'The overlap of the two lists is the recall.', set: { cmp: 'good' } },
+  ]}
+/>
+
+How do you get the exact list without removing the index? Tell Postgres not to use it for one transaction.
+
+To see a difference you need many rows. Here `items` holds 20,000 generated rows of 64 random numbers, with an HNSW
+index, and `probe` holds one query vector. With 3 numbers per row the index found everything in our run.
+
+```sql
+BEGIN;
+SET LOCAL hnsw.ef_search = 40;
+SELECT id FROM items
+ORDER BY embedding <=> (SELECT embedding FROM probe) LIMIT 5;
+
+SET LOCAL enable_indexscan = off;   -- now the same query is exact
+SELECT id FROM items
+ORDER BY embedding <=> (SELECT embedding FROM probe) LIMIT 5;
+COMMIT;
+```
+
+Compare the two lists of ids. Check with `EXPLAIN` that the first shows `Index Scan` and the second `Seq Scan`.
+`SET LOCAL` ends at `COMMIT`, so other requests are not affected.
+
+Over 100 queries on this kind of data, one run gave these results. Your numbers will differ.
+
+| `hnsw.ef_search` | mean recall@5 | worst query |
+|---|---|---|
+| 10 | 0.35 | 0.0 |
+| 40 | 0.70 | 0.0 |
+| 100 | 0.92 | 0.6 |
+| 400 | 0.996 | 0.8 |
+
+Random vectors are a hard case. Real text vectors usually do better, so measure with your own.
+
+## Not relevance
+<StepMeta short="Not relevance" kind="problem" />
+
+<Flow
+  label="A search can match exact search perfectly and still return sections that do not answer the question"
+  w={24}
+  h={11}
+  nodes={[
+    { id: 'res', label: 'search result', x: 0.5, y: 4.3, w: 5, h: 2.4, kind: 'pattern' },
+    { id: 'r', label: 'recall test', sub: 'vs exact', x: 10, y: 0.8, w: 5, h: 2.4, kind: 'worker' },
+    { id: 'rel', label: 'relevance test', sub: 'vs a person', x: 10, y: 7.8, w: 5, h: 2.4, kind: 'worker' },
+    { id: 'v', label: 'verdict', x: 19, y: 4.3, w: 4.5, h: 2.4, kind: 'client' },
+  ]}
+  hops={[
+    { from: 'res', to: 'r', label: 'ids', kind: 'data', note: 'Did the index return what exact search returns?' },
+    { from: 'r', to: 'v', label: '1.0', kind: 'response', note: 'Yes, all of them. The index is doing its job.', set: { r: 'good' } },
+    { from: 'res', to: 'rel', label: 'texts', kind: 'data', note: 'Now ask whether those sections answer the question.' },
+    { from: 'rel', to: 'v', label: 'no', kind: 'error', note: 'For "Do you ship to Norway?" the nearest section is Delivery, which says nothing about Norway.', set: { rel: 'down' } },
+    { at: 'v', note: 'Recall tests the index. Relevance tests the whole search, including model and chunks.' },
+  ]}
+/>
+
+Does recall 1.0 mean good results? No. It means the index agrees with exact search. If exact search itself returns
+useless chunks, the index now returns the same useless chunks quickly.
+
+| Test | Compares with | Tells you about |
+|---|---|---|
+| Recall (this lesson) | exact search | the index |
+| Relevance | what a person says should be found | model, chunks, filters |
+
+Relevance is measured with labelled questions in [RAG Evaluation](#/ai/rag-evaluation). Test the two apart. When an
+answer is bad, you then know where to look.
+
+## Set a target
+<StepMeta short="Set a target" kind="recap" />
+
+<Flow
+  label="A release check measures recall and latency and blocks the release if either misses its target"
+  w={24}
+  h={11}
+  nodes={[
+    { id: 'change', label: 'change', sub: 'new setting', x: 0.5, y: 4.3, w: 4.5, h: 2.4, kind: 'client' },
+    { id: 'gate', label: 'release check', x: 9.5, y: 4.3, w: 5, h: 2.4, kind: 'worker' },
+    { id: 'ok', label: 'release', x: 19, y: 0.8, w: 4.5, h: 2.4, kind: 'server' },
+    { id: 'no', label: 'block', x: 19, y: 7.8, w: 4.5, h: 2.4, kind: 'server' },
+  ]}
+  hops={[
+    { from: 'change', to: 'gate', label: 'run tests', note: 'The check runs the saved queries against the new setting.' },
+    { at: 'gate', note: 'It records recall (mean and worst) and latency together.', tag: { gate: 'recall, ms' } },
+    { from: 'gate', to: 'no', label: 'too low', kind: 'error', note: 'Say mean recall 0.85 against a target of 0.95: stop here.', set: { no: 'down' } },
+    { from: 'gate', to: 'ok', label: 'both met', kind: 'response', note: 'Recall and time are both inside their limits.', set: { ok: 'good' } },
+    { at: 'change', note: 'Run it again when data, model or settings change.' },
+  ]}
+/>
+
+How much recall is enough? Start from the **effect on answers**. If the assistant answers as well with recall 0.9 as
+with 0.99, the last points are not worth their cost. If one missed section means a wrong refund rule, they are.
+
+Write recall next to **latency**, the time one search takes, because either number alone is easy to make good. The
+shop team's own, illustrative target could be: mean recall@5 at least 0.95, worst query at least 0.6, and 95 of 100
+searches under 50 ms.
+
+1. Keep a set of real queries.
+2. Compute the exact top k for them.
+3. Run the index and compare.
+4. Fail the release if a target is missed.
+
+<Callout kind="remember">Recall@k measures the index against exact search. Report the mean and the worst, with
+latency beside them.</Callout>
+
+Next, [HNSW: Walking a Graph](#/ai/vdb-hnsw) opens a widely used index of this kind.

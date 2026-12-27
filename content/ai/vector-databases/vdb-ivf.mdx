@@ -1,0 +1,377 @@
+---
+title: "IVF: Searching a Few Lists"
+order: 6
+group: "Indexes"
+summary: "Cluster the vectors, search only the nearest clusters, and know when this beats a graph."
+minutes: 11
+level: intermediate
+status: ready
+learn:
+  - text: How k-means sorts vectors into lists around centres
+    step: 2
+  - text: Why probing one list can miss the true nearest vector
+    step: 3
+  - text: How to choose lists and probes, and set them in pgvector
+    step: 5
+  - text: Why the index must be built after the data is loaded
+    step: 6
+  - text: When IVF is a better fit than HNSW
+    step: 8
+---
+
+`shop-ai` compares a question with every help chunk. With a million chunks that is a million distances per
+question. [HNSW](#/ai/vdb-hnsw) walks a graph to avoid this. **IVF** (inverted file) does something
+simpler: sort the vectors into groups in advance, and search only the groups near the question.
+
+The lesson uses nine points on a plane, so you can check each distance. The distance is the straight-line
+(L2) distance.
+
+| Group | Points |
+|---|---|
+| 1 | `a(0,1)  b(1,0)  c(2,2)` |
+| 2 | `d(5,1)  e(7,0)  f(6,2)` |
+| 3 | `g(3,6)  h(5,7)  i(4,5)` |
+
+## Sort into lists
+<StepMeta short="Lists" kind="idea" />
+
+<Flow
+  label="Nine points are sorted into three lists, one for each centre"
+  w={24}
+  h={11}
+  nodes={[
+    { id: 'pts', label: '9 points', x: 0.5, y: 4.5, w: 4, h: 2, kind: 'client' },
+    { id: 'l1', label: 'list 1', sub: 'centre (1,1)', x: 16, y: 0.5, w: 6, h: 2, kind: 'db' },
+    { id: 'l2', label: 'list 2', sub: 'centre (6,1)', x: 16, y: 4.5, w: 6, h: 2, kind: 'db' },
+    { id: 'l3', label: 'list 3', sub: 'centre (4,6)', x: 16, y: 8.5, w: 6, h: 2, kind: 'db' },
+  ]}
+  hops={[
+    { from: 'pts', to: 'l1', label: 'a, b, c', kind: 'data', note: 'Each point joins the list of its nearest centre.', tag: { l1: 'a b c' } },
+    { from: 'pts', to: 'l2', label: 'd, e, f', kind: 'data', note: 'This is done once, when the index is built.', tag: { l2: 'd e f' } },
+    { from: 'pts', to: 'l3', label: 'g, h, i', kind: 'data', note: 'A new row is added the same way, to one list.', tag: { l3: 'g h i' } },
+    { at: ['l1', 'l2', 'l3'], note: 'Now a search can choose whole lists to read, and skip the rest.', set: { l1: 'active', l2: 'active', l3: 'active' } },
+  ]}
+/>
+
+How do you skip most of the vectors without a graph? Put them into a few groups, and give each group one
+representative point called a **centre** (or centroid). A **list** holds the vectors closest to one centre.
+
+This is an **inverted file**: instead of asking "which list is this vector in?", you ask "which vectors are
+in this list?". It is the same turn as the word-to-documents
+[search index](#/system-design/search-indexes), with groups of vectors instead of words.
+
+For a search, you compare the query with the centres first. There are only a few of them. Then you read the
+lists of the closest centres.
+
+## Finding the centres
+<StepMeta short="K-means" kind="technique" />
+
+<Flow
+  label="Centres move to the average of the points assigned to them"
+  w={24}
+  h={11}
+  nodes={[
+    { id: 'guess', label: 'start centres', sub: '3 guesses', x: 0.5, y: 4.5, w: 5, h: 2, kind: 'client' },
+    { id: 'assign', label: 'assign', sub: 'nearest centre', x: 9, y: 0.8, w: 6, h: 2, kind: 'worker' },
+    { id: 'avg', label: 'average', sub: 'new centres', x: 9, y: 8.2, w: 6, h: 2, kind: 'worker' },
+    { id: 'done', label: 'centres', sub: 'stable', x: 19, y: 4.5, w: 4, h: 2, kind: 'pattern' },
+  ]}
+  hops={[
+    { from: 'guess', to: 'assign', label: '3 centres', note: 'Start with a guess: (0,1), (5,1) and (3,6).' },
+    { from: 'assign', to: 'avg', label: 'groups', kind: 'data', note: 'Every point picks its nearest centre.' },
+    { from: 'avg', to: 'assign', label: 'move centres', note: 'Each centre moves to the average of its group. Group 1 gives (1,1).' },
+    { from: 'assign', to: 'avg', label: 'same groups', kind: 'data', note: 'The second round changes nothing.' },
+    { from: 'avg', to: 'done', label: 'stop', kind: 'response', note: 'Stable centres are kept in the index.', set: { done: 'good' } },
+  ]}
+/>
+
+Where do the centres come from? **K-means** finds them. `k` is the number of groups you want. It repeats two
+moves until nothing changes:
+
+1. **Assign** each point to its nearest centre.
+2. **Average** the points of each group and move the centre there.
+
+For group 1, the x values are `(0 + 1 + 2) / 3 = 1` and the y values are `(1 + 0 + 2) / 3 = 1`.
+The centre is `(1,1)`.
+
+```python
+import numpy as np
+
+points = np.array([[0, 1], [1, 0], [2, 2], [5, 1], [7, 0], [6, 2],
+                   [3, 6], [5, 7], [4, 5]], dtype=float)
+centres = np.array([[0, 1], [5, 1], [3, 6]], dtype=float)
+
+for turn in (1, 2):
+    gaps = np.linalg.norm(points[:, None] - centres[None], axis=2)
+    owner = gaps.argmin(axis=1)
+    centres = np.array([points[owner == k].mean(axis=0) for k in range(3)])
+    print(turn, owner.tolist(), centres.tolist())
+```
+
+`gaps` holds 9 by 3 distances, and `owner` is the nearest centre of each point. Both turns print owners
+`[0, 0, 0, 1, 1, 1, 2, 2, 2]` and centres `(1,1)`, `(6,1)` and `(4,6)`. The groups stayed the same, so
+k-means is done. pgvector runs k-means on a sample of the rows when the table is large.
+
+## Search one list
+<StepMeta short="One list" kind="problem" />
+
+<Flow
+  label="The query reads only list 1 and misses d, the true nearest point in list 2"
+  w={24}
+  h={11}
+  nodes={[
+    { id: 'q', label: 'query', sub: '(3.4, 1)', x: 0.5, y: 4.5, w: 4, h: 2, kind: 'client' },
+    { id: 'l1', label: 'list 1', sub: 'centre 2.4 away', x: 15, y: 0.8, w: 7, h: 2, kind: 'db' },
+    { id: 'l2', label: 'list 2', sub: 'centre 2.6 away', x: 15, y: 8.2, w: 7, h: 2, kind: 'db' },
+  ]}
+  hops={[
+    { from: 'q', to: ['l1', 'l2'], label: 'centres?', note: 'Compare the query with the three centres first. List 3 is 5.04 away, so it is not drawn.' },
+    { from: 'q', to: 'l1', label: 'probes = 1', note: 'Only the nearest list is read: c, b and a.', set: { l1: 'active' }, tag: { l1: 'c b a' } },
+    { from: 'l1', to: 'q', label: 'top 3', kind: 'response', note: 'The result is c (1.72), b (2.6) and a (3.4).' },
+    { at: 'l2', note: 'd is only 1.6 away, closer than all three. Its list was never read.', set: { l2: 'down' }, tag: { l2: 'd missed' } },
+  ]}
+/>
+
+What if you read only the closest list? Take the query `(3.4, 1)`. Its distances to the centres are 2.4 for
+list 1, 2.6 for list 2 and 5.04 for list 3. List 1 wins.
+
+The number of lists read per query is called **probes**. With probes = 1, you get c, b and a. The true top 3
+of all nine points is d (1.6), c (1.72) and b (2.6). Two of them came back, so
+[recall@3](#/ai/vdb-ann-recall) is `2/3`.
+
+The query sits near the border between two groups. Centres decide the lists, so a near neighbour can live
+just across the border.
+
+## Probe more lists
+<StepMeta short="More probes" kind="solution" />
+
+<Flow
+  label="Reading two lists finds d, c and b"
+  w={24}
+  h={11}
+  nodes={[
+    { id: 'q', label: 'query', sub: '(3.4, 1)', x: 0.5, y: 4.5, w: 4, h: 2, kind: 'client' },
+    { id: 'l1', label: 'list 1', sub: 'c, b, a', x: 15, y: 0.8, w: 7, h: 2, kind: 'db' },
+    { id: 'l2', label: 'list 2', sub: 'd, f, e', x: 15, y: 8.2, w: 7, h: 2, kind: 'db' },
+  ]}
+  hops={[
+    { from: 'q', to: ['l1', 'l2'], label: 'probes = 2', note: 'Read the two nearest lists: 6 distances instead of 3.' },
+    { at: ['l1', 'l2'], note: 'The six points are ranked together.', set: { l1: 'active', l2: 'active' } },
+    { from: 'l2', to: 'q', label: 'd first', kind: 'response', note: 'd is 1.6, c is 1.72, b is 2.6. That is the true top 3.', set: { l2: 'good' } },
+    { at: 'q', note: 'Recall is now 1. The price is twice the work.', tag: { q: 'recall 1' } },
+  ]}
+/>
+
+Read more lists and the border matters less. This program ranks the points of the `probes` nearest lists.
+
+```python
+from math import dist
+
+lists = {
+    (1, 1): {'a': (0, 1), 'b': (1, 0), 'c': (2, 2)},
+    (6, 1): {'d': (5, 1), 'e': (7, 0), 'f': (6, 2)},
+    (4, 6): {'g': (3, 6), 'h': (5, 7), 'i': (4, 5)},
+}
+query, exact = (3.4, 1), {'d', 'c', 'b'}
+
+for probes in (1, 2, 3):
+    nearest = sorted(lists, key=lambda c: dist(c, query))[:probes]
+    found = {n: p for c in nearest for n, p in lists[c].items()}
+    top = sorted(found, key=lambda n: dist(found[n], query))[:3]
+    print(probes, top, f'recall {len(exact & set(top)) / 3:.2f}')
+```
+
+It prints `1 ['c', 'b', 'a'] recall 0.67`, then `2 ['d', 'c', 'b'] recall 1.00`, then the same for 3.
+Probing all three lists reads every point, which is exact search again. Higher probes buy recall with time.
+
+## Lists and probes
+<StepMeta short="Sizing" kind="technique" />
+
+<Flow
+  label="A query compares 100 centres, then reads 10 lists of about 1,000 rows each"
+  w={24}
+  h={11}
+  nodes={[
+    { id: 'q', label: 'query', x: 0.5, y: 4.5, w: 4, h: 2, kind: 'client' },
+    { id: 'c', label: '100 centres', x: 9, y: 0.8, w: 5, h: 2, kind: 'pattern' },
+    { id: 'l', label: '10 lists', sub: '1,000 rows each', x: 17, y: 4.5, w: 6, h: 2, kind: 'db' },
+  ]}
+  hops={[
+    { from: 'q', to: 'c', label: '100 distances', note: 'First, find which centres are near.' },
+    { from: 'c', to: 'q', label: '10 nearest', kind: 'response', note: 'Keep the 10 closest: probes = 10.' },
+    { from: 'q', to: 'l', label: '10,000 distances', kind: 'data', note: 'Then measure every row in those lists.' },
+    { at: 'l', note: 'About 10,100 distances instead of 100,000.', tag: { l: '10% read' }, set: { l: 'good' } },
+  ]}
+/>
+
+How many lists should you make, and how many should you probe? The pgvector README gives starting points:
+
+- `lists` = rows / 1000 up to 1,000,000 rows, then the square root of rows.
+- `probes` = the square root of `lists`.
+
+For 100,000 rows that is 100 lists and 10 probes. A query does 100 centre distances and about
+`10 × 1,000 = 10,000` row distances: **10,100** instead of 100,000.
+
+```sql
+CREATE INDEX ON help_chunks
+  USING ivfflat (embedding vector_cosine_ops) WITH (lists = 100);
+
+BEGIN;
+SET LOCAL ivfflat.probes = 10;
+SELECT section FROM help_chunks
+ORDER BY embedding <=> '[0.6,0,0.8]'
+LIMIT 3;
+COMMIT;
+```
+
+This is the shape to use on a large table; `shop-ai`'s four rows do not need it. The default
+`ivfflat.probes` in pgvector 1.0 is `-1`, which means the square root of `lists`. Setting probes equal to
+`lists` gives exact results, and Postgres then scans the table without the index.
+
+## Load first, then index
+<StepMeta short="Load first" kind="problem" />
+
+<Flow
+  label="An index built on an empty table has useless centres; one built after loading fits the data"
+  w={24}
+  h={11}
+  nodes={[
+    { id: 'empty', label: 'empty table', x: 0.5, y: 0.8, w: 5, h: 2, kind: 'db' },
+    { id: 'full', label: 'loaded table', x: 0.5, y: 8.2, w: 5, h: 2, kind: 'db' },
+    { id: 'i1', label: 'early index', sub: 'blind centres', x: 15, y: 0.8, w: 6, h: 2, kind: 'pattern' },
+    { id: 'i2', label: 'late index', sub: 'fits the data', x: 15, y: 8.2, w: 6, h: 2, kind: 'pattern' },
+  ]}
+  hops={[
+    { from: 'empty', to: 'i1', label: 'CREATE INDEX', kind: 'error', note: 'With no rows, k-means has nothing to learn. pgvector warns about low recall.', set: { i1: 'down' } },
+    { from: 'full', to: 'i2', label: 'CREATE INDEX', kind: 'data', note: 'With the rows loaded, the centres follow the groups in the data.', set: { i2: 'good' } },
+    { at: ['i1', 'i2'], note: 'Same rows, same settings. Only the order of work differs.' },
+    { at: 'i1', note: 'At 1 probe the early index found 46% of the true top 10, the late one 93%.', tag: { i1: '0.46' } },
+  ]}
+/>
+
+Why does the order matter? The centres are computed **once**, when the index is created. Build it on an empty
+table and the centres describe nothing.
+
+```sql
+CREATE INDEX early_ivf ON early
+  USING ivfflat (embedding vector_l2_ops) WITH (lists = 100);
+-- NOTICE:  ivfflat index created with little data
+-- DETAIL:  This will cause low recall.
+-- then load rows into early, and into late
+
+CREATE INDEX late_ivf ON late
+  USING ivfflat (embedding vector_l2_ops) WITH (lists = 100);
+```
+
+A run with 100,000 generated `vector(32)` rows in 300 clumps gave these recall@10 values, averaged over 100
+queries. Your data will differ.
+
+| probes | early index | late index |
+|---|---|---|
+| 1 | 0.46 | 0.93 |
+| 10 | 0.97 | 0.997 |
+
+More probes hide the damage but cost time. HNSW has no training step, so it does not have this trap.
+
+## When the data drifts
+<StepMeta short="Drift" kind="problem" />
+
+<Flow
+  label="New points near (10,2) all join list 2, which grows from 3 to 7 entries"
+  w={24}
+  h={11}
+  nodes={[
+    { id: 'new', label: 'new rows', sub: 'j, k, l, m', x: 0.5, y: 4.5, w: 5, h: 2, kind: 'client' },
+    { id: 'l1', label: 'list 1', sub: '3 rows', x: 16, y: 0.8, w: 6, h: 2, kind: 'db' },
+    { id: 'l2', label: 'list 2', sub: 'centre (6,1)', x: 16, y: 4.5, w: 6, h: 2, kind: 'db' },
+    { id: 'l3', label: 'list 3', sub: '3 rows', x: 16, y: 8.2, w: 6, h: 2, kind: 'db' },
+  ]}
+  hops={[
+    { from: 'new', to: 'l2', label: '4 rows', kind: 'data', note: 'j(9,2), k(10,2), l(9,3) and m(10,3) are all nearest to centre (6,1).', tag: { l2: '7 rows' }, set: { l2: 'hot' } },
+    { at: 'l2', note: 'The centres do not move on insert. The list swells instead.' },
+    { at: 'l2', note: 'A query that probes list 2 now reads more than twice the rows.' },
+    { at: ['l1', 'l2', 'l3'], note: 'Rebuild the index and k-means picks centres that fit the new data.', tag: { l2: 'REINDEX' } },
+  ]}
+/>
+
+What happens when new topics arrive, such as a new product line? New rows join the list of the **nearest old
+centre**, however far away it is. The centres are never updated.
+
+On the stage, four new points near `(10, 2)` all go to list 2: its centre `(6,1)` is 3.16 to 4.47 away,
+and the other centres are farther. List 2 now holds 7 of the 13 points. Queries that probe it do more work,
+and the centre no longer sits in the middle of its rows.
+
+Watch recall and latency as the data changes. After a large change, rebuild:
+
+```sql
+REINDEX INDEX CONCURRENTLY late_ivf;
+```
+
+`CONCURRENTLY` keeps the table readable and writable during the rebuild. If the table has grown a lot, create
+a new index with a larger `lists` instead.
+
+## Against HNSW
+<StepMeta short="Vs HNSW" kind="case" />
+
+<Flow
+  label="The same rows are built into an IVF index and an HNSW index"
+  w={24}
+  h={11}
+  nodes={[
+    { id: 'rows', label: 'loaded rows', x: 0.5, y: 4.5, w: 5, h: 2, kind: 'db' },
+    { id: 'ivf', label: 'IVFFlat', sub: 'lists of rows', x: 14, y: 0.8, w: 6, h: 2, kind: 'pattern' },
+    { id: 'hnsw', label: 'HNSW', sub: 'neighbour graph', x: 14, y: 8.2, w: 6, h: 2, kind: 'pattern' },
+  ]}
+  hops={[
+    { from: 'rows', to: 'ivf', label: 'k-means', note: 'IVF finds centres, then drops each row in one list. That is fast.' },
+    { from: 'rows', to: 'hnsw', label: 'insert each', note: 'HNSW searches the graph for every row it adds. That is slower.' },
+    { at: 'ivf', note: 'Less memory: no neighbour links to store.', tag: { ivf: 'smaller' } },
+    { at: 'hnsw', note: 'For the same query speed, HNSW tends to miss fewer neighbours.', tag: { hnsw: 'better recall' }, set: { hnsw: 'good' } },
+  ]}
+/>
+
+Which should you choose? The pgvector README compares speed, build time and memory. The last two rows
+follow from how each index works.
+
+| | IVFFlat | HNSW |
+|---|---|---|
+| Build time | faster | slower |
+| Memory | less | more |
+| Speed against recall | weaker | better |
+| Build on an empty table | no | yes |
+| New kinds of data | rebuild | links adapt as rows arrive |
+
+So IVF suits data that you load in bulk, rebuild on a schedule, and that must be built quickly or fit in
+less memory. HNSW suits data that keeps changing and needs high recall. Both are approximate.
+
+## Choosing a search
+<StepMeta short="Recap" kind="recap" />
+
+<Flow
+  label="A decision path from exact search to IVF or HNSW"
+  w={24}
+  h={11}
+  nodes={[
+    { id: 'n', label: 'your rows', x: 0.5, y: 4.5, w: 4, h: 2, kind: 'client' },
+    { id: 'exact', label: 'exact scan', sub: 'no index', x: 9, y: 0.8, w: 6, h: 2, kind: 'server' },
+    { id: 'ivf', label: 'IVF', sub: 'fast build', x: 9, y: 8.2, w: 6, h: 2, kind: 'pattern' },
+    { id: 'hnsw', label: 'HNSW', sub: 'best recall', x: 18, y: 4.5, w: 5, h: 2, kind: 'pattern' },
+  ]}
+  hops={[
+    { from: 'n', to: 'exact', label: 'small set', note: 'Few rows, or a filter that leaves few: compare them all.' },
+    { from: 'n', to: 'ivf', label: 'bulk loads', note: 'Loaded in bulk, rebuilt now and then, memory is tight.' },
+    { from: 'n', to: 'hnsw', label: 'live writes', note: 'Rows change all the time and recall matters.', set: { hnsw: 'good' } },
+    { at: ['exact', 'ivf', 'hnsw'], note: 'Whichever you pick, measure recall against the exact result.' },
+  ]}
+/>
+
+Three tools, and none is best for every case:
+
+1. **Exact scan** (no index) is always right and simplest. Keep it while it is fast enough.
+2. **IVF** reads a few lists. Build it after loading, and rebuild when the data drifts.
+3. **HNSW** walks a graph. It costs more memory and build time, and handles change better.
+
+For each index, `probes` or `ef_search` trades time for recall. Measure both on your own questions.
+
+<Callout kind="remember">IVF's centres are fixed when you build it: load first, choose `lists`, then tune
+`probes`. Next, [quantization](#/ai/vdb-quantization) makes every vector smaller.</Callout>

@@ -1,0 +1,405 @@
+---
+title: "HNSW: Walking a Graph"
+order: 5
+group: "Indexes"
+summary: "A layered graph of neighbours: greedy walk, candidate list, building, tuning and memory."
+minutes: 12
+level: advanced
+status: ready
+learn:
+  - text: How a graph of near points and sparse upper layers shorten a search
+    step: 3
+  - text: Why a greedy walk can stop early, and how a candidate list helps
+    step: 5
+  - text: How points are inserted and which layer each one reaches
+    step: 6
+  - text: What m, ef_construction and ef_search change in pgvector
+    step: 7
+  - text: What the graph costs in memory
+    step: 8
+---
+
+`shop-ai` has four help sections today. Say it grows to a million chunks. Comparing the question with every
+row is then too slow, and [approximate search](#/ai/vdb-ann-recall) looks at only part of the rows. But
+which part? **HNSW** (Hierarchical Navigable Small World) is one answer: link the vectors into a graph,
+then walk it toward the question.
+
+This lesson uses eight points on a flat plane, so you can check every distance by hand. Real vectors have
+1,024 numbers, and the walk works the same way.
+
+`A(0,0)  B(2,1)  C(4,0)  D(5,3)  E(7,2)  F(8,5)  G(6,6)  H(9,8)`
+
+The question, called the **query**, is the point `(8,6)`. Distance here is the straight-line (L2) distance.
+
+## A map of neighbours
+<StepMeta short="Neighbour map" kind="idea" />
+
+<Flow
+  label="Eight points, each linked to a few near points, and a walk that hops along the links"
+  w={26}
+  h={18}
+  nodes={[
+    { id: 'a', label: 'A', sub: '0,0', x: 0.5, y: 16, w: 2, h: 1.6 },
+    { id: 'b', label: 'B', sub: '2,1', x: 5.9, y: 13.4, w: 2, h: 1.6 },
+    { id: 'c', label: 'C', sub: '4,0', x: 11.3, y: 16, w: 2, h: 1.6 },
+    { id: 'd', label: 'D', sub: '5,3', x: 14, y: 10, w: 2, h: 1.6 },
+    { id: 'e', label: 'E', sub: '7,2', x: 19.4, y: 12, w: 2, h: 1.6 },
+    { id: 'f', label: 'F', sub: '8,5', x: 22.1, y: 6, w: 2, h: 1.6 },
+    { id: 'g', label: 'G', sub: '6,6', x: 16.7, y: 4, w: 2, h: 1.6 },
+    { id: 'h', label: 'H', sub: '9,8', x: 23.5, y: 0.5, w: 2, h: 1.6 },
+  ]}
+  edges={[
+    { from: 'a', to: 'b' }, { from: 'b', to: 'c' }, { from: 'b', to: 'd' },
+    { from: 'c', to: 'd' }, { from: 'c', to: 'e' }, { from: 'd', to: 'e' },
+    { from: 'd', to: 'g' }, { from: 'e', to: 'f' }, { from: 'f', to: 'g' },
+    { from: 'f', to: 'h' }, { from: 'g', to: 'h' },
+  ]}
+  hops={[
+    { at: 'a', note: 'Start anywhere, here at A. You only know the points A is linked to.', tag: { a: 'start' }, set: { a: 'active' } },
+    { from: 'a', to: 'b', label: 'nearer', note: 'B is closer to the query (8,6) than A is, so move to B.', set: { b: 'active' } },
+    { from: 'b', to: 'd', label: 'nearer', note: 'From B, D is the closest neighbour to the query.', set: { d: 'active' } },
+    { from: 'd', to: 'g', label: 'nearer', note: 'G is closer still. No list of all points was needed.', set: { g: 'active' } },
+    { from: 'g', to: 'f', label: 'nearest', kind: 'response', note: 'F is 1 away from the query, and none of its neighbours is closer. Stop.', set: { f: 'good' } },
+  ]}
+/>
+
+How can you search without checking every point? Give each point a short list of **neighbours**: a few
+points near it. A set of points joined this way is a [graph](#/generic-cs/graph-representations).
+
+The search is a **greedy walk**. Stand on a point. Measure its neighbours. Move to the closest one if it
+is closer than where you stand. When no neighbour is closer, stop.
+
+On the stage the walk goes `A → B → D → G → F`. The distances to the query fall at every hop:
+
+| Point | A | B | D | G | F |
+|---|---|---|---|---|---|
+| Distance to `(8,6)` | 10 | 7.81 | 4.24 | 2 | 1 |
+
+In plain words: ask for directions at each corner and always turn toward the goal. You never need the
+whole city map.
+
+## Express lanes
+<StepMeta short="Layers" kind="technique" />
+
+<Flow
+  label="Three layers: two points in the top layer, four in the middle one and all eight at the bottom"
+  w={24}
+  h={13}
+  nodes={[
+    { id: 'l2', label: 'Layer 2', sub: 'A, E', x: 9, y: 0.5, w: 6, h: 2, kind: 'pattern' },
+    { id: 'l1', label: 'Layer 1', sub: 'A, C, E, G', x: 7, y: 5.5, w: 10, h: 2, kind: 'server' },
+    { id: 'l0', label: 'Layer 0', sub: 'A, B, C, D, E, F, G, H', x: 4, y: 10.5, w: 16, h: 2, kind: 'db' },
+  ]}
+  hops={[
+    { at: 'l2', note: 'The top layer has few points, far apart. One hop covers a lot of ground.', set: { l2: 'active' }, tag: { l2: 'long jumps' } },
+    { from: 'l2', to: 'l1', label: 'drop down', note: 'When no neighbour is closer, go down a layer at the same point.' },
+    { at: 'l1', note: 'This layer is denser, so the hops are shorter.', set: { l1: 'active' }, tag: { l1: 'medium' } },
+    { from: 'l1', to: 'l0', label: 'drop down', note: 'Drop again, at the best point found so far.' },
+    { at: 'l0', note: 'The bottom layer holds every point. The last steps are small and exact.', set: { l0: 'good' }, tag: { l0: 'all points' } },
+  ]}
+/>
+
+A greedy walk on a million points takes many short hops before it reaches the right area. How do you
+cross the distance faster? Add **layers**: sparse copies of the graph stacked on top. It is like a road
+map: motorways first, then streets.
+
+Every point is in layer 0. A few are also in layer 1, and fewer still in layer 2. In this example:
+
+| Layer | Points | Links |
+|---|---|---|
+| 2 | A, E | A-E |
+| 1 | A, C, E, G | A-C, C-E, E-G |
+| 0 | all eight | the links of step 1 |
+
+The search starts at the **entry point**, a point in the top layer (here A). It walks greedily there,
+drops to the next layer at the point where it stopped, and walks again. Upper layers only find a good
+place to start. Layer 0 finds the answer.
+
+## The walk, layer by layer
+<StepMeta short="The walk" kind="case" />
+
+<Flow
+  label="The search goes from A to E on layer 2, to G on layer 1 and to F on layer 0"
+  w={26}
+  h={18}
+  nodes={[
+    { id: 'a', label: 'A', sub: '0,0', x: 0.5, y: 16, w: 2, h: 1.6 },
+    { id: 'b', label: 'B', sub: '2,1', x: 5.9, y: 13.4, w: 2, h: 1.6 },
+    { id: 'c', label: 'C', sub: '4,0', x: 11.3, y: 16, w: 2, h: 1.6 },
+    { id: 'd', label: 'D', sub: '5,3', x: 14, y: 10, w: 2, h: 1.6 },
+    { id: 'e', label: 'E', sub: '7,2', x: 19.4, y: 12, w: 2, h: 1.6 },
+    { id: 'f', label: 'F', sub: '8,5', x: 22.1, y: 6, w: 2, h: 1.6 },
+    { id: 'g', label: 'G', sub: '6,6', x: 16.7, y: 4, w: 2, h: 1.6 },
+    { id: 'h', label: 'H', sub: '9,8', x: 23.5, y: 0.5, w: 2, h: 1.6 },
+  ]}
+  hops={[
+    { at: 'a', note: 'Layer 2. Enter at A, 10 away from the query (8,6).', tag: { a: '10' }, set: { a: 'active' } },
+    { from: 'a', to: 'e', label: 'layer 2', note: 'E is 4.12 away, so move. E has no closer neighbour up here.', tag: { e: '4.12' }, set: { e: 'active' } },
+    { from: 'e', to: ['c', 'g'], label: 'layer 1', note: 'At E, one layer down: C is 7.21 away, G only 2. Go to G.', tag: { c: '7.21', g: '2' }, set: { g: 'active' } },
+    { from: 'g', to: ['d', 'f', 'h'], label: 'layer 0', note: 'At G on the bottom layer: D is 4.24, F is 1, H is 2.24.', tag: { d: '4.24', f: '1', h: '2.24' } },
+    { from: 'g', to: 'f', label: 'move', note: 'F is the closest, so move there.', set: { f: 'active' } },
+    { at: 'f', note: 'F has neighbours E, G and H. All are farther, so F is the answer.', set: { f: 'good' }, tag: { f: 'answer' } },
+  ]}
+/>
+
+Follow the query `(8,6)` from the top. Each layer starts where the one above stopped.
+
+1. **Layer 2.** Start at A (10). Its only neighbour E is 4.12 away. Move to E. E has no closer neighbour.
+2. **Layer 1.** From E, measure C (7.21) and G (2). Move to G. Nothing beside G on this layer is closer.
+3. **Layer 0.** From G, measure D (4.24), F (1) and H (2.24). Move to F. F's neighbours are all farther.
+
+The answer is F, at distance 1, and it is the true nearest point.
+
+Count the measurements: A, E, C, G, D, F and H, which is 7 of 8 points. Only B was skipped. On eight
+points that saves almost nothing. The saving appears with a large graph, where the walk measures only a
+small part of millions of points.
+
+## Stuck in a dead end
+<StepMeta short="Dead end" kind="problem" />
+
+<Flow
+  label="A chain of four points where the greedy walk stops at T although V is the nearest to the query"
+  w={24}
+  h={15}
+  nodes={[
+    { id: 's', label: 'S', sub: '0,0', x: 0.5, y: 12, w: 3, h: 2 },
+    { id: 't', label: 'T', sub: '3,0', x: 11, y: 12, w: 3, h: 2 },
+    { id: 'u', label: 'U', sub: '4,4', x: 15.5, y: 1, w: 3, h: 2 },
+    { id: 'v', label: 'V', sub: '5,1', x: 19, y: 8, w: 3, h: 2 },
+  ]}
+  edges={[{ from: 's', to: 't' }, { from: 't', to: 'u' }, { from: 'u', to: 'v' }]}
+  hops={[
+    { at: 's', note: 'The query is (5,0). S is 5 away.', tag: { s: '5' }, set: { s: 'active' } },
+    { from: 's', to: 't', label: 'closer', note: 'T is only 2 away. Move.', tag: { t: '2' }, set: { t: 'active' } },
+    { from: 't', to: 'u', label: 'measure U', kind: 'data', note: 'U is 4.12 away: farther than T.', tag: { u: '4.12' } },
+    { at: 't', note: 'No neighbour is closer, so the greedy walk stops at T.', set: { t: 'down' }, tag: { t: 'stuck' } },
+    { at: 'v', note: 'V is 1 away. The only road to it goes through the worse point U.', set: { v: 'hot' }, tag: { v: '1, missed' } },
+  ]}
+/>
+
+Does the greedy walk always find the nearest point? No. Here four points form a chain `S-T-U-V`, and the
+query is `(5,0)`.
+
+The walk goes from S (5) to T (2). The only unvisited neighbour of T is U, at 4.12. That is worse than 2,
+so the walk stops at T and reports the wrong answer. V, at distance 1, is two hops further on.
+
+A point like T is a **local minimum**: the best among its neighbours, but not the best overall. To get
+past it, the search has to remember more than one point, and be willing to step somewhere slightly worse.
+
+## Keep a list of candidates
+<StepMeta short="Candidates" kind="solution" />
+
+<Flow
+  label="A search that keeps the two best points expands U and finds V"
+  w={24}
+  h={11}
+  nodes={[
+    { id: 'walk', label: 'search', x: 0.5, y: 4.5, w: 5, h: 2, kind: 'worker' },
+    { id: 'list', label: 'best list', sub: 'holds ef = 2', x: 17, y: 4.5, w: 6, h: 2, kind: 'pattern' },
+  ]}
+  hops={[
+    { from: 'walk', to: 'list', label: 'S', note: 'Expand S: measure its neighbour T. The list holds both.', tag: { list: 'T, S' } },
+    { from: 'walk', to: 'list', label: 'T', note: 'Expand T: U (4.12) beats S (5), so S falls off.', tag: { list: 'T, U' } },
+    { from: 'walk', to: 'list', label: 'U', note: 'U is worse than T, but still on the list. Expanding it finds V.', tag: { list: 'V, T' } },
+    { from: 'walk', to: 'list', label: 'V', note: 'V has no new neighbour, so nothing is left to expand.' },
+    { from: 'list', to: 'walk', label: 'V first', kind: 'response', note: 'The best list is the result. V leads it.', set: { walk: 'good' } },
+  ]}
+/>
+
+The fix is to keep the best `ef` points seen so far, not only one. The **candidate list** size is called
+`ef`. **Expanding** a point means measuring all its neighbours. The search keeps expanding the closest
+unexpanded point, and stops when it is farther than the worst point on a full list.
+
+```python
+from heapq import heappop, heappush
+from math import dist
+
+points = {'S': (0, 0), 'T': (3, 0), 'U': (4, 4), 'V': (5, 1)}
+links = {'S': ['T'], 'T': ['S', 'U'], 'U': ['T', 'V'], 'V': ['U']}
+```
+
+```python
+def search(entry: str, ef: int, query: tuple = (5, 0)) -> list[str]:
+    d = lambda name: dist(points[name], query)
+    seen = {entry}
+    todo = [(d(entry), entry)]            # min-heap: closest first
+    best = [(-d(entry), entry)]           # negated: farthest first
+    while todo:
+        gap, name = heappop(todo)
+        if len(best) == ef and gap > -best[0][0]:
+            break
+        for n in links[name]:
+            if n not in seen:
+                seen.add(n)
+                heappush(todo, (d(n), n))
+                heappush(best, (-d(n), n))
+                if len(best) > ef:
+                    heappop(best)         # drop the farthest
+    return sorted((n for _, n in best), key=d)
+
+print(search('S', 1))  # ['T']
+print(search('S', 2))  # ['V', 'T']
+```
+
+`todo` is a [priority queue](#/generic-cs/priority-queues) of points still to expand. With `ef = 1` the
+search is the greedy walk and ends at T. With `ef = 2` it expands U and finds V. A larger `ef` measures more
+points and misses less. It never guarantees the true nearest.
+
+## Building the graph
+<StepMeta short="Building" kind="technique" />
+
+<Flow
+  label="Inserting a new point: pick its top layer, search for near points, link to the best and prune"
+  w={24}
+  h={11}
+  nodes={[
+    { id: 'new', label: 'new vector', x: 0.5, y: 4.5, w: 4, h: 2, kind: 'client' },
+    { id: 'dice', label: 'pick a layer', sub: 'random', x: 8, y: 0.5, w: 5, h: 2, kind: 'worker' },
+    { id: 'find', label: 'search', sub: 'ef_construction', x: 8, y: 8.5, w: 5, h: 2, kind: 'worker' },
+    { id: 'graph', label: 'graph', sub: 'm links each', x: 17.5, y: 4.5, w: 5, h: 2, kind: 'db' },
+  ]}
+  hops={[
+    { from: 'new', to: 'dice', label: 'u', note: 'A random number decides how high this point goes. Most stay in layer 0.' },
+    { from: 'new', to: 'find', label: 'as a query', note: 'Insert is a search: the new vector looks for its own neighbours.' },
+    { from: 'find', to: 'graph', label: 'link to m', kind: 'data', note: 'It links to up to m good ones, in each layer it belongs to.' },
+    { at: 'graph', note: 'A neighbour with too many links drops the least useful one.', tag: { graph: 'prune' } },
+    { at: 'graph', note: 'No training step exists, so an empty table can have an HNSW index.', set: { graph: 'good' } },
+  ]}
+/>
+
+Who draws the links? Each insert does. The index takes the new vector, searches the graph for it, and links
+it to near points it found. `m` sets how many links a point keeps in a layer. Layer 0 allows `2 * m`.
+If a neighbour now has too many, the extra ones are **pruned** (removed).
+
+The top layer of a point is random. The usual rule is `floor(−ln(u) / ln(m))`, where `u` is a random number
+between 0 and 1 and `ln` is the natural logarithm.
+
+```python
+from math import floor, log
+
+for u in (0.9, 0.05, 0.003):
+    print(u, floor(-log(u) / log(16)))           # 0, then 1, then 2
+
+for layer in (1, 2, 3):
+    print(layer, round(1_000_000 / 16**layer))   # 62500, 3906, 244
+```
+
+With `m = 16`, `u = 0.9` stays in layer 0 and `u = 0.05` reaches layer 1. On average one point in 16 goes up
+each time. Of a million points, about 62,500 reach layer 1, 3,906 reach layer 2 and 244 reach layer 3. That
+is the sparse top you saw in step 2.
+
+## Three knobs
+<StepMeta short="Knobs" kind="technique" />
+
+<Flow
+  label="Two settings act when the index is built and one acts when a query runs"
+  w={24}
+  h={11}
+  nodes={[
+    { id: 'm', label: 'm = 16', x: 0.5, y: 0.8, w: 5, h: 2, kind: 'pattern' },
+    { id: 'efc', label: 'ef_construction', sub: '64', x: 0.5, y: 4.5, w: 5, h: 2, kind: 'pattern' },
+    { id: 'efs', label: 'ef_search', sub: '40', x: 0.5, y: 8.2, w: 5, h: 2, kind: 'pattern' },
+    { id: 'build', label: 'build', sub: 'rebuild to change', x: 13, y: 2.6, w: 6, h: 2, kind: 'worker' },
+    { id: 'query', label: 'query', sub: 'change any time', x: 13, y: 8.2, w: 6, h: 2, kind: 'server' },
+  ]}
+  hops={[
+    { from: 'm', to: 'build', label: 'links', note: 'More links per point: better recall, a bigger index.' },
+    { from: 'efc', to: 'build', label: 'build list', note: 'A longer list while inserting picks better neighbours. Building and inserting get slower.' },
+    { at: 'build', note: 'Both are baked into the graph. Changing them means building the index again.', set: { build: 'hot' } },
+    { from: 'efs', to: 'query', label: 'search list', kind: 'data', note: 'This is ef from step 5. More work per query, fewer misses.' },
+    { at: 'query', note: 'You can raise it for one query, so start tuning here.', set: { query: 'good' } },
+  ]}
+/>
+
+Which settings can you change? pgvector has three main ones, with these defaults in version 1.0:
+
+| Setting | Default | When it acts |
+|---|---|---|
+| `m` | 16 | build and insert |
+| `ef_construction` | 64 | build and insert |
+| `hnsw.ef_search` | 40 | every query |
+
+```sql
+CREATE INDEX help_chunks_hnsw ON help_chunks
+  USING hnsw (embedding vector_cosine_ops)
+  WITH (m = 16, ef_construction = 64);
+
+BEGIN;
+SET LOCAL hnsw.ef_search = 100;
+SELECT section FROM help_chunks
+ORDER BY embedding <=> '[0.6,0,0.8]'
+LIMIT 2;                                 -- P2, then P4
+COMMIT;
+```
+
+The first statement builds the graph for cosine distance, `<=>`. `SET LOCAL` lasts until `COMMIT`, so the
+next user of the connection gets 40 again. The sample uses `vector(3)`; the real column is `vector(1024)`.
+With only four rows, Postgres prefers to read the whole table. To see the index used in a test, also run
+`SET LOCAL enable_seqscan = off`.
+
+## What it costs in memory
+<StepMeta short="Memory" kind="case" />
+
+<Flow
+  label="A query walks links and vectors held in memory, and is slow when they are on disk"
+  w={24}
+  h={11}
+  nodes={[
+    { id: 'q', label: 'query', x: 0.5, y: 4.5, w: 4, h: 2, kind: 'client' },
+    { id: 'ram', label: 'memory', sub: 'hot pages', x: 9.5, y: 4.5, w: 5, h: 2, kind: 'cache' },
+    { id: 'disk', label: 'disk', sub: 'the rest', x: 19, y: 4.5, w: 4, h: 2, kind: 'db' },
+  ]}
+  hops={[
+    { from: 'q', to: 'ram', label: 'hop', note: 'Every hop reads a point, its vector and its links.' },
+    { from: 'ram', to: 'q', label: 'found', kind: 'response', note: 'In memory, that is quick.', set: { ram: 'good' } },
+    { from: 'q', to: 'ram', label: 'next hop', note: 'The walk jumps around, so the next page is often somewhere else.' },
+    { from: 'ram', to: 'disk', label: 'miss', kind: 'error', note: 'When the index is larger than memory, hops turn into random disk reads.', set: { disk: 'hot' } },
+    { at: 'ram', note: 'Plan for the whole index, links and vectors, to stay in memory.', tag: { ram: 'size this' } },
+  ]}
+/>
+
+How much room does the graph need? For a million points, Qdrant's capacity guide estimates the links as
+`points × m × 2 × 4 bytes × 1.2`. With `m = 16` that is **154 MB**. The vectors themselves are far bigger:
+1,024 numbers of 4 bytes, plus 8, is 4,104 bytes each, or **4.1 GB**.
+
+That formula is for Qdrant's layout. A pgvector HNSW index stores a copy of each vector next to the links.
+In a test with 2,000 random `vector(1024)` rows, the index took 8,196 bytes per row. A vector of 4,104 bytes
+is just over half of an 8 KB page, the block in which Postgres stores data, so only one fits per page. A
+million rows would need about 8 GB of index, plus the table.
+
+Treat these as estimates and check your own with `pg_relation_size`. Then see
+[quantization](#/ai/vdb-quantization): smaller vectors make a smaller index.
+
+## Deletes and updates
+<StepMeta short="Deletes" kind="case" />
+
+<Flow
+  label="A deleted row stays in the graph as a tombstone until vacuum repairs the links"
+  w={24}
+  h={11}
+  nodes={[
+    { id: 'app', label: 'DELETE P3', x: 0.5, y: 4.5, w: 5, h: 2, kind: 'client' },
+    { id: 'node', label: 'graph node', sub: 'P3', x: 10, y: 4.5, w: 5, h: 2, kind: 'db' },
+    { id: 'vac', label: 'VACUUM', x: 19, y: 4.5, w: 4, h: 2, kind: 'worker' },
+  ]}
+  hops={[
+    { from: 'app', to: 'node', label: 'row deleted', note: 'The row is dead, but its point and links are still in the graph.', set: { node: 'hot' }, tag: { node: 'dead' } },
+    { at: 'node', note: 'Searches can still walk through it. Postgres checks the table and never returns a dead row.' },
+    { from: 'vac', to: 'node', label: 'clean up', kind: 'data', note: 'Vacuum removes dead points and repairs the links of their neighbours.' },
+    { at: 'node', note: 'Repairing HNSW is slow work, so many deletes make vacuum take a long time.', set: { node: 'good' }, tag: { node: 'removed' } },
+  ]}
+/>
+
+What happens to the graph when a row goes away? Its point can be a bridge to other points, so it is not cut
+out at once. It stays as a dead point, often called a **tombstone**, until **vacuum** runs: the Postgres job that
+removes deleted rows.
+
+An `UPDATE` of the vector works like a delete plus an insert: the old point dies and a new one is linked.
+
+Vacuum then has to find new neighbours for every point that pointed at a dead one, which is slow.
+[Loading, Updating & Re-embedding](#/ai/vdb-ingestion-updates) shows the fix: rebuild the index first, then
+vacuum.
+
+<Callout kind="remember">HNSW walks a layered neighbour graph. More `ef_search` means fewer misses and
+more work. The next lesson, [IVF](#/ai/vdb-ivf), takes another route: sort vectors into groups and search
+a few groups.</Callout>

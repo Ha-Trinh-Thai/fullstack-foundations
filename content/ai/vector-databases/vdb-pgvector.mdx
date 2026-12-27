@@ -1,0 +1,454 @@
+---
+title: "pgvector in Practice"
+order: 8
+group: "Working with Data"
+summary: "Vectors in Postgres: the table, access from Python, an HNSW index the planner really uses, tuning one query, and the first retrieve function."
+minutes: 11
+level: intermediate
+status: ready
+learn:
+  - text: Keeping vectors next to your other data in Postgres
+    step: 1
+  - text: Sending vectors from Python and returning a score
+    step: 3
+  - text: Creating an HNSW index and checking that it is used
+    step: 5
+  - text: The query shapes that lose the index
+    step: 6
+  - text: Tuning one query without affecting the next
+    step: 7
+---
+
+[HNSW](#/ai/vdb-hnsw) explained how a graph finds near vectors. Now you build it for real:
+**pgvector** is an extension that adds a `vector` column type, distance operators and indexes to
+Postgres.
+
+Our example is `shop-ai`, which searches the shop's help pages. The vectors have 3 numbers and are
+invented, so you can check them by hand. The real table has 1,024. All SQL here ran on pgvector
+1.0.
+
+## One more column
+<StepMeta short="One column" kind="idea" />
+
+<Flow
+  label="shop-ai creates the extension and the table in Postgres, inserts four policy sections, and gets transactions and backups for them"
+  w={24}
+  h={10}
+  nodes={[
+    { id: 'app', label: 'shop-ai', x: 0.5, y: 4, w: 4.5, h: 2.2, kind: 'server' },
+    { id: 'pg', label: 'Postgres', sub: 'vector extension', x: 10, y: 4, w: 5, h: 2.2, kind: 'db' },
+    { id: 'table', label: 'help_chunks', sub: 'text + vector', x: 18.5, y: 1, w: 5, h: 2.2, kind: 'db' },
+    { id: 'backup', label: 'backup', x: 18.5, y: 7, w: 5, h: 2.2, kind: 'db' },
+  ]}
+  hops={[
+    { from: 'app', to: 'pg', label: 'CREATE EXTENSION', note: 'Postgres learns the vector type only after you turn the extension on.', set: { pg: 'good' } },
+    { from: 'pg', to: 'table', label: 'CREATE TABLE', kind: 'data', note: 'A vector is a column, so it lives in the same row as its text.' },
+    { from: 'app', to: 'pg', label: 'INSERT P1-P4', note: 'One transaction writes text and vector. They cannot disagree halfway.', tag: { table: '4 rows' } },
+    { from: 'table', to: 'backup', label: 'pg_dump', kind: 'data', note: 'Your existing backups cover the vectors too. There is no second store to keep in step.', set: { backup: 'good' } },
+  ]}
+/>
+
+Where do the vectors go? You could run a second database for them. Then every change has to reach
+two systems. With pgvector a vector is one more column, so **transactions, joins and backups come
+along**.
+
+```sql
+CREATE EXTENSION IF NOT EXISTS vector;
+
+CREATE TABLE help_chunks (
+  id        bigint GENERATED ALWAYS AS IDENTITY PRIMARY KEY,
+  doc       text NOT NULL,
+  section   text NOT NULL,
+  content   text NOT NULL,
+  audience  text NOT NULL DEFAULT 'customer',
+  embedding vector(3) NOT NULL  -- vector(1024) in the real table
+);
+```
+
+The `3` fixes the number of dimensions, so Postgres rejects any other length. Now add the four
+policy sections:
+
+```sql
+INSERT INTO help_chunks (doc, section, content, embedding) VALUES
+  ('policy', 'P1', 'P1 Delivery. Orders ship within 2 working days. '
+   'Delivery takes 3 to 5 working days after shipping.', '[0.8,0.6,0]'),
+  ('policy', 'P2', 'P2 Returns. Unused items can be returned within 30 days '
+   'of delivery. The customer pays the return postage.', '[0.36,0.48,0.8]'),
+  ('policy', 'P3', 'P3 Refunds. A refund goes to the original payment method '
+   'within 5 working days of approval.', '[0.6,0.8,0]'),
+  ('policy', 'P4', 'P4 Damaged items. Report damage within 7 days of delivery, '
+   'with a photo. The shop pays the return postage.', '[0,0.6,0.8]');
+```
+
+A vector is written as text in square brackets. Two string literals on separate lines are joined
+by Postgres into one.
+
+## From Python
+<StepMeta short="From Python" kind="technique" />
+
+<Flow
+  label="Python turns the question into a vector, sends it as a query parameter through psycopg, and receives rows"
+  w={24}
+  h={9}
+  nodes={[
+    { id: 'q', label: 'question', x: 0.5, y: 3.4, w: 4, h: 2.2, kind: 'client' },
+    { id: 'embed', label: 'embed_query', sub: 'text to vector', x: 8, y: 3.4, w: 5, h: 2.2, kind: 'worker' },
+    { id: 'pg', label: 'Postgres', x: 19, y: 3.4, w: 4.5, h: 2.2, kind: 'db' },
+  ]}
+  hops={[
+    { from: 'q', to: 'embed', label: 'send it back', note: 'The database cannot read meaning, so the question becomes a vector first.' },
+    { at: 'embed', note: 'Our invented vector for this question is [0.6, 0, 0.8].', tag: { embed: '3 numbers' } },
+    { from: 'embed', to: 'pg', label: 'parameter', kind: 'data', note: 'The vector travels as a parameter, never pasted into the SQL text.' },
+    { from: 'pg', to: 'embed', label: 'rows', kind: 'response', note: 'Rows come back as ordinary Python tuples.', set: { pg: 'good' } },
+  ]}
+/>
+
+How does a list of numbers get from Python into a `vector` column? The `pgvector` package has a
+helper for psycopg, the Postgres driver. `register_vector(conn)` teaches a connection the `vector`
+type, so you can pass a NumPy array as a parameter. This is `shop_ai/db.py`:
+
+```python
+import os
+
+import psycopg
+from pgvector.psycopg import register_vector
+
+
+def connect() -> psycopg.Connection:
+    conn = psycopg.connect(os.environ['DATABASE_URL'], autocommit=True)
+    register_vector(conn)  # teaches psycopg the vector type
+    return conn
+```
+
+And a question:
+
+```python
+import numpy as np
+
+from shop_ai.db import connect
+
+back = np.array([0.6, 0, 0.8])  # 'I want to send it back'
+sql = 'SELECT section FROM help_chunks ORDER BY embedding <=> %s LIMIT 2'
+with connect() as conn:
+    print(conn.execute(sql, (back,)).fetchall())  # [('P2',), ('P4',)]
+```
+
+`%s` is a placeholder, and psycopg fills it with the array. `<=>` is **cosine distance**: 0 means
+the same direction, so smaller is nearer.
+
+## Return the score
+<StepMeta short="Score" kind="technique" />
+
+<Flow
+  label="The same distance expression is used twice, once as a score in SELECT and once bare in ORDER BY"
+  w={24}
+  h={10}
+  nodes={[
+    { id: 'dist', label: 'embedding <=> q', x: 0.5, y: 3.8, w: 6, h: 2.4, kind: 'plain' },
+    { id: 'sel', label: 'SELECT', sub: '1 - distance', x: 11, y: 0.6, w: 5, h: 2.4, kind: 'worker' },
+    { id: 'ord', label: 'ORDER BY', sub: 'bare distance', x: 11, y: 7, w: 5, h: 2.4, kind: 'pattern' },
+    { id: 'out', label: 'result', x: 19.5, y: 3.8, w: 4, h: 2.4, kind: 'client' },
+  ]}
+  hops={[
+    { from: 'dist', to: 'sel', label: 'for people', note: 'A score where higher is better is easier to read and to log.', tag: { sel: '0.856' } },
+    { from: 'dist', to: 'ord', label: 'for the index', note: 'An index only serves the operator itself, ascending. So the sort stays bare.', tag: { ord: '0.144' } },
+    { from: 'sel', to: 'out', label: 'score', kind: 'response', note: 'P2 reports 0.856.' },
+    { from: 'ord', to: 'out', label: 'order', kind: 'response', note: 'P2 comes first because its distance, 0.144, is the smallest.', set: { out: 'good' } },
+  ]}
+/>
+
+Your code wants to know *how* close each chunk is, not only which is first. The operator returns a
+**distance**. **Similarity** is `1 - distance`, so compute it in `SELECT` and keep `ORDER BY` on
+the distance.
+
+```sql
+SELECT section, 1 - (embedding <=> '[0.6,0,0.8]') AS score
+FROM help_chunks
+ORDER BY embedding <=> '[0.6,0,0.8]'
+LIMIT 4;
+-- P2  0.856   (distance 0.144)
+-- P4  0.640   (distance 0.36)
+-- P1  0.480   (distance 0.52)
+-- P3  0.360   (distance 0.64)
+```
+
+The scores are rounded here. P2, the returns rule, is first for "I want to send it back", although
+it shares no word with the question. In the stage, one expression feeds both uses.
+
+## Create the index
+<StepMeta short="Index" kind="technique" />
+
+<Flow
+  label="Rows are loaded first, then the HNSW index is built concurrently while writes keep going"
+  w={24}
+  h={10}
+  nodes={[
+    { id: 'load', label: 'bulk load', x: 0.5, y: 0.8, w: 5, h: 2.2, kind: 'worker' },
+    { id: 'table', label: 'help_chunks', x: 9.5, y: 3.8, w: 5, h: 2.4, kind: 'db' },
+    { id: 'idx', label: 'HNSW index', sub: 'cosine', x: 18.5, y: 3.8, w: 5, h: 2.4, kind: 'pattern' },
+    { id: 'app', label: 'writes', x: 0.5, y: 7, w: 5, h: 2.2, kind: 'server' },
+  ]}
+  hops={[
+    { from: 'load', to: 'table', label: '1. load', kind: 'data', note: 'Inserting into a table with no vector index is faster, so data goes in first.' },
+    { from: 'table', to: 'idx', label: '2. build', kind: 'data', note: 'CONCURRENTLY reads the table while it builds the graph.', set: { idx: 'active' } },
+    { from: 'app', to: 'table', label: 'INSERT', note: 'Writes are not blocked during a concurrent build.' },
+    { at: 'idx', note: 'The index is ready. It serves cosine distance only.', set: { idx: 'good' } },
+  ]}
+/>
+
+Without an index, Postgres compares the question with **every row**. That is exact, and fine for
+four. An **HNSW** index is the graph from the last lessons.
+
+```sql
+CREATE INDEX CONCURRENTLY help_chunks_hnsw
+ON help_chunks USING hnsw (embedding vector_cosine_ops);
+```
+
+Three parts matter. `hnsw` picks the graph. `vector_cosine_ops` is the **operator class**: it says
+which distance the index serves, here `<=>`. `CONCURRENTLY` lets writes continue while it builds.
+
+That option cannot run inside a transaction block: Postgres answers `CREATE INDEX CONCURRENTLY
+cannot run inside a transaction block`. In a migration tool, switch its transaction off for this
+step. HNSW can also be built on an empty table, but building after the first load is faster.
+
+## Is it used?
+<StepMeta short="EXPLAIN" kind="case" />
+
+<Flow
+  label="The planner scans the whole table of four rows and uses the index once the table has twenty thousand more"
+  w={24}
+  h={10}
+  nodes={[
+    { id: 'query', label: 'ORDER BY + LIMIT', x: 0.5, y: 3.8, w: 6, h: 2.4, kind: 'plain' },
+    { id: 'plan', label: 'planner', x: 10, y: 3.8, w: 4.5, h: 2.4, kind: 'worker' },
+    { id: 'seq', label: 'Seq Scan', sub: '4 rows', x: 19, y: 0.6, w: 4.5, h: 2.4, kind: 'plain' },
+    { id: 'idx', label: 'Index Scan', sub: '20,004 rows', x: 19, y: 7, w: 4.5, h: 2.4, kind: 'pattern' },
+  ]}
+  hops={[
+    { from: 'query', to: 'plan', label: 'query', note: 'You describe the result. The planner chooses how to get it.' },
+    { from: 'plan', to: 'seq', label: 'tiny table', note: 'Reading four rows is cheaper than walking a graph.', set: { seq: 'active' } },
+    { from: 'plan', to: 'idx', label: 'large table', kind: 'data', note: 'With 20,000 more rows, the walk wins.', set: { idx: 'good', seq: 'normal' } },
+  ]}
+/>
+
+You created an index. Does your query use it? **`EXPLAIN`** prints the plan, the steps Postgres
+will take. With only the four policy rows, the index exists but is ignored:
+
+```text
+Limit
+  ->  Sort
+        Sort Key: ((embedding <=> '[0.6,0,0.8]'::vector))
+        ->  Seq Scan on help_chunks
+```
+
+`Seq Scan` means "read every row". Now add 20,000 rows of random vectors to see the other plan:
+
+```sql
+SELECT setseed(0.42);
+INSERT INTO help_chunks (doc, section, content, embedding)
+SELECT 'generated', 'G' || i, 'generated row',
+       ARRAY[random() - 0.5, random() - 0.5, random() - 0.5]::vector(3)
+FROM generate_series(1, 20000) AS i;
+ANALYZE help_chunks;  -- refresh the planner's row counts
+
+EXPLAIN (COSTS OFF) SELECT section FROM help_chunks
+ORDER BY embedding <=> '[0.6,0,0.8]' LIMIT 4;
+-- Limit
+--   ->  Index Scan using help_chunks_hnsw on help_chunks
+--         Order By: (embedding <=> '[0.6,0,0.8]'::vector)
+```
+
+`Index Scan using help_chunks_hnsw` is the line to look for. The random rows now fill the
+top 4, so delete them with `DELETE FROM help_chunks WHERE doc = 'generated'` when you finish
+the experiment.
+
+## Three ways to lose it
+<StepMeta short="Lost index" kind="problem" />
+
+<Flow
+  label="A wrong operator, a rewritten ORDER BY or a missing LIMIT each turn the query back into a full scan"
+  w={24}
+  h={11}
+  nodes={[
+    { id: 'op', label: '<-> operator', x: 0.5, y: 0.6, w: 5.5, h: 2.2, kind: 'plain' },
+    { id: 'expr', label: '1 - (...) DESC', x: 0.5, y: 4.4, w: 5.5, h: 2.2, kind: 'plain' },
+    { id: 'lim', label: 'no LIMIT', x: 0.5, y: 8.2, w: 5.5, h: 2.2, kind: 'plain' },
+    { id: 'seq', label: 'Seq Scan', sub: 'all rows', x: 13, y: 4.3, w: 5, h: 2.4, kind: 'db' },
+  ]}
+  hops={[
+    { from: 'op', to: 'seq', label: 'wrong class', kind: 'error', note: 'The index was built for cosine. L2 distance is a different ordering.' },
+    { from: 'expr', to: 'seq', label: 'expression', kind: 'error', note: 'The index knows the distance, not arithmetic around it.' },
+    { from: 'lim', to: 'seq', label: 'all rows', kind: 'error', note: 'Without LIMIT you asked for everything, so a full scan is right.' },
+    { at: 'seq', note: 'No error is raised. The query only gets slower as the table grows.', set: { seq: 'hot' } },
+  ]}
+/>
+
+Why is a query slow although the index exists? The index serves one shape only:
+`ORDER BY column <operator> value LIMIT n`, with the operator from its class. On the 20,004-row
+table, these three all plan a `Seq Scan`:
+
+```sql
+-- 1. L2 distance, but the index is vector_cosine_ops
+SELECT section FROM help_chunks
+ORDER BY embedding <-> '[0.6,0,0.8]' LIMIT 4;
+
+-- 2. the same ranking, written as descending similarity
+SELECT section FROM help_chunks
+ORDER BY 1 - (embedding <=> '[0.6,0,0.8]') DESC LIMIT 4;
+
+-- 3. no LIMIT
+SELECT section FROM help_chunks
+ORDER BY embedding <=> '[0.6,0,0.8]';
+```
+
+The second one surprises people, because it asks for the same ranking. Postgres
+does not rewrite the arithmetic. **Sort by the distance and compute the similarity in `SELECT`.**
+
+<Callout kind="watch-out">A full scan is silent. Put an `EXPLAIN` of your search query in a test,
+on a table large enough for the planner to prefer the index.</Callout>
+
+## Tune one query
+<StepMeta short="ef_search" kind="technique" />
+
+<Flow
+  label="A pooled connection runs one transaction with a larger candidate list, and the setting is gone when the transaction ends"
+  w={24}
+  h={10}
+  nodes={[
+    { id: 'pool', label: 'pool', sub: 'one connection', x: 0.5, y: 3.8, w: 5, h: 2.4, kind: 'queue' },
+    { id: 'hard', label: 'careful search', x: 9, y: 0.6, w: 5.5, h: 2.4, kind: 'worker' },
+    { id: 'next', label: 'next request', x: 9, y: 7, w: 5.5, h: 2.4, kind: 'worker' },
+    { id: 'pg', label: 'Postgres', x: 19, y: 3.8, w: 4.5, h: 2.4, kind: 'db' },
+  ]}
+  hops={[
+    { from: 'pool', to: 'hard', label: 'borrow', note: 'A pool hands the same connection to many requests, one after another.' },
+    { from: 'hard', to: 'pg', label: 'SET LOCAL 100', kind: 'data', note: 'SET LOCAL lasts until the transaction ends.', tag: { pg: 'ef 100' } },
+    { from: 'pg', to: 'hard', label: 'rows', kind: 'response', note: 'The search looked at more candidates. Then the transaction commits.', tag: { pg: 'ef 40' } },
+    { from: 'pool', to: 'next', label: 'same conn', note: 'The next request gets the default 40. A plain SET would have leaked 100.', set: { next: 'good' } },
+  ]}
+/>
+
+**`hnsw.ef_search`** is how many candidates the graph search keeps while it walks. The default is
+40. A larger list tends to find more of the true neighbours, and does more work.
+
+You rarely want that for every query. `SET LOCAL` applies to the current transaction only:
+
+```python
+with conn.transaction():
+    conn.execute('SET LOCAL hnsw.ef_search = 100')
+    rows = conn.execute(sql, params).fetchall()
+# committed: this connection is back to 40
+```
+
+You can see the extra work. In one run on 20,000 generated rows, `EXPLAIN (ANALYZE, BUFFERS)`
+counted the pages read by the same search:
+
+| `ef_search` | pages read |
+|---|---|
+| 40 | 284 |
+| 100 | 422 |
+| 400 | 1,086 |
+
+Your counts will differ, because a graph depends on how it was built. Choose the value by measuring
+[recall](#/ai/vdb-ann-recall) against latency.
+
+## Limits
+<StepMeta short="Limits" kind="problem" />
+
+<Flow
+  label="An insert with two numbers fails, an index on 2048 dimensions fails, and a zero vector is left out of a cosine index"
+  w={24}
+  h={11}
+  nodes={[
+    { id: 'short', label: '2 numbers', x: 0.5, y: 0.6, w: 5, h: 2.2, kind: 'plain' },
+    { id: 'wide', label: '2,048 dims', x: 0.5, y: 4.4, w: 5, h: 2.2, kind: 'plain' },
+    { id: 'zero', label: 'zero vector', x: 0.5, y: 8.2, w: 5, h: 2.2, kind: 'plain' },
+    { id: 'pg', label: 'pgvector', x: 11, y: 4.3, w: 5, h: 2.4, kind: 'db' },
+  ]}
+  hops={[
+    { from: 'short', to: 'pg', label: 'INSERT', kind: 'error', note: 'The column says 3 dimensions, so the row is rejected.' },
+    { from: 'wide', to: 'pg', label: 'CREATE INDEX', kind: 'error', note: 'The column can hold them, but an HNSW index on vector stops at 2,000.' },
+    { from: 'zero', to: 'pg', label: 'INSERT', note: 'It is stored, but it has no direction, so a cosine index skips it.', tag: { zero: 'not indexed' } },
+    { at: 'pg', note: 'The first two fail loudly. The third is silent.', set: { pg: 'hot' } },
+  ]}
+/>
+
+What does pgvector refuse? A wrong length fails on insert:
+
+```text
+ERROR:  expected 3 dimensions, not 2
+```
+
+A column can hold up to 16,000 dimensions, but an **index** has lower limits: 2,000 for `vector`,
+4,000 for `halfvec` (half the precision, half the bytes) and 64,000 for `bit`. Indexing a
+`vector(2048)` column gives:
+
+```text
+ERROR:  vector column cannot have more than 2000 dimensions for hnsw index
+HINT:  Use halfvec or binary quantization.
+```
+
+The fix is to index a cast:
+`USING hnsw ((embedding::halfvec(2048)) halfvec_cosine_ops)`, and to sort by the same cast. See
+[Quantization](#/ai/vdb-quantization).
+
+Two silent cases remain. A `NULL` vector is not indexed, and our `NOT NULL` column rejects it. A
+zero vector is not indexed under cosine either: its cosine distance is `NaN`. So check for empty
+text before you embed it.
+
+## Recap: retrieve()
+<StepMeta short="retrieve()" kind="recap" />
+
+<Flow
+  label="retrieve embeds the question, searches help_chunks and returns a list of chunks with scores"
+  w={24}
+  h={10}
+  nodes={[
+    { id: 'caller', label: 'answer.py', x: 0.5, y: 6, w: 4.5, h: 2.4, kind: 'server' },
+    { id: 'ret', label: 'retrieve()', x: 9.5, y: 6, w: 5, h: 2.4, kind: 'pattern' },
+    { id: 'embed', label: 'embed_query', x: 9.5, y: 0.4, w: 5, h: 2, kind: 'worker' },
+    { id: 'pg', label: 'help_chunks', sub: 'HNSW', x: 19, y: 6, w: 4.5, h: 2.4, kind: 'db' },
+  ]}
+  hops={[
+    { from: 'caller', to: 'ret', label: 'question, k', note: 'The rest of the service sees one function and no SQL.' },
+    { from: 'ret', to: 'embed', label: 'text', note: 'The question is embedded as a query, not as a document.' },
+    { from: 'embed', to: 'ret', label: 'vector', kind: 'response', note: 'The vector goes into the SQL as a parameter.' },
+    { from: 'ret', to: 'pg', label: 'ORDER BY LIMIT k', kind: 'data', note: 'The bare distance in ORDER BY lets the index serve it.' },
+    { from: 'pg', to: 'ret', label: 'k rows', kind: 'response', note: 'Each row carries its score.' },
+    { from: 'ret', to: 'caller', label: 'list of Chunk', kind: 'response', note: 'P2 first for our question, at 0.856.', set: { caller: 'good' } },
+  ]}
+/>
+
+Now put it together as the first version of `shop_ai/retrieve.py`. `embed_query` is the shop's own
+function that calls the embedding model:
+
+```python
+SQL = '''SELECT id, section, content, 1 - (embedding <=> %(q)s) AS score
+FROM help_chunks
+ORDER BY embedding <=> %(q)s
+LIMIT %(k)s'''
+
+
+@dataclass
+class Chunk:
+    id: int
+    section: str
+    content: str
+    score: float
+
+
+def retrieve(question: str, k: int = 4) -> list[Chunk]:
+    q = np.array(embed_query(question))
+    with connect() as conn:
+        rows = conn.execute(SQL, {'q': q, 'k': k}).fetchall()
+    return [Chunk(*row) for row in rows]
+```
+
+It imports `dataclass`, `np`, `connect` and `embed_query`. With the invented vector,
+`retrieve('I want to send it back', k=2)` returns P2 (0.856), then P4 (0.64). A real service
+reuses connections from a pool instead of opening one per call, as in
+[FastAPI and the database](#/ai/fa-database).
+
+This version searches **every** row, including any a customer must not see.
+[Filtering by Metadata](#/ai/vdb-metadata-filtering) fixes that. For the SQL basics, see
+[SQL Basics](#/backend/sql-basics).

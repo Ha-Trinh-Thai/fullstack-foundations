@@ -1,0 +1,447 @@
+---
+title: "Hybrid Search: Words & Meaning"
+order: 10
+group: "Working with Data"
+summary: "Full-text search next to vectors in Postgres, and reciprocal rank fusion to merge the two rankings into one."
+minutes: 11
+level: intermediate
+status: ready
+learn:
+  - text: Why vector search can miss a product code
+    step: 1
+  - text: Full-text search with tsvector, GIN and websearch_to_tsquery
+    step: 2
+  - text: What BM25 rewards, and how Postgres ranking differs
+    step: 4
+  - text: Merging two ranked lists with reciprocal rank fusion
+    step: 7
+  - text: Running a hybrid search as one SQL query
+    step: 8
+---
+
+A customer asks "Is MUG350 dishwasher safe?" The answer is in one chunk, and that chunk is not
+first. **Hybrid search** runs a word search and a vector search, then merges the results.
+
+The table is `help_chunks` with P1-P4 and two care notes, M1 and M2. The vectors are invented,
+3 numbers long. All SQL ran on pgvector 1.0. It follows
+[Filtering by Metadata](#/ai/vdb-metadata-filtering).
+
+## The code gets lost
+<StepMeta short="Lost code" kind="problem" />
+
+<Flow
+  label="A question with a product code ranks the microwave note above the note that names the code"
+  w={24}
+  h={10}
+  nodes={[
+    { id: 'q', label: 'MUG350 question', x: 0.5, y: 3.8, w: 5.5, h: 2.4, kind: 'client' },
+    { id: 'm2', label: 'M2 microwave', sub: '0.936', x: 16, y: 0.6, w: 6, h: 2.4, kind: 'plain' },
+    { id: 'm1', label: 'M1 names MUG350', sub: '0.800', x: 16, y: 7, w: 6, h: 2.4, kind: 'pattern' },
+  ]}
+  hops={[
+    { from: 'q', to: 'm2', label: 'rank 1', kind: 'error', note: 'By meaning, microwave safe and dishwasher safe are close.', set: { m2: 'hot' } },
+    { from: 'q', to: 'm1', label: 'rank 2', kind: 'data', note: 'The chunk that names the product comes second.' },
+    { at: 'm1', note: 'The code MUG350 is one token among many, and it has little meaning to average in.', tag: { m1: 'the answer' } },
+  ]}
+/>
+
+The two care notes go into the table first:
+
+```sql
+INSERT INTO help_chunks (doc, section, content, embedding) VALUES
+  ('mug-care', 'M1', 'M1 Washing. MUG350 is dishwasher safe up to '
+   '60 degrees.', '[-0.96,0,0.28]'),
+  ('mug-care', 'M2', 'M2 Microwave. The stoneware mug is microwave safe '
+   'for 2 minutes.', '[-0.28,0,0.96]');
+```
+
+Why would the right chunk lose? An embedding sums up what a text is **about**. Both notes are
+about whether a mug survives a machine. A code such as `MUG350` adds almost no meaning, so it
+barely moves the vector.
+
+```python
+import numpy as np
+
+question = np.array([-0.6, 0, 0.8])  # 'Is MUG350 dishwasher safe?'
+chunks = {
+    'M1': [-0.96, 0, 0.28],  # MUG350 is dishwasher safe up to 60 degrees
+    'M2': [-0.28, 0, 0.96],  # the stoneware mug is microwave safe
+    'P4': [0, 0.6, 0.8],
+    'P2': [0.36, 0.48, 0.8],
+}
+scores = {s: float(np.dot(question, v)) for s, v in chunks.items()}
+for section, score in sorted(scores.items(), key=lambda x: -x[1]):
+    print(section, round(score, 3))
+# M2 0.936 / M1 0.8 / P4 0.64 / P2 0.424
+```
+
+The vectors have length 1, so the dot product equals cosine similarity. M2 beats M1. A word search
+would have found M1 at once, because it matches the characters.
+
+## Full-text in Postgres
+<StepMeta short="Full-text" kind="technique" />
+
+<Flow
+  label="Chunk text becomes normalised words, a GIN index lists where each word appears, and the question is matched against it"
+  w={24}
+  h={10}
+  nodes={[
+    { id: 'text', label: 'chunk text', x: 0.5, y: 0.6, w: 5, h: 2.2, kind: 'plain' },
+    { id: 'lex', label: 'tsvector', sub: 'lexemes', x: 10, y: 0.6, w: 5, h: 2.2, kind: 'worker' },
+    { id: 'gin', label: 'GIN index', x: 19, y: 3.8, w: 4.5, h: 2.4, kind: 'db' },
+    { id: 'q', label: 'question', x: 0.5, y: 7, w: 5, h: 2.2, kind: 'client' },
+  ]}
+  hops={[
+    { from: 'text', to: 'lex', label: 'to_tsvector', kind: 'data', note: 'Words are lowercased and cut to their stem. Common words such as is are dropped.' },
+    { from: 'lex', to: 'gin', label: 'word to rows', kind: 'data', note: 'The index lists, for every word, the rows that contain it.' },
+    { from: 'q', to: 'gin', label: 'tsquery', note: 'The question is processed the same way, then looked up.' },
+    { from: 'gin', to: 'q', label: 'M1', kind: 'response', note: 'Only M1 contains all three words.', set: { gin: 'good' } },
+  ]}
+/>
+
+**Full-text search** matches words, not characters. Postgres turns text into a **tsvector**: a
+list of **lexemes**, words reduced to a base form. A **GIN index** maps each lexeme to its rows.
+
+```sql
+ALTER TABLE help_chunks ADD COLUMN search tsvector
+  GENERATED ALWAYS AS (to_tsvector('english', content)) STORED;
+CREATE INDEX help_chunks_search_idx ON help_chunks USING gin (search);
+
+SELECT websearch_to_tsquery('english', 'Is MUG350 dishwasher safe?');
+-- 'mug350' & 'dishwash' & 'safe'
+
+SELECT section FROM help_chunks
+WHERE search @@ websearch_to_tsquery('english', 'Is MUG350 dishwasher safe?');
+-- M1
+```
+
+A generated column is filled by Postgres on every insert and update, so it never goes stale.
+`websearch_to_tsquery` accepts text as people type it, and `@@` means "matches". "Is" is gone, and
+"dishwasher" became `dishwash`.
+
+On six rows the planner reads the whole table. The index earns its place on a large one. For more
+on word indexes, see [search indexes](#/system-design/search-indexes).
+
+## All words or none
+<StepMeta short="All or none" kind="problem" />
+
+<Flow
+  label="Requiring every word returns nothing for a broken mug, while matching any word finds the wrong mug chunk"
+  w={24}
+  h={11}
+  nodes={[
+    { id: 'q', label: 'mug arrived broken', x: 0.5, y: 4.3, w: 6, h: 2.4, kind: 'client' },
+    { id: 'and', label: 'AND query', sub: 'every word', x: 10, y: 0.6, w: 5, h: 2.4, kind: 'worker' },
+    { id: 'or', label: 'OR query', sub: 'any word', x: 10, y: 8, w: 5, h: 2.4, kind: 'worker' },
+    { id: 'out', label: 'results', x: 19, y: 4.3, w: 4.5, h: 2.4, kind: 'db' },
+  ]}
+  hops={[
+    { from: 'q', to: 'and', label: '& & &', note: 'By default every word must be in the same row.' },
+    { from: 'and', to: 'out', label: 'empty', kind: 'error', note: 'No chunk contains mug, arrived and broken together.', set: { and: 'down' } },
+    { from: 'q', to: 'or', label: '| | |', note: 'With or, one matching word is enough.' },
+    { from: 'or', to: 'out', label: 'M2 only', kind: 'data', note: 'It finds the mug note, not the damage rule. The words differ.', tag: { out: 'P4 missing' } },
+  ]}
+/>
+
+What happens to a longer question? "My mug arrived broken" becomes three words joined by AND:
+
+```sql
+SELECT websearch_to_tsquery('english', 'My mug arrived broken');
+-- 'mug' & 'arriv' & 'broken'
+
+SELECT section FROM help_chunks
+WHERE search @@ websearch_to_tsquery('english', 'My mug arrived broken');
+-- (0 rows)
+```
+
+No row has all three. You can loosen it with `or`:
+
+```sql
+SELECT section FROM help_chunks WHERE search @@
+  websearch_to_tsquery('english', 'mug or arrived or broken');
+-- M2
+```
+
+That returns the microwave note, because it says "mug". The damage rule P4 says "damage", not
+"broken", so words alone cannot find it. Vectors score P4 at 0.96 for this question. **Each search
+covers the other's blind spot.**
+
+## Rare words weigh more
+<StepMeta short="BM25" kind="idea" />
+
+<Flow
+  label="A word found in one of a hundred documents scores far higher than a word found in half of them"
+  w={24}
+  h={10}
+  nodes={[
+    { id: 'rare', label: 'MUG350', sub: 'in 1 of 100', x: 0.5, y: 0.6, w: 5, h: 2.4, kind: 'pattern' },
+    { id: 'common', label: 'safe', sub: 'in 50 of 100', x: 0.5, y: 7, w: 5, h: 2.4, kind: 'plain' },
+    { id: 'score', label: 'BM25 score', x: 13, y: 3.8, w: 5, h: 2.4, kind: 'worker' },
+  ]}
+  hops={[
+    { from: 'rare', to: 'score', label: 'idf 4.21', kind: 'data', note: 'A rare word narrows the search a lot, so it counts a lot.', set: { rare: 'good' } },
+    { from: 'common', to: 'score', label: 'idf 0.69', kind: 'data', note: 'Half the documents have it, so it barely tells them apart.' },
+    { at: 'score', note: 'A second mention raises the weight from 1 to 1.375, not to 2.', tag: { score: 'saturates' } },
+  ]}
+/>
+
+Should every matching word count the same? **BM25** is the usual formula for word ranking. It gives
+each word two weights:
+
+- **idf**, inverse document frequency: the rarer the word across all documents, the more it
+  counts. `idf = ln((N − n + 0.5) / (n + 0.5) + 1)`, for `n` of `N` documents.
+- **term frequency**, how often it appears here, with shrinking returns:
+  `tf·(k1+1) / (tf + k1)` for a document of average length. `k1` is usually 1.2.
+
+```python
+import math
+
+
+def idf(n: int, total: int = 100) -> float:
+    return math.log((total - n + 0.5) / (n + 0.5) + 1)
+
+
+def tf_weight(tf: int, k1: float = 1.2) -> float:
+    return tf * (k1 + 1) / (tf + k1)  # document of average length
+
+
+print(round(idf(1), 2), round(idf(50), 2))  # 4.21 0.69
+print(tf_weight(1), round(tf_weight(2), 3))  # 1.0 1.375
+```
+
+`MUG350` is in 1 of 100 documents and is worth 4.21. "safe" is in 50 and is worth 0.69, six times
+less. A second mention adds less than the first. The full formula also lowers the score of long
+documents.
+
+## What Postgres ranks by
+<StepMeta short="ts_rank_cd" kind="problem" />
+
+<Flow
+  label="Postgres gives the rare code and the common word the same rank on the same chunk"
+  w={24}
+  h={10}
+  nodes={[
+    { id: 'rare', label: 'mug350', sub: 'rare', x: 0.5, y: 0.6, w: 5, h: 2.4, kind: 'pattern' },
+    { id: 'common', label: 'safe', sub: 'common', x: 0.5, y: 7, w: 5, h: 2.4, kind: 'plain' },
+    { id: 'rank', label: 'ts_rank_cd', x: 12, y: 3.8, w: 5, h: 2.4, kind: 'worker' },
+  ]}
+  hops={[
+    { from: 'rare', to: 'rank', label: 'on M1', kind: 'data', note: 'The code appears in one chunk only.', tag: { rare: '0.1' } },
+    { from: 'common', to: 'rank', label: 'on M1', kind: 'data', note: 'The word safe appears in both care notes.', tag: { common: '0.1' } },
+    { at: 'rank', note: 'Same number. It never looks at the other rows.', set: { rank: 'hot' } },
+  ]}
+/>
+
+Is that what Postgres does? No. `ts_rank_cd` looks at **one row**: how often the words appear and
+how close together. It keeps no statistics about the whole table, so it cannot know which word is
+rare.
+
+```sql
+SELECT section,
+       ts_rank_cd(search, to_tsquery('english', 'mug350')) AS rare,
+       ts_rank_cd(search, to_tsquery('english', 'safe')) AS common
+FROM help_chunks WHERE section IN ('M1', 'M2')
+ORDER BY section;
+-- M1  0.1  0.1
+-- M2  0.0  0.1
+```
+
+On M1 the rare code and the common word score the same. `ts_rank` behaves alike in this respect.
+Neither is BM25. For real BM25 you need another extension or a search engine.
+
+For short help pages this is often acceptable, because the next step uses only the **order** of the
+results.
+
+## Scores do not add
+<StepMeta short="Mixed scales" kind="problem" />
+
+<Flow
+  label="A cosine score of at most one is added to an unbounded word score, which then decides everything"
+  w={24}
+  h={10}
+  nodes={[
+    { id: 'vec', label: 'cosine', sub: 'at most 1', x: 0.5, y: 0.6, w: 5, h: 2.4, kind: 'worker' },
+    { id: 'word', label: 'BM25', sub: 'no upper bound', x: 0.5, y: 7, w: 5, h: 2.4, kind: 'worker' },
+    { id: 'sum', label: 'sum', x: 13, y: 3.8, w: 4.5, h: 2.4, kind: 'plain' },
+  ]}
+  hops={[
+    { from: 'vec', to: 'sum', label: '0.936', kind: 'data', note: 'M2, the best by meaning.' },
+    { from: 'word', to: 'sum', label: '4.21', kind: 'error', note: 'One rare word in M1 is worth several times any cosine.' },
+    { at: 'sum', note: 'The larger scale wins. The vector search hardly matters.', set: { sum: 'hot' } },
+  ]}
+/>
+
+Why not add the two scores? They live on different scales. Cosine similarity is at most 1. A word
+score has no upper bound and changes with the question and the collection.
+
+Say M1 gets 0.80 from vectors and 4.21 from its rare word: the sum is 5.01. M2 gets 0.936 and no
+word match: 0.936. The word score alone decides. With a tiny `ts_rank_cd` of 0.1, the opposite
+happens: the vector score decides.
+
+A weight between the two can be tuned, but it must be retuned when the data or the ranking
+function changes. You want something that ignores the units.
+
+## Fuse the ranks
+<StepMeta short="RRF" kind="solution" />
+
+<Flow
+  label="Two ranked lists are merged by adding one over sixty plus the rank, and M1 comes out first"
+  w={24}
+  h={11}
+  nodes={[
+    { id: 'vec', label: 'vector list', sub: 'M2 M1 P4 P2', x: 0.5, y: 0.6, w: 5.5, h: 2.4, kind: 'db' },
+    { id: 'word', label: 'word list', sub: 'M1', x: 0.5, y: 8, w: 5.5, h: 2.4, kind: 'db' },
+    { id: 'rrf', label: 'RRF', sub: 'k = 60', x: 10, y: 4.3, w: 4.5, h: 2.4, kind: 'pattern' },
+    { id: 'out', label: 'fused', x: 19, y: 4.3, w: 4.5, h: 2.4, kind: 'client' },
+  ]}
+  hops={[
+    { from: 'vec', to: 'rrf', label: 'ranks 1-4', kind: 'data', note: 'Only the position is used, never the score.' },
+    { from: 'word', to: 'rrf', label: 'rank 1', kind: 'data', note: 'M1 is the only word match.' },
+    { from: 'rrf', to: 'out', label: 'M1 first', kind: 'response', note: 'M1 is in both lists, so it collects two terms: 1/62 + 1/61.', set: { out: 'good' }, tag: { out: 'M1 0.0325' } },
+    { at: 'rrf', note: 'M2 is in one list only and gets 1/61, about half.', tag: { rrf: 'M2 0.0164' } },
+  ]}
+/>
+
+**Reciprocal rank fusion** (RRF) scores a document by where it stands in each list:
+
+`score(d) = Σ 1 / (k + rank(d))`
+
+`Σ` means "add over all lists". Ranks start at 1. A document missing from a list adds 0 for it.
+
+```python
+def rrf(rankings: list[list[str]], k: int = 60) -> list[tuple[str, float]]:
+    scores: dict[str, float] = {}
+    for ranking in rankings:
+        for rank, section in enumerate(ranking, start=1):
+            scores[section] = scores.get(section, 0) + 1 / (k + rank)
+    return sorted(scores.items(), key=lambda item: -item[1])
+
+
+by_vector = ['M2', 'M1', 'P4', 'P2']
+by_words = ['M1']
+for section, score in rrf([by_vector, by_words]):
+    print(section, round(score, 4))
+# M1 0.0325 / M2 0.0164 / P4 0.0159 / P2 0.0156
+```
+
+M1 gets `1/62 + 1/61 = 0.0325`. M2 gets `1/61`, and P4 gets `1/63`.
+
+**k** flattens the top. With `k = 60`, rank 1 and rank 2 are almost equal (0.0164 and 0.0161), so
+being in **both** lists matters more than being first in one. 60 is the value from the original
+RRF paper.
+
+## One SQL query
+<StepMeta short="In SQL" kind="technique" />
+
+<Flow
+  label="Two subqueries run the vector and word searches and a full outer join adds their reciprocal ranks"
+  w={24}
+  h={11}
+  nodes={[
+    { id: 'v', label: 'by_vector', sub: 'HNSW, top 20', x: 0.5, y: 0.6, w: 5.5, h: 2.4, kind: 'worker' },
+    { id: 'w', label: 'by_words', sub: 'GIN, top 20', x: 0.5, y: 8, w: 5.5, h: 2.4, kind: 'worker' },
+    { id: 'join', label: 'full outer join', x: 10.5, y: 4.3, w: 5.5, h: 2.4, kind: 'pattern' },
+    { id: 'out', label: 'top 4', x: 19.5, y: 4.3, w: 4, h: 2.4, kind: 'client' },
+  ]}
+  hops={[
+    { from: 'v', to: 'join', label: 'id, rank', kind: 'data', note: 'More candidates than you need, so fusion has something to reorder.' },
+    { from: 'w', to: 'join', label: 'id, rank', kind: 'data', note: 'Zero rows is fine here.' },
+    { at: 'join', note: 'A row in either list survives. The missing side adds 0.', set: { join: 'good' } },
+    { from: 'join', to: 'out', label: 'by rrf', kind: 'response', note: 'M1 is first.', set: { out: 'good' } },
+  ]}
+/>
+
+You can fuse inside Postgres, in one round trip. Each **CTE** (a named subquery after `WITH`)
+ranks with `ROW_NUMBER()`, a
+[window function](#/backend/sql-window-functions):
+
+```sql
+WITH by_vector AS (
+  SELECT id, ROW_NUMBER() OVER (ORDER BY embedding <=> %(vec)s) AS rank
+  FROM help_chunks WHERE audience = 'customer'
+  ORDER BY embedding <=> %(vec)s LIMIT 20
+), by_words AS (
+  SELECT id, ROW_NUMBER() OVER (ORDER BY ts_rank_cd(search, q) DESC) AS rank
+  FROM help_chunks, websearch_to_tsquery('english', %(text)s) AS q
+  WHERE audience = 'customer' AND search @@ q
+  ORDER BY rank LIMIT 20
+)
+SELECT c.section, COALESCE(1.0 / (60 + v.rank), 0)
+                + COALESCE(1.0 / (60 + w.rank), 0) AS rrf
+FROM by_vector v FULL OUTER JOIN by_words w USING (id)
+JOIN help_chunks c USING (id)
+ORDER BY rrf DESC, c.section LIMIT 4;
+-- M1 0.0325, M2 0.0164, P4 0.0159, P2 0.0156
+```
+
+`FULL OUTER JOIN` keeps rows found by either side, and `COALESCE` turns a missing rank into 0.
+The filter is in **both** CTEs. On a 20,000-row test table, `EXPLAIN` showed the HNSW index in
+the first and the GIN index in the second.
+
+## Another k
+<StepMeta short="Another k" kind="case" />
+
+<Flow
+  label="The same two lists scored with k equals 2 and ranks from zero keep their order but give much larger numbers"
+  w={24}
+  h={10}
+  nodes={[
+    { id: 'lists', label: 'two lists', x: 0.5, y: 3.8, w: 5, h: 2.4, kind: 'db' },
+    { id: 'sql', label: 'our SQL', sub: 'k 60, from 1', x: 14, y: 0.6, w: 5.5, h: 2.4, kind: 'worker' },
+    { id: 'qd', label: 'Qdrant', sub: 'k 2, from 0', x: 14, y: 7, w: 5.5, h: 2.4, kind: 'external' },
+  ]}
+  hops={[
+    { from: 'lists', to: 'sql', label: 'same ranks', kind: 'data', note: 'M1 0.0325, M2 0.0164, P4 0.0159.', tag: { sql: 'M1 0.0325' } },
+    { from: 'lists', to: 'qd', label: 'same ranks', kind: 'data', note: 'M1 0.833, M2 0.5, P4 0.25. Same order, other scale.', tag: { qd: 'M1 0.833' } },
+    { at: 'qd', note: 'Never set one threshold for both, or compare their numbers.', set: { qd: 'hot' } },
+  ]}
+/>
+
+Do all tools give the same number? No. Qdrant, a [dedicated vector engine](#/ai/vdb-dedicated-engine),
+documents RRF with **k = 2** by default and ranks counted **from 0**.
+
+For our lists, M1 is at position 1 in the vectors and position 0 in the words:
+
+- M1: `1/(2+1) + 1/(2+0) = 0.333 + 0.5 = 0.833`
+- M2: `1/(2+0) = 0.5`
+- P4: `1/(2+2) = 0.25`
+
+The order is M1, M2, P4, as before. A small `k` rewards the very top of a list much more: rank 1
+is worth 0.5 and rank 2 only 0.33. With other lists the two settings can disagree. Qdrant lets you
+set `k`, so set the value you tested.
+
+<Callout kind="rule">An RRF score only orders results from one query. It is not a similarity.</Callout>
+
+## When it helps
+<StepMeta short="When to fuse" kind="recap" />
+
+<Flow
+  label="Code and name questions gain from the word list, meaning questions rely on vectors, and a noisy word list can hurt"
+  w={24}
+  h={11}
+  nodes={[
+    { id: 'code', label: 'MUG350', sub: 'code, name', x: 0.5, y: 0.6, w: 5, h: 2.4, kind: 'client' },
+    { id: 'mean', label: 'send it back', sub: 'no shared word', x: 0.5, y: 4.3, w: 5, h: 2.4, kind: 'client' },
+    { id: 'noise', label: 'mug broken', sub: 'loose OR', x: 0.5, y: 8, w: 5, h: 2.4, kind: 'client' },
+    { id: 'rrf', label: 'RRF', x: 13, y: 4.3, w: 4.5, h: 2.4, kind: 'pattern' },
+  ]}
+  hops={[
+    { from: 'code', to: 'rrf', label: 'words help', kind: 'response', note: 'The exact match lifts M1 to first.', set: { code: 'good' } },
+    { from: 'mean', to: 'rrf', label: 'vectors only', kind: 'data', note: 'No word matches, so the fused order equals the vector order.' },
+    { from: 'noise', to: 'rrf', label: 'noise', kind: 'error', note: 'A loose match pushes the microwave note above the damage rule.', set: { rrf: 'hot' } },
+  ]}
+/>
+
+Should every search be hybrid? It helps most with **exact strings**: product codes, names, error
+messages, and short queries. A question such as "I want to send it back" shares no word with P2,
+so the word list is empty and the result is the vector result.
+
+It can hurt. For the broken mug, vectors rank P4 first and M2 fourth. The loose `or` query
+returns M2 alone. M2 now collects `1/64 + 1/61 = 0.0320`, and P4, the right answer, has only
+`1/61 = 0.0164`. If one of the lists is mostly noise, fusion passes the noise on.
+
+So compare hybrid against plain vector search on your own questions, with the labelled set from
+[RAG evaluation](#/ai/rag-evaluation). To add a second, more careful reading of the candidates,
+see [reranking](#/ai/rag-hybrid-reranking).
+
+Next, [Loading, Updating & Re-embedding](#/ai/vdb-ingestion-updates) keeps both indexes current.
