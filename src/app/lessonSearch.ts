@@ -10,8 +10,8 @@ export interface SearchHit {
 const norm = (s: string) => s.toLowerCase();
 
 /**
- * Every lesson whose module or lesson title contains every word of the query (no cap; the dropdown scrolls). Best first: lesson title
- * starts with the query, then lesson title contains it, then the rest (module matches), in course order.
+ * Every lesson whose module, group and lesson titles together contain every word of the query (no cap; the dropdown scrolls). Best first: lesson title
+ * starts with the query, then lesson title contains it, then the rest (module and group matches), in course order.
  */
 export function searchLessons(index: ContentIndex, query: string): SearchHit[] {
   const q = norm(query.trim());
@@ -24,7 +24,7 @@ export function searchLessons(index: ContentIndex, query: string): SearchHit[] {
       for (const l of m.lessons) {
         order++;
         const title = norm(l.title);
-        const hay = `${norm(m.title)} ${title}`;
+        const hay = `${norm(m.title)} ${norm(l.group ?? '')} ${title}`;
         if (!words.every((w) => hay.includes(w))) continue;
         const rank = title.startsWith(q) ? 0 : title.includes(q) ? 1 : 2;
         scored.push({
