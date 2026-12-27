@@ -9,7 +9,7 @@ update by hand.
 content/<track>/<module>/<slug>.mdx
 ```
 
-- `<track>` is one of `generic-cs`, `frontend`, `backend`, `system-design`, `frameworks`, `testing`, `typescript`, `python`, `rust`, `go`, `devops`.
+- `<track>` is one of `generic-cs`, `frontend`, `backend`, `system-design`, `frameworks`, `testing`, `typescript`, `python`, `rust`, `go`, `claude`, `devops`.
 - `<module>` must be listed in `content/<track>/_track.yaml` (that file also sets the module order
   and titles). A module with no lessons shows as "coming soon".
 - `<slug>` is the file name. It becomes the URL (`#/<track>/<slug>`) and must be unique within the
@@ -374,7 +374,7 @@ the others slide one slot left.)
 
 ## Flows (animated 2D)
 
-The Testing, TypeScript, Python, Rust, Go and DevOps tracks, like System Design and Frameworks & Libraries, use a `<Flow>` on every step.
+The Testing, TypeScript, Python, Rust, Go, Claude and DevOps tracks, like System Design and Frameworks & Libraries, use a `<Flow>` on every step.
 
 A `<Flow>` is a flat 2D drawing that **animates by itself**: boxes for objects or services, arrows
 between them, and messages that travel the arrows one **hop** at a time while a note under the
@@ -521,7 +521,7 @@ A reader should be able to follow every step without knowing the topic. Length i
 3. **Why, then how.** Say what goes wrong without the idea before you show how it works.
 4. **A worked example with real values.** Walk through one case with numbers, showing each intermediate value, not
    only the result. Use the values on the stage. When the stage has none, use the shop: Mug (id 1, 800 cents), Cap
-   (id 2, 1200), Tote (id 3, 2000), carts, orders `pending → paid → shipped → delivered`, and the Express + `pg` API (the NestJS module rebuilds it). Python, Rust and Go lessons use their own small example instead of the shop (see "Python example rules", "Rust example rules" and "Go example rules" below). DevOps lessons use the shop API as it runs in production (see "DevOps example rules").
+   (id 2, 1200), Tote (id 3, 2000), carts, orders `pending → paid → shipped → delivered`, and the Express + `pg` API (the NestJS module rebuilds it). Python, Rust and Go lessons use their own small example instead of the shop (see "Python example rules", "Rust example rules" and "Go example rules" below). DevOps lessons use the shop API as it runs in production (see "DevOps example rules"). Claude lessons use the shop's support assistant (see "Claude example rules").
 5. **Code, where it helps.** Give a short example in the track's language (table below). Follow it with one or two
    sentences that walk through it: what runs first, what it prints or returns, and which line is the point.
 6. **Optional:** an "In plain words:" line that restates a hard idea simply, or a `<Callout kind="watch-out">` with
@@ -537,6 +537,7 @@ A reader should be able to follow every step without knowing the topic. Length i
 | Rust | `rust`, `toml`, `bash`, `text` |
 | Go | `go`, `bash`, `text` (`go.mod` and `go.sum` in `text`) |
 | DevOps | bash, yaml, ini (systemd units, env files), hcl (illustrative provider), dockerfile, json, sql, http, ts (the shop's own code), text |
+| Claude | `ts` (the official SDKs), `json`, `bash`, `http`, `yaml`, `sql`, `text` |
 | Frontend | `html`, `css`, `js`, `ts`, `tsx` |
 | Backend | the language the lesson already uses for Express and `pg` (`js` or `ts`), plus `sql`, `http`, `bash` |
 | Frameworks | `tsx` (React; Next.js, plus `ts`, `json`, `bash`, `dockerfile`, `http`, `text`), `vue` (Nuxt, plus `ts`, `json`, `bash`, `ini`, `sql`, `dockerfile`, `css`, `http`, `text`), `angular-ts`, `angular-html`, `ts` (NestJS, plus `bash`, `json`, `http`, `text`) |
@@ -668,6 +669,16 @@ After:
   Docker and fundamentals lessons instead of repeating them; manifests in `yaml`, commands in `bash`, output in `text`;
   put JSONPath, Helm templates and cron schedules in backticks.
 
+## Claude example rules
+
+- The example is the support assistant of the shop: its files, tools, prompt, policy, orders 42, 57, 31 and 43, and
+  token counts are fixed in `docs/superpowers/plans/2026-12-26-claude-track.md`. Claude Code lessons work in `shop-api`.
+- Take every fact about Claude, Claude Code and MCP from the official documentation, never from memory.
+- `ts` uses the official SDKs, single quotes and the constant `MODEL`. Raw HTTP only where the request is the topic.
+- Prices, limits and the model table live in `claude-models` and `claude-cost-batches`, dated. Link there.
+- Label beta features once per lesson. No marketing words, no benchmark numbers; name the limits.
+- Prompts, `CLAUDE.md`, `SKILL.md` and agent files go in `text` fences. Put `<tags>` and `${{ }}` in backticks in prose.
+
 ## Build errors
 
 `npm run dev` shows content errors as an overlay, and `npm run build` fails on them:
@@ -692,7 +703,7 @@ Before you finish a lesson, check:
 
 - 7-10 `##` steps, each with one `<StepMeta short="..." kind="..." />`: `short` is 1-3 words and `kind` is a valid kind. Use string literals only; expressions like `kind={"x"}` are ignored.
 - The `learn` list has 4-6 items, each pointing at the step that first teaches it.
-- Every step has its own `<Scene>` (System Design, Frameworks & Libraries, Testing, TypeScript, Python, Rust, Go, DevOps and both Design Patterns modules: its own `<Flow>`, checked by `content-lint.test.ts`).
+- Every step has its own `<Scene>` (System Design, Frameworks & Libraries, Testing, TypeScript, Python, Rust, Go, Claude, DevOps and both Design Patterns modules: its own `<Flow>`, checked by `content-lint.test.ts`).
 - `Stat` ids start with `stat-`, and one id keeps one meaning (label and unit) across all steps.
 - Piece ids are never reused for a different person or kind.
 - `Tag` text is 1-3 words; put details in the `Note`.

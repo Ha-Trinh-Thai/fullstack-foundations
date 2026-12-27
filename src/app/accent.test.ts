@@ -9,7 +9,7 @@ const css = readFileSync(join(root, 'src/styles/tokens.css'), 'utf8');
 
 describe('track accents', () => {
   const folders = readdirSync(join(root, 'content')).filter((f) => existsSync(join(root, 'content', f, '_track.yaml')));
-  it('finds the tracks', () => expect(folders.length).toBeGreaterThanOrEqual(11));
+  it('finds the tracks', () => expect(folders.length).toBeGreaterThanOrEqual(12));
   for (const folder of folders) {
     it(`${folder} has an icon and a text colour`, () => {
       const { color } = parse(readFileSync(join(root, 'content', folder, '_track.yaml'), 'utf8'));
@@ -24,6 +24,7 @@ describe('brand icons', () => {
     expect(TRACK_ICONS.python).toBe('python');
     expect(TRACK_ICONS.rust).toBe('rust');
     expect(TRACK_ICONS.go).toBe('go');
+    expect(TRACK_ICONS.claude).toBe('claude');
   });
   it('framework modules use their logo', () => {
     expect(MODULE_ICONS).toEqual({ react: 'react', nextjs: 'nextjs', vue: 'vue', nuxt: 'nuxt', angular: 'angular', express: 'express', nestjs: 'nestjs', docker: 'docker', kubernetes: 'kubernetes' });

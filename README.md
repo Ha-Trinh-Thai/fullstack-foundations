@@ -1,6 +1,6 @@
 # Foundations
 
-A personal course site for full-stack fundamentals, organized in eleven tracks:
+A personal course site for full-stack fundamentals, organized in twelve tracks:
 
 - **Generic CS**: data structures and algorithms
 - **Frontend**: browsers, CSS, the JavaScript runtime, tooling, and frontend design patterns
@@ -13,6 +13,7 @@ A personal course site for full-stack fundamentals, organized in eleven tracks:
 - **Python**: the language end to end, from how the interpreter runs code to classes, type hints, packaging, asyncio and profiling
 - **Rust**: the language's fundamentals, from cargo and the compiler to ownership, traits, smart pointers, concurrency, async and unsafe
 - **Go**: the language's fundamentals, from the go command and the compiler to interfaces, errors, generics, goroutines, channels, testing, net/http and profiling
+- **Claude**: how Claude works and how to build with it, from tokens and the Messages API to prompting, tools and agents, MCP, Claude Code, and a support assistant for the shop running in production
 
 Each lesson is a short series of steps. A step pairs a little text with a diagram that animates
 from one step to the next, plus callout cards. Your progress and theme are saved in the browser.

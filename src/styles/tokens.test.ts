@@ -151,6 +151,15 @@ describe('devops track colour', () => {
   });
 });
 
+describe('claude track colour', () => {
+  it('is slate, so the orange belongs to Rust', () => {
+    expect(light['--track-claude']).toBe('#5b7083');
+    expect(light['--track-text-claude']).toBe('#435666');
+    expect(dark['--track-claude']).toBe('#a9bfd1');
+    expect(dark['--track-text-claude']).toBe('#a9bfd1');
+  });
+});
+
 describe('frameworks track colour', () => {
   it('is indigo, so the cyan belongs to Go', () => {
     expect(light['--track-frameworks']).toBe('#4a55b8');
@@ -170,7 +179,7 @@ describe('frontend track colour', () => {
 });
 
 describe('track title colours', () => {
-  const tracks = ['generic-cs', 'frontend', 'backend', 'system-design', 'frameworks', 'testing', 'typescript', 'python', 'rust', 'go', 'devops'];
+  const tracks = ['generic-cs', 'frontend', 'backend', 'system-design', 'frameworks', 'testing', 'typescript', 'python', 'rust', 'go', 'claude', 'devops'];
   it('reach 4.5:1 on the card in both themes', () => {
     for (const t of tracks) {
       for (const [theme, vars] of [['light', light], ['dark', dark]] as const) {
@@ -183,7 +192,7 @@ describe('track title colours', () => {
 });
 
 describe('brand logo colours', () => {
-  const brands = ['rust', 'go', 'python', 'react', 'nextjs', 'vue', 'nuxt', 'angular', 'express', 'nestjs', 'docker', 'kubernetes'];
+  const brands = ['rust', 'go', 'claude', 'python', 'react', 'nextjs', 'vue', 'nuxt', 'angular', 'express', 'nestjs', 'docker', 'kubernetes'];
   /** Official colours that stay as published, below 3:1 on the light paper. */
   const officialLowContrast = new Set(['go light']);
   /** Black marks that sit on a light tile in dark mode instead of on the paper. */
@@ -208,6 +217,10 @@ describe('brand logo colours', () => {
         }
       }
     }
+  });
+  it('Claude uses its official #D97757 in dark, and a darker shade on the light paper', () => {
+    expect(light['--brand-claude']).toBe('#d06a48');
+    expect(dark['--brand-claude']).toBe('#d97757');
   });
   it('Go uses its official blue #00ADD8 in both themes', () => {
     expect(light['--brand-go']).toBe('#00add8');

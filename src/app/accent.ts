@@ -22,6 +22,7 @@ export const TRACK_ICONS: Record<string, IconName> = {
   python: 'python',
   rust: 'rust',
   go: 'go',
+  claude: 'claude',
   devops: 'infinity',
 };
 
