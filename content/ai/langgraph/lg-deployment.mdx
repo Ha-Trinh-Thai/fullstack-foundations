@@ -1,0 +1,456 @@
+---
+title: "Running Graphs in Production"
+order: 13
+group: "Production"
+summary: "Serve a graph from your own app or from Agent Server, and change it while threads are still open."
+minutes: 12
+level: advanced
+status: ready
+learn:
+  - text: Serve a graph with a connection pool and thread ids tied to logins
+    step: 2
+  - text: Run long work in the background
+    step: 3
+  - text: Handle two messages on one thread
+    step: 4
+  - text: What Agent Server brings and needs
+    step: 6
+  - text: Change a graph while threads are open
+    step: 7
+  - text: Watch steps, cost and waiting pauses
+    step: 9
+---
+
+The support graph works on your laptop. It pauses for Sam, resumes, and pays order 57 once. Now customers will
+use it, and next week the shop wants a new node, `check_policy`.
+
+This lesson covers two ways to serve a graph and how to change it safely. It builds on
+[checkpoints](#/ai/lg-checkpointers) and [durable runs](#/ai/lg-durable-execution). Each step has a flow on the
+stage; **Pause**, **Step** and **Replay** sit next to the note.
+
+## What a notebook does not have
+<StepMeta short="Gaps" kind="problem" />
+
+<Flow
+  label="A graph in a script lacks an API, shared storage, workers and limits"
+  w={24}
+  h={11}
+  nodes={[
+    { id: 'graph', label: 'your graph', x: 9, y: 4.3, w: 6, h: 2.4, kind: 'pattern' },
+    { id: 'api', label: 'an API', x: 0.5, y: 0.8, w: 5, h: 2.4, kind: 'server', tone: 'down' },
+    { id: 'db', label: 'storage', x: 18.5, y: 0.8, w: 5, h: 2.4, kind: 'db', tone: 'down' },
+    { id: 'work', label: 'workers', x: 0.5, y: 7.8, w: 5, h: 2.4, kind: 'worker', tone: 'down' },
+    { id: 'lim', label: 'limits', x: 18.5, y: 7.8, w: 5, h: 2.4, kind: 'plain', tone: 'down' },
+  ]}
+  hops={[
+    { from: 'api', to: 'graph', label: 'who asks?', note: 'Customers need a way in, and the server must know who each one is.', set: { api: 'active' } },
+    { from: 'graph', to: 'db', label: 'survive', kind: 'data', note: 'A restart must not lose conversations or open pauses.', set: { db: 'active' } },
+    { from: 'work', to: 'graph', label: 'long runs', note: 'Work that takes a minute cannot hold a web request open.', set: { work: 'active' } },
+    { from: 'lim', to: 'graph', label: 'stop', kind: 'error', note: 'A loop or a flood of messages needs a ceiling.', set: { lim: 'active' } },
+  ]}
+/>
+
+What is missing between `graph.invoke` in a script and a service? Four things, and the graph gives you none of them
+by itself:
+
+- **An API**, so that a web page can send a message and get an answer.
+- **Storage** outside the process. `InMemorySaver` forgets everything at restart, and a second server never sees it.
+- **Workers**, processes that run slow jobs away from the request.
+- **Limits** on steps, on time and on who may do what.
+
+You have two routes. Put the graph inside your own application, or give it to **Agent Server**, LangChain's
+server for graphs. Steps 2 to 4 take the first route, steps 5 and 6 the second.
+
+## Inside your own app
+<StepMeta short="Own app" kind="technique" />
+
+<Flow
+  label="A request is checked, run on a thread named after the customer, and saved in Postgres"
+  w={24}
+  h={10}
+  nodes={[
+    { id: 'web', label: 'browser', x: 0.5, y: 3.8, w: 4.5, h: 2.4, kind: 'client' },
+    { id: 'api', label: 'your API', sub: 'knows the login', x: 8, y: 3.8, w: 5, h: 2.4, kind: 'server' },
+    { id: 'db', label: 'Postgres', sub: 'checkpoints', x: 18.5, y: 3.8, w: 5, h: 2.4, kind: 'db' },
+  ]}
+  hops={[
+    { from: 'web', to: 'api', label: 'chat-7', note: 'The browser names a chat. It does not say who the customer is.' },
+    { at: 'api', note: 'The server takes customer 1 from the login and builds the thread id 1:chat-7.', tag: { api: '1:chat-7' } },
+    { from: 'api', to: 'db', label: 'checkpoints', kind: 'data', note: 'The graph reads and writes this thread through a connection pool.' },
+    { from: 'api', to: 'web', label: 'reply', kind: 'response', note: 'Any server in the group can handle the next message.', set: { api: 'good' } },
+  ]}
+/>
+
+How do requests share one graph? Compile it **once** at startup, with a saver that uses a **connection pool**, a set
+of open database connections that requests borrow.
+
+```python
+async with AsyncConnectionPool(DATABASE_URL, max_size=10, open=False,
+        kwargs={'autocommit': True, 'prepare_threshold': 0,
+                'row_factory': dict_row}) as pool:
+    saver = AsyncPostgresSaver(pool)
+    await saver.setup()            # creates the tables; run once per release
+    graph = build_graph().compile(checkpointer=saver)
+
+    async def answer(customer_id: int, chat_id: str, payload):
+        config = {'configurable': {'thread_id': f'{customer_id}:{chat_id}'},
+                  'recursion_limit': 20}
+        return await graph.ainvoke(payload, config, version='v2',
+                                   context=ShopContext(customer_id))
+    ...                            # serve requests here
+```
+
+`ainvoke` is the async form of `invoke`, so one slow run does not block the others. The pool settings are the ones
+the Postgres saver needs.
+
+Because `customer_id` comes from the login and is part of the thread id, one customer cannot open another's chat
+by guessing a name. Web framework details are in [Serving an LLM](#/ai/fa-serving-llm).
+
+## Reply first, work later
+<StepMeta short="Background" kind="technique" />
+
+<Flow
+  label="The API records a run and answers at once, and a worker does the work afterwards"
+  w={24}
+  h={11}
+  nodes={[
+    { id: 'web', label: 'browser', x: 0.5, y: 1, w: 4.5, h: 2.4, kind: 'client' },
+    { id: 'api', label: 'your API', x: 9, y: 1, w: 4.5, h: 2.4, kind: 'server' },
+    { id: 'runs', label: 'runs table', x: 18, y: 1, w: 5.5, h: 2.4, kind: 'queue' },
+    { id: 'worker', label: 'worker', x: 18, y: 7.6, w: 5.5, h: 2.4, kind: 'worker' },
+  ]}
+  hops={[
+    { from: 'web', to: 'api', label: 'question', note: 'The customer sends a message.' },
+    { from: 'api', to: 'runs', label: 'queued', kind: 'data', note: 'Write down what has to be done before promising anything.' },
+    { from: 'api', to: 'web', label: '202, run 1', kind: 'response', note: 'Accepted. The page now asks for the status or listens to a stream.' },
+    { from: 'runs', to: 'worker', label: 'claim', kind: 'data', note: 'A worker takes the oldest queued row.', set: { worker: 'active' } },
+    { from: 'worker', to: 'runs', label: 'done', kind: 'response', note: 'Done, or paused if Sam has to decide.', set: { worker: 'good' }, tag: { runs: 'paused' } },
+  ]}
+/>
+
+What if a run takes a minute? A browser or proxy may give up first, and a restart loses the work. So accept it,
+store it, and answer at once.
+
+```python
+CLAIM = """
+UPDATE runs SET status = 'running' WHERE id = (
+  SELECT id FROM runs WHERE status = 'queued'
+  ORDER BY id FOR UPDATE SKIP LOCKED LIMIT 1)
+RETURNING id, thread_id, order_id
+"""
+
+async def work_one() -> bool:
+    run = await fetch_one(CLAIM)           # your helper over the pool
+    if run is None:
+        return False
+    config = {'configurable': {'thread_id': run['thread_id']}}
+    out = await graph.ainvoke({'order_id': run['order_id']}, config,
+                              context=ShopContext(1), version='v2')
+    status = 'paused' if out.interrupts else 'done'
+    await set_status(run['id'], status)
+    return True
+```
+
+`FOR UPDATE SKIP LOCKED` lets several workers claim different rows. Customer 1 stands for the id stored with the
+row. A worker that dies leaves its row `running`, so requeue old ones. If `get_state` shows a `next` node, finish
+it with `ainvoke(None, ...)` and do not send the input again. Streaming to the page is in
+[Streaming with FastAPI](#/ai/fa-streaming).
+
+## Two messages at once
+<StepMeta short="One at a time" kind="problem" />
+
+<Flow
+  label="Two runs start from the same checkpoint and one turn is lost, until a lock makes them wait"
+  w={24}
+  h={11}
+  nodes={[
+    { id: 'a', label: 'message A', x: 0.5, y: 1, w: 5, h: 2.4, kind: 'client' },
+    { id: 'b', label: 'message B', x: 0.5, y: 7.6, w: 5, h: 2.4, kind: 'client' },
+    { id: 'lock', label: 'lock', sub: 'per thread', x: 9, y: 4.5, w: 4, h: 2, kind: 'pattern' },
+    { id: 'thread', label: 'thread 1:chat-7', x: 17.5, y: 4.3, w: 6, h: 2.4, kind: 'db' },
+  ]}
+  hops={[
+    { from: 'a', to: 'thread', label: 'run', note: 'Without a lock, A starts from the latest checkpoint.' },
+    { from: 'b', to: 'thread', label: 'run', kind: 'error', note: 'B starts from the same one. A turn disappears.', set: { thread: 'hot' }, tag: { thread: 'A lost' } },
+    { from: 'a', to: 'lock', label: 'take', note: 'With a lock, A takes it first.', set: { thread: 'normal' }, tag: { thread: '', lock: 'A holds' } },
+    { from: 'b', to: 'lock', label: 'wait', note: 'B has to wait until A has finished.' },
+    { from: 'lock', to: 'thread', label: 'A, then B', kind: 'response', note: 'The thread now holds both turns in order.', set: { thread: 'good' }, tag: { lock: '' } },
+  ]}
+/>
+
+What if the customer sends a second message while the first is running? In a test, two concurrent runs on one
+thread both started from the same checkpoint. The final history held B and its answer. A was gone.
+
+A Postgres **advisory lock** is a lock on a number that you choose. Here the number comes from the thread id:
+
+```python
+locks = AsyncConnectionPool(DATABASE_URL, max_size=10, open=False,
+                            kwargs={'autocommit': True})
+await locks.open()
+
+async def one_at_a_time(customer_id: int, chat_id: str, payload):
+    async with locks.connection() as conn, conn.transaction():
+        await conn.execute(
+            'SELECT pg_advisory_xact_lock(hashtextextended(%s, 0))',
+            [f'{customer_id}:{chat_id}'])
+        return await answer(customer_id, chat_id, payload)
+```
+
+The lock lasts until the transaction ends. Now both turns survive, A then B, across all your servers.
+
+Use a **separate pool** for locks, as here. With one pool of 2 connections, two locked runs held both and each
+waited for a third to save its checkpoint, until a timeout. To refuse the second message, use
+`pg_try_advisory_xact_lock` and answer "still working".
+
+## Agent Server in development
+<StepMeta short="Dev server" kind="technique" />
+
+<Flow
+  label="A config file names the graph, and the development server serves it on port 2024"
+  w={24}
+  h={10}
+  nodes={[
+    { id: 'file', label: 'langgraph.json', x: 0.5, y: 3.8, w: 5.5, h: 2.4, kind: 'plain' },
+    { id: 'server', label: 'langgraph dev', sub: 'port 2024', x: 10, y: 3.8, w: 5.5, h: 2.4, kind: 'server' },
+    { id: 'client', label: 'client', x: 19, y: 3.8, w: 4.5, h: 2.4, kind: 'client' },
+  ]}
+  hops={[
+    { from: 'file', to: 'server', label: 'load graph', kind: 'data', note: 'The file says which variable in which module is the graph.' },
+    { from: 'client', to: 'server', label: 'start run', note: 'Threads and runs are HTTP resources, so you write no endpoints.' },
+    { from: 'server', to: 'client', label: 'stream', kind: 'response', note: 'State lives in memory here, which is for development only.', set: { server: 'good' } },
+  ]}
+/>
+
+Do you have to write all that yourself? Agent Server offers an API for threads and runs. You describe your project
+in one file:
+
+```json
+{
+  "dependencies": ["."],
+  "graphs": {"support": "./shop_ai/graph.py:graph"},
+  "env": "./.env"
+}
+```
+
+`graph` is a compiled graph at module level, built **without** a checkpointer, because the server brings its own:
+
+```python
+# shop_ai/graph.py
+graph = build_graph().compile()
+```
+
+Install `langgraph-cli[inmem]` and run `langgraph dev`. It listens on port 2024 and keeps everything in memory. This
+lesson did not run it; the commands come from the official documentation. A LangSmith API key is needed for local
+use. Never treat the development server as production.
+
+## What it brings, what it needs
+<StepMeta short="Trade-off" kind="case" />
+
+<Flow
+  label="Agent Server is API servers and queue workers that share Postgres and Redis"
+  w={24}
+  h={11}
+  zones={[{ x: 6.5, y: 0.5, w: 8, h: 10, title: 'Agent Server' }]}
+  nodes={[
+    { id: 'client', label: 'client', x: 0.5, y: 2, w: 3.5, h: 2.4, kind: 'client' },
+    { id: 'api', label: 'API server', x: 8, y: 2, w: 5, h: 2.4, kind: 'server' },
+    { id: 'worker', label: 'queue worker', x: 8, y: 7.2, w: 5, h: 2.4, kind: 'worker' },
+    { id: 'redis', label: 'Redis', sub: 'signals', x: 18.5, y: 1, w: 4.5, h: 2.4, kind: 'cache' },
+    { id: 'pg', label: 'Postgres', sub: 'all data', x: 18.5, y: 7.2, w: 4.5, h: 2.4, kind: 'db' },
+  ]}
+  hops={[
+    { from: 'client', to: 'api', label: 'run', note: 'The API accepts the request.' },
+    { from: 'api', to: 'pg', label: 'store run', kind: 'data', note: 'The run is stored first.' },
+    { from: 'api', to: 'redis', label: 'notify', kind: 'event', note: 'Redis wakes a worker and carries the streamed output.' },
+    { from: 'worker', to: 'pg', label: 'checkpoints', kind: 'data', note: 'The worker runs your graph and saves its progress.', set: { worker: 'good' } },
+  ]}
+/>
+
+Which route should you take? Compare what you get with what you must run.
+
+| | Your own app | Agent Server |
+|---|---|---|
+| API for threads and runs | you write it | built in |
+| Background runs, queue | your `runs` table and workers | queue workers included |
+| Second message on a busy thread | your lock | built-in strategy, enqueue by default |
+| You operate | your service and Postgres | API servers, workers, Postgres, Redis |
+| Production licence | none for the library | a licence key, as of December 2026 |
+
+The first route fits a shop that already runs an API and Postgres and has a few graphs. The second fits a team that
+wants these features ready and accepts the extra parts and the licence. The graph code is the same in both, apart
+from who provides the checkpointer.
+
+## New code meets old threads
+<StepMeta short="Open threads" kind="problem" />
+
+<Flow
+  label="A thread paused at a renamed node is silently dropped, unless the old name is kept"
+  w={24}
+  h={11}
+  nodes={[
+    { id: 'thread', label: 'paused thread', sub: 'approve_refund', x: 0.5, y: 4.3, w: 6, h: 2.4, kind: 'db' },
+    { id: 'renamed', label: 'manager_approval', sub: 'new name only', x: 16, y: 1, w: 7, h: 2.4, kind: 'pattern' },
+    { id: 'both', label: 'approve_refund', sub: 'kept as well', x: 16, y: 7.6, w: 7, h: 2.4, kind: 'pattern' },
+  ]}
+  hops={[
+    { from: 'thread', to: 'renamed', label: 'approve', kind: 'error', note: 'The saved node name matches nothing. No refund is paid.', set: { renamed: 'down' }, tag: { thread: 'dropped' } },
+    { from: 'thread', to: 'both', label: 'approve', kind: 'response', note: 'With the old name kept, the pause finds its node and pays.', set: { both: 'good' }, tag: { thread: 'paid' } },
+  ]}
+/>
+
+Which version of the graph does a paused thread use? The **newest** one. A checkpoint stores state and the names of
+the next nodes, not your code or your edges.
+
+| Change | Effect on open threads |
+|---|---|
+| Add, remove or reroute edges | safe |
+| Add a node | safe; a thread already past that point never runs it |
+| Rename or remove a node | breaks threads waiting there |
+| Add a state key | safe if optional: `NotRequired[str]` |
+
+In a test with langgraph 1.3.6, resuming a thread paused at a renamed node **raised nothing**. It returned, paid
+nothing, and `next` was empty. The documentation says such a run fails. Do not count on an error.
+
+The sample uses the graph from [Testing Graphs](#/ai/lg-testing), where `after_approval` routes. If your node
+returns a `Command`, leave out the conditional edges.
+
+Rename by **add, then remove**:
+
+```python
+builder.add_node('manager_approval', approve_refund)   # new runs go here
+builder.add_node('approve_refund', approve_refund)     # old pauses only
+builder.add_edge('load_order', 'manager_approval')
+for name in ('manager_approval', 'approve_refund'):
+    builder.add_conditional_edges(name, after_approval,
+                                  ['pay_refund', 'draft_answer'])
+```
+
+Remove the old name once no thread waits there. Keep a list of paused threads, such as the `runs` table, so you can
+check.
+
+## A rule for new threads only
+<StepMeta short="Versions" kind="solution" />
+
+<Flow
+  label="New threads carry version 2 and pass through check_policy, while old ones skip it"
+  w={24}
+  h={11}
+  nodes={[
+    { id: 'load', label: 'load_order', x: 0.5, y: 4.3, w: 5, h: 2.4, kind: 'server' },
+    { id: 'check', label: 'check_policy', x: 9.5, y: 0.8, w: 5.5, h: 2.4, kind: 'pattern' },
+    { id: 'gate', label: 'approve_refund', x: 17.5, y: 4.3, w: 6, h: 2.4, kind: 'server' },
+  ]}
+  edges={[{ from: 'load', to: 'gate' }]}
+  hops={[
+    { from: 'load', to: 'check', label: 'version 2', kind: 'data', note: 'A new run is stamped before load_order, so it takes the new path.', set: { check: 'good' } },
+    { from: 'check', to: 'gate', label: 'next', note: 'It reaches approval after the check.' },
+    { from: 'load', to: 'gate', label: 'no version', note: 'An old thread that stopped before load_order has no stamp and keeps the old rule.', set: { gate: 'good' } },
+  ]}
+/>
+
+Sometimes a change loads fine and is still unfair. A refund started under last week's rules should not meet a new
+check halfway. Stamp a **version** on each thread when it starts:
+
+```python
+class SupportState(ShopState):
+    flow_version: NotRequired[int]
+
+def stamp(state: SupportState) -> dict:
+    return {'flow_version': state.get('flow_version', 2)}
+
+def after_load(state: SupportState) -> str:
+    if state.get('flow_version', 1) >= 2:
+        return 'check_policy'
+    return 'approve_refund'
+
+builder.add_node('stamp', stamp)
+builder.add_edge(START, 'stamp')       # replaces START -> load_order
+builder.add_edge('stamp', 'load_order')
+builder.add_conditional_edges('load_order', after_load,
+                              ['check_policy', 'approve_refund'])
+```
+
+A new run writes 2 in `stamp` and goes to `check_policy`. An old thread that stopped before `load_order` has no
+key, reads as 1, and skips it. A new turn on an old thread starts at `stamp`, so it follows the new rule.
+
+Set the stamp at the first node. A stamp added later is missing on threads already past it. Delete the branch when
+the last version 1 thread has finished. Database schemas change with the same care
+([Migrations](#/backend/migrations)).
+
+## Watch three numbers
+<StepMeta short="Watch" kind="technique" />
+
+<Flow
+  label="Each run reports its nodes and tokens, and a job reports how old the open pauses are"
+  w={24}
+  h={11}
+  nodes={[
+    { id: 'run', label: 'graph run', x: 0.5, y: 1, w: 5, h: 2.4, kind: 'pattern' },
+    { id: 'job', label: 'daily job', x: 0.5, y: 7.6, w: 5, h: 2.4, kind: 'worker' },
+    { id: 'dash', label: 'dashboard', x: 17.5, y: 4.3, w: 6, h: 2.4, kind: 'server' },
+  ]}
+  hops={[
+    { from: 'run', to: 'dash', label: 'nodes: 3', kind: 'data', note: 'A sudden rise in nodes per run often means a loop.', tag: { dash: 'steps' } },
+    { from: 'run', to: 'dash', label: 'tokens', kind: 'data', note: 'Tokens per thread show which conversations cost most.', tag: { dash: 'cost' } },
+    { from: 'job', to: 'dash', label: 'oldest pause', kind: 'data', note: 'A pause nobody answers is a customer waiting.', tag: { dash: 'age' } },
+  ]}
+/>
+
+How do you know the graph is unwell before a customer says so? Record each run:
+
+```python
+from langchain_core.callbacks import get_usage_metadata_callback
+
+async def measured(payload, config, customer_id: int):
+    nodes = 0
+    with get_usage_metadata_callback() as usage:
+        async for part in graph.astream(
+                payload, config, context=ShopContext(customer_id),
+                stream_mode='updates', version='v2'):
+            nodes += len([k for k in part['data'] if k != '__interrupt__'])
+    log.info('thread=%s nodes=%d tokens=%s',
+             config['configurable']['thread_id'], nodes,
+             usage.usage_metadata)
+```
+
+`usage_metadata` is a dictionary keyed by model name, with input and output tokens. It stays empty when no model ran,
+as on the refund path, which logs `nodes=3`.
+
+For pause age, take the `paused` rows and read `graph.aget_state(...)`: its `created_at` says when the thread
+stopped. Add time and errors per node with [metrics and tracing](#/backend/metrics-tracing).
+
+## Before you ship
+<StepMeta short="Recap" kind="recap" />
+
+<Flow
+  label="A release passes five checks before it goes out"
+  w={24}
+  h={11}
+  nodes={[
+    { id: 'rel', label: 'release', x: 0.5, y: 4.3, w: 4.5, h: 2.4, kind: 'server' },
+    { id: 'safe', label: 'run safety', sub: 'limit, durability', x: 8.5, y: 4.3, w: 6, h: 2.4, kind: 'pattern' },
+    { id: 'data', label: 'data', sub: 'retention, keys', x: 17.5, y: 4.3, w: 6, h: 2.4, kind: 'db' },
+    { id: 'people', label: 'approval', x: 17.5, y: 0.5, w: 6, h: 2.4, kind: 'client' },
+  ]}
+  hops={[
+    { from: 'rel', to: 'safe', label: 'loops?', note: 'Set a step limit and choose durability.', set: { safe: 'good' } },
+    { from: 'safe', to: 'data', label: 'stored?', kind: 'data', note: 'Decide how long threads live and check every side effect key.', set: { data: 'good' } },
+    { from: 'safe', to: 'people', label: 'who says?', note: 'Money goes out only after the right person agrees.', set: { people: 'good', rel: 'good' } },
+  ]}
+/>
+
+Go through this list for each release:
+
+- **Step limit.** Set `recursion_limit` in the config. The default is 10,007 steps.
+- **Durability.** `'sync'` where money moves ([why](#/ai/lg-durable-execution)).
+- **Retention.** Checkpoints hold what customers wrote. Delete old threads with `saver.adelete_thread(thread_id)`,
+  on a schedule you can explain.
+- **Keys.** Every side effect has an idempotency key from saved state.
+- **Approval.** The server checks who may resume a pause ([interrupts](#/ai/lg-interrupts)).
+- **Order of messages.** A lock or a queue per thread.
+- **Old threads.** A [test](#/ai/lg-testing) resumes one saved by the last release.
+
+Containers, health checks and rolling updates are in [Deploying FastAPI](#/ai/fa-deployment). Startup and
+shutdown of the pool are in [Lifespan and Settings](#/ai/fa-lifespan-settings).
+
+This is the last LangGraph lesson. Next in the track: [FastAPI](#/ai/fa-first-app).

@@ -1,0 +1,405 @@
+---
+title: "Checkpoints and Threads"
+order: 6
+group: "Agents & State"
+summary: "Save the state after every step, so a graph can continue, be inspected and go back."
+minutes: 10
+level: intermediate
+status: ready
+learn:
+  - text: Save a snapshot after every super-step under a thread id
+    step: 2
+  - text: Read the current state and the history of a thread
+    step: 3
+  - text: Continue a failed run without starting a new turn
+    step: 4
+  - text: Keep threads in Postgres so any server can go on
+    step: 6
+  - text: Replay or fork from an earlier snapshot, and what runs again
+    step: 7
+---
+
+Ana asks "Where is my order 42?". The graph classifies the question, loads the order and drafts a reply. The
+model call for the reply fails. Without saved progress, everything starts over.
+
+This lesson saves the progress. The graph is `classify`, then `load_order` or `search_help`, then
+`draft_answer`, as in [Nodes, Edges and Loops](#/ai/lg-nodes-edges). To keep the calls short, `load_order`
+here takes only `state`. If yours reads `runtime.context`, pass `context=ShopContext(1)` in every call,
+`invoke(None, …)` included, because context is not saved. `build_graph()` returns the graph, not yet
+compiled. Failures are simulated by a node that raises. Each step has a flow on the stage; **Pause**,
+**Step** and **Replay** sit next to the note.
+
+## The work is lost
+<StepMeta short="Lost" kind="problem" />
+
+<Flow
+  label="classify and load_order finish, draft_answer fails, and the finished work is gone"
+  w={24}
+  h={10}
+  nodes={[
+    { id: 'classify', label: 'classify', x: 0.5, y: 3.8, w: 5, h: 2.4, kind: 'pattern' },
+    { id: 'load', label: 'load_order', x: 9.5, y: 3.8, w: 5, h: 2.4, kind: 'pattern' },
+    { id: 'draft', label: 'draft_answer', x: 18.5, y: 3.8, w: 5, h: 2.4, kind: 'pattern' },
+  ]}
+  hops={[
+    { from: 'classify', to: 'load', label: 'order 42', kind: 'data', note: 'The question is about order 42.', set: { classify: 'good' } },
+    { from: 'load', to: 'draft', label: 'order', kind: 'data', note: 'The order is loaded from the database.', set: { load: 'good' } },
+    { at: 'draft', note: 'The model call times out, or the process is killed by a deploy.', set: { draft: 'down' } },
+    { at: ['classify', 'load'], note: 'The state lived only in memory. The next attempt has to do both steps again.', set: { classify: 'normal', load: 'normal' }, tag: { load: 'lost' } },
+    { from: 'classify', to: 'load', label: 'again', kind: 'error', note: 'Cheap for a lookup. Not cheap for many model calls, or for a step that sends an email.' },
+  ]}
+/>
+
+Where does the state live while a graph runs? In the memory of your process. When a node raises, `invoke`
+raises too, and the state goes with it.
+
+For two quick lookups you can live with that. You cannot when steps are expensive, have side effects, or wait
+for a person. A **side effect** is a change outside the graph: a payment, an email, a database write.
+
+## A snapshot per step
+<StepMeta short="Snapshots" kind="idea" />
+
+<Flow
+  label="After the input and after every node the checkpointer stores a snapshot under thread ana-1"
+  w={24}
+  h={11}
+  nodes={[
+    { id: 'run', label: 'graph', x: 0.5, y: 4.3, w: 4.5, h: 2.4, kind: 'server' },
+    { id: 'cp', label: 'checkpointer', sub: 'thread ana-1', x: 16, y: 4.3, w: 7, h: 2.4, kind: 'db' },
+  ]}
+  hops={[
+    { from: 'run', to: 'cp', label: 'input', kind: 'data', note: 'The input is recorded first.', tag: { cp: '1 snapshot' } },
+    { from: 'run', to: 'cp', label: 'question', kind: 'data', note: 'The question is now in the state, and classify is next.', tag: { cp: '2 snapshots' } },
+    { from: 'run', to: 'cp', label: '+ order_id', kind: 'data', note: 'classify has run. load_order is next.', tag: { cp: '3 snapshots' } },
+    { from: 'run', to: 'cp', label: '+ order', kind: 'data', note: 'load_order has run. draft_answer is next.', tag: { cp: '4 snapshots' } },
+    { from: 'run', to: 'cp', label: '+ answer', kind: 'data', note: 'draft_answer has run and nothing is next. Three nodes made five snapshots.', set: { cp: 'good' }, tag: { cp: '5 snapshots' } },
+  ]}
+/>
+
+What gets saved, and when? A **checkpoint** is a snapshot of the state, plus which nodes run next. A
+**checkpointer** stores one after every super-step. A **thread** is the chain of checkpoints with one
+`thread_id`: one conversation or one job.
+
+```python
+from langgraph.checkpoint.memory import InMemorySaver
+
+graph = build_graph().compile(checkpointer=InMemorySaver())
+config = {'configurable': {'thread_id': 'ana-1'}}
+question = HumanMessage('Where is my order 42?')
+result = graph.invoke({'messages': [question]}, config)
+```
+
+The two changes are `checkpointer=` at compile time and a `thread_id` in the config. With both, a second call
+on `'ana-1'` starts from the saved state. [Short-Term Memory](#/ai/lc-short-term-memory) covers the
+conversation side, and why you check that the thread belongs to the signed-in customer.
+
+`InMemorySaver` keeps snapshots in a dictionary. It is for tests and learning: a restart empties it. By default
+a snapshot is written while the next step already runs, so a killed process can lose the newest one
+([Failures and Durable Runs](#/ai/lg-durable-execution)).
+
+## Look inside
+<StepMeta short="Inspect" kind="technique" />
+
+<Flow
+  label="get_state returns the newest snapshot, and get_state_history lists all of them newest first"
+  w={24}
+  h={11}
+  nodes={[
+    { id: 'you', label: 'your code', x: 0.5, y: 4.3, w: 5, h: 2.4, kind: 'client' },
+    { id: 'cp', label: 'thread ana-1', x: 9.5, y: 0.8, w: 6, h: 2.4, kind: 'db' },
+    { id: 'snap', label: 'snapshot', sub: 'values, next', x: 19, y: 4.3, w: 4.5, h: 2.4, kind: 'pattern' },
+  ]}
+  hops={[
+    { from: 'you', to: 'cp', label: 'get_state', note: 'Ask for the newest snapshot of the thread. The last run failed in draft_answer.' },
+    { from: 'cp', to: 'snap', label: 'newest', kind: 'data', note: 'values holds the state, including order 42.', tag: { snap: 'has order' } },
+    { from: 'snap', to: 'you', label: 'next', kind: 'response', note: 'next says draft_answer: that node has not finished.', set: { snap: 'good' } },
+    { from: 'you', to: 'cp', label: 'history', note: 'get_state_history returns every snapshot.' },
+    { from: 'cp', to: 'you', label: 'newest first', kind: 'response', note: 'Four of them here, from before draft_answer back to the raw input.', tag: { cp: '4 snapshots' } },
+  ]}
+/>
+
+A run failed. How far did it get? Ask the thread:
+
+```python
+snapshot = graph.get_state(config)
+print(snapshot.next)              # ('draft_answer',)
+print(snapshot.values['order'])
+print(snapshot.tasks[0].error)    # TimeoutError('model timed out')
+
+for s in graph.get_state_history(config):
+    print(s.metadata['step'], s.next)
+```
+
+`values` is the state, `next` names the nodes still to run, and `tasks` holds the error. The loop prints the
+newest snapshot first:
+
+```text
+2 ('draft_answer',)
+1 ('load_order',)
+0 ('classify',)
+-1 ('__start__',)
+```
+
+Step -1 is the raw input, before it entered the state.
+
+## Continue, do not restart
+<StepMeta short="Continue" kind="solution" />
+
+<Flow
+  label="invoke with None runs only the failed node, using the saved order"
+  w={24}
+  h={11}
+  nodes={[
+    { id: 'you', label: 'your code', x: 0.5, y: 4.3, w: 5, h: 2.4, kind: 'client' },
+    { id: 'cp', label: 'thread ana-1', x: 9.5, y: 4.3, w: 6, h: 2.4, kind: 'db' },
+    { id: 'load', label: 'load_order', x: 18.5, y: 0.8, w: 5, h: 2.4, kind: 'pattern' },
+    { id: 'draft', label: 'draft_answer', x: 18.5, y: 7.8, w: 5, h: 2.4, kind: 'pattern' },
+  ]}
+  hops={[
+    { from: 'you', to: 'cp', label: 'invoke(None)', note: 'No new input: finish what this thread started.' },
+    { at: 'load', note: 'load_order is already in the snapshot, so it does not run again.', set: { load: 'good' }, tag: { load: 'skipped' } },
+    { from: 'cp', to: 'draft', label: 'order 42', kind: 'data', note: 'The failed node starts from the top with the saved state.', set: { draft: 'active' } },
+    { from: 'draft', to: 'cp', label: 'answer', kind: 'data', note: 'This time it works, and a final snapshot is saved.', set: { draft: 'good' } },
+    { from: 'cp', to: 'you', label: 'shipped 12-23', kind: 'response', note: 'Order 42 shipped on 2026-12-23. The order was looked up once.' },
+  ]}
+/>
+
+How do you resume? Pass `None` as the input:
+
+```python
+try:
+    graph.invoke({'messages': [question]}, config)
+except TimeoutError:
+    print('try again')
+result = graph.invoke(None, config)
+```
+
+The second call runs `draft_answer` only. `load_order` ran once across both calls.
+
+Sending the question as a new message is different. New input starts a **new turn** at `START`: `load_order`
+runs a second time, and `messages` now holds the question twice.
+
+A node that did not finish runs again from its first line. If it had a side effect before it failed, that
+happens again too.
+
+## Ways to call a thread
+<StepMeta short="Four ways" kind="technique" />
+
+<Flow
+  label="A thread accepts new input, a continue, an answer to a pause, or a replay from a snapshot"
+  w={24}
+  h={12}
+  nodes={[
+    { id: 'new', label: 'new input', x: 0.5, y: 0.6, w: 5.5, h: 2.4, kind: 'client' },
+    { id: 'go', label: 'None', sub: 'continue', x: 0.5, y: 4.8, w: 5.5, h: 2.4, kind: 'client' },
+    { id: 'ans', label: 'resume', sub: 'answer', x: 0.5, y: 9, w: 5.5, h: 2.4, kind: 'client' },
+    { id: 'cp', label: 'thread ana-1', x: 10, y: 4.8, w: 6, h: 2.4, kind: 'db' },
+    { id: 'old', label: 'snapshot', sub: 'replay', x: 19, y: 4.8, w: 4.5, h: 2.4, kind: 'client' },
+  ]}
+  hops={[
+    { from: 'new', to: 'cp', label: 'next turn', note: 'The saved state stays, the input is merged in, and the graph starts at START.' },
+    { from: 'go', to: 'cp', label: 'finish', note: 'Unfinished nodes run.' },
+    { from: 'ans', to: 'cp', label: 'Command', note: 'A paused node gets a person\'s answer. That is the interrupts lesson.' },
+    { from: 'old', to: 'cp', label: 'its config', note: 'The graph goes back to that point and runs forward again.' },
+    { at: 'cp', note: 'The same method, invoke, does all four. What you pass decides which.', set: { cp: 'good' }, tag: { cp: '4 ways' } },
+  ]}
+/>
+
+| Call | Meaning |
+|---|---|
+| `invoke(input, config)` | new turn |
+| `invoke(None, config)` | continue unfinished work |
+| `invoke(Command(resume=x), config)` | answer a [pause](#/ai/lg-interrupts) |
+| `invoke(None, snapshot.config)` | replay from an old checkpoint |
+
+A new turn keeps the **whole** state, not only the messages. In this graph `chunks` uses `operator.add`, so
+policy sections pile up. Ask about returning the tote, then about the cap: `chunks` holds 2 entries, the first
+one stale. A later order question still carries both.
+
+Clear per-turn keys in the first node of the turn:
+
+```python
+from langgraph.types import Overwrite
+
+def classify_turn(state: ShopState) -> dict:
+    return {**classify(state), 'chunks': Overwrite([]), 'order': None}
+```
+
+Register it under the name `'classify'`. `[]` would add nothing to the list, so `Overwrite([])` replaces it
+([State and Reducers](#/ai/lg-state-reducers)). `messages` is left alone, because it is the conversation.
+
+## Keep it in Postgres
+<StepMeta short="Postgres" kind="technique" />
+
+<Flow
+  label="Server A saves a thread in Postgres and server B continues it"
+  w={24}
+  h={11}
+  nodes={[
+    { id: 'a', label: 'server A', x: 0.5, y: 0.8, w: 5, h: 2.4, kind: 'server' },
+    { id: 'b', label: 'server B', x: 0.5, y: 7.8, w: 5, h: 2.4, kind: 'server' },
+    { id: 'pg', label: 'Postgres', sub: 'checkpoints', x: 17, y: 4.3, w: 6, h: 2.4, kind: 'db' },
+  ]}
+  hops={[
+    { from: 'a', to: 'pg', label: 'snapshots', kind: 'data', note: 'Server A runs classify and load_order and saves each step.' },
+    { at: 'a', note: 'draft_answer fails, and server A is replaced by a deploy.', set: { a: 'down' } },
+    { from: 'b', to: 'pg', label: 'ana-1', note: 'Server B gets the retry and reads the thread.' },
+    { from: 'pg', to: 'b', label: 'next: draft', kind: 'response', note: 'The snapshot says which node is left.', set: { b: 'active' } },
+    { from: 'b', to: 'pg', label: 'answer', kind: 'data', note: 'It finishes the run. No server had to remember anything.', set: { b: 'good', pg: 'good' } },
+  ]}
+/>
+
+How do two servers share a thread? Through a database. `PostgresSaver`, from
+`langgraph-checkpoint-postgres`, stores checkpoints in tables. Create them once, when you deploy:
+
+```python
+from langgraph.checkpoint.postgres import PostgresSaver
+
+with PostgresSaver.from_conn_string(DATABASE_URL) as saver:
+    saver.setup()   # creates and migrates the tables
+```
+
+`from_conn_string` opens one connection, so use it inside `with`. A server handles many requests at once and
+needs a [connection pool](#/backend/connection-pooling):
+
+```python
+from psycopg.rows import dict_row
+from psycopg_pool import ConnectionPool
+
+pool = ConnectionPool(DATABASE_URL, max_size=5, open=True, kwargs={
+    'autocommit': True, 'prepare_threshold': 0, 'row_factory': dict_row})
+graph = build_graph().compile(checkpointer=PostgresSaver(pool))
+```
+
+The `kwargs` are the connection settings `from_conn_string` uses itself. After a failure on one server,
+`graph.invoke(None, config)` on another finished the run without loading the order again.
+
+## Go back in time
+<StepMeta short="Time travel" kind="technique" />
+
+<Flow
+  label="Replay runs later nodes again, and a fork edits an old snapshot and runs a new branch"
+  w={24}
+  h={11}
+  nodes={[
+    { id: 's1', label: 'before load', x: 0.5, y: 4.3, w: 5, h: 2.4, kind: 'db' },
+    { id: 's2', label: 'before draft', x: 9.5, y: 4.3, w: 5.5, h: 2.4, kind: 'db' },
+    { id: 'old', label: 'answer 1', x: 18.5, y: 0.8, w: 5, h: 2.4, kind: 'plain' },
+    { id: 'new', label: 'answer 2', sub: 'the fork', x: 18.5, y: 7.8, w: 5, h: 2.4, kind: 'pattern' },
+  ]}
+  hops={[
+    { from: 's1', to: 's2', label: 'load again', kind: 'event', note: 'Replay from before load_order: it really runs again, and so does every node after it.' },
+    { from: 's2', to: 'old', label: 'draft', kind: 'data', note: 'The first answer used the shipping date 2026-12-23.', tag: { old: '12-23' } },
+    { at: 's2', note: 'Fork: write a corrected order into this old snapshot with update_state.', set: { s2: 'active' }, tag: { s2: 'edited' } },
+    { at: 'old', note: 'The first branch keeps its snapshots. A fork does not erase them.' },
+    { from: 's2', to: 'new', label: 'run forward', note: 'Only draft_answer runs, with the corrected date. The old snapshots are still there.', set: { new: 'good' }, tag: { new: '12-24' } },
+  ]}
+/>
+
+What if a node worked with wrong data? Go back to the checkpoint before it. Calling it with that snapshot's
+config is a **replay**. Editing the snapshot first is a **fork**: a new branch of the same thread.
+
+```python
+history = list(graph.get_state_history(config))
+before = next(s for s in history if s.next == ('draft_answer',))
+
+fixed = {**before.values['order'], 'shipped_on': '2026-12-24'}
+fork = graph.update_state(before.config, {'order': fixed})
+result = graph.invoke(None, fork)
+print(result['messages'][-1].content)
+```
+
+It prints `Order 42 shipped on 2026-12-24.` `load_order` does not run again, because it is before the fork.
+Nothing is deleted: the fork becomes the newest state of the thread.
+
+<Callout kind="watch-out">Replay is not a recording. Every node after the checkpoint runs again: model calls,
+emails and payments included. Keep side effects safe to repeat, with an
+[idempotency key](#/backend/idempotency).</Callout>
+
+## Editing a model's past
+<StepMeta short="Safe forks" kind="case" />
+
+<Flow
+  label="Editing an old message breaks a later thinking block, while editing the newest question before the model's turn is safe"
+  w={24}
+  h={11}
+  nodes={[
+    { id: 'q1', label: 'question 1', x: 0.5, y: 5.5, w: 5, h: 2.4, kind: 'plain' },
+    { id: 'think', label: 'reply 1', sub: 'thinking', x: 9.5, y: 5.5, w: 5, h: 2.4, kind: 'pattern' },
+    { id: 'q2', label: 'question 2', x: 18.5, y: 5.5, w: 5, h: 2.4, kind: 'plain' },
+    { id: 'api', label: 'API', x: 9.5, y: 0.5, w: 5, h: 2.2, kind: 'external' },
+  ]}
+  hops={[
+    { from: 'q1', to: 'think', label: 'bound to', kind: 'data', note: 'The thinking block in reply 1 is tied to everything before it, including question 1.' },
+    { at: 'q1', note: 'Edit question 1 and keep reply 1: the block no longer matches.', set: { q1: 'hot' }, tag: { q1: 'edited' } },
+    { from: 'think', to: 'api', label: 'send all', kind: 'error', note: 'Claude Opus 5.6 answers that history with a 400 error. Some other models may read the stale thinking instead.', set: { api: 'down' } },
+    { at: 'q2', note: 'One snapshot holds question 2 before the model has answered it.', set: { q1: 'normal', api: 'normal' }, tag: { q1: '' } },
+    { at: 'q2', note: 'So fork there and edit only that question. No thinking block depends on it yet.', set: { q2: 'good' }, tag: { q2: 'edit here' } },
+  ]}
+/>
+
+Can you edit any message in an old snapshot? The graph lets you. The model may not. On current Claude models a
+thinking block is bound to all that came before it
+([Short-Term Memory](#/ai/lc-short-term-memory) has the check).
+
+So fork from the snapshot where the model has not yet answered, and change only the newest question. With the
+agent loop from [Build the Agent Loop](#/ai/lg-tool-agent), compiled with a checkpointer:
+
+```python
+turn = next(
+    s for s in graph.get_state_history(config)
+    if s.next == ('call_model',) and s.values['messages'][-1].type == 'human')
+question = turn.values['messages'][-1]
+
+edited = HumanMessage('And the cap from order 31?', id=question.id)
+fork = graph.update_state(turn.config, {'messages': [edited]})
+graph.invoke(None, fork, context=ShopContext(1))
+```
+
+History is newest first, so `next` finds the latest turn. Reusing the message `id` replaces that message
+instead of appending one. Everything before it is unchanged.
+
+## Recap: they are customer data
+<StepMeta short="Recap" kind="recap" />
+
+<Flow
+  label="Old threads are deleted by a scheduled job, and loading is restricted to safe types"
+  w={24}
+  h={11}
+  nodes={[
+    { id: 'job', label: 'nightly job', x: 0.5, y: 4.3, w: 5, h: 2.4, kind: 'worker' },
+    { id: 'cp', label: 'checkpoints', sub: 'messages, orders', x: 10, y: 4.3, w: 6.5, h: 2.4, kind: 'db' },
+    { id: 'app', label: 'server', sub: 'strict loading', x: 19.5, y: 4.3, w: 4, h: 2.4, kind: 'server' },
+  ]}
+  hops={[
+    { at: 'cp', note: 'Every step of every thread is kept: questions, answers and order data. The tables only grow.', set: { cp: 'hot' } },
+    { from: 'job', to: 'cp', label: 'delete_thread', note: 'You decide how long to keep a thread, and delete it after that.', set: { cp: 'normal' } },
+    { at: 'job', note: 'The job reads your own list of threads and when each was last used.', set: { job: 'active' } },
+    { from: 'app', to: 'cp', label: 'load', note: 'Loading a snapshot rebuilds Python objects from stored bytes.' },
+    { from: 'cp', to: 'app', label: 'safe types only', kind: 'response', note: 'Strict mode allows a fixed list of types, which limits what a tampered row can create.', set: { app: 'good' } },
+  ]}
+/>
+
+What are you now storing? A copy of the conversation and its data at every step. Treat it as customer data
+([Privacy and Data Rights](#/ai/genai-privacy-rights)).
+
+The checkpointer does not decide how long to keep it. Delete whole threads yourself:
+
+```python
+# your table of thread ids and when each was last used
+for thread_id in threads_unused_for(days=30):
+    saver.delete_thread(thread_id)
+```
+
+Also set `LANGGRAPH_STRICT_MSGPACK=true`. Loading then rebuilds only known safe types. A class of your own,
+such as an `Order` dataclass, comes back as a plain dictionary and logs a warning, unless you allow it. Plain
+values in state avoid the question.
+
+- A checkpointer and a `thread_id` save a snapshot after every super-step.
+- `get_state` shows where a thread stopped. `invoke(None, config)` continues it.
+- A new turn keeps the whole state: clear per-turn keys.
+- Postgres lets any server go on. Run `setup()` at deploy.
+- Replay and forks run later nodes again, side effects included.
+- Set a retention period and strict loading.
+
+Next: [Human Approval with Interrupts](#/ai/lg-interrupts).

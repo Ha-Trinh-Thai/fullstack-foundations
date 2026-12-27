@@ -1,0 +1,436 @@
+---
+title: "Failures and Durable Runs"
+order: 11
+group: "Production"
+summary: "Retry, time out, resume after a crash and shut down cleanly, without ever paying a refund twice."
+minutes: 11
+level: advanced
+status: ready
+learn:
+  - text: Choose when a checkpoint is written
+    step: 2
+  - text: Why a resumed node runs again from its start
+    step: 3
+  - text: Stop a second payment with a key from the order
+    step: 4
+  - text: Set retries, timeouts and an error path on a node
+    step: 5
+  - text: Skip finished work inside a node with a task
+    step: 8
+  - text: Stop a run cleanly before a deploy
+    step: 9
+---
+
+Sam approves Ana's refund of 2000 cents for order 57. `pay_refund` calls the payment service. The money goes
+out, and then the reply never arrives.
+
+A **durable** run is one that survives this: it keeps its progress and can continue after a failure. This lesson
+builds on [checkpoints](#/ai/lg-checkpointers) and [interrupts](#/ai/lg-interrupts). The payment service is a
+stand-in that loses a reply on purpose. Each step has a flow on the stage; **Pause**, **Step** and **Replay** sit
+next to the note.
+
+## A missing answer is not a no
+<StepMeta short="Lost reply" kind="problem" />
+
+<Flow
+  label="The payment service records the refund, but its reply is lost on the way back"
+  w={24}
+  h={10}
+  nodes={[
+    { id: 'node', label: 'pay_refund', x: 0.5, y: 3.8, w: 5, h: 2.4, kind: 'pattern' },
+    { id: 'pay', label: 'payments', x: 18.5, y: 3.8, w: 5, h: 2.4, kind: 'external' },
+  ]}
+  hops={[
+    { from: 'node', to: 'pay', label: 'refund 2000', note: 'The node asks the payment service to refund order 57.' },
+    { at: 'pay', note: 'The service does it and records refund rr_9.', set: { pay: 'good' }, tag: { pay: 'rr_9' } },
+    { from: 'pay', to: 'node', label: 'reply lost', kind: 'error', note: 'The network drops the answer. The client gives up and raises.', set: { node: 'down' } },
+    { at: 'node', note: 'The graph cannot tell whether nothing happened or everything did.', tag: { node: 'unknown' } },
+  ]}
+/>
+
+Did the refund happen? From inside the node you cannot know. A **timeout** means "I stopped waiting", not "it
+failed".
+
+Three wrong moves are close by. Trying again with a new request can pay twice. Telling Ana "it failed" may be
+false. Undoing the refund can take back money that never left.
+
+The right attitude: treat the outcome as **unknown**. Either ask the payment service what happened, or repeat the
+request in a way that cannot pay twice. The rest of the lesson does the second, and hands the case to a person
+when that fails too.
+
+## What is saved, and when
+<StepMeta short="Durability" kind="idea" />
+
+<Flow
+  label="A process dies in the third node, and each durability mode leaves different progress behind"
+  w={24}
+  h={11}
+  nodes={[
+    { id: 'run', label: 'graph', sub: 'dies in pay', x: 0.5, y: 4.3, w: 5, h: 2.4, kind: 'server' },
+    { id: 'exit', label: 'exit', x: 16, y: 0.6, w: 7, h: 2.4, kind: 'db' },
+    { id: 'async', label: 'async', sub: 'default', x: 16, y: 4.3, w: 7, h: 2.4, kind: 'db' },
+    { id: 'sync', label: 'sync', x: 16, y: 8, w: 7, h: 2.4, kind: 'db' },
+  ]}
+  hops={[
+    { from: 'run', to: 'exit', label: 'at the end', kind: 'data', note: 'exit writes when the run ends or pauses. A killed process never gets there.', set: { exit: 'down' }, tag: { exit: 'nothing' } },
+    { from: 'run', to: 'async', label: 'behind', kind: 'data', note: 'async writes while the next step already runs, so the newest one can be lost.', tag: { async: 'maybe' } },
+    { from: 'run', to: 'sync', label: 'before next', kind: 'data', note: 'sync waits for the write before the next step starts.', set: { sync: 'good' }, tag: { sync: '2 steps' } },
+  ]}
+/>
+
+After how much work is it safe to die? That is the **durability** setting, chosen per call:
+
+```python
+graph.invoke(inputs, config, durability='sync')
+```
+
+The test: nodes `load_order`, `approve_refund` and `pay_refund`, a Postgres saver, and a process that exits hard
+inside `pay_refund`. Then a new process reads the thread.
+
+| Mode | Nodes take 0.3 s each | Nodes finish at once |
+|---|---|---|
+| `'exit'` | no state at all | no state at all |
+| `'async'` (default) | two nodes saved | only the input saved |
+| `'sync'` | two nodes saved | two nodes saved |
+
+The `async` results depend on timing. With slow nodes the background write had time to finish. With instant
+ones it did not.
+
+`sync` costs a short wait at each step. Use it for graphs that move money. `exit` suits work you can run again
+from nothing.
+
+## Resume starts the node again
+<StepMeta short="At least once" kind="problem" />
+
+<Flow
+  label="Resume runs the whole pay_refund node again, so the payment request is sent a second time"
+  w={24}
+  h={10}
+  nodes={[
+    { id: 'db', label: 'checkpointer', sub: 'next: pay_refund', x: 0.5, y: 3.8, w: 6, h: 2.4, kind: 'db' },
+    { id: 'node', label: 'pay_refund', x: 10.5, y: 3.8, w: 5, h: 2.4, kind: 'pattern' },
+    { id: 'pay', label: 'payments', x: 19, y: 3.8, w: 4.5, h: 2.4, kind: 'external' },
+  ]}
+  hops={[
+    { from: 'db', to: 'node', label: 'run 1', kind: 'data', note: 'The first attempt sends the request, then fails.' },
+    { from: 'node', to: 'pay', label: 'refund', note: 'The money goes out, and the reply is lost.', set: { node: 'down' } },
+    { from: 'db', to: 'node', label: 'run 2', kind: 'data', note: 'Resume loads the last checkpoint. It knows nothing about the first attempt.', set: { node: 'active' } },
+    { from: 'node', to: 'pay', label: 'refund again', kind: 'error', note: 'The same node sends the request again.', set: { pay: 'hot' } },
+  ]}
+/>
+
+Where does a resumed run continue? At the **start of the node** that did not finish. Checkpoints sit between
+nodes, never in the middle of one.
+
+```python
+try:
+    graph.invoke({'order_id': 57, 'amount_cents': 2000}, config)
+except httpx.ReadTimeout:
+    print(graph.get_state(config).next)   # ('pay_refund',)
+
+result = graph.invoke(None, config)       # None means: finish the work
+```
+
+`invoke(None, config)` adds no new input. It runs what `next` names, here all of `pay_refund`.
+
+This is called **at least once**: a node runs one time or more, never "exactly once". LangGraph saves state, but
+it cannot undo or remember a request that left your process. Making that request safe is your job.
+
+## A key from the order
+<StepMeta short="Same key" kind="solution" />
+
+<Flow
+  label="Both attempts carry the key refund:57, so the service returns the first refund again"
+  w={24}
+  h={10}
+  nodes={[
+    { id: 'node', label: 'pay_refund', x: 0.5, y: 3.8, w: 5, h: 2.4, kind: 'pattern' },
+    { id: 'pay', label: 'payments', sub: 'unique key', x: 18.5, y: 3.8, w: 5, h: 2.4, kind: 'db' },
+  ]}
+  hops={[
+    { from: 'node', to: 'pay', label: 'refund:57', note: 'Attempt one. The service stores the key with refund rr_9.', tag: { pay: 'rr_9' } },
+    { from: 'pay', to: 'node', label: 'reply lost', kind: 'error', note: 'The answer disappears.' },
+    { from: 'node', to: 'pay', label: 'refund:57', note: 'Attempt two builds the same key from the same order.' },
+    { from: 'pay', to: 'node', label: 'rr_9', kind: 'response', note: 'The key is known, so it returns the first refund and pays nothing.', set: { node: 'good', pay: 'good' } },
+  ]}
+/>
+
+How can a repeat be harmless? Send an **idempotency key**: a name for this one operation. A service that honours
+it performs the operation once and answers the same way afterwards. See [Idempotency](#/backend/idempotency).
+
+```python
+def pay_refund(state: RefundState) -> dict:
+    order_id = state['order_id']
+    refund_id = payments.refund(order_id, state['amount_cents'],
+                                key=f'refund:{order_id}')
+    return {'refund_id': refund_id}
+```
+
+The key comes from the order, which is already saved in the state. So every attempt builds the same text.
+
+A random key looks careful and is wrong. With `key=str(uuid.uuid4())` each attempt gets a new key. In the run
+with a lost first reply, the stand-in then holds 2 refunds, `rr_9` and `rr_10`. With `refund:57` it holds one.
+
+<Callout kind="watch-out">The service must honour the key. Read its documentation. If it has no such feature,
+look up the refund by order number before you send another.</Callout>
+
+## Retries, and what they repeat
+<StepMeta short="Retries" kind="technique" />
+
+<Flow
+  label="A retry policy waits longer between attempts, and by default also repeats a request the model rejected"
+  w={24}
+  h={11}
+  nodes={[
+    { id: 'policy', label: 'RetryPolicy', sub: '3 attempts', x: 0.5, y: 4.3, w: 5, h: 2.4, kind: 'pattern' },
+    { id: 'pay', label: 'payments', x: 16.5, y: 1, w: 5.5, h: 2.4, kind: 'external' },
+    { id: 'model', label: 'model API', x: 16.5, y: 7.6, w: 5.5, h: 2.4, kind: 'external' },
+  ]}
+  hops={[
+    { from: 'policy', to: 'pay', label: 'try 1', note: 'The reply is lost. This is worth another try.' },
+    { from: 'policy', to: 'pay', label: 'try 2: 0.5 s', note: 'The first wait is half a second, plus some random time.' },
+    { from: 'policy', to: 'pay', label: 'try 3: 1 s', note: 'The wait doubles. After three attempts the error goes on.', set: { pay: 'good' } },
+    { from: 'policy', to: 'model', label: 'bad request', kind: 'error', note: 'A 400 will fail the same way every time, yet the default repeats it too.', set: { model: 'hot' }, tag: { model: '3 tries' } },
+  ]}
+/>
+
+Who tries again when a reply is lost? You can tell the node to do it:
+
+```python
+from langgraph.types import RetryPolicy
+
+builder.add_node('pay_refund', pay_refund, retry_policy=RetryPolicy(
+    max_attempts=3, retry_on=(httpx.TransportError,)))
+```
+
+`max_attempts=3` includes the first one. The waits are 0.5 s and 1 s. By default up to a second of random time
+(**jitter**) is added, so that many clients do not retry at the same instant.
+
+Why set `retry_on`? Without it, the default retries every exception that is not on its skip list:
+
+| Raised by the node | Retried by default? |
+|---|---|
+| `ConnectionError`, `httpx.ReadTimeout` | yes |
+| `ModelInvalidRequestError`, a model's 400 | yes, 3 attempts in a test |
+| `ValueError`, `TypeError`, `RuntimeError` | no |
+| Python's own `TimeoutError` | no |
+
+Name what is worth repeating. `httpx.TransportError` covers timeouts and broken connections. Patterns behind
+this are in [Retry and Circuit Breaker](#/backend/dp-retry-circuit-breaker).
+
+## Stop waiting
+<StepMeta short="Timeouts" kind="technique" />
+
+<Flow
+  label="A run timeout cancels a slow attempt, and the retry policy decides what happens next"
+  w={24}
+  h={10}
+  nodes={[
+    { id: 'clock', label: 'run_timeout', sub: '10 s', x: 0.5, y: 3.8, w: 5, h: 2.4, kind: 'worker' },
+    { id: 'node', label: 'pay_refund', sub: 'async', x: 9.5, y: 3.8, w: 5, h: 2.4, kind: 'pattern' },
+    { id: 'pay', label: 'payments', sub: 'silent', x: 18.5, y: 3.8, w: 5, h: 2.4, kind: 'external' },
+  ]}
+  hops={[
+    { from: 'node', to: 'pay', label: 'refund:57', note: 'The service accepts the request and says nothing.' },
+    { from: 'clock', to: 'node', label: 'cancel', kind: 'error', note: 'After 10 seconds LangGraph cancels the attempt.', set: { node: 'down' } },
+    { at: 'node', note: 'It raises NodeTimeoutError, which the retry policy can repeat.', tag: { node: 'timed out' } },
+    { from: 'node', to: 'pay', label: 'refund:57', note: 'The same key makes this second attempt safe.', set: { node: 'good' } },
+  ]}
+/>
+
+What if the call never returns at all? Set a limit on the node:
+
+```python
+from langgraph.types import RetryPolicy, TimeoutPolicy
+
+async def pay_refund(state: RefundState) -> dict:
+    order_id = state['order_id']
+    refund_id = await payments.refund(
+        order_id, state['amount_cents'], key=f'refund:{order_id}')
+    return {'refund_id': refund_id}
+
+builder.add_node(
+    'pay_refund', pay_refund,
+    timeout=TimeoutPolicy(run_timeout=10),
+    retry_policy=RetryPolicy(max_attempts=2))
+```
+
+`run_timeout` is a hard limit for one attempt. `idle_timeout` is for silence: its clock restarts when the node
+shows progress, such as streamed output. Use it for long model replies.
+
+Timeouts work only on **async** nodes, because Python cannot safely cancel a blocked ordinary function. A sync
+node with `timeout=` fails at `compile()` with `ValueError`.
+
+`NodeTimeoutError` does not inherit from `TimeoutError`, so name it if you list types in `retry_on`.
+
+## After the last try
+<StepMeta short="Error path" kind="solution" />
+
+<Flow
+  label="When all attempts fail, an error handler records it and sends the case to a person"
+  w={24}
+  h={11}
+  nodes={[
+    { id: 'node', label: 'pay_refund', sub: '3 failures', x: 0.5, y: 4.3, w: 5, h: 2.4, kind: 'pattern' },
+    { id: 'handler', label: 'error_handler', x: 9.5, y: 4.3, w: 5.5, h: 2.4, kind: 'server' },
+    { id: 'person', label: 'ask_person', sub: 'Sam checks', x: 18.5, y: 4.3, w: 5, h: 2.4, kind: 'client' },
+  ]}
+  hops={[
+    { from: 'node', to: 'handler', label: 'NodeError', kind: 'error', note: 'The handler runs only after the retries are used up.', set: { node: 'down' } },
+    { from: 'handler', to: 'person', label: 'goto', note: 'It does not guess whether money moved. It asks someone to look.', set: { person: 'active' } },
+    { at: 'person', note: 'Ana is told that a colleague is checking, which is true.', set: { person: 'good' } },
+  ]}
+/>
+
+Three attempts failed. Should the run just crash? Give the node an **error handler**:
+
+```python
+from langgraph.errors import NodeError
+from langgraph.types import Command
+
+def refund_unclear(state: RefundState, error: NodeError) -> Command:
+    order_id = state['order_id']
+    note = f'{error.node} failed for order {order_id}: {error.error}'
+    return Command(update={'note': note}, goto='ask_person')
+
+builder.add_node(
+    'pay_refund', pay_refund,
+    retry_policy=RetryPolicy(max_attempts=3,
+                             retry_on=(httpx.TransportError,)),
+    error_handler=refund_unclear,
+    destinations=('ask_person',))
+```
+
+`error.error` is the last exception. A plain `def` handler works with `invoke` and `ainvoke`. An `async def`
+handler needs `ainvoke`. `interrupt` is not an error and never reaches the handler.
+
+A handler can also **undo** earlier steps, such as releasing reserved stock. That pattern is the
+[saga](#/backend/dp-saga). Undo only what you know happened.
+
+## Several effects in one node
+<StepMeta short="Tasks" kind="technique" />
+
+<Flow
+  label="The payment task is saved, so a second run skips it and repeats only the receipt"
+  w={24}
+  h={11}
+  zones={[{ x: 6.5, y: 0.5, w: 11, h: 9.5, title: 'node pay_refund' }]}
+  nodes={[
+    { id: 'in', label: 'run', x: 0.5, y: 4.3, w: 3.5, h: 2.4, kind: 'server' },
+    { id: 'pay', label: 'task pay', x: 9, y: 1.8, w: 6, h: 2.4, kind: 'pattern' },
+    { id: 'mail', label: 'send_receipt', sub: 'task', x: 9, y: 6.8, w: 6, h: 2.4, kind: 'pattern' },
+    { id: 'db', label: 'saved results', x: 19, y: 4.3, w: 4.5, h: 2.4, kind: 'db' },
+  ]}
+  hops={[
+    { from: 'in', to: 'pay', label: 'run 1', note: 'The first task pays and returns rr_9.' },
+    { from: 'pay', to: 'db', label: 'rr_9', kind: 'data', note: 'The result of a finished task is saved.', set: { pay: 'good' } },
+    { from: 'in', to: 'mail', label: 'run 1', kind: 'error', note: 'The second task fails: the mail server does not answer.', set: { mail: 'down' } },
+    { from: 'db', to: 'pay', label: 'skip', kind: 'response', note: 'On resume the node restarts, but this task returns its saved result.' },
+    { from: 'in', to: 'mail', label: 'run 2', note: 'Only the unfinished task runs again.', set: { mail: 'good' } },
+  ]}
+/>
+
+What if one node does two things, and the second fails? A **task** is a function whose finished result is saved:
+
+```python
+from langgraph.func import task
+
+@task
+def pay(order_id: int, amount_cents: int) -> str:
+    return payments.refund(order_id, amount_cents,
+                           key=f'refund:{order_id}')
+
+@task
+def send_receipt(refund_id: str) -> None:
+    mailer.send('ana', f'Refund {refund_id} is on its way.')
+
+def pay_refund(state: RefundState) -> dict:
+    refund_id = pay(state['order_id'], state['amount_cents']).result()
+    send_receipt(refund_id).result()
+    return {'refund_id': refund_id}
+```
+
+Calling a task returns a future, and `.result()` waits for it. After a mail failure and a resume, `pay` has run
+once and `send_receipt` twice.
+
+A task that fails halfway still runs again, so it needs its own key. Keep the order of task calls stable, since
+saved results are matched by position. LangGraph also has an `@entrypoint` style that builds a whole workflow from
+tasks without a graph.
+
+## Stop before the deploy
+<StepMeta short="Drain" kind="case" />
+
+<Flow
+  label="A stop signal lets the running node finish, saves the state, and another server continues"
+  w={24}
+  h={11}
+  nodes={[
+    { id: 'os', label: 'deploy', x: 0.5, y: 0.6, w: 4.5, h: 2.4, kind: 'worker' },
+    { id: 'a', label: 'server A', sub: 'old version', x: 0.5, y: 5.8, w: 5.5, h: 2.4, kind: 'server' },
+    { id: 'db', label: 'checkpointer', x: 10, y: 5.8, w: 5, h: 2.4, kind: 'db' },
+    { id: 'b', label: 'server B', sub: 'new version', x: 18.5, y: 5.8, w: 5, h: 2.4, kind: 'server' },
+  ]}
+  hops={[
+    { from: 'os', to: 'a', label: 'SIGTERM', kind: 'event', note: 'The platform asks the old process to stop.', tag: { a: 'draining' } },
+    { from: 'a', to: 'db', label: 'save', kind: 'data', note: 'The current node finishes, and the run stops before the next one.', tag: { db: 'next: pay' } },
+    { from: 'db', to: 'b', label: 'resume', kind: 'data', note: 'Another server calls invoke with None on the same thread.' },
+    { at: 'b', note: 'pay_refund runs once, with no half-finished attempt behind it.', set: { b: 'good' } },
+  ]}
+/>
+
+A deploy stops processes. Must it cut a payment in half? **Draining** means: finish the current step, then stop.
+
+```python
+from langgraph.errors import GraphDrained
+from langgraph.runtime import RunControl
+
+control = RunControl()
+signal.signal(signal.SIGTERM,
+              lambda *_: control.request_drain('sigterm'))
+try:
+    graph.invoke(inputs, config, control=control)
+except GraphDrained:
+    print(graph.get_state(config).next)    # ('pay_refund',)
+```
+
+Here the signal arrived during `load_order`. That node finished, the state was saved, and `GraphDrained` was
+raised. Later, anywhere with the same database, `graph.invoke(None, config)` pays.
+
+If the signal arrives during the last node, the run ends normally. A drain waits for the running node, so it does
+not help with a node longer than your platform's grace period.
+
+## Who fixes which error?
+<StepMeta short="Recap" kind="recap" />
+
+<Flow
+  label="Four kinds of error go to four different places"
+  w={24}
+  h={13}
+  nodes={[
+    { id: 'err', label: 'an error', x: 0.5, y: 5.3, w: 4.5, h: 2.4, kind: 'plain' },
+    { id: 'sys', label: 'system', sub: 'retry', x: 16, y: 0.3, w: 7, h: 2.4, kind: 'server' },
+    { id: 'model', label: 'model', sub: 'read it, try again', x: 16, y: 3.6, w: 7, h: 2.4, kind: 'external' },
+    { id: 'person', label: 'person', sub: 'interrupt', x: 16, y: 6.9, w: 7, h: 2.4, kind: 'client' },
+    { id: 'dev', label: 'developer', sub: 'let it fail', x: 16, y: 10.2, w: 7, h: 2.4, kind: 'worker' },
+  ]}
+  hops={[
+    { from: 'err', to: 'sys', label: 'lost reply', note: 'Passing trouble: a retry policy handles it.' },
+    { from: 'err', to: 'model', label: 'bad argument', note: 'Return the message as the tool result, so the model can correct itself.' },
+    { from: 'err', to: 'person', label: 'unclear money', note: 'A decision or missing information: pause or hand over.' },
+    { from: 'err', to: 'dev', label: 'a bug', kind: 'error', note: 'Do not catch it. A loud failure gets fixed.', set: { dev: 'hot' } },
+  ]}
+/>
+
+Before you add a `try`, ask who can fix this error.
+
+| Fixer | Example | Tool |
+|---|---|---|
+| The system | a dropped connection | `retry_policy`, `timeout` |
+| The model | an order number that does not exist | [tool error messages](#/ai/lc-middleware) |
+| A person | a refund with an unknown outcome | `error_handler`, [`interrupt`](#/ai/lg-interrupts) |
+| You | a `KeyError` in your node | nothing: let it raise |
+
+For every node with a side effect, check three things. Its key comes from saved state. Its retries name their
+exceptions. It has a path for "still unknown".
+
+Next: [Testing Graphs](#/ai/lg-testing).

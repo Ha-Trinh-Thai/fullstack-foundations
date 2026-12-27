@@ -1,0 +1,474 @@
+---
+title: "Human Approval with Interrupts"
+order: 7
+group: "Agents & State"
+summary: "Stop the graph, wait for a person for as long as it takes, and go on without paying twice."
+minutes: 13
+level: advanced
+status: ready
+learn:
+  - text: Pause a graph inside a node
+    step: 2
+  - text: Resume the same thread with the answer
+    step: 4
+  - text: Why the node runs again, and what that does to side effects
+    step: 5
+  - text: Pay once, in a later node, with an idempotency key
+    step: 6
+  - text: Check the answer, the approver and the order
+    step: 7
+  - text: Answer several pauses by id
+    step: 9
+---
+
+Ana asks for her money back for order 57, a tote for 2000 cents. `shop-ai` may prepare that refund, but a
+colleague, Sam, has to approve it. Sam answers two hours later. No program should sit and wait that long.
+
+LangGraph's answer is an **interrupt**: a node stops the run, the state is saved, and a later call continues it.
+This needs a **checkpointer**, the part that saves state per conversation ([Checkpoints and
+Threads](#/ai/lg-checkpointers)). A **thread** is one such saved conversation, named by a `thread_id`. Each step
+has a flow on the stage; **Pause**, **Step** and **Replay** sit next to the note.
+
+## Ask, do not pay
+<StepMeta short="A gate" kind="problem" />
+
+<Flow
+  label="The model asks for a refund, and the request stops at a gate where Sam decides"
+  w={24}
+  h={11}
+  nodes={[
+    { id: 'model', label: 'model', x: 0.5, y: 5.8, w: 4.5, h: 2.4, kind: 'external' },
+    { id: 'gate', label: 'approve_refund', sub: 'the gate', x: 9, y: 5.8, w: 6, h: 2.4, kind: 'pattern' },
+    { id: 'sam', label: 'Sam', x: 9.5, y: 0.5, w: 5, h: 2.2, kind: 'client' },
+    { id: 'pay', label: 'payments', x: 19, y: 5.8, w: 4.5, h: 2.4, kind: 'db' },
+  ]}
+  hops={[
+    { from: 'model', to: 'gate', label: 'refund 2000', note: 'The model can only ask. Its request is data, not a payment.' },
+    { from: 'gate', to: 'sam', label: 'allow this?', kind: 'event', note: 'Code, not the model, decides that every refund goes to a person.', set: { sam: 'active' } },
+    { from: 'sam', to: 'gate', label: 'approve', kind: 'response', note: 'Sam looks at the order and agrees.' },
+    { from: 'gate', to: 'pay', label: 'pay', kind: 'data', note: 'Only now does money move.', set: { pay: 'good' } },
+  ]}
+/>
+
+Why not let the model call `create_refund` itself? A model can be wrong, and a message can be written to talk it
+into things. An instruction such as "ask Sam first" is a request, not a lock.
+
+So the lock goes into the graph. The only edge to the payment passes through `approve_refund`. The model has no
+other way there. [Safety and Guardrails](#/ai/genai-safety-guardrails) explains why limits belong in code.
+
+The path in this lesson is `load_order`, `approve_refund`, `pay_refund`, `draft_answer`. The order number is
+already known, so no model is called and every run gives the same result.
+
+## The graph sleeps
+<StepMeta short="Pause" kind="technique" />
+
+<Flow
+  label="A call to interrupt saves the state and ends the run, leaving the process free"
+  w={24}
+  h={11}
+  nodes={[
+    { id: 'caller', label: 'your server', x: 0.5, y: 4.3, w: 5, h: 2.4, kind: 'server' },
+    { id: 'node', label: 'approve_refund', x: 10, y: 4.3, w: 6, h: 2.4, kind: 'pattern' },
+    { id: 'db', label: 'checkpointer', sub: 'thread ana-1', x: 18.5, y: 0.8, w: 5, h: 2.4, kind: 'db' },
+  ]}
+  hops={[
+    { from: 'caller', to: 'node', label: 'invoke', note: 'The run reaches the approval node.', set: { node: 'active' } },
+    { from: 'node', to: 'db', label: 'save', kind: 'data', note: 'interrupt stops the node here, and the state is stored under the thread.', tag: { db: 'paused' } },
+    { from: 'node', to: 'caller', label: 'question', kind: 'response', note: 'invoke returns normally. No thread sleeps and no process waits.', set: { node: 'normal' } },
+    { at: 'db', note: 'Two hours, or two weeks: only a row in the checkpointer is waiting.', set: { db: 'active' } },
+  ]}
+/>
+
+You pause by calling `interrupt` with whatever the person needs to see:
+
+```python
+from langgraph.checkpoint.memory import InMemorySaver
+from langgraph.types import interrupt
+
+def approve_refund(state: ShopState) -> dict:
+    order = state['order']
+    answer = interrupt({'order_id': order['id'],
+                        'amount_cents': order['total_cents']})
+    return {'decision': answer}
+
+builder = StateGraph(ShopState, context_schema=ShopContext)
+builder.add_sequence([load_order, approve_refund])
+builder.add_edge(START, 'load_order')
+graph = builder.compile(checkpointer=InMemorySaver())
+```
+
+`ShopState` here has `order` and `decision`, and `load_order` reads order 57 for the customer in
+`ShopContext`, as in [Nodes, Edges and Loops](#/ai/lg-nodes-edges).
+
+The call to `interrupt` raises a special exception. The runtime catches it, saves the thread and returns.
+`InMemorySaver` keeps the data in this process, which suits a test. A server needs one that survives a restart,
+such as the Postgres saver.
+
+## What the caller keeps
+<StepMeta short="Store it" kind="technique" />
+
+<Flow
+  label="The server stores the thread id, the interrupt id and the question in a queue for Sam"
+  w={24}
+  h={11}
+  nodes={[
+    { id: 'graph', label: 'graph', x: 0.5, y: 4.3, w: 4.5, h: 2.4, kind: 'pattern' },
+    { id: 'server', label: 'your server', x: 9.5, y: 4.3, w: 5, h: 2.4, kind: 'server' },
+    { id: 'queue', label: 'approvals', sub: 'Sam\'s list', x: 18.5, y: 4.3, w: 5, h: 2.4, kind: 'queue' },
+  ]}
+  hops={[
+    { from: 'graph', to: 'server', label: 'interrupts', kind: 'response', note: 'The result carries the value you passed, plus an id.' },
+    { from: 'server', to: 'queue', label: 'save a row', kind: 'data', note: 'Keep the thread id, or you can never find this pause again.', tag: { queue: 'order 57' } },
+    { at: 'queue', note: 'Sam sees: order 57, 2000 cents. The page reads your table, not the graph.', set: { queue: 'active' } },
+  ]}
+/>
+
+How does Sam find out? The graph does not send mail. Your server reads the result and puts a task where Sam
+looks.
+
+```python
+config = {'configurable': {'thread_id': 'ana-1'}}
+result = graph.invoke({}, config,
+                      context=ShopContext(customer_id=1), version='v2')
+
+pending = result.interrupts[0]
+print(pending.value)   # {'order_id': 57, 'amount_cents': 2000}
+print(pending.id)      # a 32-character hex string
+```
+
+With `version='v2'`, `invoke` returns an object with two fields: `value`, the state, and `interrupts`, the pauses
+that are open. The older default, v1, returns the state dictionary with an extra `__interrupt__` key.
+
+Store the thread id, the interrupt id, the value and the customer id. Keep the value small and JSON-friendly:
+it is saved in the checkpoint and shown to people.
+
+## The answer goes back in
+<StepMeta short="Resume" kind="technique" />
+
+<Flow
+  label="Sam's answer travels to the same thread and becomes the return value of interrupt"
+  w={24}
+  h={11}
+  nodes={[
+    { id: 'sam', label: 'Sam', sub: '2 hours later', x: 0.5, y: 4.3, w: 5, h: 2.4, kind: 'client' },
+    { id: 'db', label: 'checkpointer', sub: 'thread ana-1', x: 9.5, y: 0.6, w: 5, h: 2.4, kind: 'db' },
+    { id: 'node', label: 'approve_refund', x: 17.5, y: 4.3, w: 6, h: 2.4, kind: 'pattern' },
+  ]}
+  hops={[
+    { from: 'sam', to: 'db', label: 'approve', note: 'The call names the thread, so the runtime can load the saved state.' },
+    { from: 'db', to: 'node', label: 'state + answer', kind: 'data', note: 'This time interrupt returns the answer instead of stopping.', set: { node: 'active' } },
+    { at: 'node', note: 'The node goes on and writes decision: approve.', set: { node: 'good' }, tag: { node: 'approve' } },
+  ]}
+/>
+
+To continue, call the same graph with a `Command` that carries the answer, on the same thread:
+
+```python
+from langgraph.types import Command
+
+result = graph.invoke(Command(resume='approve'), config,
+                      context=ShopContext(customer_id=1), version='v2')
+print(result.value['decision'])   # approve
+print(result.interrupts)          # ()
+```
+
+The string `'approve'` becomes the return value of `interrupt`. It can be any JSON value.
+
+Note the `context` argument. Runtime context is not part of the checkpoint, so you pass the customer id again.
+Take it from your stored row, not from Sam's form.
+
+<Callout kind="watch-out">A new ordinary input does not answer a pause. `invoke` with new input starts a fresh
+run on that thread and asks again. Use `Command(resume=...)` to answer.</Callout>
+
+## Back to the first line
+<StepMeta short="Runs again" kind="problem" />
+
+<Flow
+  label="The node runs once up to the pause, then again from the top on resume"
+  w={24}
+  h={11}
+  nodes={[
+    { id: 'top', label: 'first line', x: 0.5, y: 4.3, w: 5, h: 2.4, kind: 'server' },
+    { id: 'int', label: 'interrupt', x: 9.5, y: 4.3, w: 5, h: 2.4, kind: 'pattern' },
+    { id: 'rest', label: 'the rest', x: 18.5, y: 4.3, w: 5, h: 2.4, kind: 'server' },
+  ]}
+  hops={[
+    { from: 'top', to: 'int', label: 'run 1', note: 'The first call runs the node down to the pause.', tag: { top: 'runs 1' } },
+    { at: 'int', note: 'Stop. Local variables are not saved, only the graph state.', set: { int: 'hot' } },
+    { from: 'top', to: 'int', label: 'run 2', note: 'On resume the node starts again from its first line.', tag: { top: 'runs 2' }, set: { int: 'active' } },
+    { from: 'int', to: 'rest', label: 'approve', kind: 'response', note: 'Now interrupt returns, and the code below runs for the first time.', set: { int: 'good', rest: 'good' } },
+  ]}
+/>
+
+Does Python continue at the line where it stopped? No. LangGraph cannot store a half-run function. It runs the
+**whole node again**, and this time `interrupt` hands back the answer.
+
+So everything above the call happens twice. A counter at the top of the node reads 1 after the pause and 2
+after the resume. A log line is harmless. A payment is not:
+
+```python
+def approve_and_pay(state: ShopState) -> dict:   # do not do this
+    create_refund(57, 2000, key='refund:57')
+    return {'decision': interrupt('Was that all right?')}
+```
+
+`create_refund` runs before the pause, then again on resume: 2 calls. Worse, the first one happened before Sam
+said anything. A "no" from him would come too late.
+
+In plain words: above `interrupt`, only read. Act below it, or better, in the next node.
+
+## Pause in one, pay in the next
+<StepMeta short="Pay once" kind="solution" />
+
+<Flow
+  label="The approval node only decides, and a second node pays once with the key refund:57"
+  w={24}
+  h={11}
+  nodes={[
+    { id: 'gate', label: 'approve_refund', sub: 'pauses', x: 0.5, y: 4.3, w: 6, h: 2.4, kind: 'pattern' },
+    { id: 'pay', label: 'pay_refund', sub: 'pays', x: 10, y: 4.3, w: 5, h: 2.4, kind: 'pattern' },
+    { id: 'db', label: 'payments', sub: 'unique key', x: 18.5, y: 4.3, w: 5, h: 2.4, kind: 'db' },
+  ]}
+  hops={[
+    { from: 'gate', to: 'pay', label: 'approved', kind: 'data', note: 'The pause node has no side effect, so running it again costs nothing.' },
+    { from: 'pay', to: 'db', label: 'refund:57', note: 'The key names the refund, not the attempt.', set: { db: 'good' }, tag: { db: 'rr_9' } },
+    { from: 'pay', to: 'db', label: 'refund:57', kind: 'error', note: 'If a crash makes the node run again, the same key arrives again.' },
+    { from: 'db', to: 'pay', label: 'rr_9', kind: 'response', note: 'The store returns the first refund. No second payment.', set: { pay: 'good' } },
+  ]}
+/>
+
+Where should the payment live? In its own node, after the approval:
+
+```python
+def pay_refund(state: ShopState) -> dict:
+    order_id = state['order']['id']
+    refund_id = create_refund(order_id, state['refund_cents'],
+                              key=f'refund:{order_id}')
+    return {'refund_id': refund_id}
+```
+
+`refund_cents` is the approved amount; the next step writes it to state. `create_refund` is the shop's
+function. It stores the key with a unique constraint and returns `'rr_9'` for `'refund:57'` every time.
+
+Two nodes are not enough on their own. A process can die after the payment and before the checkpoint, and then
+`pay_refund` runs again. The **idempotency key** covers that: repeating a request with the same key has the same
+effect as sending it once. See [Idempotency](#/backend/idempotency) and
+[Failures and Durable Runs](#/ai/lg-durable-execution).
+
+## Three checks
+<StepMeta short="Check it" kind="technique" />
+
+<Flow
+  label="The approver is checked by the server, the answer by a schema, and the order is read again"
+  w={24}
+  h={11}
+  nodes={[
+    { id: 'form', label: 'Sam\'s form', x: 0.5, y: 6, w: 4.5, h: 2.4, kind: 'client' },
+    { id: 'api', label: 'decide', sub: 'who is it?', x: 7.5, y: 6, w: 4.5, h: 2.4, kind: 'server' },
+    { id: 'node', label: 'approve_refund', sub: 'right shape?', x: 14.5, y: 6, w: 5.5, h: 2.4, kind: 'pattern' },
+    { id: 'db', label: 'orders', sub: 'still valid?', x: 18.5, y: 0.5, w: 4.5, h: 2.4, kind: 'db' },
+  ]}
+  hops={[
+    { from: 'form', to: 'api', label: 'approve', note: 'First check: the server knows from the login whether this user may approve.' },
+    { from: 'api', to: 'node', label: 'resume', note: 'Second check: a schema rejects an answer with the wrong shape.', set: { api: 'good' } },
+    { from: 'node', to: 'db', label: 'order 57?', note: 'Third check: two hours passed, so read the order again.' },
+    { from: 'db', to: 'node', label: '2000, open', kind: 'response', note: 'Not yet refunded, and the amount fits the total.', set: { node: 'good', db: 'good' } },
+  ]}
+/>
+
+What could be wrong with an answer? The sender, its shape, or the facts it was based on.
+
+```python
+class Decision(BaseModel):
+    action: Literal['approve', 'reject']
+    approver: str
+    amount_cents: int | None = None
+
+def approve_refund(state: ShopState, runtime: Runtime[ShopContext]
+                   ) -> Command[Literal['pay_refund', 'draft_answer']]:
+    order = state['order']
+    answer = interrupt(
+        {'order_id': order['id'], 'amount_cents': order['total_cents']},
+        response_schema=Decision)
+    now = find_order(order['id'], runtime.context.customer_id)
+    amount = answer.amount_cents
+    if amount is None:
+        amount = order['total_cents']   # what the approver saw
+    ok = (answer.action == 'approve' and not now['refunded']
+          and 0 < amount <= now['total_cents'])
+    return Command(
+        update={'decision': 'approve' if ok else 'reject',
+                'refund_cents': amount, 'approver': answer.approver},
+        goto='pay_refund' if ok else 'draft_answer')
+```
+
+With `response_schema`, a `Pydantic` model, `interrupt` returns a checked `Decision`. An action of `'maybe'`
+raises `ValidationError`, the pause stays open, and you can answer again. A JSON Schema dictionary only
+describes the form; it checks nothing.
+
+`order` is the copy saved before the pause, and `now` is the fresh read. With no amount, Sam approved the 2000
+cents on his screen. If the total has since risen to 5000, the node still pays 2000. If it has dropped to 1500,
+the refund is rejected.
+
+The first check happens before the graph is touched:
+
+```python
+def decide(user: str, thread_id: str, interrupt_id: str, action: str,
+           amount_cents: int | None = None):
+    if user not in APPROVERS:          # {'sam'}, from the login
+        raise PermissionError(user)
+    config = {'configurable': {'thread_id': thread_id}}
+    waiting = [i.id for i in graph.get_state(config).interrupts]
+    if interrupt_id not in waiting:
+        raise LookupError('this pause is no longer open')
+    answer = {'action': action, 'approver': user,
+              'amount_cents': amount_cents}
+    return graph.invoke(Command(resume={interrupt_id: answer}), config,
+                        context=ShopContext(customer_id=1), version='v2')
+```
+
+The server fills in `approver` itself. Customer 1 stands for the id in your stored row. The page with the
+approval form keeps the pause's id and sends it back. A form left open from an older pause carries an old id, so
+`decide` refuses it.
+
+<Callout kind="watch-out">Do not `raise` in the node to refuse an answer. Once `interrupt` has accepted a value,
+it is saved: the next resume replays the old one, not your new one. Route to another node instead.</Callout>
+
+## Yes, no, or less
+<StepMeta short="Two exits" kind="case" />
+
+<Flow
+  label="Approval leads to payment, while rejection skips it, and both end with a reply to Ana"
+  w={24}
+  h={11}
+  nodes={[
+    { id: 'gate', label: 'approve_refund', x: 0.5, y: 4.3, w: 6, h: 2.4, kind: 'pattern' },
+    { id: 'pay', label: 'pay_refund', x: 10, y: 0.8, w: 5, h: 2.4, kind: 'server' },
+    { id: 'draft', label: 'draft_answer', x: 18, y: 4.3, w: 5.5, h: 2.4, kind: 'server' },
+  ]}
+  edges={[{ from: 'gate', to: 'draft' }]}
+  hops={[
+    { from: 'gate', to: 'pay', label: 'approve', kind: 'response', note: 'The goto of the Command picks the payment.', set: { pay: 'active' } },
+    { from: 'pay', to: 'draft', label: 'rr_9', kind: 'data', note: 'Ana is told the amount that was approved.', set: { pay: 'good', draft: 'good' } },
+    { from: 'gate', to: 'draft', label: 'reject', kind: 'error', note: 'A rejection skips the payment and still answers Ana.' },
+  ]}
+/>
+
+A pause must end somewhere useful in both cases. Silence is a bad answer to "no".
+
+```python
+def draft_answer(state: ShopState) -> dict:
+    if state['decision'] == 'approve':
+        text = f"Refund of {state['refund_cents']} cents approved."
+    else:
+        text = 'The refund was not approved. I can ask a person to explain.'
+    return {'messages': [AIMessage(text)]}
+
+builder = StateGraph(ShopState, context_schema=ShopContext)
+for node in (load_order, approve_refund, pay_refund, draft_answer):
+    builder.add_node(node.__name__, node)
+builder.add_edge(START, 'load_order')
+builder.add_edge('load_order', 'approve_refund')
+builder.add_edge('pay_refund', 'draft_answer')
+graph = builder.compile(checkpointer=InMemorySaver())
+```
+
+`ShopState` now also has `refund_cents`, `approver` and `refund_id`. There is no fixed edge out of
+`approve_refund`, because its `Command` chooses.
+
+After a new `invoke` pauses the thread, read `pending = result.interrupts[0]` from the new result. Then
+`decide('sam', 'ana-1', pending.id, 'approve')` ends with "Refund of 2000 cents approved." Sam can also approve
+part of it: `amount_cents=1500` pays 1500, and the state records `approver: 'sam'` beside it. An amount of 2500
+is more than the order, so it ends as a rejection.
+
+## Two pauses at once
+<StepMeta short="By id" kind="technique" />
+
+<Flow
+  label="Two nodes pause in the same super-step, and each answer is addressed by its id"
+  w={24}
+  h={11}
+  nodes={[
+    { id: 'start', label: 'START', x: 0.5, y: 4.3, w: 4, h: 2.4, kind: 'plain' },
+    { id: 'refund', label: 'approve_refund', x: 9, y: 0.8, w: 6, h: 2.4, kind: 'pattern' },
+    { id: 'photo', label: 'check_photo', x: 9, y: 7.8, w: 6, h: 2.4, kind: 'pattern' },
+    { id: 'caller', label: 'your server', x: 19, y: 4.3, w: 4.5, h: 2.4, kind: 'server' },
+  ]}
+  hops={[
+    { from: 'start', to: ['refund', 'photo'], label: 'both', note: 'Two branches run in the same super-step, and each one pauses.' },
+    { from: 'refund', to: 'caller', label: 'id A', kind: 'response', note: 'Each pause has its own id.' },
+    { from: 'photo', to: 'caller', label: 'id B', kind: 'response', note: 'The caller now has two open questions on one thread.', tag: { caller: '2 open' } },
+    { from: 'caller', to: 'refund', label: 'A: approve', note: 'Answer one by id. The other stays open.', set: { refund: 'good' }, tag: { caller: '1 open' } },
+  ]}
+/>
+
+A damaged item needs a photo check (policy P4) as well as a refund approval. If both nodes run side by side,
+both pause.
+
+```python
+def approve_damage(state: ShopState) -> dict:
+    return {'notes': [interrupt({'ask': 'refund'})]}
+
+def check_photo(state: ShopState) -> dict:
+    return {'notes': [interrupt({'ask': 'photo'})]}
+```
+
+Here `notes` is a list with a reducer, and `START` has one edge to each node. `invoke` returns 2 interrupts. A
+plain `Command(resume='approve')` now raises `RuntimeError`, because it cannot know which question you mean.
+
+```python
+ids = {i.value['ask']: i.id for i in result.interrupts}
+graph.invoke(Command(resume={ids['refund']: 'approve'}), config, version='v2')
+```
+
+The result still lists the photo question. You may answer both in one dictionary.
+
+Two `interrupt` calls inside *one* node are different. They are asked one after the other, and LangGraph matches
+answers **by order**. So never skip or reorder them between runs.
+
+## Loose ends
+<StepMeta short="Recap" kind="recap" />
+
+<Flow
+  label="A clock outside the graph finds old pauses and rejects them"
+  w={24}
+  h={11}
+  nodes={[
+    { id: 'cron', label: 'scheduled job', x: 0.5, y: 4.3, w: 5.5, h: 2.4, kind: 'worker' },
+    { id: 'db', label: 'checkpointer', x: 10, y: 0.8, w: 5, h: 2.4, kind: 'db' },
+    { id: 'graph', label: 'graph', x: 19, y: 4.3, w: 4.5, h: 2.4, kind: 'pattern' },
+  ]}
+  hops={[
+    { from: 'cron', to: 'db', label: 'how old?', note: 'The graph has no timer of its own, so something outside must look.' },
+    { from: 'db', to: 'cron', label: '4 days', kind: 'response', note: 'The snapshot says when the thread paused.', tag: { db: 'paused' } },
+    { from: 'cron', to: 'graph', label: 'reject', kind: 'error', note: 'Past the deadline, answer for the missing person with the safe choice.', set: { graph: 'good' }, tag: { db: '' } },
+  ]}
+/>
+
+How long does a pause last? Forever, unless you end it. Pick a deadline and check it yourself:
+
+```python
+DEADLINE = timedelta(days=3)
+
+def expired(thread_id: str, now: datetime) -> bool:
+    config = {'configurable': {'thread_id': thread_id}}
+    snapshot = graph.get_state(config)
+    if not snapshot.interrupts:
+        return False
+    return now - datetime.fromisoformat(snapshot.created_at) > DEADLINE
+```
+
+For each expired thread, the job resumes it with a `reject` and records that nobody answered. Three days is the
+shop's own choice.
+
+Two traps remain.
+
+- **No bare `except` around `interrupt`.** The pause is an exception, so `except Exception` swallows it and the
+  run goes on as if answered. Catch only the errors you mean.
+- **No `while` loop that re-asks.** Every resume replays the loop from the start. Return from the node and loop
+  with an edge.
+
+For agents built with `create_agent`, [middleware](#/ai/lc-middleware) does the pausing for you. The Claude
+version of this idea is in [The Tool Runner & Human Approval](#/ai/claude-tool-runner-approval).
+
+Next: [Long-Term Memory](#/ai/lg-memory-store).

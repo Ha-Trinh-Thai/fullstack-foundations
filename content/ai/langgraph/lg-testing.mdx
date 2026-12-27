@@ -1,0 +1,402 @@
+---
+title: "Testing Graphs"
+order: 12
+group: "Production"
+summary: "Test nodes, routes, pauses and crashes with plain pytest, and no model."
+minutes: 10
+level: intermediate
+status: ready
+learn:
+  - text: Call nodes and routers as ordinary functions
+    step: 2
+  - text: Give each test its own graph and saver
+    step: 3
+  - text: Assert which path ran, and start in the middle
+    step: 4
+  - text: Test pause, approve, reject and crash
+    step: 6
+  - text: Resume a thread saved by the last release
+    step: 9
+---
+
+The refund path of order 57 moves money: `load_order`, `approve_refund`, `pay_refund`, `draft_answer`. Sam's
+answer at the pause picks `pay_refund` or skips it. You do not want to find a wrong turn by clicking through a
+chat.
+
+This is a shorter version of the graph in [Human Approval with Interrupts](#/ai/lg-interrupts). The answer is a
+plain string, the full amount is paid, and a routing function picks the next node. Keep that lesson's `Decision`
+check in production.
+
+The tests use [pytest](#/python/py-pytest). `db` is a stand-in for the shop's database: `create_refund` stores one
+refund per key and can be told to lose a reply. `build_graph()` returns the graph not yet compiled. Each step has
+a flow on the stage; **Pause**, **Step** and **Replay** sit next to the note.
+
+## Three weak points
+<StepMeta short="What breaks" kind="problem" />
+
+<Flow
+  label="A graph fails at its routes, at its state merges and when it resumes"
+  w={24}
+  h={11}
+  nodes={[
+    { id: 'graph', label: 'refund graph', x: 0.5, y: 4.3, w: 5.5, h: 2.4, kind: 'pattern' },
+    { id: 'route', label: 'routes', sub: 'wrong node', x: 16, y: 0.6, w: 7, h: 2.4, kind: 'server' },
+    { id: 'merge', label: 'state merges', sub: 'lost or doubled', x: 16, y: 4.3, w: 7, h: 2.4, kind: 'db' },
+    { id: 'resume', label: 'resumes', sub: 'runs twice', x: 16, y: 8, w: 7, h: 2.4, kind: 'worker' },
+  ]}
+  hops={[
+    { from: 'graph', to: 'route', label: 'reject?', kind: 'error', note: 'A wrong condition sends a rejected refund to the payment.', set: { route: 'hot' } },
+    { from: 'graph', to: 'merge', label: 'update', kind: 'data', note: 'A missing reducer drops a list, or a shared one doubles it.', set: { merge: 'hot' } },
+    { from: 'graph', to: 'resume', label: 'continue', note: 'A resumed node runs again, and a side effect repeats.', set: { resume: 'hot' } },
+  ]}
+/>
+
+What can go wrong in a graph that does not go wrong in a function? The parts may each be right while the wiring
+between them is not.
+
+The model is not on this list. Its words change from run to run, so an exact assertion on them fails at random.
+The wiring is ordinary code, and it gives the same result every time.
+
+So the tests take the model out, or put a scripted one in its place. Judging answers is a separate job, called
+evals, and step 8 draws the line.
+
+## Nodes are functions
+<StepMeta short="Functions" kind="technique" />
+
+<Flow
+  label="A test calls a router and a node directly with a small dictionary"
+  w={24}
+  h={10}
+  nodes={[
+    { id: 'test', label: 'a test', x: 0.5, y: 3.8, w: 5, h: 2.4, kind: 'client' },
+    { id: 'router', label: 'after_approval', x: 15.5, y: 0.8, w: 7, h: 2.4, kind: 'pattern' },
+    { id: 'node', label: 'pay_refund', x: 15.5, y: 7, w: 7, h: 2.4, kind: 'pattern' },
+  ]}
+  hops={[
+    { from: 'test', to: 'router', label: 'reject', kind: 'data', note: 'Pass a dictionary with only the keys the router reads.' },
+    { from: 'router', to: 'test', label: 'draft_answer', kind: 'response', note: 'Compare the name. No graph is built.', set: { router: 'good' } },
+    { from: 'test', to: 'node', label: 'order 57', kind: 'data', note: 'A node takes state and returns an update.' },
+    { from: 'node', to: 'test', label: 'rr_9', kind: 'response', note: 'Compare the update it returns.', set: { node: 'good' } },
+  ]}
+/>
+
+Do you need to build a graph to test a decision? No. A router and a node are plain functions:
+
+```python
+def after_approval(state: ShopState) -> str:
+    return 'pay_refund' if state['decision'] == 'approve' else 'draft_answer'
+
+def test_router():
+    assert after_approval({'decision': 'approve'}) == 'pay_refund'
+    assert after_approval({'decision': 'reject'}) == 'draft_answer'
+    assert after_approval({'decision': 'maybe'}) == 'draft_answer'
+
+def test_pay_node():
+    order = {'id': 57, 'total_cents': 2000}
+    assert pay_refund({'order': order}) == {'refund_id': 'rr_9'}
+```
+
+The third router line matters most. Anything that is not exactly `'approve'` must not pay. If someone flips the
+condition to `!= 'reject'`, this line fails.
+
+The node test passes only the key that `pay_refund` reads. A node that needs `Runtime` or `config` takes them as
+extra arguments, which you must build. Step 5 shows another way.
+
+## A new graph and saver per test
+<StepMeta short="Fresh saver" kind="solution" />
+
+<Flow
+  label="Two tests that share a saver and a thread id see each other's state"
+  w={24}
+  h={11}
+  nodes={[
+    { id: 'a', label: 'test_approve', x: 0.5, y: 1, w: 5.5, h: 2.4, kind: 'client' },
+    { id: 'b', label: 'test_reject', x: 0.5, y: 7.6, w: 5.5, h: 2.4, kind: 'client' },
+    { id: 'saver', label: 'one saver', sub: 'thread ana-1', x: 16, y: 4.3, w: 6, h: 2.4, kind: 'db' },
+  ]}
+  hops={[
+    { from: 'a', to: 'saver', label: 'approve', kind: 'data', note: 'The first test leaves a finished refund on thread ana-1.', tag: { saver: 'refunded' } },
+    { from: 'b', to: 'saver', label: 'same thread', kind: 'error', note: 'The second test starts on top of that state.', set: { saver: 'hot' } },
+    { at: 'saver', note: 'Now results depend on test order. A fresh saver per test removes the link.', set: { saver: 'good' }, tag: { saver: 'fresh' } },
+  ]}
+/>
+
+Why does a test pass alone and fail in the suite? Often because it reads a thread that another test wrote.
+
+```python
+# tests/conftest.py
+import pytest
+from langgraph.checkpoint.memory import InMemorySaver
+from shop_ai import db
+from shop_ai.graph import build_graph
+
+@pytest.fixture(autouse=True)
+def clean_db():
+    db.REFUNDS.clear()
+    db.FAIL['after_payment'] = 0
+
+@pytest.fixture
+def graph():
+    return build_graph().compile(checkpointer=InMemorySaver())
+```
+
+A **fixture** is a function that prepares something for a test. A test that names `graph` as a parameter gets a
+new one, with an empty saver. `clean_db` runs before every test and empties the stand-in database.
+
+This is why `build_graph()` returns the graph uncompiled: the test picks the saver.
+
+## Which path ran?
+<StepMeta short="Path" kind="technique" />
+
+<Flow
+  label="The stream of updates names each node as it finishes"
+  w={24}
+  h={10}
+  nodes={[
+    { id: 'graph', label: 'graph', x: 0.5, y: 3.8, w: 4.5, h: 2.4, kind: 'pattern' },
+    { id: 'test', label: 'path list', sub: 'in the test', x: 17.5, y: 3.8, w: 6, h: 2.4, kind: 'client' },
+  ]}
+  hops={[
+    { from: 'graph', to: 'test', label: 'approve_refund', kind: 'response', note: 'After the resume, the paused node finishes first.', tag: { test: '1' } },
+    { from: 'graph', to: 'test', label: 'pay_refund', kind: 'response', note: 'The router chose the payment.', tag: { test: '2' } },
+    { from: 'graph', to: 'test', label: 'draft_answer', kind: 'response', note: 'The list is now the path, and one assert checks it.', set: { test: 'good' }, tag: { test: '3' } },
+  ]}
+/>
+
+A correct final state can come from a wrong path. How do you see the route taken? Stream the run in `updates`
+mode, where each item names a node:
+
+```python
+CONFIG = {'configurable': {'thread_id': 'ana-1'}}
+ANA = ShopContext(customer_id=1)
+
+def test_path(graph):
+    graph.invoke({'order_id': 57}, CONFIG, context=ANA)    # pauses
+    parts = graph.stream(Command(resume='approve'), CONFIG, context=ANA,
+                         stream_mode='updates', version='v2')
+    path = [name for part in parts for name in part['data']]
+    assert path == ['approve_refund', 'pay_refund', 'draft_answer']
+```
+
+For a rejection the list is `['approve_refund', 'draft_answer']`: `pay_refund` is absent, which is the claim you
+want to prove.
+
+With parallel branches the order of names can vary, so compare a set there.
+
+## Start in the middle
+<StepMeta short="One node" kind="technique" />
+
+<Flow
+  label="update_state writes state as if approve_refund had run, so the run starts at pay_refund"
+  w={24}
+  h={11}
+  nodes={[
+    { id: 'test', label: 'a test', x: 0.5, y: 4.3, w: 4.5, h: 2.4, kind: 'client' },
+    { id: 'saver', label: 'thread ana-1', x: 9.5, y: 4.3, w: 5.5, h: 2.4, kind: 'db' },
+    { id: 'pay', label: 'pay_refund', x: 18.5, y: 4.3, w: 5, h: 2.4, kind: 'pattern' },
+  ]}
+  hops={[
+    { from: 'test', to: 'saver', label: 'update_state', kind: 'data', note: 'Write order and decision, as if approve_refund produced them.', tag: { saver: 'next: pay' } },
+    { from: 'test', to: 'saver', label: 'invoke None', note: 'Ask the graph to continue from there.' },
+    { from: 'saver', to: 'pay', label: 'state', kind: 'data', note: 'load_order and the pause are skipped.', set: { pay: 'good' } },
+  ]}
+/>
+
+What if you only care about one node deep in the graph? A compiled graph exposes each one:
+
+```python
+ORDER = {'id': 57, 'status': 'delivered', 'total_cents': 2000}
+
+def test_one_node(graph):
+    out = graph.nodes['pay_refund'].invoke({'order': ORDER})
+    assert out == {'refund_id': 'rr_9'}
+
+def test_from_the_middle(graph):
+    graph.update_state(CONFIG, {'order': ORDER, 'decision': 'approve'},
+                       as_node='approve_refund')
+    assert graph.get_state(CONFIG).next == ('pay_refund',)
+    result = graph.invoke(None, CONFIG, context=ANA)
+    assert result['refund_id'] == 'rr_9'
+```
+
+`graph.nodes[...]` runs that node alone, without the checkpointer.
+
+`update_state` with `as_node` records the values as that node's output. The graph then follows that node's edges,
+so the real router runs and `next` becomes `pay_refund`. The second test runs `pay_refund` and `draft_answer`.
+
+## Pause, approve, reject
+<StepMeta short="Both answers" kind="technique" />
+
+<Flow
+  label="From one pause, the two answers lead to one refund or none"
+  w={24}
+  h={11}
+  nodes={[
+    { id: 'pause', label: 'paused run', sub: 'order 57', x: 0.5, y: 4.3, w: 5.5, h: 2.4, kind: 'pattern' },
+    { id: 'yes', label: 'approve', sub: '1 refund', x: 16, y: 1, w: 7, h: 2.4, kind: 'server' },
+    { id: 'no', label: 'reject', sub: '0 refunds', x: 16, y: 7.6, w: 7, h: 2.4, kind: 'server' },
+  ]}
+  hops={[
+    { at: 'pause', note: 'First test: the run stops with a question, and no money has moved.' },
+    { from: 'pause', to: 'yes', label: 'approve', kind: 'response', note: 'Run one answers yes and expects one refund.', set: { yes: 'good' } },
+    { from: 'pause', to: 'no', label: 'reject', kind: 'error', note: 'Run two answers no and expects none.', set: { no: 'good' } },
+  ]}
+/>
+
+How do you test a step where a person decides? Your test plays the person.
+
+```python
+def test_pause(graph):
+    result = graph.invoke({'order_id': 57}, CONFIG, context=ANA,
+                          version='v2')
+    assert result.interrupts[0].value == {'order_id': 57,
+                                          'amount_cents': 2000}
+    assert db.REFUNDS == {}
+
+@pytest.mark.parametrize('answer, refunds, text', [
+    ('approve', 1, 'Refund of 2000 cents approved.'),
+    ('reject', 0, 'The refund was not approved.'),
+])
+def test_decision(graph, answer, refunds, text):
+    graph.invoke({'order_id': 57}, CONFIG, context=ANA)
+    result = graph.invoke(Command(resume=answer), CONFIG, context=ANA)
+    assert len(db.REFUNDS) == refunds
+    assert result['messages'][-1].text == text
+```
+
+`parametrize` runs one test function once per row, so this is two tests. The line `db.REFUNDS == {}` in the first
+test proves that nothing was paid before Sam answered. Move the payment above `interrupt` and it fails.
+
+## Crash once, then resume
+<StepMeta short="One refund" kind="case" />
+
+<Flow
+  label="The reply is lost after the payment, the run is resumed, and there is still one refund"
+  w={24}
+  h={10}
+  nodes={[
+    { id: 'test', label: 'a test', x: 0.5, y: 3.8, w: 4.5, h: 2.4, kind: 'client' },
+    { id: 'pay', label: 'pay_refund', x: 9.5, y: 3.8, w: 5, h: 2.4, kind: 'pattern' },
+    { id: 'db', label: 'db stand-in', x: 18.5, y: 3.8, w: 5, h: 2.4, kind: 'db' },
+  ]}
+  hops={[
+    { from: 'test', to: 'pay', label: 'approve', note: 'The test arms one failure, then approves.' },
+    { from: 'pay', to: 'db', label: 'refund:57', note: 'The refund is stored.', tag: { db: '1 refund' } },
+    { from: 'db', to: 'pay', label: 'reply lost', kind: 'error', note: 'Then the stand-in raises.', set: { pay: 'down' } },
+    { from: 'test', to: 'pay', label: 'invoke None', note: 'Resume runs the node again with the same key.', set: { pay: 'good' } },
+    { from: 'pay', to: 'db', label: 'refund:57', note: 'Still one refund, which the last assert checks.', set: { db: 'good' } },
+  ]}
+/>
+
+How do you test a crash without crashing? Let the stand-in raise once, after it has done its work:
+
+```python
+def test_crash_after_payment(graph):
+    graph.invoke({'order_id': 57}, CONFIG, context=ANA)
+    db.FAIL['after_payment'] = 1
+    with pytest.raises(ConnectionError):
+        graph.invoke(Command(resume='approve'), CONFIG, context=ANA)
+    assert graph.get_state(CONFIG).next == ('pay_refund',)
+
+    result = graph.invoke(None, CONFIG, context=ANA)
+    assert result['refund_id'] == 'rr_9'
+    assert db.REFUNDS == {'refund:57': 'rr_9'}
+```
+
+The failure happens at the worst moment: after the payment, before the checkpoint. `next` shows that the node
+never finished.
+
+If someone changes the key to a random one, the last assert finds two entries. That is the
+[double payment](#/ai/lg-durable-execution), caught before release.
+
+## The node that calls a model
+<StepMeta short="Fake model" kind="technique" />
+
+<Flow
+  label="A scripted model returns a fixed reply and records what it was sent"
+  w={24}
+  h={11}
+  nodes={[
+    { id: 'node', label: 'draft node', x: 0.5, y: 4.3, w: 5, h: 2.4, kind: 'server' },
+    { id: 'fake', label: 'ScriptedModel', sub: 'fixed replies', x: 16, y: 4.3, w: 6.5, h: 2.4, kind: 'pattern' },
+    { id: 'eval', label: 'evals', sub: 'real model', x: 16, y: 0.5, w: 6.5, h: 2.4, kind: 'external' },
+  ]}
+  hops={[
+    { from: 'node', to: 'fake', label: 'prompt', kind: 'data', note: 'The fake keeps the prompt, so the test can check what the node sent.' },
+    { from: 'fake', to: 'node', label: 'Done, Ana.', kind: 'response', note: 'The reply comes from a list, so every run is the same.', set: { fake: 'good' } },
+    { at: 'eval', note: 'Whether a real reply is good is a different question, measured separately.', set: { eval: 'active' } },
+  ]}
+/>
+
+What about a node whose job is to call a model? Pass the model in, and hand it a fake one in tests:
+
+```python
+class ScriptedModel(GenericFakeChatModel):      # tests/fakes.py
+    seen: list = []
+
+    def _generate(self, messages, *args, **kwargs):
+        self.seen.append(messages)
+        return super()._generate(messages, *args, **kwargs)
+
+def test_model_node():
+    model = ScriptedModel(messages=iter([AIMessage('Done, Ana.')]))
+    out = make_draft(model)({'decision': 'approve', 'order': ORDER,
+                             'messages': [HumanMessage('My refund?')]})
+    assert out['messages'][0].text == 'Done, Ana.'
+    assert model.seen[0][0].text == (
+        'Decision: approve. Amount: 2000 cents.')
+```
+
+`make_draft(model)` returns a node that puts a system message with the decision and amount before the
+conversation. The last assert checks that message, the part your code controls. A model that calls tools also
+needs `bind_tools`, as in [Testing and Tracing](#/ai/lc-testing-tracing).
+
+A fake accepts anything, even settings a real API refuses. Whether answers are good is for [evals](#/ai/genai-evals):
+scored examples against a real model.
+
+## Old threads, real database
+<StepMeta short="Recap" kind="recap" />
+
+<Flow
+  label="A thread paused by the old code is resumed by the new code against the same saver"
+  w={24}
+  h={11}
+  nodes={[
+    { id: 'old', label: 'last release', x: 0.5, y: 1, w: 5.5, h: 2.4, kind: 'server' },
+    { id: 'saver', label: 'saver', sub: 'paused thread', x: 10, y: 4.3, w: 5, h: 2.4, kind: 'db' },
+    { id: 'new', label: 'new code', x: 18, y: 7.6, w: 5.5, h: 2.4, kind: 'pattern' },
+  ]}
+  hops={[
+    { from: 'old', to: 'saver', label: 'pause', kind: 'data', note: 'The old graph leaves a thread waiting for Sam.', tag: { saver: 'waiting' } },
+    { from: 'new', to: 'saver', label: 'approve', note: 'The new graph resumes it, as will happen after the deploy.' },
+    { from: 'saver', to: 'new', label: 'rr_9', kind: 'response', note: 'Assert the refund itself. A run that does nothing also raises no error.', set: { new: 'good' }, tag: { saver: 'done' } },
+  ]}
+/>
+
+After a deploy, threads paused yesterday meet today's code. Test exactly that:
+
+```python
+def test_thread_from_last_release():
+    saver = InMemorySaver()
+    old = build_last_release().compile(checkpointer=saver)
+    old.invoke({'order_id': 57}, CONFIG, context=ANA)
+
+    new = build_graph().compile(checkpointer=saver)
+    result = new.invoke(Command(resume='approve'), CONFIG, context=ANA)
+    assert result['refund_id'] == 'rr_9'
+```
+
+`build_last_release` is a copy of the previous builder that you keep in the tests. Rename a paused node in the new
+code and this test fails. [Running Graphs in Production](#/ai/lg-deployment) shows why.
+
+In [CI](#/testing/tests-in-ci), run a few of these against Postgres too, since it stores state differently from
+memory. Make a fixture with `PostgresSaver`, call `setup()`, and give each test its own thread id.
+
+To recap:
+
+- Functions first: nodes and routers need no graph.
+- One fresh saver per test.
+- For money, assert the database, not only the state.
+- No real model in this suite.
+
+Next: [Running Graphs in Production](#/ai/lg-deployment).
