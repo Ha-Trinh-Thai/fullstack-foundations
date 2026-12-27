@@ -1,0 +1,421 @@
+---
+title: "Structured Output"
+order: 6
+group: "Working with Models"
+summary: "Get data your code can use, enforced while tokens are chosen, and still check that the values are true."
+minutes: 9
+level: intermediate
+status: ready
+learn:
+  - text: How a Pydantic class becomes a schema the request carries
+    step: 2
+  - text: How constrained decoding removes tokens that would break the shape
+    step: 3
+  - text: Why a valid object can still be false
+    step: 5
+  - text: How to leave room for an unknown value
+    step: 6
+  - text: What to do when there is no object at all
+    step: 7
+---
+
+A customer writes "My mug arrived broken". Before `shop-ai` answers, its code wants three facts: the
+kind of problem, the order number if one was given, and whether a person must look. Code cannot
+branch on a friendly paragraph. It needs **structured output**: a reply in a fixed shape, usually
+**JSON** (a text format of named fields and values).
+
+The target is one small object, `Triage(category, order_id, needs_human)`. *Triage* means sorting
+cases by what they need next.
+
+## Nearly JSON
+<StepMeta short="Nearly JSON" kind="problem" />
+
+<Flow
+  label="The model adds a sentence before the JSON and json.loads fails"
+  w={24}
+  h={9}
+  nodes={[
+    { id: 'ai', label: 'shop-ai', x: 0.5, y: 3.5, w: 4, kind: 'server' },
+    { id: 'model', label: 'model', x: 9.5, y: 0.5, w: 4, kind: 'external' },
+    { id: 'parse', label: 'json.loads', x: 19, y: 3.5, w: 4.5, kind: 'worker' },
+  ]}
+  hops={[
+    { from: 'ai', to: 'model', label: 'reply in JSON', note: 'The only rule is a sentence in the prompt. Nothing enforces it.' },
+    { from: 'model', to: 'ai', label: 'Sure! Here is...', kind: 'response', note: 'The reply is ordinary text, so a greeting can come first.' },
+    { from: 'ai', to: 'parse', label: 'the whole text', kind: 'data', note: 'The code hopes the text is pure JSON.' },
+    { at: 'parse', note: 'The first character is S, so parsing stops at once. The message is not sorted.', set: { parse: 'down' }, tag: { parse: 'raises' } },
+  ]}
+/>
+
+Why not ask for JSON in the prompt? You can, and it often works. *Often* is the problem. A prompt
+makes a shape more likely. It does not guarantee it.
+
+```python
+import json
+
+reply = 'Sure! Here is the triage:\n{"category": "damage", "order_id": null}'
+
+try:
+    json.loads(reply)
+except json.JSONDecodeError as error:
+    print(error)  # Expecting value: line 1 column 1 (char 0)
+```
+
+You could cut everything before the first brace. The next reply may wrap the object in a code fence,
+rename `order_id` to `orderId`, or drop a field. Each workaround handles only the shape you have
+already seen.
+
+## Describe the shape
+<StepMeta short="Schema" kind="idea" />
+
+<Flow
+  label="A Pydantic class generates a JSON Schema that is sent with the request"
+  w={24}
+  h={9}
+  nodes={[
+    { id: 'cls', label: 'Triage', sub: 'Python class', x: 0.5, y: 3.5, w: 4.5, kind: 'pattern' },
+    { id: 'schema', label: 'JSON Schema', x: 9.5, y: 3.5, w: 4.5 },
+    { id: 'req', label: 'request', sub: 'to the model', x: 19, y: 3.5, w: 4.5, kind: 'external' },
+  ]}
+  hops={[
+    { from: 'cls', to: 'schema', label: 'generate', note: 'The class is the single source, so the code and the schema cannot drift apart.' },
+    { at: 'schema', note: 'It lists types, allowed values, required keys and no extra keys.', set: { schema: 'active' } },
+    { from: 'schema', to: 'req', label: 'attach', kind: 'data', note: 'The shape now travels in the request, not as a sentence in the prompt.', set: { req: 'good' } },
+  ]}
+/>
+
+How do you describe a shape precisely? With **JSON Schema**: a JSON document that says which keys
+other JSON may have and what type each one holds. In Python you do not write it by hand.
+[Pydantic](#/python/py-type-hints), a library that checks data against type hints, builds it from a
+class:
+
+```python
+from typing import Literal
+
+from pydantic import BaseModel, ConfigDict
+
+Category = Literal['delivery', 'returns', 'damage', 'other']
+
+
+class Triage(BaseModel):
+    model_config = ConfigDict(extra='forbid')
+
+    category: Category
+    order_id: int | None
+    needs_human: bool
+```
+
+`Triage.model_json_schema()` returns the schema. `Literal` becomes `enum`, the list of the only four
+values allowed. `int | None` becomes "integer or null". All three keys are listed in `required`, and
+`extra='forbid'` adds `additionalProperties: false`, meaning no other keys.
+
+## Forbid the wrong tokens
+<StepMeta short="Masking" kind="technique" />
+
+<Flow
+  label="The scores for the next token are masked by the schema and softmax runs on what is left"
+  w={24}
+  h={9}
+  nodes={[
+    { id: 'model', label: 'model', sub: 'scores', x: 0.5, y: 3.5, w: 4.5, kind: 'external' },
+    { id: 'mask', label: 'mask', sub: 'from schema', x: 9.5, y: 3.5, w: 4.5, kind: 'pattern' },
+    { id: 'soft', label: 'softmax', x: 19, y: 3.5, w: 4.5, kind: 'worker' },
+  ]}
+  hops={[
+    { from: 'model', to: 'mask', label: 'Sure 3.0, { 1.0', note: 'The model likes Sure best, then the brace, then a bracket at 0.5.' },
+    { at: 'mask', note: 'An object must start with a brace, so every other token is removed.', tag: { mask: 'only {' } },
+    { from: 'mask', to: 'soft', label: '{ 1.0', kind: 'data', note: 'One token is left, so it gets the whole probability.', tag: { soft: '{ = 1' } },
+    { from: 'model', to: 'mask', label: 'refund 2.5', note: 'Later, inside category. The favourite word is not in the enum.' },
+    { from: 'mask', to: 'soft', label: 'returns, delivery', kind: 'data', note: 'Only allowed words are compared: returns 0.690, delivery 0.310.', tag: { soft: '0.690' }, set: { soft: 'good' } },
+  ]}
+/>
+
+How can a schema force anything? Recall that a model writes one token at a time. For every step it
+gives each possible token a score, a [logit](#/ai/llm-language-modeling), and **softmax** turns
+the scores into probabilities that add to 1.
+
+**Constrained decoding** adds one step in between. It **masks**, or removes, every token that would
+break the schema. At the very start the scores are `Sure` 3.0, `{` 1.0 and `[` 0.5. Unmasked, `Sure`
+gets 0.821. Masked, only `{` remains, with probability 1.
+
+```python
+import math
+
+
+def softmax(logits: dict[str, float], allowed: set[str]) -> dict[str, float]:
+    kept = {t: math.exp(v) for t, v in logits.items() if t in allowed}
+    total = sum(kept.values())
+    return {t: round(v / total, 3) for t, v in kept.items()}
+
+
+first = {'Sure': 3.0, '{': 1.0, '[': 0.5}
+word = {'refund': 2.5, 'returns': 2.0, 'delivery': 1.2}
+print(softmax(first, set(first)))  # {'Sure': 0.821, '{': 0.111, '[': 0.067}
+print(softmax(first, {'{'}))  # {'{': 1.0}
+print(softmax(word, {'returns', 'delivery'}))
+# {'returns': 0.69, 'delivery': 0.31}
+```
+
+These are hand-made numbers, and each word is treated as one token. Note what the mask did in the
+last line: the model preferred `refund`, and the schema made it pick something else. The shape is
+guaranteed. Whether `returns` is the right choice is not.
+
+## Ask for it
+<StepMeta short="Request" kind="solution" />
+
+<Flow
+  label="The SDK sends the class as a schema, the model returns JSON, and the SDK returns a typed object"
+  w={24}
+  h={9}
+  nodes={[
+    { id: 'ai', label: 'shop-ai', x: 0.5, y: 3.5, w: 4.5, kind: 'server' },
+    { id: 'sdk', label: 'SDK parse', x: 9.5, y: 3.5, w: 4.5, kind: 'worker' },
+    { id: 'model', label: 'model', x: 19, y: 3.5, w: 4.5, kind: 'external' },
+  ]}
+  hops={[
+    { from: 'ai', to: 'sdk', label: 'message, Triage', note: 'You hand over the class itself, not a schema you typed.' },
+    { from: 'sdk', to: 'model', label: 'JSON Schema', note: 'The SDK converts the class and sends it with the message.' },
+    { from: 'model', to: 'sdk', label: 'JSON text', kind: 'response', note: 'On the wire the reply is still text, written under the mask.' },
+    { from: 'sdk', to: 'ai', label: 'a Triage object', kind: 'response', note: 'The SDK validates the text and builds the object, so your code gets typed fields.', set: { ai: 'good' } },
+  ]}
+/>
+
+How do you use this from Python? Many model APIs offer it. With the `anthropic` SDK, call
+`messages.parse` and pass the class as `output_format`:
+
+```python
+from anthropic import Anthropic
+
+MODEL = 'claude-opus-5-6'
+
+
+def triage(client: Anthropic, message: str) -> Triage | None:
+    response = client.messages.parse(
+        model=MODEL,
+        max_tokens=1024,
+        messages=[{'role': 'user', 'content': f'Sort this message: {message}'}],
+        output_format=Triage,
+    )
+    return response.parsed_output
+```
+
+`parsed_output` is a `Triage`, or `None` if the reply holds no text, so check it before you read
+`result.category`. For "My mug arrived
+broken", an example reply gives `category='damage'`, `order_id=None`, `needs_human=True`. To test
+`triage` without an API key, pass a stub client that returns a fixed object.
+
+`output_format` takes a type. If you only have a schema as a dictionary, it goes in
+`output_config` instead, as in step 7. Claude's details are in
+[Structured Outputs](#/ai/claude-structured-outputs).
+
+## Valid is not true
+<StepMeta short="Not true" kind="case" />
+
+<Flow
+  label="A well-formed object names order 999 and the database check rejects it"
+  w={24}
+  h={9}
+  nodes={[
+    { id: 'obj', label: 'Triage', sub: 'order_id 999', x: 0.5, y: 3.5, w: 4.5, kind: 'external' },
+    { id: 'ai', label: 'shop-ai', x: 9.5, y: 3.5, w: 4.5, kind: 'server' },
+    { id: 'db', label: 'Postgres', x: 19, y: 3.5, w: 4.5, kind: 'db' },
+  ]}
+  hops={[
+    { from: 'obj', to: 'ai', label: 'valid object', kind: 'response', note: '999 is an integer, so it passes every shape check.', tag: { ai: 'schema ok' } },
+    { from: 'ai', to: 'db', label: 'id 999, Ana', kind: 'data', note: 'The query also asks for the signed-in customer, taken from the session.' },
+    { from: 'db', to: 'ai', label: 'no rows', kind: 'error', note: 'A schema cannot know which orders exist. The database can.', set: { db: 'hot' } },
+    { at: 'ai', note: 'The shop asks Ana for the number again instead of acting on a wrong one.', tag: { ai: 'reject' } },
+  ]}
+/>
+
+What does the schema promise? Form only: these keys, these types, these values. Order 999 is a fine
+`int` and does not exist. Order 43 exists but belongs to customer 7, not to Ana.
+
+So treat the object like a form filled in by a stranger. Check it the way you would check
+[request input](#/backend/validation-errors):
+
+```python
+ORDERS = {42: 1, 57: 1, 31: 1, 43: 7}  # order id -> customer id
+ANA = 1
+
+
+def owned_order(order_id: int | None, customer_id: int) -> int | None:
+    if order_id is None or ORDERS.get(order_id) != customer_id:
+        return None
+    return order_id
+
+
+print(owned_order(42, ANA), owned_order(999, ANA), owned_order(43, ANA))
+# 42 None None
+```
+
+`ORDERS` stands in for the database table. A missing order and someone else's order give the same
+answer, `None`, so the reply reveals nothing about order 43.
+
+## Leave room for unknown
+<StepMeta short="Unknown" kind="technique" />
+
+<Flow
+  label="A message without an order number gives null with a nullable field and an invented number without one"
+  w={24}
+  h={9}
+  nodes={[
+    { id: 'msg', label: 'broken mug', sub: 'no number', x: 0.5, y: 3.5, w: 4.5, kind: 'client' },
+    { id: 'must', label: 'order_id: int', x: 10, y: 0.5, w: 4.5, kind: 'pattern' },
+    { id: 'may', label: 'int or null', x: 10, y: 6.5, w: 4.5, kind: 'pattern' },
+    { id: 'bad', label: '42', sub: 'invented', x: 19, y: 0.5, w: 4.5 },
+    { id: 'ok', label: 'null', sub: 'unknown', x: 19, y: 6.5, w: 4.5 },
+  ]}
+  hops={[
+    { from: 'msg', to: 'must', label: 'no order named', note: 'The schema insists on an integer that the message does not contain.' },
+    { from: 'must', to: 'bad', label: 'must be int', kind: 'error', note: 'The mask allows only digits, so the model writes some. They look real.', set: { bad: 'down' } },
+    { from: 'msg', to: 'may', label: 'same message', note: 'Now null is an allowed way to say not given.' },
+    { from: 'may', to: 'ok', label: 'allowed', kind: 'response', note: 'Your code sees null and asks Ana which order she means.', set: { ok: 'good' } },
+  ]}
+/>
+
+What happens when the answer is not in the input? The mask still demands a value of the right type.
+If `order_id` must be an integer, the model has to produce one, and it may produce 42.
+
+Give every such field an honest way out:
+
+- **Required but nullable**: `order_id: int | None`. The key is always present, and `null` means the
+  message named no order.
+- **A catch-all value**: `other` in the `category` enum, so "Do you ship to Norway?" is not forced
+  into `delivery`.
+
+```python
+result = Triage.model_validate_json(
+    '{"category": "damage", "order_id": null, "needs_human": true}'
+)
+print(result.order_id is None)  # True
+```
+
+Prefer this to an optional key. With `null`, a missing fact is a visible choice. With an optional
+key, you cannot tell "not given" from "forgotten".
+
+## No object at all
+<StepMeta short="No object" kind="case" />
+
+<Flow
+  label="The stop reason decides: parse a finished reply, retry a cut-off one once, send the rest to a person"
+  w={24}
+  h={9}
+  nodes={[
+    { id: 'model', label: 'model', x: 0.5, y: 3.5, w: 4.5, kind: 'external' },
+    { id: 'check', label: 'stop_reason?', x: 8.5, y: 3.5, w: 4.5, kind: 'pattern' },
+    { id: 'parse', label: 'parse', x: 19, y: 0.5, w: 4.5, kind: 'worker' },
+    { id: 'retry', label: 'retry once', x: 19, y: 3.5, w: 4.5, kind: 'worker' },
+    { id: 'sam', label: 'Sam', x: 19, y: 6.5, w: 4.5, kind: 'client' },
+  ]}
+  hops={[
+    { from: 'model', to: 'check', label: 'reply', kind: 'response', note: 'Every case here arrives as a successful HTTP response, so look before parsing.' },
+    { from: 'check', to: 'parse', label: 'end_turn', note: 'The model finished, so the text should be a whole object.', set: { parse: 'good' } },
+    { from: 'check', to: 'retry', label: 'max_tokens', kind: 'error', note: 'The object was cut off. A second try with a higher limit fixes that cause.', set: { retry: 'active' } },
+    { from: 'check', to: 'sam', label: 'refusal', kind: 'error', note: 'Asking again is unlikely to change a refusal. A person takes the message.', set: { sam: 'active' } },
+  ]}
+/>
+
+Can a request with a schema still give no object? Yes. The **stop reason** says why the model stopped
+writing. `end_turn` means it finished. `max_tokens` means it hit your length limit (on models that
+think first, thinking counts toward it), so the JSON may
+end halfway. `refusal` means it declined, and the schema does not apply.
+
+`parse` raises an error on half an object without telling you the stop reason. So call `create` and
+read the reason first. The schema goes in `output_config`:
+
+```python
+def triage_or_none(client: Anthropic, message: str) -> Triage | None:
+    schema = {'type': 'json_schema', 'schema': Triage.model_json_schema()}
+    for max_tokens in (1024, 2048):
+        response = client.messages.create(
+            model=MODEL,
+            max_tokens=max_tokens,
+            messages=[{'role': 'user', 'content': f'Sort: {message}'}],
+            output_config={'format': schema},
+        )
+        if response.stop_reason == 'end_turn':
+            text = ''.join(b.text for b in response.content if b.type == 'text')
+            return Triage.model_validate_json(text)
+        if response.stop_reason != 'max_tokens':
+            break
+    return None
+```
+
+One retry, because only a length cut has an obvious cure. `None` means a person handles the message.
+`model_validate_json` still raises if the text does not match, so the caller catches that too.
+
+## Keep schemas small
+<StepMeta short="Small schema" kind="technique" />
+
+<Flow
+  label="One large nested schema compared with two small flat ones"
+  w={24}
+  h={9}
+  nodes={[
+    { id: 'msg', label: 'message', x: 0.5, y: 3.5, w: 4, kind: 'client' },
+    { id: 'big', label: '20 fields', sub: 'nested', x: 10, y: 0.5, w: 4.5, kind: 'pattern' },
+    { id: 'sort', label: 'Triage', sub: '3 fields', x: 10, y: 6.5, w: 4.5, kind: 'pattern' },
+    { id: 'claim', label: 'damage claim', sub: 'only if damage', x: 19, y: 6.5, w: 4.5, kind: 'pattern' },
+  ]}
+  hops={[
+    { from: 'msg', to: 'big', label: 'fill it all', note: 'Most fields do not apply to most messages, yet the model must fill each one.', set: { big: 'hot' } },
+    { from: 'msg', to: 'sort', label: 'sort first', note: 'Three flat fields are easy to write and easy to test.' },
+    { from: 'sort', to: 'claim', label: 'damage', kind: 'data', note: 'A second request asks for claim details only when they exist.', set: { claim: 'good' } },
+  ]}
+/>
+
+Should one schema hold everything you might need? No. Keep it **flat** (no objects inside objects),
+with clear names and few fields. A **description** is a sentence in the schema that explains a field
+to the model. Add one where the name is not enough.
+
+Order matters too. The model writes fields in sequence, so if you ask for a reason and a verdict, put
+the reason first. Then the verdict can use it:
+
+```python
+from pydantic import Field
+
+
+class Claim(BaseModel):
+    model_config = ConfigDict(extra='forbid')
+
+    reason: str = Field(description='One sentence quoting the customer.')
+    within_policy: bool | None = Field(
+        description='null if the delivery date is not known.'
+    )
+```
+
+Providers support only part of JSON Schema. A limit such as a maximum number may be rejected or
+ignored, so keep checks like that in your own code.
+
+## Recap
+<StepMeta short="Recap" kind="recap" />
+
+<Flow
+  label="A class becomes a schema, generation is masked, the object is parsed and then checked against the shop's data"
+  w={24}
+  h={9}
+  nodes={[
+    { id: 'cls', label: 'class', x: 0.5, y: 0.5, w: 4, kind: 'pattern' },
+    { id: 'schema', label: 'schema', x: 9, y: 0.5, w: 4.5 },
+    { id: 'gen', label: 'masked writing', x: 18.5, y: 0.5, w: 5, kind: 'external' },
+    { id: 'obj', label: 'object', x: 18.5, y: 6.5, w: 5 },
+    { id: 'check', label: 'business check', x: 6, y: 6.5, w: 5, kind: 'server' },
+  ]}
+  hops={[
+    { from: 'cls', to: 'schema', label: 'generate', note: 'One definition for your code and the model.' },
+    { from: 'schema', to: 'gen', label: 'send', note: 'Tokens that would break the shape are removed.' },
+    { from: 'gen', to: 'obj', label: 'parse', kind: 'response', note: 'Check the stop reason, then build the object.' },
+    { from: 'obj', to: 'check', label: 'is it true?', kind: 'data', note: 'Only your data can say whether the order exists and is hers.', set: { check: 'good' } },
+  ]}
+/>
+
+- A prompt asks for JSON. A schema enforces the shape while the tokens are chosen.
+- Write the shape once as a Pydantic class and pass it to `messages.parse`.
+- Masking guarantees form. It says nothing about truth, so check ids and owners.
+- Allow `null` and `other`, or the model will fill the gap with something plausible.
+- Check the stop reason. Retry once for a length cut, and give the rest to a person.
+- Keep schemas small and flat.
+
+Next, [Tool Calling](#/ai/genai-tool-calling) uses the same idea to let a model ask your code to do
+something.
