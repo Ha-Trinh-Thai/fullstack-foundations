@@ -44,5 +44,6 @@ export const MODULE_ICONS: Record<string, IconName> = {
   langchain: 'langchain',
   langgraph: 'langgraph',
   fastapi: 'fastapi',
+  'agent-harness': 'cog',
   claude: 'claude',
 };

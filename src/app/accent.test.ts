@@ -26,6 +26,6 @@ describe('brand icons', () => {
     expect(TRACK_ICONS.go).toBe('go');
   });
   it('modules use their logo or topic icon', () => {
-    expect(MODULE_ICONS).toEqual({ react: 'react', nextjs: 'nextjs', vue: 'vue', nuxt: 'nuxt', angular: 'angular', express: 'express', nestjs: 'nestjs', docker: 'docker', kubernetes: 'kubernetes', llm: 'brain', genai: 'wand-sparkles', 'vector-databases': 'database', rag: 'file-search', langchain: 'langchain', langgraph: 'langgraph', fastapi: 'fastapi', claude: 'claude' });
+    expect(MODULE_ICONS).toEqual({ react: 'react', nextjs: 'nextjs', vue: 'vue', nuxt: 'nuxt', angular: 'angular', express: 'express', nestjs: 'nestjs', docker: 'docker', kubernetes: 'kubernetes', llm: 'brain', genai: 'wand-sparkles', 'vector-databases': 'database', rag: 'file-search', langchain: 'langchain', langgraph: 'langgraph', fastapi: 'fastapi', 'agent-harness': 'cog', claude: 'claude' });
   });
 });
