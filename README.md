@@ -13,7 +13,7 @@ A personal course site for full-stack fundamentals, organized in twelve tracks:
 - **Python**: the language end to end, from how the interpreter runs code to classes, type hints, packaging, asyncio and profiling
 - **Rust**: the language's fundamentals, from cargo and the compiler to ownership, traits, smart pointers, concurrency, async and unsafe
 - **Go**: the language's fundamentals, from the go command and the compiler to interfaces, errors, generics, goroutines, channels, testing, net/http and profiling
-- **AI**: how language models work and how to build with them: LLM and GenAI fundamentals, vector databases, RAG, LangChain, LangGraph and FastAPI, then Claude end to end, from the Messages API to agents, MCP, Claude Code and a support assistant for the shop running in production
+- **AI**: how language models work and how to build with them: LLM and GenAI fundamentals, vector databases, RAG, LangChain, LangGraph, FastAPI and building an agent harness, then Claude end to end, from the Messages API to agents, MCP, Claude Code and a support assistant for the shop running in production
 
 Each lesson is a short series of steps. A step pairs a little text with a diagram that animates
 from one step to the next, plus callout cards. Your progress and theme are saved in the browser.

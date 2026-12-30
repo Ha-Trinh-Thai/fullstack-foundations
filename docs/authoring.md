@@ -679,6 +679,8 @@ These cover every module of the AI track except Claude, which has its own rules 
   and present model text as an example reply, never as captured output.
 - LLM, GenAI, Vector Databases and RAG lessons are vendor-neutral. Take library facts (LangChain, LangGraph, FastAPI,
   pgvector, Qdrant) from the official documentation, never from memory.
+- Agent Harness lessons (slugs `hns-`) build `mini`, a small Python harness that fixes a bug in `shop-ai`. Its code, task
+  and numbers are fixed in `docs/superpowers/plans/2026-12-30-ai-agent-harness.md`; quote that code exactly.
 - Explain machine learning words (gradient, logit, softmax) at first use, with small numbers a reader can check by hand.
 - No prices, benchmark scores or "best model" lists. Each topic has one home (see the plan); link there.
 - Put `[0.1, 0.9]`, `{state}`, `<think>` and formulas in backticks in prose: bare braces and tags break the build.
