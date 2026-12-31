@@ -80,6 +80,8 @@ interface Pos {
   i: number;
   /** ms elapsed inside hop i */
   e: number;
+  /** The flow this position belongs to: a late update for an earlier flow must not move this one. */
+  of: string;
 }
 
 const targets = (h: FlowHop): string[] =>
@@ -236,19 +238,21 @@ export function Flow({
 
   // The flow restarts whenever its picture changes (the next step reuses this component).
   const sig = useMemo(() => JSON.stringify([nodes, edges, hops]), [nodes, edges, hops]);
-  const [pos, setPos] = useState<Pos>(() => ({
-    i: 0,
-    e: reduced ? arrival(hops[0] ?? { note: '' }) : 0,
-  }));
+  const first: Pos = { i: 0, e: reduced ? arrival(hops[0] ?? { note: '' }) : 0, of: sig };
+  const [savedPos, setPos] = useState(first);
+  // A frame of the old flow can be applied after the new one is on screen, even after the reset below.
+  const pos = savedPos.of === sig ? savedPos : first;
   const posRef = useRef(pos);
   posRef.current = pos;
-  const [playing, setPlaying] = useState(!reduced);
+  const [savedPlay, setPlay] = useState({ on: !reduced, of: sig });
+  const playing = savedPlay.of === sig ? savedPlay.on : !reduced;
+  const setPlaying = useCallback((on: boolean) => setPlay({ on, of: sig }), [sig]);
   /** Step: play until hop `stopAt` has arrived, then pause. */
   const stopAt = useRef<number | null>(null);
   const [lastSig, setLastSig] = useState(sig);
   if (sig !== lastSig) {
     setLastSig(sig);
-    setPos({ i: 0, e: reduced ? arrival(hops[0] ?? { note: '' }) : 0 });
+    setPos(first);
     setPlaying(!reduced);
     stopAt.current = null;
   }
@@ -258,8 +262,9 @@ export function Flow({
     if (!reduced) return;
     stopAt.current = null;
     setPlaying(false);
-    setPos((p) => (hops[p.i] ? { i: p.i, e: Math.max(p.e, arrival(hops[p.i])) } : p));
-  }, [reduced, hops]);
+    const { i, e } = posRef.current;
+    if (hops[i]) setPos({ i, e: Math.max(e, arrival(hops[i])), of: sig });
+  }, [reduced, hops, sig, setPlaying]);
 
   useEffect(() => {
     if (!playing || reduced || !n) return;
@@ -276,15 +281,15 @@ export function Flow({
       if (stopAt.current !== null && i === stopAt.current && e >= arrival(hops[i])) {
         stopAt.current = null;
         stop = true;
-        next = { i, e: arrival(hops[i]) };
+        next = { i, e: arrival(hops[i]), of: sig };
       } else {
         const total = length(hops[i]) + (i === n - 1 ? HOLD : 0);
-        if (e < total) next = { i, e };
-        else if (i < n - 1) next = { i: i + 1, e: e - total };
+        if (e < total) next = { i, e, of: sig };
+        else if (i < n - 1) next = { i: i + 1, e: e - total, of: sig };
         else if (!loop) {
           stop = true;
-          next = { i, e: length(hops[i]) };
-        } else next = { i: 0, e: 0 };
+          next = { i, e: length(hops[i]), of: sig };
+        } else next = { i: 0, e: 0, of: sig };
       }
       posRef.current = next;
       setPos(next);
@@ -296,37 +301,41 @@ export function Flow({
     };
     raf = requestAnimationFrame(tick);
     return () => cancelAnimationFrame(raf);
-  }, [playing, reduced, n, hops, loop, sig]);
+  }, [playing, reduced, n, hops, loop, sig, setPlaying]);
 
   const restart = useCallback(() => {
     stopAt.current = null;
-    setPos({ i: 0, e: reduced ? arrival(hops[0] ?? { note: '' }) : 0 });
+    setPos({ i: 0, e: reduced ? arrival(hops[0] ?? { note: '' }) : 0, of: sig });
     setPlaying(!reduced);
-  }, [reduced, hops]);
+  }, [reduced, hops, sig, setPlaying]);
 
   const step = useCallback(() => {
     if (!n) return;
     const p = posRef.current;
     const next = p.e >= arrival(hops[p.i]) ? (p.i + 1) % n : p.i;
-    const to = reduced ? { i: next, e: arrival(hops[next]) } : next === p.i ? p : { i: next, e: 0 };
+    const to = reduced
+      ? { i: next, e: arrival(hops[next]), of: sig }
+      : next === p.i
+        ? p
+        : { i: next, e: 0, of: sig };
     posRef.current = to;
     setPos(to);
     if (reduced) return;
     stopAt.current = next;
     setPlaying(true);
-  }, [n, hops, reduced]);
+  }, [n, hops, reduced, sig, setPlaying]);
 
   const jump = (i: number) => {
     stopAt.current = null;
     setPlaying(false);
-    setPos({ i, e: arrival(hops[i]) });
+    setPos({ i, e: arrival(hops[i]), of: sig });
   };
 
   const togglePause = useCallback(() => {
     if (reduced) return;
     stopAt.current = null;
-    setPlaying((p) => !p);
-  }, [reduced]);
+    setPlaying(!playing);
+  }, [reduced, playing, setPlaying]);
 
   // R replays and Space pauses, like a Scene.
   const { setSceneControls } = useContext(ReaderContext);

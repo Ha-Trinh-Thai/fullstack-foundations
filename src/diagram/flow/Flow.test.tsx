@@ -1,3 +1,6 @@
+import { startTransition, useState } from 'react';
+import { flushSync } from 'react-dom';
+import { createRoot } from 'react-dom/client';
 import { act, cleanup, fireEvent, render } from '@testing-library/react';
 import { afterAll, afterEach, beforeAll, describe, expect, it, vi } from 'vitest';
 import { Flow, type FlowHop, type FlowNode, DWELL, HOLD, TRAVEL } from './Flow';
@@ -130,6 +133,62 @@ describe('Flow', () => {
     fireEvent.click(getByRole('button', { name: /^Hop 4/ }));
     expect(note(container)).toBe('The client gets 201');
     expect(getByRole('button', { name: /^Hop 4/ })).toHaveAttribute('aria-current', 'step');
+  });
+
+  it('starts a new flow at its first hop when a frame of the old one is still waiting', async () => {
+    // Without act: React then renders a frame's update later than the click that swaps the flow.
+    const env = globalThis as { IS_REACT_ACT_ENVIRONMENT?: boolean };
+    const wasAct = env.IS_REACT_ACT_ENVIRONMENT;
+    env.IS_REACT_ACT_ENVIRONMENT = false;
+    const queue = new Map<number, FrameRequestCallback>();
+    let id = 0;
+    let now = performance.now();
+    const raf = vi.spyOn(window, 'requestAnimationFrame').mockImplementation((f) => (queue.set(++id, f), id));
+    const caf = vi.spyOn(window, 'cancelAnimationFrame').mockImplementation((k) => void queue.delete(k));
+    const frame = () => {
+      const due = [...queue.values()];
+      queue.clear();
+      now += 100;
+      due.forEach((f) => f(now));
+    };
+    const settle = () => new Promise((r) => setTimeout(r, 5));
+    const short: FlowHop[] = [{ at: 's', note: 'A shorter flow' }, { at: 'd', note: 'Its end' }];
+    function Page() {
+      const [shown, setShown] = useState(hops);
+      return (
+        <>
+          <button onClick={() => setShown(short)}>Swap</button>
+          <Flow nodes={nodes} hops={shown} />
+        </>
+      );
+    }
+    const box = document.createElement('div');
+    document.body.append(box);
+    const root = createRoot(box);
+    try {
+      flushSync(() => root.render(<Page />));
+      for (let i = 0; i < 200 && note(box) !== 'The client gets 201'; i++) {
+        frame();
+        await settle();
+      }
+      expect(note(box)).toBe('The client gets 201');
+
+      // The browser gives a frame's update less urgency than a click; a transition does the same here.
+      startTransition(frame);
+      box.querySelector('button')!.click();
+      await settle();
+      expect(note(box)).toBe('A shorter flow');
+      expect(frame).not.toThrow();
+      await settle();
+      expect(note(box)).toBe('A shorter flow');
+      expect(queue.size).toBe(1);
+    } finally {
+      flushSync(() => root.unmount());
+      box.remove();
+      raf.mockRestore();
+      caf.mockRestore();
+      env.IS_REACT_ACT_ENVIRONMENT = wasAct;
+    }
   });
 
   it('starts paused with reduced motion and Step moves one hop at a time', () => {
