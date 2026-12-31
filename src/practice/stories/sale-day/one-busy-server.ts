@@ -68,7 +68,7 @@ export const oneBusyServer: Scenario = {
     },
     {
       id: 'restart',
-      text: 'Restart the API server',
+      text: 'Restart the API server to clear the queue of waiting requests',
       correct: false,
       why: 'A restart can clear a stuck process or a memory leak. This server is not stuck: it is doing as much work as it can. After the restart the same 700 requests a second come back.',
       flow: {
@@ -90,4 +90,5 @@ export const oneBusyServer: Scenario = {
   costs:
     'You now pay for and look after more servers plus a load balancer. Every server must be able to handle any request, so nothing important can live only in one server’s memory.',
   lesson: { track: 'system-design', slug: 'vertical-horizontal' },
+  bottleneck: 'api',
 };

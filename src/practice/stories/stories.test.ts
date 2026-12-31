@@ -2,23 +2,25 @@ import { join } from 'node:path';
 import { describe, expect, it } from 'vitest';
 import { checkFlowLayout, isWarning } from '../../../scripts/flow-layout.mjs';
 import { readContent } from '../../content-index/vite-plugin';
-import type { FlowSpec, Scenario } from '../types';
+import type { FlowSpec, Scenario, Story } from '../types';
 import { stories } from './index';
 
 const { index } = readContent(join(__dirname, '..', '..', '..', 'content'));
-const saleDay = stories.find((story) => story.id === 'sale-day');
+const lessons = index.tracks.flatMap((t) => t.modules.flatMap((m) => m.lessons));
 
-/** The box that is the real bottleneck of each Sale Day scenario. */
-const BOTTLENECK: Record<string, string> = {
-  'one-busy-server': 'api',
-  'random-logouts': 'api2',
-  'slow-orders': 'db',
-  'same-pages': 'db',
-  'hanging-payments': 'api',
-  'noisy-client': 'api',
-};
+// Read from the files, not from `stories`, so a story can be tested before it is registered.
+const modules = import.meta.glob<Record<string, unknown>>(
+  ['./*.ts', '!./index.ts', '!./*.test.ts'],
+  { eager: true },
+);
+const isStory = (value: unknown): value is Story =>
+  typeof value === 'object' && value !== null && 'scenarios' in value;
+const files = Object.entries(modules).map(([file, exported]) => {
+  const story = Object.values(exported).find(isStory);
+  if (!story) throw new Error(`${file} exports no Story`);
+  return { file, story };
+});
 
-const scenarios = stories.flatMap((story) => story.scenarios);
 const flows = (s: Scenario): [string, FlowSpec][] => [
   [`${s.id}/problem`, s.problem],
   ...s.options.map((o): [string, FlowSpec] => [`${s.id}/${o.id}`, o.flow]),
@@ -34,15 +36,47 @@ const expectUnique = (ids: string[]) => {
   expect(new Set(ids).size).toBe(ids.length);
 };
 
-describe('practice stories', () => {
-  it('has Sale Day with its six scenarios in order', () => {
-    expect(saleDay?.color).toBe('system-design');
-    expect(saleDay?.scenarios.map((s) => s.id)).toEqual(Object.keys(BOTTLENECK));
+it('has unique story ids', () => {
+  expectUnique(files.map((f) => f.story.id));
+  // Also the registered list, which could name one story twice.
+  expectUnique(stories.map((s) => s.id));
+});
+
+it('registers every story file in stories/index.ts', () => {
+  expect(files.filter((f) => !stories.includes(f.story)).map((f) => f.file)).toEqual([]);
+  // Guards against a glob that matches nothing, which would leave every check above and below empty.
+  expect(files.length).toBe(stories.length);
+  expect(files.length).toBeGreaterThan(0);
+});
+
+it('gives every story its own colour', () => {
+  const colors = files.map((f) => f.story.color);
+  expect(new Set(colors).size).toBe(colors.length);
+});
+
+it('keeps the first day of sale-day in order', () => {
+  const saleDay = stories.find((story) => story.id === 'sale-day');
+  expect(saleDay?.color).toBe('system-design');
+  expect(saleDay?.scenarios.slice(0, 6).map((s) => s.id)).toEqual([
+    'one-busy-server',
+    'random-logouts',
+    'slow-orders',
+    'same-pages',
+    'hanging-payments',
+    'noisy-client',
+  ]);
+});
+
+describe.each(files.map(({ story }) => [story.id, story] as const))('%s', (_id, story) => {
+  const { scenarios } = story;
+
+  it('has 6 to 12 scenarios', () => {
+    expect(scenarios.length).toBeGreaterThanOrEqual(6);
+    expect(scenarios.length).toBeLessThanOrEqual(12);
   });
 
   it('uses unique, url-safe ids', () => {
-    expectUnique(stories.map((s) => s.id));
-    for (const story of stories) expectUnique(story.scenarios.map((s) => s.id));
+    expectUnique(scenarios.map((s) => s.id));
     for (const s of scenarios) expectUnique(s.options.map((o) => o.id));
   });
 
@@ -51,18 +85,31 @@ describe('practice stories', () => {
       expect(s.options.length, s.id).toBe(3);
       expect(s.options.filter((o) => o.correct).length, s.id).toBe(1);
     }
-    for (const story of stories) {
-      const places = story.scenarios.map((s) => s.options.findIndex((o) => o.correct));
-      expect(new Set(places).size, story.id).toBeGreaterThan(1);
-    }
+    const places = scenarios.map((s) => s.options.findIndex((o) => o.correct));
+    expect(new Set(places).size).toBeGreaterThan(1);
+  });
+
+  it('does not give the answer away by length', () => {
+    const longest = scenarios.filter((s) => {
+      const right = s.options.find((o) => o.correct)!.text.length;
+      return s.options.every((o) => o.correct || o.text.length < right);
+    });
+    expect(longest.length, longest.map((s) => s.id).join(', ')).toBeLessThanOrEqual(
+      scenarios.length / 2,
+    );
+  });
+
+  it('takes its colour from a track', () => {
+    expect(index.tracks.map((t) => t.color)).toContain(story.color);
   });
 
   it('leaves no text blank', () => {
-    const texts = stories.flatMap((story) => [
+    const texts = [
       story.title,
+      story.topic,
       story.summary,
       story.intro,
-      ...story.scenarios.flatMap((s) => [
+      ...scenarios.flatMap((s) => [
         s.title,
         s.situation,
         s.question,
@@ -75,13 +122,12 @@ describe('practice stories', () => {
           ...f.hops.flatMap((h) => [h.note, h.label, ...Object.values(h.tag ?? {})]),
         ]),
       ]),
-    ]);
+    ];
     // `sub` and a hop's `label` are optional; when written they must say something.
     expect(texts.filter((t) => t !== undefined && !t.trim())).toEqual([]);
   });
 
   it('links every scenario to a written lesson', () => {
-    const lessons = index.tracks.flatMap((t) => t.modules.flatMap((m) => m.lessons));
     for (const s of scenarios) {
       const found = lessons.find((l) => l.track === s.lesson.track && l.slug === s.lesson.slug);
       expect(found, s.id).toBeDefined();
@@ -110,11 +156,19 @@ describe('practice stories', () => {
     }
   });
 
-  it('ends a wrong fix with the bottleneck still struggling, a right one with it healthy', () => {
-    for (const s of saleDay?.scenarios ?? []) {
-      const id = BOTTLENECK[s.id];
+  it('names a box of every flow as the bottleneck', () => {
+    for (const s of scenarios) {
+      for (const [name, flow] of flows(s)) {
+        expect(flow.nodes.map((n) => n.id), name).toContain(s.bottleneck);
+      }
+    }
+  });
+
+  it('ends the problem and a wrong fix with the bottleneck struggling, a right fix with it healthy', () => {
+    for (const s of scenarios) {
+      expect(['hot', 'down'], `${s.id}/problem`).toContain(finalTone(s.problem, s.bottleneck));
       for (const o of s.options) {
-        const tone = finalTone(o.flow, id);
+        const tone = finalTone(o.flow, s.bottleneck);
         if (o.correct) expect(tone, `${s.id}/${o.id}`).toBe('good');
         else expect(['hot', 'down'], `${s.id}/${o.id}`).toContain(tone);
       }

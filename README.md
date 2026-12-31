@@ -4,7 +4,9 @@ A personal course site for full-stack fundamentals, in two sections:
 
 - **Foundations** (`/`) teaches: twelve tracks of step-by-step lessons.
 - **Practice** (`/practice`) lets you try it: outage stories where you pick a fix, watch what it does on an
-  animated diagram, and learn why. The first story is *Sale Day*, six System Design scenarios.
+  animated diagram, and learn why. Six stories of six scenarios each: *Sale Day* (System Design),
+  *Release Day* (DevOps), *The Order Mix-up* (Backend), *Break-in* (Security), *The Slow Page* (Frontend)
+  and *The Helpful Bot* (AI).
 
 The Foundations tracks:
 

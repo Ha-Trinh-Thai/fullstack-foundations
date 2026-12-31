@@ -85,4 +85,5 @@ export const samePages: Scenario = {
   costs:
     'Shoppers can see a price or stock level up to 30 seconds old unless you delete the entry when it changes. The database must also survive a cold or expired cache, when many requests miss at once.',
   lesson: { track: 'system-design', slug: 'caching' },
+  bottleneck: 'db',
 };

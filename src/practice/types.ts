@@ -22,11 +22,15 @@ export interface Scenario {
   explainSimply: string;
   costs: string;
   lesson: { track: string; slug: string };
+  /** Id of the box that must recover. Only the content test uses it; no page reads it. */
+  bottleneck: string;
 }
 
 export interface Story {
   id: string;
   title: string;
+  /** Shown on the story card and above the story title, e.g. "DevOps". */
+  topic: string;
   summary: string;
   intro: string;
   color: string;

@@ -26,9 +26,9 @@ export const noisyClient: Scenario = {
   options: [
     {
       id: 'rate-limit',
-      text: 'Limit each client to 100 requests a minute and answer 429 above that',
+      text: 'Limit each client to 100 requests a minute',
       correct: true,
-      why: 'The extra requests are turned away cheaply, before they reach the API servers. Shoppers stay under the limit and get fast pages again. The 429 reply carries Retry-After, which tells the client how long to wait.',
+      why: 'The extra requests are turned away cheaply, before they reach the API servers. Shoppers stay under the limit and get fast pages again. Each request over the limit gets a 429 reply with Retry-After, which tells the client how long to wait.',
       flow: {
         label: 'A rate limiter answers the noisy client with 429 and lets shoppers through',
         w: 24,
@@ -45,7 +45,7 @@ export const noisyClient: Scenario = {
     },
     {
       id: 'cache-all',
-      text: 'Cache every API response',
+      text: 'Cache every API response, so repeated requests cost less',
       correct: false,
       why: 'Caching helps a lot when many requests ask for the same thing. This client asks something new each time, so it almost always misses. Caching every response is also risky, because one shopper could be shown another’s cart.',
       flow: {
@@ -86,4 +86,5 @@ export const noisyClient: Scenario = {
   costs:
     'You must choose what counts as one client (an API key, a user id or an IP address, which a whole office may share) and how much is fair, and an honest heavy user may be turned away. With several gateways, they also need a shared counter, which is one more thing to run.',
   lesson: { track: 'system-design', slug: 'rate-limiting' },
+  bottleneck: 'api',
 };

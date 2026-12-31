@@ -75,6 +75,7 @@ test('/practice shows a story card with its solved count', async () => {
   const card = await within(main()).findByRole('link', { name: /Demo story/ });
   expect(card).toHaveAttribute('href', '/practice/demo');
   expect(card).toHaveTextContent('Summary of the demo story');
+  expect(card).toHaveTextContent('Demo topic');
   expect(card).toHaveTextContent('0 / 2 solved');
 });
 
@@ -96,7 +97,9 @@ test('with no stories /practice says they are coming soon', async () => {
 test('a story page lists its scenarios in order and marks the solved one', async () => {
   solve('demo/one');
   renderAt('/practice/demo');
-  await h1('Demo story');
+  const title = await h1('Demo story');
+  const topic = within(main()).getByText('Demo topic');
+  expect(topic.compareDocumentPosition(title)).toBe(Node.DOCUMENT_POSITION_FOLLOWING);
   expect(within(main()).getByText('Intro of the demo story')).toBeInTheDocument();
   const items = within(main()).getAllByRole('listitem');
   expect(items.map((li) => within(li).getByRole('link').getAttribute('href'))).toEqual([
@@ -120,16 +123,88 @@ test('the Practice sidebar replaces the course sidebar and lists every scenario'
   const nav = await screen.findByRole('navigation', { name: 'Practice' });
   expect(screen.queryByRole('navigation', { name: 'Course' })).not.toBeInTheDocument();
   expect(nav).toHaveTextContent('1/2');
-  expect(within(nav).getByRole('link', { name: 'Demo story' })).toHaveAttribute(
-    'href',
-    '/practice/demo',
-  );
+  expect(group(nav, 'Demo story')).toHaveAccessibleName('Demo story , 1 of 2 solved');
+  const overview = within(nav).getByRole('link', { name: 'Overview of Demo story' });
+  expect(overview).toHaveAttribute('href', '/practice/demo');
+  expect(overview).not.toHaveAttribute('aria-current');
   const one = within(nav).getByRole('link', { name: /First outage/ });
   const two = within(nav).getByRole('link', { name: /Second outage/ });
   expect(one).toHaveAccessibleName(/solved/);
   expect(two).not.toHaveAccessibleName(/solved/);
   expect(two).toHaveAttribute('aria-current', 'page');
   expect(one).not.toHaveAttribute('aria-current');
+});
+
+const other = { ...fixtureStories[0], id: 'other', title: 'Other story' };
+const group = (nav: HTMLElement, title: string) =>
+  within(nav).getByRole('button', { name: new RegExp(title) });
+const practiceNav = () => screen.findByRole('navigation', { name: 'Practice' });
+const hrefs = (nav: HTMLElement) =>
+  within(nav)
+    .queryAllByRole('link')
+    .map((a) => a.getAttribute('href'));
+const links = (id: string) => [`/practice/${id}`, `/practice/${id}/one`, `/practice/${id}/two`];
+
+test('only the current story is open in the sidebar', async () => {
+  mocked.stories.push(other);
+  renderAt('/practice/demo/one');
+  const nav = await practiceNav();
+  expect(group(nav, 'Demo story')).toHaveAttribute('aria-expanded', 'true');
+  expect(group(nav, 'Other story')).toHaveAttribute('aria-expanded', 'false');
+  expect(hrefs(nav)).toEqual(links('demo'));
+});
+
+test('a story group opens and closes on its button', async () => {
+  mocked.stories.push(other);
+  renderAt('/practice/demo');
+  const nav = await practiceNav();
+  await userEvent.click(group(nav, 'Other story'));
+  expect(group(nav, 'Other story')).toHaveAttribute('aria-expanded', 'true');
+  expect(hrefs(nav)).toEqual([...links('demo'), ...links('other')]);
+  // Each open group's overview link names its own story.
+  expect(within(nav).getByRole('link', { name: 'Overview of Other story' })).toHaveAttribute(
+    'href',
+    '/practice/other',
+  );
+  await userEvent.click(group(nav, 'Demo story'));
+  expect(group(nav, 'Demo story')).toHaveAttribute('aria-expanded', 'false');
+  expect(hrefs(nav)).toEqual(links('other'));
+});
+
+test('navigating to a story opens it, even after it was closed', async () => {
+  mocked.stories.push(other);
+  const router = renderAt('/practice/demo');
+  const nav = await practiceNav();
+  await userEvent.click(group(nav, 'Demo story'));
+  await act(() => router.navigate('/practice/other/one'));
+  expect(group(nav, 'Other story')).toHaveAttribute('aria-expanded', 'true');
+  await act(() => router.navigate('/practice/demo/two'));
+  expect(group(nav, 'Demo story')).toHaveAttribute('aria-expanded', 'true');
+});
+
+test('/practice opens the only story', async () => {
+  renderAt('/practice');
+  const nav = await practiceNav();
+  expect(group(nav, 'Demo story')).toHaveAttribute('aria-expanded', 'true');
+  expect(hrefs(nav)).toEqual(links('demo'));
+});
+
+test('/practice starts several stories closed', async () => {
+  mocked.stories.push(other);
+  renderAt('/practice');
+  const nav = await practiceNav();
+  expect(group(nav, 'Demo story')).toHaveAttribute('aria-expanded', 'false');
+  expect(group(nav, 'Other story')).toHaveAttribute('aria-expanded', 'false');
+  expect(hrefs(nav)).toEqual([]);
+});
+
+test('the Overview link is current on the story page', async () => {
+  renderAt('/practice/demo');
+  const nav = await practiceNav();
+  expect(within(nav).getByRole('link', { name: 'Overview of Demo story' })).toHaveAttribute(
+    'aria-current',
+    'page',
+  );
 });
 
 test('a sidebar link closes the drawer', async () => {

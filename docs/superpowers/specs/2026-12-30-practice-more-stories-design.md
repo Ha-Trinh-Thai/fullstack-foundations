@@ -37,9 +37,9 @@ outage differs from the lasting fix, the question must ask for the one the table
 |---|---|---|---|
 | `bad-deploy` | Checkout errors began minutes after a deploy | **Roll back to the previous version** / find the bug and ship a fix / restart the servers | `devops/ops-rollbacks-migrations` |
 | `breaking-migration` | A column rename breaks the old version while both versions run during a rolling deploy | **Add the new column, move code over, drop the old one later** / deploy faster / deploy the code before the migration | `backend/migrations` |
-| `leaked-secret` | The payment key was pushed to a public repository | **Revoke the key and issue a new one** / delete it in a new commit / make the repository private | `devops/ops-secrets` |
+| `leaked-secret` | The payment key was pushed to a public repository | **Issue a new key, deploy it, then revoke the leaked one** / delete it in a new commit / make the repository private | `devops/ops-secrets` |
 | `works-on-my-machine` | The build passes on a laptop and crashes in production, where versions differ | **Build once with pinned versions and ship that same artifact** / install the missing version on the server by hand / reinstall dependencies on every server at deploy | `devops/ops-reproducible-builds` |
-| `ignored-alerts` | 200 alerts a night, and the real outage was missed | **Page only on symptoms shoppers feel** / put more people on call / raise every threshold | `devops/ops-metrics-alerting` |
+| `ignored-alerts` | 200 alerts a night, and the real outage was missed | **Alert the phone only on symptoms shoppers feel** / put more people on call / raise every threshold | `devops/ops-metrics-alerting` |
 | `failed-restore` | The nightly backup reported success for months but cannot be restored. What stops this next time? | **Restore a backup automatically on a schedule and check it** / back up every hour / add a replica | `devops/ops-backups-dr` |
 
 ### The Order Mix-up (`order-mix-up`, topic Backend, color `backend`)
@@ -48,8 +48,8 @@ outage differs from the lasting fix, the question must ask for the one the table
 |---|---|---|---|
 | `double-orders` | A slow reply makes the app resend an order, and two are created | **Idempotency key per order** / disable the button after a click / longer timeout | `backend/idempotency` |
 | `last-item-twice` | Two shoppers read "1 left" at the same time and both buy | **Lower the stock in one conditional update** / check the stock again just before saving / hide the item when stock is low | `backend/transactions` |
-| `query-per-row` | A list of 100 orders runs 101 queries | **Fetch the related rows in one joined query** / add more API servers / a bigger connection pool | `backend/joins` |
 | `no-connections` | Every request opens its own connection and Postgres refuses more | **One shared, limited pool per server** / raise the connection limit / restart Postgres | `backend/connection-pooling` |
+| `query-per-row` | A list of 100 orders runs 101 queries | **Fetch the related rows in one joined query** / add more API servers / a bigger connection pool | `backend/joins` |
 | `lost-emails` | A crash after saving the order loses the confirmation email | **Save the email job in the same transaction, a worker sends it** / send the email before saving / retry in memory | `backend/dp-outbox` |
 | `frozen-api` | One large report freezes every request on the server | **Move the computation off the event loop** / make the function `async` / give the report a longer timeout | `backend/node-event-loop` |
 
@@ -64,7 +64,7 @@ Defensive throughout: describe an attack only as far as the fix needs, with no w
 | `other-orders` | Changing the number in the URL shows someone else's order | **Check on the server that the order belongs to the user** / use long random ids / remove the link from the page | `backend/app-authorization` |
 | `leaked-passwords` | The users table leaked and its fast hashes are being cracked. How should passwords be stored? | **A slow, salted password hash** / encrypt them with a key on the server / hash twice with the fast hash | `backend/password-hashing` |
 | `stolen-session` | Injected code can read the login token from the page | **Keep the session in an HttpOnly cookie** / move the token to another storage key / make the token longer | `backend/sessions-tokens` |
-| `password-guessing` | One source tries thousands of logins a minute across many accounts | **Limit login attempts by source and by account** / lock an account for good after 3 failures / demand longer passwords | `system-design/rate-limiting` |
+| `password-guessing` | One source tries thousands of logins a minute across many accounts | **Limit login attempts by source and by account** / lock an account for good after 3 failures / demand longer passwords | `system-design/authentication` |
 
 ### The Slow Page (`slow-page`, topic Frontend, color `frontend`)
 
@@ -85,7 +85,7 @@ The shop's support assistant. Facts come from the linked lessons, not from memor
 
 | Id | Problem | Options | Lesson |
 |---|---|---|---|
-| `made-up-policy` | The bot invents a 90-day return policy | **Answer only from retrieved help pages, cite them, and allow "I don't know"** / a larger model / a lower temperature | `ai/rag-grounded-answers` |
+| `made-up-policy` | The bot invents a 90-day return policy | **Answer only from retrieved help pages, cite them, and allow "I don't know"** / a larger model / fine-tune it on the help pages | `ai/rag-grounded-answers` |
 | `missing-page` | Searching by meaning misses the page with an exact error code | **Combine keyword and vector search** / return more results / a larger embedding model | `ai/rag-hybrid-reranking` |
 | `sneaky-review` | Text in a product review tells the bot to act for the attacker | **Treat it as data and limit in code what the bot can do** / tell the bot to ignore such text / filter known phrases | `ai/claude-prompt-injection` |
 | `rising-bill` | The same long instructions are paid for in full on every message | **Cache the unchanging start of the prompt** / shorten the answers / send less of the help pages | `ai/claude-prompt-caching` |

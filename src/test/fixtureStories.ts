@@ -30,12 +30,14 @@ const scenario = (id: string, title: string): Story['scenarios'][number] => ({
   explainSimply: `Simple explanation of ${id}`,
   costs: `Costs of ${id}`,
   lesson: { track: 'system-design', slug: 'napkin-math' },
+  bottleneck: 'server',
 });
 
 export const fixtureStories: Story[] = [
   {
     id: 'demo',
     title: 'Demo story',
+    topic: 'Demo topic',
     summary: 'Summary of the demo story',
     intro: 'Intro of the demo story',
     color: 'system-design',

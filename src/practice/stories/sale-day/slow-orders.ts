@@ -87,4 +87,5 @@ export const slowOrders: Scenario = {
   costs:
     'The index takes disk space, and every new order must update it, so writes cost a little more. In Postgres, a plain CREATE INDEX blocks new orders until it finishes, so on a live table use CREATE INDEX CONCURRENTLY, which is slower but lets orders keep arriving.',
   lesson: { track: 'system-design', slug: 'indexes' },
+  bottleneck: 'db',
 };

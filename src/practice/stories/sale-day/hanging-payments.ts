@@ -88,4 +88,5 @@ export const hangingPayments: Scenario = {
   costs:
     'Any payment that takes longer than 3 seconds is cut off, even one that would have gone through. A timeout does not say the charge failed, so you need an idempotency key and a way to check what happened before charging again.',
   lesson: { track: 'system-design', slug: 'timeouts-retries' },
+  bottleneck: 'api',
 };

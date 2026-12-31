@@ -4,6 +4,7 @@ import { NotFound } from '../app/NotFound';
 import s from '../app/pages.module.css';
 import { findStory, scenarioKey } from './lookup';
 import { usePractice } from './practice-progress';
+import local from './practice.module.css';
 import { stories } from './stories';
 import { useHeadingFocus } from './useHeadingFocus';
 
@@ -16,6 +17,7 @@ export function StoryPage() {
 
   return (
     <div className={s.page} style={accent(story.color)}>
+      <p className={local.kicker}>{story.topic}</p>
       <h1 ref={heading} tabIndex={-1} className={s.trackTitle}>{story.title}</h1>
       <p className={s.muted}>{story.intro}</p>
       <div className={s.module}>

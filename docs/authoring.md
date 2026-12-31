@@ -614,6 +614,7 @@ and add it to the `stories` array in `stories/index.ts`. Its page, sidebar entry
 |---|---|
 | `id` (story) | used in the URL and in saved progress |
 | `title` (story) | the story's name, on its page and in the sidebar |
+| `topic` (story) | the subject, such as `DevOps`; shown on the story card and above the title |
 | `summary` (story) | one line for the card on the Practice home page |
 | `intro` (story) | the setting, shown on the story page; say the figures are invented |
 | `color` (story) | a track id such as `system-design`; it picks the accent colour |
@@ -624,15 +625,21 @@ and add it to the `stories` array in `stories/index.ts`. Its page, sidebar entry
 | `explainSimply` | a sample answer for a non-technical friend, using an everyday comparison |
 | `costs` | what the correct fix makes harder |
 | `lesson` | the written lesson that teaches the fix; the scenario must agree with it |
+| `bottleneck` | the id of the box that must recover; only `stories.test.ts` uses it |
 
-`stories.test.ts` checks these:
+`stories.test.ts` checks every story file, registered or not. To test one story, run
+`npx vitest run src/practice/stories -t "<story-id>"`. All story files are loaded together, so one that does
+not compile fails every run: write the scenario files before the story file. It checks these:
 
+- Every story file is registered in `stories/index.ts`, and a story has 6 to 12 scenarios.
 - Ids are unique and use only `a-z`, `0-9` and `-`. Do not rename one later: saved progress uses them.
 - Exactly one option is correct, and not always in the same position.
 - Every flow has 3-6 hops and passes the layout rules of `npm run check:flows`.
 - Boxes from the problem flow keep their `x` and `y` in every option flow, so results are easy to compare.
-- A wrong fix ends with the bottleneck still `hot` or `down`; the right one ends with it `good`. This one covers only Sale Day:
-  for a new story, extend `BOTTLENECK` and its test.
+- `bottleneck` names a box in the problem flow and in every option flow. A wrong fix ends with it still `hot` or
+  `down`; the right one ends with it `good`. The problem flow also ends with it `hot` or `down`.
+- `color` is the colour of one of the tracks, and no other story uses it.
+- The correct option is the longest of the three in at most half of a story's scenarios.
 
 It cannot check these, so do it yourself:
 
@@ -640,6 +647,8 @@ It cannot check these, so do it yourself:
 - Figures agree within a scenario and across the story, and the story's `intro` says they are invented.
 - The correct fix is the best first move on the evidence shown, and is safe to copy.
 - Watch every flow in the browser, in both themes.
+- The sentence limits in the table above: 2-3 in `situation`, 2-4 in each `why`.
+- The answer does not stand out by wording, and the positions of the answers follow no pattern.
 
 ## MDX gotchas
 

@@ -47,7 +47,7 @@ export const randomLogouts: Scenario = {
     },
     {
       id: 'longer-sessions',
-      text: 'Make login sessions last much longer',
+      text: 'Make login sessions last 30 days, so nobody has to log in again',
       correct: false,
       why: 'Longer sessions help when shoppers are logged out because time ran out. Here they are logged out seconds after logging in. Server 2 never had the session, however long server 1 keeps it.',
       flow: {
@@ -65,7 +65,7 @@ export const randomLogouts: Scenario = {
     },
     {
       id: 'shared-store',
-      text: 'Move sessions out of server memory into a shared session store',
+      text: 'Keep sessions in one store that both servers share',
       correct: true,
       why: 'Both servers now read and write logins in one place, so it no longer matters which one gets a request. A server can also crash or restart without logging anyone out. Pinning each shopper to one server would be a quicker patch, but a crash would still log those shoppers out.',
       flow: {
@@ -88,4 +88,5 @@ export const randomLogouts: Scenario = {
   costs:
     'Every request now makes one extra network call, about 1 ms. The session store is something new that must stay up, so it needs its own copies and monitoring.',
   lesson: { track: 'system-design', slug: 'stateless' },
+  bottleneck: 'api2',
 };
