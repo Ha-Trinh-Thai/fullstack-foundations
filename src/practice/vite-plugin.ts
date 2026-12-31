@@ -1,9 +1,30 @@
 import path from 'node:path';
-import { runnerImport, type Plugin } from 'vite';
+import { build } from 'esbuild';
+import type { Plugin } from 'vite';
 import type { StorySummary } from './index-types';
 
 const VIRTUAL_ID = 'virtual:practice-index';
 const RESOLVED_ID = '\0' + VIRTUAL_ID;
+
+/**
+ * Runs stories/index.ts and returns its list. Not with Vite's `runnerImport`: it shares a queue with every
+ * lesson being compiled and gives up after 60 seconds, which fails the build on a slow machine.
+ */
+async function readStories(file: string): Promise<StorySummary[]> {
+  const { outputFiles } = await build({
+    entryPoints: [file],
+    bundle: true,
+    write: false,
+    format: 'esm',
+    platform: 'node',
+    logLevel: 'silent',
+  });
+  const code = Buffer.from(outputFiles[0].contents).toString('base64');
+  const module: { stories: StorySummary[] } = await import(
+    /* @vite-ignore */ `data:text/javascript;base64,${code}`
+  );
+  return module.stories;
+}
 
 /**
  * Serves `virtual:practice-index`: every story's texts and scenario titles, taken from stories/index.ts.
@@ -25,9 +46,9 @@ export function practicePlugin(): Plugin {
 
     async load(id) {
       if (id !== RESOLVED_ID) return undefined;
-      const { module } = await runnerImport<{ stories: StorySummary[] }>(path.join(dir, 'index.ts'));
+      const stories = await readStories(path.join(dir, 'index.ts'));
       // The stories hold whole scenarios; only these fields may reach the index.
-      const index = module.stories.map(
+      const index = stories.map(
         ({ id, title, topic, summary, intro, color, scenarios }): StorySummary => ({
           id,
           title,
