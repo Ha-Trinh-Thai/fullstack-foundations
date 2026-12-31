@@ -65,7 +65,7 @@ export const indexOrder: Scenario = {
       id: 'customer-first',
       text: 'Put the customer before the date in the index',
       correct: true,
-      why: 'An index on `(user_id, created_at)` keeps each shopper’s orders together, already in date order. Postgres jumps to her newest one and reads 20 entries. Build it with `CREATE INDEX CONCURRENTLY` so new orders are not blocked, then drop the old one. From version 18 Postgres can skip over a first column, but that pays off only when it has few different values, and order times have many.',
+      why: 'An index on `(user_id, created_at)` keeps each shopper’s orders together, already in date order. Postgres jumps to her newest one and reads 20 entries. Build it in a way that does not block new orders, which a later scenario covers, then drop the old one. From version 18 Postgres can skip over a first column, but that pays off only when it has few different values, and order times have many.',
       flow: {
         label: 'With the customer first, Postgres jumps to her orders and reads only twenty entries',
         w: 24,
