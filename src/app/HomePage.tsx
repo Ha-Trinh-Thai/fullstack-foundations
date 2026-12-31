@@ -14,6 +14,9 @@ export function HomePage() {
     <div className={s.homePage}>
       <h1 className={s.hero}>Foundations</h1>
       <p className={s.muted}>Full-stack fundamentals, one step at a time.</p>
+      <p className={s.muted}>
+        <Link to="/practice">Practice: fix outages in a running story →</Link>
+      </p>
 
       {last && lastLesson && (
         <Link className={s.continue} to={`/${last.track}/${last.slug}${last.step ? `/${last.step}` : ''}`}>

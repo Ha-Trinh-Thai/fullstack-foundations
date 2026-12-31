@@ -1,6 +1,12 @@
 # Foundations
 
-A personal course site for full-stack fundamentals, organized in twelve tracks:
+A personal course site for full-stack fundamentals, in two sections:
+
+- **Foundations** (`/`) teaches: twelve tracks of step-by-step lessons.
+- **Practice** (`/practice`) lets you try it: outage stories where you pick a fix, watch what it does on an
+  animated diagram, and learn why. The first story is *Sale Day*, six System Design scenarios.
+
+The Foundations tracks:
 
 - **Generic CS**: data structures and algorithms
 - **Frontend**: browsers, CSS, the JavaScript runtime, tooling, and frontend design patterns
@@ -40,6 +46,8 @@ Two lessons are fully written as examples:
 
 Everything else is a stub, waiting to be written.
 
+Practice stories are typed data in `src/practice/stories/`; see "Practice stories" in the same guide.
+
 ## How it fits together
 
 - `src/content-index/`: a Vite plugin reads and validates `content/` and exposes it as
@@ -50,6 +58,8 @@ Everything else is a stub, waiting to be written.
   so elements that keep their `id` animate.
 - `src/diagram/`: the SVG diagram primitives. `src/diagram/iso/` holds the isometric `Scene` kit
   (blocks, cubes, crowds, links with flowing dots); see Scenes in the authoring guide.
+- `src/practice/`: the Practice section: stories, their pages, the scenario player and its saved progress.
+  It loads separately from the lessons (`lazy.tsx`).
 - `src/app/`: the router, layout, sidebar, and home and track pages.
 
 Design and plan: `docs/superpowers/`.

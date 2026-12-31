@@ -14,6 +14,13 @@ function mdxFiles(dir: string): string[] {
 }
 
 describe('lesson sources', () => {
+  // `/practice` is a section of its own and would hide a track with the same id.
+  it('has no track with the id practice', () => {
+    const ids = readdirSync(CONTENT); // a track's id is its folder name
+    expect(ids).toContain('system-design');
+    expect(ids).not.toContain('practice');
+  });
+
   // A Demo's js={`…`} is a template literal: `\n` inside it becomes a real line break before the
   // script runs, which breaks a quoted JS string ('a\nb'). Evaluate each prop the way MDX does,
   // then make sure the script parses.

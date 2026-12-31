@@ -2,6 +2,8 @@ import { useEffect, useLayoutEffect, useRef, useState } from 'react';
 import { Outlet, useLocation } from 'react-router-dom';
 import { Sidebar } from './Sidebar';
 import { Topbar } from './Topbar';
+import { sectionOf } from './section';
+import { PracticeSidebar } from '../practice/lazy';
 import s from './Layout.module.css';
 
 const SIDEBAR_KEY = 'foundations:sidebar';
@@ -31,9 +33,13 @@ export function Layout() {
   const menuRef = useRef<HTMLButtonElement>(null);
   const asideRef = useRef<HTMLElement>(null);
   const mainRef = useRef<HTMLElement>(null);
-  // <main> scrolls, not the window, and it outlives the page: a new page (track or lesson) opens at
-  // its top. Steps of one lesson share a page; the reader handles those.
-  const page = pathname.split('/').slice(1, 3).join('/');
+  const section = sectionOf(pathname);
+  // <main> scrolls, not the window, and it outlives the page: a new page (track, lesson, story or
+  // scenario) opens at its top. Steps of one lesson share a page; the reader handles those.
+  const page = pathname
+    .split('/')
+    .slice(1, section === 'practice' ? 4 : 3)
+    .join('/');
   useLayoutEffect(() => {
     if (mainRef.current) mainRef.current.scrollTop = 0;
   }, [page]);
@@ -64,7 +70,11 @@ export function Layout() {
         onToggleSidebar={toggleSidebar}
       />
       <aside id="course-sidebar" ref={asideRef} className={s.sidebar}>
-        <Sidebar onNavigate={() => setDrawer(false)} />
+        {section === 'practice' ? (
+          <PracticeSidebar onNavigate={() => setDrawer(false)} />
+        ) : (
+          <Sidebar onNavigate={() => setDrawer(false)} />
+        )}
       </aside>
       {drawer && <div className={s.scrim} onClick={() => setDrawer(false)} aria-hidden />}
       <main ref={mainRef} className={s.main}>

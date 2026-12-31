@@ -24,6 +24,7 @@ Node 22.12+ (`.nvmrc`). Parallel agents must not run `npm run build` (it writes 
 - `src/content-index/`: parses and validates content; `lesson-limits.ts` + `content-lint.test.ts` hold the limits.
 - `src/lesson/`: the step reader; `remark-steps.ts` lifts each step's stage element.
 - `src/diagram/`: `Diagram` (flat), `iso/` (`Scene` kit), `flow/` (`Flow`, animated 2D sequence).
+- `src/practice/`: the Practice section (`/practice`): stories as typed data in `stories/`, the scenario player, its own progress store; `src/app/` imports it only through `lazy.tsx`.
 - `src/mdx/`: `Demo`, `Callout`, the MDX component map. `src/styles/tokens.css`: colours, never raw hex in components.
 - `docs/superpowers/specs|plans/`: design notes and implementation plans, one file per feature.
 
@@ -32,6 +33,7 @@ Node 22.12+ (`.nvmrc`). Parallel agents must not run `npm run build` (it writes 
 - Lessons: 7-10 `##` steps, one `<StepMeta>` and one stage element (`Flow`, `Scene` or `Demo stage`) per step,
   learn list of 4-6 items; every track at most 2 code blocks per step (25 lines each, lines ≤ 80 characters) and 2 in-text demos per lesson. Design
   Patterns modules (both tracks), System Design, Frameworks & Libraries, Testing, TypeScript, Python, Rust, Go, AI and DevOps use a `<Flow>` on every step.
+- Practice stories: three options per scenario, exactly one correct, a 2D `<Flow>` of 3-6 hops for the problem and for each option; rules in `docs/authoring.md`, checked by `stories.test.ts`.
 - Components: CSS modules + design tokens, accessible names on every control, respect reduced motion, a test
   next to the code (`*.test.tsx`).
 - Content is original writing; the running examples are a shop (Frontend, Frameworks) and the Express + `pg` shop API (Backend; the Frameworks Express module builds it and the NestJS module rebuilds it); DevOps ships, runs and observes the shop API; Testing tests both; TypeScript types both; Python, Rust and Go use a small, self-contained example per lesson; AI uses `shop-ai`, a Python service answering from the shop's help pages, and its Claude module a TypeScript support assistant for the shop API, both with facts from the official docs, not from memory.

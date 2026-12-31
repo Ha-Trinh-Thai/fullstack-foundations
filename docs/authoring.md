@@ -601,6 +601,46 @@ After:
 >
 > In plain words: if every item has to meet every other item, the work grows with the square of the count.
 
+## Practice stories
+
+A Practice story is not a lesson: it is typed data in `src/practice/stories/`, shown at `/practice/<story>`.
+Each scenario is one outage. The learner sees the problem, picks one of three fixes and watches its result.
+Copy the shape of `sale-day.ts`; the types are in `src/practice/types.ts`.
+
+To add a story, write `stories/<story-id>.ts`, with each scenario in `stories/<story-id>/<scenario-id>.ts`,
+and add it to the `stories` array in `stories/index.ts`. Its page, sidebar entry and progress need no more code.
+
+| Field | What to write |
+|---|---|
+| `id` (story) | used in the URL and in saved progress |
+| `title` (story) | the story's name, on its page and in the sidebar |
+| `summary` (story) | one line for the card on the Practice home page |
+| `intro` (story) | the setting, shown on the story page; say the figures are invented |
+| `color` (story) | a track id such as `system-design`; it picks the accent colour |
+| `situation` | 2-3 sentences with enough evidence to find the cause, without naming the answer |
+| `question` | what the learner must decide, asked above the three fixes |
+| `problem` | the `Flow` of the outage; it loops until the learner answers |
+| `options` | three fixes, each with `why` (2-4 sentences) and a `flow` of what it causes, played once |
+| `explainSimply` | a sample answer for a non-technical friend, using an everyday comparison |
+| `costs` | what the correct fix makes harder |
+| `lesson` | the written lesson that teaches the fix; the scenario must agree with it |
+
+`stories.test.ts` checks these:
+
+- Ids are unique and use only `a-z`, `0-9` and `-`. Do not rename one later: saved progress uses them.
+- Exactly one option is correct, and not always in the same position.
+- Every flow has 3-6 hops and passes the layout rules of `npm run check:flows`.
+- Boxes from the problem flow keep their `x` and `y` in every option flow, so results are easy to compare.
+- A wrong fix ends with the bottleneck still `hot` or `down`; the right one ends with it `good`. This one covers only Sale Day:
+  for a new story, extend `BOTTLENECK` and its test.
+
+It cannot check these, so do it yourself:
+
+- Every wrong option is something a reasonable engineer would try. Say what it does help with.
+- Figures agree within a scenario and across the story, and the story's `intro` says they are invented.
+- The correct fix is the best first move on the evidence shown, and is safe to copy.
+- Watch every flow in the browser, in both themes.
+
 ## MDX gotchas
 
 - `{` and `<` start JSX in MDX. Inside prose, write them in backticks (`` `a < b` ``), or use words.
