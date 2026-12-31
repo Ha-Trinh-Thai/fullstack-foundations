@@ -638,7 +638,8 @@ not compile fails every run: write the scenario files before the story file. It 
 - Boxes from the problem flow keep their `x` and `y` in every option flow, so results are easy to compare.
 - `bottleneck` names a box in the problem flow and in every option flow. A wrong fix ends with it still `hot` or
   `down`; the right one ends with it `good`. The problem flow also ends with it `hot` or `down`.
-- `color` is the colour of one of the tracks, and no other story uses it.
+- `color` is the colour of one of the tracks. At most two stories use it, and stories next to each other in
+  `stories/index.ts` have different ones.
 - The correct option is the longest of the three in at most half of a story's scenarios.
 - Code words go in backticks, in pairs, and only in `situation`, `question`, `text`, `why`, `explainSimply`,
   `costs` and hop notes. Titles, labels and tags are printed as they are.

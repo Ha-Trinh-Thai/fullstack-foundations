@@ -62,9 +62,15 @@ it('uses every scenario file in a story', () => {
   expect(Object.keys(inFolders).length).toBeGreaterThan(0);
 });
 
-it('gives every story its own colour', () => {
-  const colors = files.map((f) => f.story.color);
-  expect(new Set(colors).size).toBe(colors.length);
+it('uses a colour for at most two stories', () => {
+  const byColor = new Map<string, string[]>();
+  for (const { story } of files) byColor.set(story.color, [...(byColor.get(story.color) ?? []), story.id]);
+  expect([...byColor.values()].filter((ids) => ids.length > 2)).toEqual([]);
+});
+
+it('gives neighbours in the list different colours', () => {
+  const clashes = stories.slice(1).filter((story, i) => story.color === stories[i].color);
+  expect(clashes.map((s) => s.id)).toEqual([]);
 });
 
 it('keeps the first day of sale-day in order', () => {

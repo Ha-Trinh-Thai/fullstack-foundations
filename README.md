@@ -4,10 +4,11 @@ A personal course site for full-stack fundamentals, in two sections:
 
 - **Foundations** (`/`) teaches: twelve tracks of step-by-step lessons.
 - **Practice** (`/practice`) lets you try it: outage stories where you pick a fix, watch what it does on an
-  animated diagram, and learn why. Nine stories: *Sale Day* (System Design, twelve scenarios), and six
+  animated diagram, and learn why. Fourteen stories: *Sale Day* (System Design, twelve scenarios), and six
   scenarios each in *Release Day* (DevOps), *The Order Mix-up* (Backend), *Break-in* (Security), *The Slow
   Page* (Frontend), *The Haunted Component* (React), *The Type That Lied* (TypeScript), *The Green Build*
-  (Testing) and *The Helpful Bot* (AI).
+  (Testing), *The Helpful Bot* (AI), *The Wrong Numbers* (Analytics), *Nothing Found* (Search), *The Quiet
+  Chat* (Real-time), *The Endless Table* (Data Tables) and *One Page, Four Teams* (Micro-frontends).
 
 The Foundations tracks:
 
