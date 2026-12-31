@@ -1,10 +1,10 @@
 import { Link } from 'react-router-dom';
+import stories from 'virtual:practice-index';
 import { accent } from '../app/accent';
 import s from '../app/pages.module.css';
 import { solvedCount } from './lookup';
 import { usePractice } from './practice-progress';
 import local from './practice.module.css';
-import { stories } from './stories';
 
 export function PracticeHome() {
   const { progress } = usePractice();

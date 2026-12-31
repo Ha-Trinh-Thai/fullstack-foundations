@@ -609,6 +609,8 @@ Copy the shape of `sale-day.ts`; the types are in `src/practice/types.ts`.
 
 To add a story, write `stories/<story-id>.ts`, with each scenario in `stories/<story-id>/<scenario-id>.ts`,
 and add it to the `stories` array in `stories/index.ts`. Its page, sidebar entry and progress need no more code.
+The file name must be the story's id: a page downloads only the story it shows, and finds it by that name. The
+build takes the titles and texts for the lists from `stories/index.ts` (`virtual:practice-index`).
 
 | Field | What to write |
 |---|---|

@@ -1,18 +1,7 @@
 /* The only way src/app reaches Practice pages and story data, so both stay out of the entry chunk. */
 import { lazy, Suspense, type ComponentType, type ReactNode } from 'react';
 import s from '../app/pages.module.css';
-
-/** Shown where a page chunk could not be fetched. React.lazy keeps the result, so only a reload retries. */
-function LoadFailed() {
-  return (
-    <div className={s.page} role="alert">
-      <p>Couldn’t load this page. Check your connection, then reload.</p>
-      <button type="button" onClick={() => window.location.reload()}>
-        Reload
-      </button>
-    </div>
-  );
-}
+import { LoadFailed } from './LoadFailed';
 
 const Nothing = () => null;
 

@@ -7,11 +7,13 @@ import remarkMdxFrontmatter from 'remark-mdx-frontmatter';
 import { remarkSteps } from './src/lesson/remark-steps';
 import { rehypeCode } from './src/mdx/rehype-code';
 import { contentPlugin } from './src/content-index/vite-plugin';
+import { practicePlugin } from './src/practice/vite-plugin';
 
 export default defineConfig({
   base: './',
   plugins: [
     contentPlugin(),
+    practicePlugin(),
     {
       enforce: 'pre',
       ...mdx({

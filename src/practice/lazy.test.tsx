@@ -4,8 +4,15 @@ import { createMemoryRouter, RouterProvider } from 'react-router-dom';
 vi.mock('virtual:content-index', async () => ({
   default: (await import('../test/fixtureIndex')).fixtureIndex,
 }));
-vi.mock('./stories', async () => ({
-  stories: (await import('../test/fixtureStories')).fixtureStories,
+vi.mock('virtual:practice-index', async () => ({
+  default: (await import('../test/practiceMocks')).summarise(
+    (await import('../test/fixtureStories')).fixtureStories,
+  ),
+}));
+vi.mock('./story-files', async () => ({
+  storyFiles: (await import('../test/practiceMocks')).filesOf(
+    (await import('../test/fixtureStories')).fixtureStories,
+  ),
 }));
 // These chunks fail to load, as when offline or after a new deploy.
 vi.mock('./PracticeHome', () => {

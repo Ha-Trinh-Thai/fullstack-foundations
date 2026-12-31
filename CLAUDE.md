@@ -24,7 +24,7 @@ Node 22.12+ (`.nvmrc`). Parallel agents must not run `npm run build` (it writes 
 - `src/content-index/`: parses and validates content; `lesson-limits.ts` + `content-lint.test.ts` hold the limits.
 - `src/lesson/`: the step reader; `remark-steps.ts` lifts each step's stage element.
 - `src/diagram/`: `Diagram` (flat), `iso/` (`Scene` kit), `flow/` (`Flow`, animated 2D sequence).
-- `src/practice/`: the Practice section (`/practice`): stories as typed data in `stories/`, the scenario player, its own progress store; `src/app/` imports it only through `lazy.tsx`.
+- `src/practice/`: the Practice section (`/practice`): stories as typed data in `stories/`, the scenario player, its own progress store; `src/app/` imports it only through `lazy.tsx`, and its pages list stories from `virtual:practice-index` and load one with `story-loader.ts`, never from `stories/index.ts`.
 - `src/mdx/`: `Demo`, `Callout`, the MDX component map. `src/styles/tokens.css`: colours, never raw hex in components.
 - `docs/superpowers/specs|plans/`: design notes and implementation plans, one file per feature.
 

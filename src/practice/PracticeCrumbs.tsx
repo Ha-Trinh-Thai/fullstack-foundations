@@ -1,8 +1,8 @@
 import { Link, useParams } from 'react-router-dom';
+import stories from 'virtual:practice-index';
 import layout from '../app/Layout.module.css';
 import { Icon } from '../ui/Icon';
 import { findScenario, findStory } from './lookup';
-import { stories } from './stories';
 
 /** Story › scenario; nothing on /practice itself or for an unknown story. */
 export function PracticeCrumbs() {

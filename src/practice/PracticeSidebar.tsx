@@ -1,11 +1,11 @@
 import { useEffect, useState } from 'react';
 import { Link, useParams } from 'react-router-dom';
+import stories from 'virtual:practice-index';
 import { accent } from '../app/accent';
 import layout from '../app/Layout.module.css';
 import { Icon } from '../ui/Icon';
 import { scenarioKey, solvedCount } from './lookup';
 import { usePractice } from './practice-progress';
-import { stories } from './stories';
 import s from './practice.module.css';
 
 export function PracticeSidebar({ onNavigate }: { onNavigate?: () => void }) {

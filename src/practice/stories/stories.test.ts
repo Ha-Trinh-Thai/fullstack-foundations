@@ -50,6 +50,10 @@ it('registers every story file in stories/index.ts', () => {
   expect(files.length).toBeGreaterThan(0);
 });
 
+it('names each story file after its id, which is how a page finds it', () => {
+  expect(files.filter((f) => f.file !== `./${f.story.id}.ts`).map((f) => f.file)).toEqual([]);
+});
+
 it('uses every scenario file in a story', () => {
   const inFolders = import.meta.glob<Record<string, unknown>>(['./*/*.ts', '!./*/*.test.ts'], {
     eager: true,

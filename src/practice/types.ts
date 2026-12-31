@@ -1,5 +1,6 @@
 import type { ComponentProps } from 'react';
 import type { Flow } from '../diagram/flow/Flow';
+import type { StorySummary } from './index-types';
 
 /** The props of one practice `<Flow>`; it needs an accessible label, and the page decides on looping. */
 export type FlowSpec = Omit<ComponentProps<typeof Flow>, 'loop'> & { label: string };
@@ -26,13 +27,6 @@ export interface Scenario {
   bottleneck: string;
 }
 
-export interface Story {
-  id: string;
-  title: string;
-  /** Shown on the story card and above the story title, e.g. "DevOps". */
-  topic: string;
-  summary: string;
-  intro: string;
-  color: string;
+export interface Story extends StorySummary {
   scenarios: Scenario[];
 }

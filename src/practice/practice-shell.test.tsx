@@ -5,15 +5,22 @@ import userEvent from '@testing-library/user-event';
 import { createMemoryRouter, RouterProvider } from 'react-router-dom';
 import { resetProgressCache } from '../lesson/progress';
 import { fixtureStories } from '../test/fixtureStories';
+import { filesOf, summarise } from '../test/practiceMocks';
+import type { StorySummary } from './index-types';
 import { PRACTICE_KEY, resetPracticeCache } from './practice-progress';
+import { forgetStories } from './story-loader';
 
 vi.mock('virtual:content-index', async () => ({
   default: (await import('../test/fixtureIndex')).fixtureIndex,
 }));
 
-// A copy, so one test can empty the list.
-const mocked = vi.hoisted(() => ({ stories: [] as unknown[] }));
-vi.mock('./stories', () => mocked);
+// Filled before each test, so one test can empty the list.
+const mocked = vi.hoisted(() => ({
+  index: [] as StorySummary[],
+  files: {} as Record<string, () => Promise<Record<string, unknown>>>,
+}));
+vi.mock('virtual:practice-index', () => ({ default: mocked.index }));
+vi.mock('./story-files', () => ({ storyFiles: mocked.files }));
 
 const { routes } = await import('../app/router');
 const { sectionOf } = await import('../app/section');
@@ -35,7 +42,9 @@ beforeEach(() => {
   localStorage.clear();
   resetProgressCache();
   resetPracticeCache();
-  mocked.stories.splice(0, mocked.stories.length, ...fixtureStories);
+  mocked.index.splice(0, mocked.index.length, ...summarise(fixtureStories));
+  Object.assign(mocked.files, filesOf(fixtureStories));
+  forgetStories();
 });
 
 test('sectionOf tells the two sections apart', () => {
@@ -87,7 +96,7 @@ test('the solved count follows stored progress', async () => {
 });
 
 test('with no stories /practice says they are coming soon', async () => {
-  mocked.stories.length = 0;
+  mocked.index.length = 0;
   renderAt('/practice');
   expect(await within(main()).findByText(/coming soon/i)).toBeInTheDocument();
   const nav = await screen.findByRole('navigation', { name: 'Practice' });
@@ -114,7 +123,7 @@ test('a scenario page shows its title, position and situation', async () => {
   renderAt('/practice/demo/two');
   await h1('Second outage');
   expect(within(main()).getByText(/Scenario 2 of 2/)).toBeInTheDocument();
-  expect(within(main()).getByText('Situation of two')).toBeInTheDocument();
+  expect(await within(main()).findByText('Situation of two')).toBeInTheDocument();
 });
 
 test('the Practice sidebar replaces the course sidebar and lists every scenario', async () => {
@@ -146,7 +155,7 @@ const hrefs = (nav: HTMLElement) =>
 const links = (id: string) => [`/practice/${id}`, `/practice/${id}/one`, `/practice/${id}/two`];
 
 test('only the current story is open in the sidebar', async () => {
-  mocked.stories.push(other);
+  mocked.index.push(...summarise([other]));
   renderAt('/practice/demo/one');
   const nav = await practiceNav();
   expect(group(nav, 'Demo story')).toHaveAttribute('aria-expanded', 'true');
@@ -155,7 +164,7 @@ test('only the current story is open in the sidebar', async () => {
 });
 
 test('a story group opens and closes on its button', async () => {
-  mocked.stories.push(other);
+  mocked.index.push(...summarise([other]));
   renderAt('/practice/demo');
   const nav = await practiceNav();
   await userEvent.click(group(nav, 'Other story'));
@@ -172,7 +181,7 @@ test('a story group opens and closes on its button', async () => {
 });
 
 test('navigating to a story opens it, even after it was closed', async () => {
-  mocked.stories.push(other);
+  mocked.index.push(...summarise([other]));
   const router = renderAt('/practice/demo');
   const nav = await practiceNav();
   await userEvent.click(group(nav, 'Demo story'));
@@ -190,7 +199,7 @@ test('/practice opens the only story', async () => {
 });
 
 test('/practice starts several stories closed', async () => {
-  mocked.stories.push(other);
+  mocked.index.push(...summarise([other]));
   renderAt('/practice');
   const nav = await practiceNav();
   expect(group(nav, 'Demo story')).toHaveAttribute('aria-expanded', 'false');
@@ -268,6 +277,69 @@ test('the next scenario opens at its top', async () => {
   await act(() => router.navigate('/practice/demo/two'));
   await h1('Second outage');
   expect(main().scrollTop).toBe(0);
+});
+
+test('the scenario title is there, and can take focus, before the story has loaded', async () => {
+  let arrive = () => {};
+  mocked.files['./stories/demo.ts'] = () =>
+    new Promise((resolve) => (arrive = () => resolve({ story: fixtureStories[0] })));
+  const router = createMemoryRouter(routes, {
+    initialEntries: [{ pathname: '/practice/demo/two', state: { focusHeading: true } }],
+  });
+  render(<RouterProvider router={router} />);
+  expect(await h1('Second outage')).toHaveFocus();
+  expect(within(main()).getByText('Loading…')).toBeInTheDocument();
+  await act(async () => arrive());
+  expect(within(main()).getByText('Situation of two')).toBeInTheDocument();
+  expect(within(main()).queryByText('Loading…')).not.toBeInTheDocument();
+  expect(within(main()).getByRole('status')).toHaveTextContent('Scenario loaded');
+});
+
+test('after a failed load, opening another scenario of the story tries again', async () => {
+  const logged = vi.spyOn(console, 'error').mockImplementation(() => {});
+  const works = mocked.files['./stories/demo.ts'];
+  mocked.files['./stories/demo.ts'] = () => Promise.reject(new Error('offline'));
+  const router = renderAt('/practice/demo/one');
+  await within(main()).findByRole('alert');
+  mocked.files['./stories/demo.ts'] = works;
+  await act(() => router.navigate('/practice/demo/two'));
+  expect(await within(main()).findByText('Situation of two')).toBeInTheDocument();
+  expect(within(main()).queryByRole('alert')).not.toBeInTheDocument();
+  logged.mockRestore();
+});
+
+test('a story that fails to load says so and keeps the page around it', async () => {
+  vi.spyOn(console, 'error').mockImplementation(() => {});
+  mocked.files['./stories/demo.ts'] = () => Promise.reject(new Error('offline'));
+  renderAt('/practice/demo/one');
+  const alert = await within(main()).findByRole('alert');
+  expect(within(alert).getByRole('button', { name: 'Reload' })).toBeInTheDocument();
+  expect(await practiceNav()).toBeInTheDocument();
+  expect(await h1('First outage')).toBeInTheDocument();
+  vi.restoreAllMocks();
+});
+
+test('only a story’s own pages load its data', async () => {
+  const load = vi.fn(filesOf(fixtureStories)['./stories/demo.ts']);
+  mocked.files['./stories/demo.ts'] = load;
+  const router = renderAt('/practice');
+  await practiceNav();
+  await within(main()).findByRole('link', { name: /Demo story/ });
+  expect(load).not.toHaveBeenCalled();
+  // The story page fetches ahead, so its scenarios open at once.
+  await act(() => router.navigate('/practice/demo'));
+  await h1('Demo story');
+  expect(load).toHaveBeenCalledOnce();
+  await act(() => router.navigate('/practice/demo/one'));
+  expect(within(main()).getByText('Situation of one')).toBeInTheDocument();
+  expect(load).toHaveBeenCalledOnce();
+});
+
+test('no page imports the full story list, which would pull every story into one download', () => {
+  const importers = readdirSync(__dirname)
+    .filter((f) => /\.tsx?$/.test(f) && !f.includes('.test.'))
+    .filter((f) => /from ['"]\.\/stories/.test(readFileSync(join(__dirname, f), 'utf8')));
+  expect(importers).toEqual([]);
 });
 
 // Story data must stay out of the entry chunk.
