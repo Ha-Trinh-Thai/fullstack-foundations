@@ -65,7 +65,7 @@ export const reviewScript: Scenario = {
       id: 'escape-output',
       text: 'Show reviews as plain text, so the browser never reads them as HTML',
       correct: true,
-      why: 'Setting textContent, or escaping the text, makes the browser show the characters instead of building elements from them. Because this happens at display time, it also covers reviews already stored. A Content-Security-Policy is a useful second layer in case another place is missed.',
+      why: 'Setting `textContent`, or escaping the text, makes the browser show the characters instead of building elements from them. Because this happens at display time, it also covers reviews already stored. A `Content-Security-Policy` is a useful second layer in case another place is missed.',
       flow: {
         label: 'The page inserts the review as text, so the markup is shown and nothing runs',
         w: 24,

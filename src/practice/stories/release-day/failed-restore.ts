@@ -67,7 +67,7 @@ export const failedRestore: Scenario = {
       id: 'replica',
       text: 'Add a replica, so there is always a second live copy of the data',
       correct: false,
-      why: 'A replica is a good answer to a database machine dying. It copies every change, including a wrong DELETE, so it is not a backup. It also does nothing to the broken backup files.',
+      why: 'A replica is a good answer to a database machine dying. It copies every change, including a wrong `DELETE`, so it is not a backup. It also does nothing to the broken backup files.',
       flow: {
         label: 'A replica copies a mistaken delete, and the backup files are still unreadable',
         w: 24,

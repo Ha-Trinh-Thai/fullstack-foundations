@@ -184,6 +184,22 @@ test('the problem flow loops and a consequence plays once', () => {
   expect(screen.getByRole('button', { name: 'Play' })).toBeInTheDocument();
 });
 
+test('an option with backticks shows code and is named without them', () => {
+  const [story] = fixtureStories;
+  const [first] = story.scenarios;
+  const scenario = {
+    ...first,
+    options: first.options.map((o) => (o.correct ? { ...o, text: 'Call `save()` once' } : o)),
+  };
+  render(
+    <MemoryRouter>
+      <ScenarioPlayer story={story} scenario={scenario} />
+    </MemoryRouter>,
+  );
+  const radio = screen.getByRole('radio', { name: 'Call save() once' });
+  expect(radio.closest('label')!.querySelector('code')).toHaveTextContent('save()');
+});
+
 test('a solved scenario opens fresh', async () => {
   localStorage.setItem(
     PRACTICE_KEY,

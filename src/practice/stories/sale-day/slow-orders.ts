@@ -85,7 +85,7 @@ export const slowOrders: Scenario = {
   explainSimply:
     'To find one topic in a thick book with no index, you read every page. With the index at the back, you look up the word and turn straight to the right page.',
   costs:
-    'The index takes disk space, and every new order must update it, so writes cost a little more. In Postgres, a plain CREATE INDEX blocks new orders until it finishes, so on a live table use CREATE INDEX CONCURRENTLY, which is slower but lets orders keep arriving.',
+    'The index takes disk space, and every new order must update it, so writes cost a little more. In Postgres, a plain `CREATE INDEX` blocks new orders until it finishes, so on a live table use `CREATE INDEX CONCURRENTLY`, which is slower but lets orders keep arriving.',
   lesson: { track: 'system-design', slug: 'indexes' },
   bottleneck: 'db',
 };

@@ -50,7 +50,7 @@ export const staleResults: Scenario = {
       id: 'cancel-older',
       text: 'Cancel the older request before sending a new one',
       correct: true,
-      why: 'Keep an AbortController for the search in progress, pass its signal to fetch, and call abort() on it before you start the next. If the old request is still running, its promise rejects, so its results are never shown. Catch that AbortError and ignore it, or shoppers see an error message for a search they replaced.',
+      why: 'Keep an `AbortController` for the search in progress, pass its signal to `fetch`, and call `abort()` on it before you start the next. If the old request is still running, its promise rejects, so its results are never shown. Catch that `AbortError` and ignore it, or shoppers see an error message for a search they replaced.',
       flow: {
         label: 'The script cancels the “sh” search when “shoes” starts, so only the newest results are shown',
         w: 24,

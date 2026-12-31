@@ -65,9 +65,9 @@ export const queryPerRow: Scenario = {
     },
     {
       id: 'one-join',
-      text: 'Fetch the orders and their items together in one joined query',
+      text: 'Fetch orders and items in one joined query',
       correct: true,
-      why: 'One query joins the latest 100 orders to their items, so there is one round trip and the app groups the rows. Limit the orders first, not the joined rows, and use a LEFT JOIN if an order can have no items. Two queries, the second for all the items at once, work just as well.',
+      why: 'One query joins the latest 100 orders to their items, so there is one round trip and the app groups the rows. Limit the orders first, not the joined rows, and use a `LEFT JOIN` if an order can have no items. Two queries, the second for all the items at once, work just as well.',
       flow: {
         label: 'One joined query returns the orders and their items in a single round trip',
         w: 24,

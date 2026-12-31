@@ -2,6 +2,7 @@ import { useCallback, useContext, useEffect, useId, useMemo, useRef, useState } 
 import { useReducedMotion } from 'motion/react';
 import { ReaderContext } from '../../lesson/StepContext';
 import { Icon } from '../../ui/Icon';
+import { InlineCode, plainText } from '../../ui/InlineCode';
 import s from './flow.module.css';
 
 /** One grid unit in px, as in `<Diagram>`. */
@@ -579,7 +580,7 @@ export function Flow({
               <span className={s.count}>
                 {pos.i + 1}/{n}
               </span>
-              <span data-flow-note>{hop?.note}</span>
+              <span data-flow-note>{hop && <InlineCode text={hop.note} />}</span>
             </p>
             <div className={s.controls}>
               <button type="button" className={s.control} onClick={restart}>
@@ -603,7 +604,7 @@ export function Flow({
                   type="button"
                   className={s.pip}
                   data-state={k < pos.i ? 'done' : k === pos.i ? 'now' : 'todo'}
-                  aria-label={`Hop ${k + 1}: ${hp.note}`}
+                  aria-label={`Hop ${k + 1}: ${plainText(hp.note)}`}
                   aria-current={k === pos.i ? 'step' : undefined}
                   onClick={() => jump(k)}
                 />

@@ -10,7 +10,7 @@ export const breakingMigration: Scenario = {
   id: 'breaking-migration',
   title: 'A renamed column, two versions',
   situation:
-    'A release renamed the column price_cents to unit_price_cents and then updated the two API servers one at a time. Until a server got the new code, every order it handled failed with "column price_cents does not exist", and api-2 waited longest. The team undid the change and wants to try again next week.',
+    'A release renamed the column `price_cents` to `unit_price_cents` and then updated the two API servers one at a time. Until a server got the new code, every order it handled failed with "column price_cents does not exist", and api-2 waited longest. The team undid the change and wants to try again next week.',
   question: 'How should they rename the column so that no order fails?',
   problem: {
     label: 'The column is renamed while api-2 still runs the old code, so its orders fail',
@@ -67,7 +67,7 @@ export const breakingMigration: Scenario = {
       id: 'code-first',
       text: 'Deploy the new code first, then run the rename',
       correct: false,
-      why: 'Code before schema is the right order when the new code stops using something, such as before dropping a column. Here the new code asks for unit_price_cents, which does not exist until the rename runs. Each server fails as soon as it is updated.',
+      why: 'Code before schema is the right order when the new code stops using something, such as before dropping a column. Here the new code asks for `unit_price_cents`, which does not exist until the rename runs. Each server fails as soon as it is updated.',
       flow: {
         label: 'New code is deployed before the rename and asks for a column that does not exist yet',
         w: 24,
@@ -75,7 +75,7 @@ export const breakingMigration: Scenario = {
         nodes: [deploy, api1, api2, db],
         hops: [
           { from: 'dep', to: 'api1', label: 'new code', kind: 'event', note: 'api-1 gets code that uses the new name.', tag: { api1: 'new code' } },
-          { from: 'api1', to: 'db', label: 'INSERT new name', kind: 'data', note: 'The column is still called price_cents.' },
+          { from: 'api1', to: 'db', label: 'INSERT new name', kind: 'data', note: 'The column is still called `price_cents`.' },
           { from: 'db', to: 'api1', label: 'no such column', kind: 'error', note: 'Orders on api-1 fail.', set: { api1: 'down' }, tag: { api1: 'orders fail' } },
           { from: 'dep', to: 'api2', label: 'new code', kind: 'event', note: 'The rollout goes on to api-2, unless something stops it.', tag: { api2: 'new code' } },
           { from: 'api2', to: 'db', label: 'INSERT new name', kind: 'data', note: 'api-2 asks for the same missing column.' },

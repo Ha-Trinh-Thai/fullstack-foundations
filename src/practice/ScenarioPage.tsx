@@ -2,6 +2,7 @@ import { useParams } from 'react-router-dom';
 import { accent } from '../app/accent';
 import { NotFound } from '../app/NotFound';
 import pages from '../app/pages.module.css';
+import { InlineCode } from '../ui/InlineCode';
 import { findScenario, findStory, scenarioKey } from './lookup';
 import { ScenarioPlayer } from './ScenarioPlayer';
 import { stories } from './stories';
@@ -22,7 +23,7 @@ export function ScenarioPage() {
         {story.title} · Scenario {story.scenarios.indexOf(scenario) + 1} of {story.scenarios.length}
       </p>
       <h1 ref={heading} tabIndex={-1} className={pages.trackTitle}>{scenario.title}</h1>
-      <p className={s.situation}>{scenario.situation}</p>
+      <p className={s.situation}><InlineCode text={scenario.situation} /></p>
       <ScenarioPlayer
         key={scenarioKey(story.id, scenario.id)}
         story={story}

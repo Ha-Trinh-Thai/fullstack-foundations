@@ -49,16 +49,16 @@ export const frozenApi: Scenario = {
     },
     {
       id: 'make-async',
-      text: 'Make the report function async',
+      text: 'Make the report function `async`, so others can run in between',
       correct: false,
-      why: 'async lets a function await things that happen elsewhere, such as a database reply. It does not move your own code to another thread. A long loop holds the thread inside an async function just as before. Even an await in the loop does not help unless it really lets waiting requests in, as a pause with setImmediate does.',
+      why: '`async` lets a function `await` things that happen elsewhere, such as a database reply. It does not move your own code to another thread. A long loop holds the thread inside an `async` function just as before. Even an `await` in the loop does not help unless it really lets waiting requests in, as a pause with `setImmediate` does.',
       flow: {
         label: 'The function is async but its loop still runs on the only JavaScript thread',
         w: 24,
         h: 10,
         nodes: [staff, shoppers, { ...api, tone: 'hot' }, db],
         hops: [
-          { at: 'api', note: 'The function now says async and returns a promise.', tag: { api: 'async' } },
+          { at: 'api', note: 'The function now says `async` and returns a promise.', tag: { api: 'async' } },
           { from: 'staff', to: 'api', label: 'GET /report', note: 'Someone asks for the report.' },
           { at: 'api', note: 'After the rows arrive, the same loop runs on the same thread.', tag: { api: 'busy 8 s' } },
           { from: 'shop', to: 'api', label: 'GET /products', note: 'A shopper arrives during the loop.' },

@@ -4,6 +4,7 @@ import index from 'virtual:content-index';
 import { findLesson } from '../content-index/lookup';
 import { Flow } from '../diagram/flow/Flow';
 import { Icon } from '../ui/Icon';
+import { InlineCode } from '../ui/InlineCode';
 import { nextScenario, scenarioKey } from './lookup';
 import { usePractice } from './practice-progress';
 import type { Option, Scenario, Story } from './types';
@@ -61,7 +62,7 @@ export function ScenarioPlayer({ story, scenario }: { story: Story; scenario: Sc
       <div className={s.answer}>
         <form onSubmit={submit}>
           <fieldset className={s.choices} disabled={!!result}>
-            <legend className={s.question}>{scenario.question}</legend>
+            <legend className={s.question}><InlineCode text={scenario.question} /></legend>
             <div className={s.options}>
               {scenario.options.map((option, i) => (
                 <label key={option.id} className={s.option}>
@@ -74,7 +75,7 @@ export function ScenarioPlayer({ story, scenario }: { story: Story; scenario: Sc
                     onChange={() => setChosen(option.id)}
                   />
                   <span className={s.optionText}>
-                    {option.text}
+                    <InlineCode text={option.text} />
                     {tried.includes(option.id) && <span className={s.tried}> tried</span>}
                   </span>
                 </label>
@@ -127,7 +128,7 @@ const Verdict = forwardRef<
         <Icon name={option.correct ? 'circle-check' : 'alert-triangle'} size={20} />
         {option.correct ? 'Fixed it' : 'Not fixed'}
       </h2>
-      <p>{option.why}</p>
+      <p><InlineCode text={option.why} /></p>
       {option.correct ? (
         <>
           <h3>Explain it simply</h3>
@@ -135,9 +136,9 @@ const Verdict = forwardRef<
           <button type="button" className={s.secondary} onClick={onSample}>
             {sample ? 'Hide the sample answer' : 'Show a sample answer'}
           </button>
-          {sample && <p className={s.sample}>{scenario.explainSimply}</p>}
+          {sample && <p className={s.sample}><InlineCode text={scenario.explainSimply} /></p>}
           <h3>What it costs</h3>
-          <p>{scenario.costs}</p>
+          <p><InlineCode text={scenario.costs} /></p>
           <p>
             Learn more:{' '}
             <Link to={`/${track}/${slug}`}>{findLesson(index, track, slug)?.title ?? slug}</Link>

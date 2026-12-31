@@ -10,7 +10,7 @@ export const stolenSession: Scenario = {
   id: 'stolen-session',
   title: 'A login that walked away',
   situation:
-    'An injected script was found on a product page, and some shoppers’ accounts were then used from somewhere else. The web app keeps the login token in localStorage and adds it to each request. You are removing the script and cancelling the copied logins.',
+    'An injected script was found on a product page, and some shoppers’ accounts were then used from somewhere else. The web app keeps the login token in `localStorage` and adds it to each request. You are removing the script and cancelling the copied logins.',
   question: 'Another script may slip in one day. How should the shop keep logins from now on?',
   problem: {
     label: 'An injected script reads the token from the page’s storage and sends it away for use elsewhere',
@@ -63,19 +63,19 @@ export const stolenSession: Scenario = {
     },
     {
       id: 'httponly-cookie',
-      text: 'Keep the session in an HttpOnly cookie that scripts cannot read',
+      text: 'Keep the session in an `HttpOnly` cookie that scripts cannot read',
       correct: true,
-      why: 'The browser still sends the cookie, but no script can read it, so it cannot be carried off. A script on the page can still act as the shopper and read their data while it runs, so the injection itself must be fixed. Cookies also go along automatically, so add SameSite=Lax and check the Origin header against cross-site request forgery.',
+      why: 'The browser still sends the cookie, but no script can read it, so it cannot be carried off. A script on the page can still act as the shopper and read their data while it runs, so the injection itself must be fixed. Cookies also go along automatically, so add `SameSite=Lax` and check the `Origin` header against cross-site request forgery.',
       flow: {
         label: 'The script cannot read the HttpOnly cookie, though it can still act while it runs on the page',
         w: 24,
         h: 10,
         nodes: [script, { ...page, tone: 'hot' }, api, thief],
         hops: [
-          { from: 'api', to: 'page', label: 'HttpOnly cookie', kind: 'response', note: 'The session id is set in a cookie with HttpOnly, Secure and SameSite=Lax.' },
+          { from: 'api', to: 'page', label: 'HttpOnly cookie', kind: 'response', note: 'The session id is set in a cookie with `HttpOnly`, `Secure` and `SameSite=Lax`.' },
           { from: 'bad', to: 'page', label: 'read cookie', note: 'The browser does not show it to scripts, so the login itself cannot be copied and sent away.' },
           { from: 'page', to: 'api', label: 'script request', kind: 'error', note: 'But a script still running here can send requests as the shopper and read the replies. The injection must still be fixed.' },
-          { at: 'api', note: 'For requests from other sites, the API checks Origin on anything that changes data.', tag: { api: 'checks Origin' } },
+          { at: 'api', note: 'For requests from other sites, the API checks `Origin` on anything that changes data.', tag: { api: 'checks Origin' } },
           { at: 'page', note: 'The login can no longer be copied out and used elsewhere.', set: { page: 'good' }, tag: { page: 'not readable' } },
         ],
       },

@@ -28,9 +28,9 @@ export const lastItemTwice: Scenario = {
   options: [
     {
       id: 'conditional-update',
-      text: 'Lower the stock in one UPDATE that only runs if enough is left',
+      text: 'Lower the stock in one `UPDATE` that only runs if enough is left',
       correct: true,
-      why: 'UPDATE products SET stock = stock - 1 WHERE id = 1 AND stock >= 1 checks and changes in one step. Ben’s update waits for Ana to commit, checks the new value and changes no rows, so the API rolls back his order and says sold out. Ben may still have seen "1 left" on his page a moment earlier.',
+      why: '`UPDATE products SET stock = stock - 1 WHERE id = 1 AND stock >= 1` checks and changes in one step. Ben’s update waits for Ana to commit, checks the new value and changes no rows, so the API rolls back his order and says sold out. Ben may still have seen "1 left" on his page a moment earlier.',
       flow: {
         label: 'The database checks and lowers the stock in one statement, so only Ana gets the Mug',
         w: 24,

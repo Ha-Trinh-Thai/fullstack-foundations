@@ -66,7 +66,7 @@ export const worksOnMyMachine: Scenario = {
       id: 'build-once',
       text: 'Build one image with pinned versions, test it, and ship that same image',
       correct: true,
-      why: 'The image carries Node, the packages and your built code together. CI builds it once from a lockfile with npm ci, on a base image pinned by digest, tests that image, and the server runs it unchanged. What you tested is what runs.',
+      why: 'The image carries Node, the packages and your built code together. CI builds it once from a lockfile with `npm ci`, on a base image pinned by digest, tests that image, and the server runs it unchanged. What you tested is what runs.',
       flow: {
         label: 'CI builds and tests one pinned image, and the server runs exactly that image',
         w: 24,

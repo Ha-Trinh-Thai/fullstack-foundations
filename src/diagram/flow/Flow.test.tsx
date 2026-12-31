@@ -157,6 +157,14 @@ describe('Flow', () => {
     expect(getByRole('button', { name: 'Play' })).toBeInTheDocument();
   });
 
+  it('shows backticks in a note as code and leaves them out of the pip name', () => {
+    const { container, getByRole } = render(
+      <Flow nodes={nodes} hops={[{ from: 'c', to: 's', note: 'Use `x`' }]} />,
+    );
+    expect(container.querySelector('[data-flow-note] code')).toHaveTextContent('x');
+    expect(getByRole('button', { name: 'Hop 1: Use x' })).toBeInTheDocument();
+  });
+
   it('warns once about an unknown node id', () => {
     const warn = vi.spyOn(console, 'warn').mockImplementation(() => {});
     render(<Flow nodes={nodes} hops={[{ from: 'c', to: 'nope', note: 'x' }]} />);

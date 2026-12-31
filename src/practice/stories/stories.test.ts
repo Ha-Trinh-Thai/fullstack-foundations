@@ -2,6 +2,7 @@ import { join } from 'node:path';
 import { describe, expect, it } from 'vitest';
 import { checkFlowLayout, isWarning } from '../../../scripts/flow-layout.mjs';
 import { readContent } from '../../content-index/vite-plugin';
+import { plainText } from '../../ui/InlineCode';
 import type { FlowSpec, Scenario, Story } from '../types';
 import { stories } from './index';
 
@@ -49,6 +50,18 @@ it('registers every story file in stories/index.ts', () => {
   expect(files.length).toBeGreaterThan(0);
 });
 
+it('uses every scenario file in a story', () => {
+  const inFolders = import.meta.glob<Record<string, unknown>>(['./*/*.ts', '!./*/*.test.ts'], {
+    eager: true,
+  });
+  const used = new Set<unknown>(files.flatMap((f) => f.story.scenarios));
+  const unused = Object.entries(inFolders)
+    .filter(([, exported]) => !Object.values(exported).some((value) => used.has(value)))
+    .map(([file]) => file);
+  expect(unused).toEqual([]);
+  expect(Object.keys(inFolders).length).toBeGreaterThan(0);
+});
+
 it('gives every story its own colour', () => {
   const colors = files.map((f) => f.story.color);
   expect(new Set(colors).size).toBe(colors.length);
@@ -91,8 +104,8 @@ describe.each(files.map(({ story }) => [story.id, story] as const))('%s', (_id, 
 
   it('does not give the answer away by length', () => {
     const longest = scenarios.filter((s) => {
-      const right = s.options.find((o) => o.correct)!.text.length;
-      return s.options.every((o) => o.correct || o.text.length < right);
+      const right = plainText(s.options.find((o) => o.correct)!.text).length;
+      return s.options.every((o) => o.correct || plainText(o.text).length < right);
     });
     expect(longest.length, longest.map((s) => s.id).join(', ')).toBeLessThanOrEqual(
       scenarios.length / 2,
@@ -125,6 +138,33 @@ describe.each(files.map(({ story }) => [story.id, story] as const))('%s', (_id, 
     ];
     // `sub` and a hop's `label` are optional; when written they must say something.
     expect(texts.filter((t) => t !== undefined && !t.trim())).toEqual([]);
+  });
+
+  it('uses backticks in pairs, and only where the page shows them as code', () => {
+    const prose = scenarios.flatMap((s) => [
+      s.situation,
+      s.question,
+      s.explainSimply,
+      s.costs,
+      ...s.options.flatMap((o) => [o.text, o.why]),
+      ...flows(s).flatMap(([, f]) => f.hops.map((h) => h.note)),
+    ]);
+    expect(prose.filter((t) => t.split('`').length % 2 === 0)).toEqual([]);
+    const printed = [
+      story.title,
+      story.topic,
+      story.summary,
+      story.intro,
+      ...scenarios.flatMap((s) => [
+        s.title,
+        ...flows(s).flatMap(([, f]) => [
+          f.label,
+          ...f.nodes.flatMap((n) => [n.label, n.sub]),
+          ...f.hops.flatMap((h) => [h.label, ...Object.values(h.tag ?? {})]),
+        ]),
+      ]),
+    ];
+    expect(printed.filter((t) => t?.includes('`'))).toEqual([]);
   });
 
   it('links every scenario to a written lesson', () => {

@@ -28,7 +28,7 @@ export const blockedApi: Scenario = {
   options: [
     {
       id: 'request-header',
-      text: 'Add Access-Control-Allow-Origin to the page’s request',
+      text: 'Add `Access-Control-Allow-Origin` to the page’s request',
       correct: false,
       why: 'You do add headers to a request for things the server reads, such as a content type. Permission to read is the server’s to give, so this header only counts on the answer. On a request it also makes the browser ask permission first, which this API does not give, so the GET is not even sent.',
       flow: {
@@ -46,9 +46,9 @@ export const blockedApi: Scenario = {
     },
     {
       id: 'no-cors',
-      text: 'Set the fetch to no-cors mode',
+      text: 'Set the fetch to `no-cors` mode',
       correct: false,
-      why: 'no-cors lets a page send a request when it has no need to read the answer. Here the page needs the list. The browser hands back a sealed answer with status 0 and an empty body, so the CORS error goes away but the list stays empty.',
+      why: '`no-cors` lets a page send a request when it has no need to read the answer. Here the page needs the list. The browser hands back a sealed answer with status 0 and an empty body, so the CORS error goes away but the list stays empty.',
       flow: {
         label: 'In no-cors mode the request is sent, but the script gets an answer it cannot read',
         w: 24,
@@ -66,7 +66,7 @@ export const blockedApi: Scenario = {
       id: 'allow-origin',
       text: 'Make the API allow the shop’s origin in its answer',
       correct: true,
-      why: 'The API adds Access-Control-Allow-Origin: https://shop.example to its answer, for instance with a small piece of Express middleware. If it picks the origin per request, it should also send Vary: Origin so caches do not mix up the answers. The browser sees its own page named and hands the data over. Serving both from one origin through a proxy would also work.',
+      why: 'The API adds `Access-Control-Allow-Origin: https://shop.example` to its answer, for instance with a small piece of Express middleware. If it picks the origin per request, it should also send `Vary: Origin` so caches do not mix up the answers. The browser sees its own page named and hands the data over. Serving both from one origin through a proxy would also work.',
       flow: {
         label: 'The API names the shop’s origin in its answer, so the browser passes the data to the script',
         w: 24,

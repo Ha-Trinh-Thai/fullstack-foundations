@@ -68,7 +68,7 @@ export const hugeScript: Scenario = {
       id: 'split-code',
       text: 'Load each page’s code only when it is needed',
       correct: true,
-      why: 'The home page now downloads and runs 250 KB instead of 900 KB, so products show in about 2 seconds on this phone. In code, the router uses import() for checkout and admin, and the bundler puts each in its own file. The other pages are not free: their code arrives when someone opens them.',
+      why: 'The home page now downloads and runs 250 KB instead of 900 KB, so products show in about 2 seconds on this phone. In code, the router uses `import()` for checkout and admin, and the bundler puts each in its own file. The other pages are not free: their code arrives when someone opens them.',
       flow: {
         label: 'The phone downloads only the 250 KB home code, shows products sooner and fetches checkout code on demand',
         w: 24,

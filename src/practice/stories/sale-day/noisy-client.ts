@@ -28,7 +28,7 @@ export const noisyClient: Scenario = {
       id: 'rate-limit',
       text: 'Limit each client to 100 requests a minute',
       correct: true,
-      why: 'The extra requests are turned away cheaply, before they reach the API servers. Shoppers stay under the limit and get fast pages again. Each request over the limit gets a 429 reply with Retry-After, which tells the client how long to wait.',
+      why: 'The extra requests are turned away cheaply, before they reach the API servers. Shoppers stay under the limit and get fast pages again. Each request over the limit gets a 429 reply with `Retry-After`, which tells the client how long to wait.',
       flow: {
         label: 'A rate limiter answers the noisy client with 429 and lets shoppers through',
         w: 24,
@@ -37,7 +37,7 @@ export const noisyClient: Scenario = {
         hops: [
           { from: 'shop', to: 'limit', label: '300 req/s', note: 'Each shopper is counted separately, by user id or IP address, and is far below 100 requests a minute.' },
           { from: 'bot', to: 'limit', label: '3,000 req/s', note: 'The noisy client uses up its 100 requests almost at once.' },
-          { from: 'limit', to: 'bot', label: '429', kind: 'error', note: 'The rest get 429 and Retry-After, which is very cheap to send.', tag: { limit: 'blocking extras' } },
+          { from: 'limit', to: 'bot', label: '429', kind: 'error', note: 'The rest get 429 and `Retry-After`, which is very cheap to send.', tag: { limit: 'blocking extras' } },
           { from: 'limit', to: 'api', label: '302 req/s', note: 'The servers now see the shoppers plus about 2 requests a second from the client.', set: { api: 'good' }, tag: { api: '30% busy' } },
           { from: 'api', to: 'limit', label: 'fast pages', kind: 'response', note: 'Replies go back the same way, and shoppers get their pages quickly again.' },
         ],

@@ -65,7 +65,7 @@ export const jumpingPage: Scenario = {
       id: 'reserve-space',
       text: 'Reserve each photo’s space with its width and height',
       correct: true,
-      why: 'With width and height on each img, and width: 100% and height: auto in CSS, the browser knows the shape before the file arrives and keeps that room empty. An 800 by 450 photo in a 400 px column gets 225 px from the start. The photos arrive no faster, but nothing moves when they do.',
+      why: 'With width and height on each `img`, and `width: 100%` and `height: auto` in CSS, the browser knows the shape before the file arrives and keeps that room empty. An 800 by 450 photo in a 400 px column gets 225 px from the start. The photos arrive no faster, but nothing moves when they do.',
       flow: {
         label: 'The page keeps empty boxes for the photos, so the Buy button never moves when they arrive',
         w: 24,

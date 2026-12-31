@@ -65,7 +65,7 @@ export const searchBox: Scenario = {
       id: 'parameters',
       text: 'Send the SQL with placeholders and pass the values separately',
       correct: true,
-      why: 'With a parameterised query, $1 and $2 mark where values go, and Postgres receives them apart from the SQL text. A value is never read as part of the command, so quotes are just characters. Fix every query that joins input, not only this one.',
+      why: 'With a parameterised query, `$1` and `$2` mark where values go, and Postgres receives them apart from the SQL text. A value is never read as part of the command, so quotes are just characters. Fix every query that joins input, not only this one.',
       flow: {
         label: 'The SQL with placeholders and the values travel separately, so the input stays data',
         w: 24,

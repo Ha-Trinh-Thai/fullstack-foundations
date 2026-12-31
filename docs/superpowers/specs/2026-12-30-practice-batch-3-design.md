@@ -17,6 +17,8 @@ Add 24 scenarios (96 flows) in the same outage format.
 - Order: Sale Day, Release Day, The Order Mix-up, Break-in, The Slow Page, The Haunted Component, The Type That
   Lied, The Green Build, The Helpful Bot.
 - Text that says "six stories" or "six scenarios" (README, authoring guide) is updated.
+- Code words in backticks are shown as inline code in prose and in hop notes, including lesson Flows (`src/ui/InlineCode.tsx`).
+- The correct option is the longest in at most half of a story's scenarios.
 
 ## Scenarios
 
@@ -28,8 +30,8 @@ lesson wins and the writer reports it. When a wrong option could work, the situa
 | Id | Problem | Options | Lesson |
 |---|---|---|---|
 | `vanishing-order` | Reads now go to a copy of the database that lags; a shopper pays and "My orders" is empty | **For a short time after a shopper writes, read that shopper's data from the main database** / add another copy / tell shoppers to refresh | `system-design/replication` |
-| `cache-stampede` | The deal's cached entry expires and thousands of requests go to Postgres at the same moment | **Let one request refresh the entry while the others get the old copy** / a longer lifetime / a bigger cache | `system-design/caching` |
-| `hot-product` | The cache is split over several nodes, and the node that holds the one famous product is overloaded | **Keep a very short-lived copy of the hottest product in each API server** / add cache nodes / move that product to another node | `system-design/consistent-hashing` or `system-design/caching`, whichever teaches it |
+| `cache-stampede` | The deal's cached entry expires and thousands of requests go to Postgres at the same moment | **Let one request refresh the entry while the others get the old copy** / a longer lifetime / a bigger cache | `system-design/redis-cache-and-locks` |
+| `hot-product` | The cache is split over several nodes, and the node that holds the one famous product is overloaded | **Keep a very short-lived copy of the hottest product in each API server** / add cache nodes / move that product to another node | `system-design/redis-cache-and-locks` |
 | `email-backlog` | Confirmation emails run through a queue that fills faster than it empties | **Add consumers** / allow a longer queue / restart the consumer | `system-design/queues` |
 | `image-flood` | Product photos fill the shop's own network connection, while CPU and Postgres are calm | **Serve photos from a CDN** / add API servers behind the same connection / cache database results | `system-design/cdn` |
 | `sick-server` | One API server answers every request with an error at once, and the load balancer keeps sending it traffic | **Health checks that take a failing server out** / add another server / have the balancer choose the server with the fewest connections | `system-design/load-balancing` |
@@ -42,10 +44,10 @@ Boxes are the parts of React and the browser: shopper, component, state, effect,
 |---|---|---|---|
 | `old-timer` | A countdown sticks at 9 because its timer always sees the first render's value | **Pass a function that gets the latest value** / a shorter interval / set the state twice | `frameworks/state-props` |
 | `endless-fetch` | An effect depends on an object made new on every render, so it fetches forever | **Depend on the plain id inside it** / remove the dependency list / wait a second before each fetch | `frameworks/effects` |
-| `jumping-input` | Rows use their position as key; after a delete, typed text sits in the wrong row | **Use the product id as key** / a random key on each render / memoise the row | `frameworks/rendering` |
+| `jumping-input` | Rows use their position as key; after a delete, typed text sits in the wrong row | **Use the product id as key** / a random key on each render / memoise the row | `frameworks/component-model` |
 | `slow-keys` | One key press in a small field re-renders the whole heavy page | **Move the field and its state into a small component of its own** / put the text in a context at the top / wrap the change handler in `useCallback` | `frameworks/memoization` or `frameworks/rendering` |
 | `unchanged-cart` | A handler pushes into the cart array and the screen does not change | **Set a new array with the extra item** / call the setter twice with the same array / push inside an effect | `frameworks/state-props` |
-| `copied-total` | The total is kept in its own state, and one of the handlers forgets to update it | **Work the total out while rendering** / correct the forgotten handler only / recalculate every few seconds | `frameworks/effects` |
+| `copied-total` | The total is kept in its own state, and one of the handlers forgets to update it | **Work the total out while rendering** / correct the forgotten handler only / recalculate every few seconds | `frameworks/state-props` |
 
 ### The Type That Lied (`type-that-lied`, topic TypeScript, color `typescript`)
 

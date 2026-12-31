@@ -9,7 +9,7 @@ export const mouseOnlyMenu: Scenario = {
   id: 'mouse-only-menu',
   title: 'The menu only works with a mouse',
   situation:
-    'A shopper who cannot use a mouse writes that they are unable to reach their orders or sign out. The account menu and its items are div elements with click handlers. Pressing Tab goes from the search box straight to the products.',
+    'A shopper who cannot use a mouse writes that they are unable to reach their orders or sign out. The account menu and its items are `div` elements with click handlers. Pressing Tab goes from the search box straight to the products.',
   question: 'How do you make the menu work from the keyboard?',
   problem: {
     label: 'Tab skips the account menu made of div elements, so a keyboard user can never open it',
@@ -18,7 +18,7 @@ export const mouseOnlyMenu: Scenario = {
     nodes: [shopper, focus, menu],
     hops: [
       { from: 'shop', to: 'focus', label: 'Tab', note: 'The shopper moves through the page one control at a time.' },
-      { at: 'focus', note: 'A div is not a control, so Tab does not stop on it.', set: { focus: 'hot' }, tag: { focus: 'skips the menu' } },
+      { at: 'focus', note: 'A `div` is not a control, so Tab does not stop on it.', set: { focus: 'hot' }, tag: { focus: 'skips the menu' } },
       { from: 'shop', to: 'focus', label: 'Enter', note: 'Pressing Enter goes to whatever has focus, which is not the menu.' },
       { from: 'focus', to: 'menu', label: 'never arrives', kind: 'error', note: 'The click handler waits for a click that this shopper cannot make.', set: { menu: 'down' }, tag: { menu: 'stays closed', shop: 'stuck' } },
     ],
@@ -26,9 +26,9 @@ export const mouseOnlyMenu: Scenario = {
   options: [
     {
       id: 'aria-role',
-      text: 'Add role="button" to each div',
+      text: 'Add `role="button"` to each `div`',
       correct: false,
-      why: 'A role tells screen readers what something is meant to be, which matters for custom controls. It changes what is announced, not how keys work. The div still gets no Tab stop and ignores Enter and Space.',
+      why: 'A role tells screen readers what something is meant to be, which matters for custom controls. It changes what is announced, not how keys work. The `div` still gets no Tab stop and ignores Enter and Space.',
       flow: {
         label: 'The divs are announced as buttons but still cannot be reached or pressed with the keyboard',
         w: 24,
@@ -62,9 +62,9 @@ export const mouseOnlyMenu: Scenario = {
     },
     {
       id: 'positive-tabindex',
-      text: 'Give the menu and each of its items a positive tabindex',
+      text: 'Give the menu and each of its items a positive `tabindex`',
       correct: false,
-      why: 'A tabindex does let Tab reach a div, and the value 0 is sometimes needed for a custom control. A positive value jumps the menu ahead of the rest of the page. The div also still ignores Enter and Space, so reaching it achieves nothing.',
+      why: 'A `tabindex` does let Tab reach a `div`, and the value 0 is sometimes needed for a custom control. A positive value jumps the menu ahead of the rest of the page. The `div` also still ignores Enter and Space, so reaching it achieves nothing.',
       flow: {
         label: 'Tab now stops on the account menu before everything else, and pressing Enter on it does nothing',
         w: 24,
@@ -73,7 +73,7 @@ export const mouseOnlyMenu: Scenario = {
         hops: [
           { from: 'shop', to: 'focus', label: 'Tab', note: 'The first press now jumps to the menu, past the logo and search box.', tag: { focus: 'jumps the queue' } },
           { from: 'shop', to: 'focus', label: 'Enter', note: 'The shopper tries to open the menu that now has focus.' },
-          { from: 'focus', to: 'menu', label: 'nothing happens', kind: 'error', note: 'A div does not turn Enter into a click.', set: { menu: 'down' }, tag: { menu: 'stays closed', shop: 'stuck' } },
+          { from: 'focus', to: 'menu', label: 'nothing happens', kind: 'error', note: 'A `div` does not turn Enter into a click.', set: { menu: 'down' }, tag: { menu: 'stays closed', shop: 'stuck' } },
         ],
       },
     },
@@ -81,7 +81,7 @@ export const mouseOnlyMenu: Scenario = {
   explainSimply:
     'Imagine a door that opens only when you wave at a sensor high on the wall. Anyone who cannot reach it is stuck, and a sign saying “door” does not help. Fit a door with a handle too, and everyone can use it.',
   costs:
-    'You have to restyle the buttons to match your design and write the code that moves focus and handles Esc. Hide the closed menu fully, so Tab cannot land on invisible items, and set aria-expanded on its button so screen readers know whether it is open.',
+    'You have to restyle the buttons to match your design and write the code that moves focus and handles Esc. Hide the closed menu fully, so Tab cannot land on invisible items, and set `aria-expanded` on its button so screen readers know whether it is open.',
   lesson: { track: 'frontend', slug: 'keyboard-focus' },
   bottleneck: 'focus',
 };
